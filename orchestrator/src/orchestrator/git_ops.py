@@ -103,6 +103,12 @@ from orchestrator.branch_stack import (
     foreign_commit_cut,
     rebase_own_delta,
 )
+from orchestrator.cold_fallback import (
+    ColdFallbackReporter,
+    ColdFallbackSite,
+    ShortfallReason,
+    WarmShortfall,
+)
 from orchestrator.config import (
     TASK_META_DIRNAME,
     GitConfig,
@@ -1026,6 +1032,9 @@ PROTECTED_PREFIXES: dict[str, str] = {
 #: argument in, so the Python guard and the bash consumer agree on what
 #: "owned" means.
 PROTECT_GLOB_OWNED_POOL_BANDS: frozenset[str] = frozenset({'_lane-', '_spec-'})
+
+#: The merge-speculation pool's lane-name prefix.
+SPEC_LANE_PREFIX = '_spec-'
 
 
 def default_protected_prefixes(iact_prefix: str | None = None) -> dict[str, str]:
@@ -3179,9 +3188,16 @@ class GitOps:
         transcript_archive: TranscriptArchiveConfig | None = None,
         proc_root: Path = PROC_ROOT,
         holder_scanner: IndexLockHolderScanner = scan_index_lock_holders,
+        cold_fallbacks: ColdFallbackReporter | None = None,
     ):
         self.config = config
         self.project_root = project_root
+        # Reports a warm lane wanted and not obtained (cold_fallback.py).  The
+        # default is never bound, so it only logs: the cli/recover/evals sites.
+        self._cold_fallbacks = (
+            cold_fallbacks if cold_fallbacks is not None
+            else ColdFallbackReporter(project_id=project_root.name)
+        )
         self.proc_root = proc_root
         self.holder_scanner = holder_scanner
         # Teardown-archival backstop config (task 2786,
@@ -3234,7 +3250,7 @@ class GitOps:
             self.spec_warm_lane_pool: WarmLanePool | None = WarmLanePool(
                 worktree_base=self.worktree_base,
                 size=merge_spec_warm_lane_pool_size,
-                name_prefix='_spec-',
+                name_prefix=SPEC_LANE_PREFIX,
             )
         else:
             self.spec_warm_lane_pool = None
@@ -7027,10 +7043,11 @@ class GitOps:
 
         **Cold-fallback path** (inv.6: a fault never blocks the scheduler):
             Knob off or pool exhausted returns a cold worktree with warm=False.
-            Knob off is the configured state and logs at DEBUG; an exhausted
-            pool degrades a verify that was meant to be warm, so it logs at
-            INFO.  A fault while holding a lane goes through
-            :meth:`_spec_lane_cold_fallback`, which logs at WARNING.
+            Knob off is the configured state: deliberate, logged at DEBUG and
+            never reported.  An exhausted pool, and a fault while holding a
+            lane (through :meth:`_spec_lane_cold_fallback`), degrade a verify
+            that was meant to be warm, so both report a ``spec_lane`` cold
+            fallback (``cold_fallback.py``, Leo's ruling 2026-11-23).
 
         **Vanished lane directory**: a lane still registered whose directory
         is gone has its registration removed and takes the create-once path,
@@ -7066,28 +7083,30 @@ class GitOps:
         lane = await pool.try_acquire()
         if lane is None:
             # Pool exhausted — inv.6: cold ephemeral fallback, never block.
-            logger.info(
-                'acquire_spec_lane: pool exhausted — cold fallback for %s',
-                merge_commit[:8],
+            self._cold_fallbacks.report(
+                ColdFallbackSite.SPEC_LANE,
+                WarmShortfall(ShortfallReason.POOL_EXHAUSTED, 'pool exhausted: no FREE _spec- lane'),
+                commit=merge_commit, wanted_lane=SPEC_LANE_PREFIX,
+                pool_census=pool.census(None),
             )
             wt = await self.create_ephemeral_verify_worktree(merge_commit)
             return wt, False
 
         try:
-            fault = await self._ready_spec_lane(lane, merge_commit)
+            shortfall = await self._ready_spec_lane(lane, merge_commit)
         except BaseException:
             await complete_despite_cancellation(pool.release(lane))
             raise
-        if fault is not None:
-            return await self._spec_lane_cold_fallback(pool, lane, merge_commit, fault)
+        if shortfall is not None:
+            return await self._spec_lane_cold_fallback(pool, lane, merge_commit, shortfall)
         return lane, True
 
-    async def _ready_spec_lane(self, lane: Path, merge_commit: str) -> str | None:
+    async def _ready_spec_lane(self, lane: Path, merge_commit: str) -> WarmShortfall | None:
         """Check the acquired *lane* out at *merge_commit* and re-seed it.
 
         The create-once or reset-in-place and the inv.8 re-seed that
         :meth:`acquire_spec_lane` describes.  Returns None when the lane is
-        warm and ready, else the fault reason for
+        warm and ready, else the shortfall for
         :meth:`_spec_lane_cold_fallback`.  The lane stays ASSIGNED either way;
         giving it back is the caller's.
         """
@@ -7104,12 +7123,14 @@ class GitOps:
                 cwd=lane,
             )
             if rc != 0:
-                return f'reset --hard failed (rc={rc}, err={err!r})'
+                return WarmShortfall(
+                    ShortfallReason.RESET_FAILED, f'reset --hard failed (rc={rc}, err={err!r})',
+                )
             ok, err = await self._clean_lane_retaining_artifacts(
                 lane, caller='acquire_spec_lane',
             )
             if not ok:
-                return f'git clean failed (err={err!r})'
+                return WarmShortfall(ShortfallReason.CLEAN_FAILED, f'git clean failed (err={err!r})')
             logger.info(
                 'acquire_spec_lane: reset %s to HEAD=%s', lane, merge_commit[:8],
             )
@@ -7117,7 +7138,7 @@ class GitOps:
         # ── inv.8: ALWAYS re-seed target/ from the current warm base ─────────
         rc = await self._seed_warm_lane(lane, '--fresh-checkout')
         if rc != 0:
-            return f'seed failed (rc={rc})'
+            return WarmShortfall(ShortfallReason.SEED_FAILED, f'seed failed (rc={rc})')
         return None
 
     async def _spec_lane_registered(self, lane: Path) -> bool:
@@ -7144,8 +7165,8 @@ class GitOps:
         )
         return False
 
-    async def _create_spec_lane(self, lane: Path, merge_commit: str) -> str | None:
-        """Create-once: register *lane* at *merge_commit*; None, or the fault reason."""
+    async def _create_spec_lane(self, lane: Path, merge_commit: str) -> WarmShortfall | None:
+        """Create-once: register *lane* at *merge_commit*; None, or the shortfall."""
         # Create-once: serialized via _spec_wt_create_lock so that the K>1
         # initial warm-up burst does not issue concurrent `git worktree add`
         # calls against the same repo-level git lock (which would cause
@@ -7184,9 +7205,10 @@ class GitOps:
                     self.mark_pool_storage_present()
                 else:
                     self._note_pool_storage_absent()
-                    return (
+                    return WarmShortfall(
+                        ShortfallReason.POOL_STORAGE_ABSENT,
                         'create-once refused: pool storage absent/unmounted '
-                        f'at {self.worktree_base}'
+                        f'at {self.worktree_base}',
                     )
             # Self-heal a stale unregistered directory first
             # (mirrors reset_persistent_merge_worktree's self-heal pattern).
@@ -7198,21 +7220,29 @@ class GitOps:
                 cwd=self.project_root,
             )
             if rc != 0:
-                return f'worktree add failed (rc={rc}, err={err!r})'
+                return WarmShortfall(
+                    ShortfallReason.WORKTREE_ADD_FAILED,
+                    f'worktree add failed (rc={rc}, err={err!r})',
+                )
             logger.info(
                 'acquire_spec_lane: created %s (HEAD=%s)', lane, merge_commit[:8],
             )
         return None
 
     async def _spec_lane_cold_fallback(
-        self, pool: WarmLanePool, lane: Path, merge_commit: str, reason: str,
+        self, pool: WarmLanePool, lane: Path, merge_commit: str, shortfall: WarmShortfall,
     ) -> tuple[Path, bool]:
-        """Give an acquired ``_spec-`` lane back and verify cold instead (inv.6)."""
+        """Give an acquired ``_spec-`` lane back, report it, and verify cold instead (inv.6)."""
         logger.warning(
             'acquire_spec_lane: %s for %s — releasing lane; speculative verify '
-            'of %s runs COLD', reason, lane, merge_commit[:8],
+            'of %s runs COLD', shortfall.detail, lane, merge_commit[:8],
         )
+        census = pool.census(None)
         await complete_despite_cancellation(pool.release(lane))
+        self._cold_fallbacks.report(
+            ColdFallbackSite.SPEC_LANE, shortfall,
+            commit=merge_commit, wanted_lane=lane.name, pool_census=census,
+        )
         return await self.create_ephemeral_verify_worktree(merge_commit), False
 
     async def release_spec_lane(self, lane: Path, *, warm: bool) -> None:
