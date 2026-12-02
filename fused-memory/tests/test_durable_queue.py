@@ -2776,43 +2776,10 @@ class TestDeadLetterHook:
         callback that keeps failing dead-letters an item whose write DID land.
         That flag is what tells a triager a blind replay would DUPLICATE it, so
         it must reach the alarm as a boolean rather than as a prefix the
-        consumer has to notice and parse.
+        consumer has to notice and parse. The journal write-back and the alarm
+        carry the same exact reported text, so a post-execute death cannot read
+        one way in the journal and another in the escalation.
         """
-        events, hook = self._recorder()
-
-        async def exploding_callback(_value, _result):
-            raise RuntimeError('callback keeps failing')
-
-        q = self._queue(
-            tmp_path,
-            hook=hook,
-            execute_write=AsyncMock(return_value={'episode_uuid': 'ep-1'}),
-        )
-        q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, exploding_callback)
-        await q.initialize()
-        await q.start()
-        try:
-            await q.enqueue(queued('add_episode', {'content': 'the write landed', '_write_op_id': 'W4'}, group_id='proj1'), callback=QueueCallback.DUAL_WRITE_EPISODE)
-            await poll_until_dead(q, group_id='proj1', expected_dead=1)
-            await poll_until(lambda: len(events) >= 1, timeout=20.0, interval=0.05)
-
-            assert len(events) == 1
-            event = events[0]
-            assert event.post_execute is True
-            assert event.failure == dq_module.WriteFailure(
-                error_class='RuntimeError', message='callback keeps failing',
-            )
-            assert event.error == (
-                dq_module.POST_EXECUTE_DEAD_PREFIX + 'RuntimeError: callback keeps failing'
-            )
-        finally:
-            await q.close()
-
-    @pytest.mark.asyncio
-    async def test_the_journal_and_the_alarm_report_one_error_text(self, tmp_path):
-        """The journal write-back and the alarm derive the reported text from
-        one composition, so a post-execute death cannot read one way in the
-        journal and another in the escalation."""
         events, hook = self._recorder()
         outcomes: list = []
 
@@ -2832,12 +2799,19 @@ class TestDeadLetterHook:
         await q.initialize()
         await q.start()
         try:
-            await q.enqueue(queued('add_episode', {'content': 'the write landed', '_write_op_id': 'W8'}, group_id='proj1'), callback=QueueCallback.DUAL_WRITE_EPISODE)
+            await q.enqueue(queued('add_episode', {'content': 'the write landed', '_write_op_id': 'W4'}, group_id='proj1'), callback=QueueCallback.DUAL_WRITE_EPISODE)
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
-            await poll_until(lambda: events)
+            await poll_until(lambda: len(events) >= 1, timeout=20.0, interval=0.05)
 
-            [event] = events
-            assert outcomes == [('W8', 'dead', event.error)]
+            reported = dq_module.POST_EXECUTE_DEAD_PREFIX + 'RuntimeError: callback keeps failing'
+            assert len(events) == 1
+            event = events[0]
+            assert event.post_execute is True
+            assert event.failure == dq_module.WriteFailure(
+                error_class='RuntimeError', message='callback keeps failing',
+            )
+            assert event.error == reported
+            assert outcomes == [('W4', 'dead', reported)]
         finally:
             await q.close()
 
