@@ -2246,11 +2246,19 @@ async def _journal_landed_then_advance(
     branch_tip_sha: str | None,
     advanced_sha: str,
     merge_wt: Path | None,
+    request_id: str | None = None,
+    landed_via_chain: int | None = None,
+    vouched_by: VouchingVerdict | None = None,
     **advance_kwargs: Any,
 ) -> AdvanceOutcome:
     """Record a LandedRow, THEN advance main — single-sourced write-ahead
     ordering (PRD WA-1) shared by BOTH CAS advance sites (single-branch
     ``_finalize_inflight`` and train ``_do_train_merge``).
+
+    The row also says which request is landing (*request_id*) and the chain
+    facts its ``merge_finalized`` will carry (*landed_via_chain*,
+    *vouched_by*), so startup recovery can finalize a landing that a SIGTERM
+    cut off between this advance and the request's resolve (task 7810).
 
     *advanced_sha* is the pre-advance SHA about to become main — the value
     knowable write-ahead, not ``advance_main``'s return value — and doubles
@@ -2288,6 +2296,9 @@ async def _journal_landed_then_advance(
             branch_tip_sha=branch_tip_sha or '',
             advanced_sha=advanced_sha,
             landed_at=time.time(),
+            request_id=request_id,
+            landed_via_chain=landed_via_chain,
+            vouched_by=vouched_by,
         ))
     return await git_ops.advance_main(advanced_sha, merge_wt, **advance_kwargs)
 
@@ -2862,6 +2873,7 @@ async def _advance_train(
             branch_tip_sha=branch_tip_sha,
             advanced_sha=candidate,
             merge_wt=merge_wt,
+            request_id=req.request_id,
             branch=req.branch.full_name,
             max_attempts=req.config.max_advance_attempts,
             expected_main=expected_main,
@@ -13952,6 +13964,9 @@ class SpeculativeMergeWorker:
                     task_id=link_req.task_id,
                     branch_tip_sha=branch_tip,
                     advanced_sha=merge_commit,
+                    request_id=link_req.request_id,
+                    landed_via_chain=1,
+                    vouched_by=verdict,
                     # None, deliberately: see _journal_landed_then_advance's own
                     # note.  A link's tree is the one the tip verdict covered, so
                     # opting out of advance_main's rebase-retry is the point — a
@@ -14956,6 +14971,9 @@ class SpeculativeMergeWorker:
                 branch_tip_sha=item.merged_branch_tip,
                 advanced_sha=candidate.sha,
                 merge_wt=merge_wt,
+                request_id=req.request_id,
+                landed_via_chain=entry.landed_via_chain_stamp,
+                vouched_by=entry.vouched_by,
                 branch=req.branch.full_name,
                 max_attempts=req.config.max_advance_attempts,
                 expected_main=item.base_sha,
@@ -15088,9 +15106,9 @@ class SpeculativeMergeWorker:
         # is the only verify it landed on.  An ordinary sequential
         # landing keeps the field absent and falls out of the
         # canary's filter.
-        if entry.lands_via_chain:
-            outcome = dataclasses.replace(outcome, landed_via_chain=1)
-        outcome = outcome.landed_on(entry.vouched_by)
+        outcome = dataclasses.replace(
+            outcome, landed_via_chain=entry.landed_via_chain_stamp,
+        ).landed_on(entry.vouched_by)
         self._resolve_or_drop_abandoned(req, outcome)
         if outcome.status == 'done':
             # ι=1894: record clean landing, pop drift base for this req

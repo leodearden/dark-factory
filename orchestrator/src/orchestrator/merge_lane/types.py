@@ -2275,6 +2275,12 @@ class InflightEntry:
         return self.chain_adopted or (self.chain is not None and bool(self.chain.links))
 
     @property
+    def landed_via_chain_stamp(self) -> int | None:
+        """The ``landed_via_chain`` this entry's landing carries: 1 when
+        :attr:`lands_via_chain`, else absent."""
+        return 1 if self.lands_via_chain else None
+
+    @property
     def pending_task(self) -> asyncio.Task[object] | None:
         """The task finalize waits for: the parked gate's, else the verify's."""
         return self.gate.task if self.gate is not None else self.verify_task
