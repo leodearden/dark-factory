@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import logging
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
+from shared.cli_invoke import AgentResult
 
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
 from orchestrator.config import ModelsConfig
@@ -19,8 +21,11 @@ from orchestrator.evals.metrics import (
     is_false_green,
     is_null_work,
     off_pin_roles,
+    reached_done,
+    workflow_taint_stamps,
 )
 from orchestrator.routing import DispatchedRoute, RoutingDecision
+from orchestrator.workflow import FailedInvocation
 
 
 class TestComputeComposite:
@@ -473,6 +478,19 @@ class TestEndpointKindAndCostTrustPersistence:
 # Task 2477 step-03: blend_composite — the C4 efficiency-adjusted composite
 # ---------------------------------------------------------------------------
 
+class TestReachedDone:
+    """Only a workflow that reached DONE finished its answer; every other outcome is unfinished."""
+
+    def test_done_is_finished(self):
+        assert reached_done('done') is True
+
+    @pytest.mark.parametrize(
+        'outcome', ['blocked', 'cancelled', 'timeout', 'requeued', 'completed', ''],
+    )
+    def test_every_other_outcome_is_unfinished(self, outcome):
+        assert reached_done(outcome) is False
+
+
 class TestBlendComposite:
     """The C4 ``composite`` = quality blended with normalized cost + latency,
     keeping the ``tests_pass`` HARD GATE (decision 11). PURE and additive —
@@ -648,6 +666,25 @@ class TestBlendComposite:
             0.9, 1.0, 1.0, tests_pass=None, plan_only=True, no_plan=False,
         ) == pytest.approx(0.94, abs=1e-4)
 
+    def test_explicit_unfinished_false_is_unchanged(self):
+        from orchestrator.evals.metrics import blend_composite
+
+        assert blend_composite(
+            0.9, 1.0, 1.0, tests_pass=None, plan_only=True, unfinished=False,
+        ) == pytest.approx(0.94, abs=1e-4)
+
+    def test_an_unfinished_cell_scores_zero_however_good_its_tree(self):
+        from orchestrator.evals.metrics import blend_composite
+
+        assert blend_composite(1.0, 1.0, 1.0, tests_pass=True, unfinished=True) == 0.0
+
+    def test_the_unfinished_gate_applies_whatever_plan_only_says(self):
+        from orchestrator.evals.metrics import blend_composite
+
+        assert blend_composite(
+            1.0, 1.0, 1.0, tests_pass=True, plan_only=True, unfinished=True,
+        ) == 0.0
+
 
 # ---------------------------------------------------------------------------
 # Task 8499: the persisted per-role dispatch record and the off-pin accessor.
@@ -799,3 +836,51 @@ class TestDispatchedModels:
         })
 
         assert EvalMetrics.from_dict(json.loads(json.dumps(m.to_dict()))) == m
+
+
+# ---------------------------------------------------------------------------
+# Task 9919: a workflow cell's provider refusals, as persisted taint stamps.
+# ---------------------------------------------------------------------------
+
+
+def _refused_debugger() -> FailedInvocation:
+    return FailedInvocation(
+        'debugger', 'claude',
+        AgentResult(success=False, output='API Error: Request rejected (429)', api_error_status=429),
+    )
+
+
+def _content_failure() -> FailedInvocation:
+    return FailedInvocation(
+        'debugger', 'claude', AgentResult(success=False, output='tests still failing'),
+    )
+
+
+class TestWorkflowTaintStamps:
+    def test_a_refusal_taints_the_cell_with_its_record(self):
+        assert workflow_taint_stamps((_refused_debugger(),)) == {
+            'invocation_errors': [
+                {'stage': 'workflow', 'cause': 'api_error', 'reason': 'debugger: HTTP 429'},
+            ],
+            'cap_tainted': True,
+        }
+
+    @pytest.mark.parametrize('failures', [(), (_content_failure(),)])
+    def test_no_refusal_leaves_the_cell_untainted(self, failures):
+        assert workflow_taint_stamps(failures) == {
+            'invocation_errors': None, 'cap_tainted': False,
+        }
+
+    @pytest.mark.parametrize('failures', [[_refused_debugger()], MagicMock(), None])
+    def test_anything_but_a_tuple_is_refused(self, failures):
+        with pytest.raises(TypeError, match='not a tuple of failed invocations'):
+            workflow_taint_stamps(failures)
+
+    @pytest.mark.parametrize('failures', [(_refused_debugger(),), ()])
+    def test_the_stamps_round_trip_through_the_persisted_record(self, failures):
+        stamps = workflow_taint_stamps(failures)
+
+        persisted = EvalMetrics(**stamps).to_dict()
+
+        assert persisted['invocation_errors'] == stamps['invocation_errors']
+        assert persisted['cap_tainted'] == stamps['cap_tainted']

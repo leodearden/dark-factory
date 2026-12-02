@@ -73,12 +73,14 @@ from .hermeticity import (
     refuse_production_writers,
     writers_held_by,
 )
+from .measurement import format_invocation_errors
 from .metrics import (
     BridgeStamps,
     DispatchRecord,
     EndpointKind,
     EvalMetrics,
     RoleUnderTest,
+    TaintStamps,
     bridge_stamps,
     compute_composite,
     dispatched_models,
@@ -86,7 +88,9 @@ from .metrics import (
     is_null_work,
     is_proxied_endpoint,
     off_pin_roles,
+    reached_done,
     resolve_cost_usd,
+    workflow_taint_stamps,
 )
 from .profile import apply_eval_profile
 from .replay_frame import REPLAY_FRAME_ID, ReplayFramedBriefingAssembler
@@ -659,7 +663,7 @@ async def _run_workflow_cell(
         wall_clock_ms = int(time.monotonic() * 1000) - start_ms
         metrics = await _cell_metrics(
             workflow, worktree, task, role=role, replay_frame=replay_frame,
-            sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind,
+            sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind, outcome=outcome,
         )
         result = EvalResult(
             task_id=address.task_id,
@@ -786,12 +790,13 @@ async def _cell_metrics(
     replay_frame: str | None,
     sandbox_backend: CellSandbox,
     endpoint_kind: EndpointKind,
+    outcome: str,
 ) -> dict[str, Any]:
     """The cell's metrics; a collection that raised leaves only the stamps the executor knows."""
     try:
         metrics = await collect_metrics(
             workflow, worktree, task, role=role, replay_frame=replay_frame,
-            sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind,
+            sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind, outcome=outcome,
         )
     except Exception as e:
         logger.warning(f'Metric collection failed: {e}')
@@ -800,6 +805,7 @@ async def _cell_metrics(
             'sandbox_backend': sandbox_backend, 'endpoint_kind': endpoint_kind,
             'dispatched_models': _dispatched_models_or_none(workflow),
             **_bridge_stamps_or_unrecorded(workflow),
+            **_taint_stamps_or_unrecorded(workflow),
         }
     return metrics.to_dict()
 
@@ -822,6 +828,15 @@ def _bridge_stamps_or_unrecorded(workflow: TaskWorkflow) -> BridgeStamps | dict[
         return {}
 
 
+def _taint_stamps_or_unrecorded(workflow: TaskWorkflow) -> TaintStamps | dict[str, Any]:
+    """The workflow's taint stamps, or none of them (not recorded) when reading its record raised."""
+    try:
+        return workflow_taint_stamps(workflow.metrics.failed_invocations)
+    except Exception as e:
+        logger.warning(f'Failed-invocation record unreadable: {e}')
+        return {}
+
+
 async def collect_metrics(
     workflow: TaskWorkflow,
     worktree: Path,
@@ -831,8 +846,12 @@ async def collect_metrics(
     replay_frame: str | None = None,
     sandbox_backend: CellSandbox,
     endpoint_kind: EndpointKind,
+    outcome: str,
 ) -> EvalMetrics:
-    """Collect metrics from a completed workflow run, stamped with *role*, *replay_frame*, *sandbox_backend* and *endpoint_kind*."""
+    """Collect metrics from a completed workflow run, stamped with *role*, *replay_frame*, *sandbox_backend* and *endpoint_kind*.
+
+    Only a run whose *outcome* reached DONE persists a non-zero composite.
+    """
     wf_metrics = workflow.metrics
 
     # Plan completion
@@ -889,6 +908,7 @@ async def collect_metrics(
         cli_cost_untrusted=cli_cost_untrusted,
     )
     dispatched = dispatched_models(wf_metrics.dispatched_routes, workflow.config.models)
+    taint = workflow_taint_stamps(wf_metrics.failed_invocations)
 
     m = EvalMetrics(
         tests_pass=verification.passed if verification else False,
@@ -920,9 +940,11 @@ async def collect_metrics(
         sandbox_backend=sandbox_backend,
         endpoint_kind=endpoint_kind,
         **bridge_stamps(wf_metrics.bridge_settings),
+        **taint,
         dispatched_models=dispatched,
     )
     _warn_off_pin_dispatch(task.get('id', '?'), dispatched)
+    _warn_refused_cell(task.get('id', '?'), taint)
     # False-green guard — catches the 404-bug signature so the same class of
     # silent failure doesn't need manual quarantine in future runs.
     enforced_cap = execute_iteration_cap(
@@ -954,7 +976,7 @@ async def collect_metrics(
         m.lint_clean = None
         m.typecheck_clean = None
 
-    m.composite_score = compute_composite(m)
+    m.composite_score = compute_composite(m) if reached_done(outcome) else 0.0
 
     # Stamp the adversarial flag from the task record BEFORE recovery scoring
     # runs, so it is set regardless of whether recovery scoring succeeds, is
@@ -998,6 +1020,16 @@ def _warn_off_pin_dispatch(task_id: str, dispatched: Mapping[str, list[DispatchR
             )
             for role in roles
         ),
+    )
+
+
+def _warn_refused_cell(task_id: str, taint: TaintStamps) -> None:
+    """One WARNING naming every workflow invocation the provider refused."""
+    if not taint['cap_tainted']:
+        return
+    logger.warning(
+        'Eval cell %s is cap_tainted and excluded from aggregates: %s',
+        task_id, format_invocation_errors(taint['invocation_errors']),
     )
 
 

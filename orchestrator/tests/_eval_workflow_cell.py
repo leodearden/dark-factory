@@ -29,7 +29,7 @@ async def fake_create_worktree(*_a, **_k) -> tuple[Path, str]:
 
 
 async def fake_collect(
-    _wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind,
+    _wf, _wt, _task, *, role, replay_frame, sandbox_backend, endpoint_kind, outcome,
 ) -> EvalMetrics:
     return EvalMetrics(
         role_under_test=role, replay_frame=replay_frame,

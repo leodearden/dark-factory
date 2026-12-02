@@ -71,13 +71,16 @@ class TestPlanQualityScore:
 
 
 class TestIsUnmeasurable:
-    """A refused architect cell measured nothing; a failed workflow cell did."""
+    """A refused cell measured nothing, whatever its role; a workflow cell that failed on content did."""
 
     def test_cap_tainted_architect_cell_is_unmeasurable(self):
         assert is_unmeasurable(_architect(cap_tainted=True)) is True
 
-    def test_cap_tainted_implementer_cell_is_measurable(self):
-        assert is_unmeasurable(_implementer(cap_tainted=True)) is False
+    def test_cap_tainted_implementer_cell_is_unmeasurable(self):
+        assert is_unmeasurable(_implementer(cap_tainted=True)) is True
+
+    def test_untainted_implementer_cell_is_measurable(self):
+        assert is_unmeasurable(_implementer(cap_tainted=False, tests_pass=False)) is False
 
 
 class TestCandidateCostUsd:

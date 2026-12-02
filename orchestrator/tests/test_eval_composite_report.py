@@ -74,7 +74,7 @@ def _mresult(
     plan_quality=None, role_under_test='implementer', plan_steps=0,
     judge_invocations=0, judge_cost_usd=0.0,
     cap_tainted=False, invocation_errors=None,
-    judged_without_reference=False,
+    judged_without_reference=False, outcome='done',
 ):
     """Build a synthetic EvalResult with a production-shaped metrics dict.
 
@@ -107,7 +107,7 @@ def _mresult(
     return EvalResult(
         task_id=task_id,
         config_name=config_name,
-        outcome='completed',
+        outcome=outcome,
         metrics=m.to_dict(),
         worktree_path='/tmp/eval',
         trial=trial,
@@ -2028,6 +2028,134 @@ class TestNoPlanCellCannotOutrankAPlanProducingConfig:
         assert rows['A']['latency_secs'] == pytest.approx(60.0)
         assert rows['A']['plan_quality_no_plan'] == 3
         assert rows['A']['composite'] is not None
+
+
+# ---------------------------------------------------------------------------
+# Task 9919: a workflow cell is gated on its outcome, and a refused one measured
+# nothing.
+# ---------------------------------------------------------------------------
+
+_WORKFLOW_429 = [{'stage': 'workflow', 'cause': 'api_error', 'reason': 'debugger: HTTP 429'}]
+
+
+def _healthy_done(config_name, trial):
+    return _mresult('df_task_12', config_name, trial, quality=0.8, cost_usd=1.0,
+                    duration_ms=120000, tests_pass=True)
+
+
+def _refused(config_name, trial, *, tests_pass=True):
+    """A refused workflow trial: cheapest and fastest, because the provider stopped it."""
+    return _mresult('df_task_12', config_name, trial, quality=0.9, cost_usd=0.1,
+                    duration_ms=1000, tests_pass=tests_pass,
+                    cap_tainted=True, invocation_errors=_WORKFLOW_429)
+
+
+def _rows_by_config(report):
+    return {r['config']: r for r in report['configs']}
+
+
+class TestWorkflowCellsAreGatedOnTheirOutcome:
+    """A workflow trial that never reached DONE has no answer, and one the
+    provider refused measured nothing (task 9919)."""
+
+    @pytest.mark.parametrize('outcome', ['blocked', 'cancelled', 'timeout'])
+    def test_an_unfinished_cell_cannot_outrank_a_done_one(self, outcome):
+        from orchestrator.evals.composite_report import build_composite_report, select_survivors
+
+        report = build_composite_report([
+            # The task-9919 shape: its tree verifies, and it is cheapest and fastest.
+            _mresult('df_task_12', 'wf-unfinished', 1, quality=0.85, cost_usd=0.5,
+                     duration_ms=60000, tests_pass=True, outcome=outcome),
+            _mresult('df_task_12', 'wf-done', 1, quality=0.5, cost_usd=2.0,
+                     duration_ms=300000, tests_pass=True),
+        ])
+        rows = _rows_by_config(report)
+
+        assert rows['wf-unfinished']['composite'] == 0.0
+        assert rows['wf-done']['composite'] > 0
+        assert rows['wf-done']['composite'] > rows['wf-unfinished']['composite']
+        assert select_survivors(report, top_k=1, roles=['implementer']) == {
+            'implementer': ['wf-done'],
+        }
+
+    def test_an_unfinished_cell_does_not_set_the_efficiency_floor(self):
+        from orchestrator.evals.composite_report import build_composite_report
+
+        rows = _rows_by_config(build_composite_report([
+            _mresult('df_task_12', 'wf-blocked', 1, quality=0.85, cost_usd=0.5,
+                     duration_ms=60000, tests_pass=True, outcome='blocked'),
+            _healthy_done('wf-done', 1),
+        ]))
+
+        assert rows['wf-done']['composite'] == pytest.approx(1.0 * 0.6 * 0.8 + 0.4)
+
+    @pytest.mark.parametrize('outcome', ['blocked', 'cancelled', 'timeout'])
+    def test_a_legacy_unfinished_cell_reports_no_quality(self, outcome):
+        """A cell written before the write-time gate persisted its ungated
+        composite_score, and reads the same as one written after it."""
+        from orchestrator.evals.composite_report import build_composite_report
+
+        rows = _rows_by_config(build_composite_report([
+            _mresult('df_task_12', 'wf-legacy', 1, quality=0.85, cost_usd=0.5,
+                     duration_ms=60000, tests_pass=True, outcome=outcome),
+            _mresult('df_task_12', 'wf-new', 1, quality=0.0, cost_usd=0.5,
+                     duration_ms=60000, tests_pass=True, outcome=outcome),
+        ]))
+
+        assert rows['wf-legacy']['quality'] == 0.0
+        assert rows['wf-legacy']['quality'] == rows['wf-new']['quality']
+        assert rows['wf-legacy']['composite'] == rows['wf-new']['composite']
+
+    def test_a_refused_trial_leaves_every_measured_pool(self):
+        from orchestrator.evals.composite_report import build_composite_report
+
+        rows = _rows_by_config(build_composite_report([
+            _refused('wf-mixed', 1),
+            _healthy_done('wf-mixed', 2),
+            _healthy_done('wf-control', 1),
+        ]))
+        mixed, control = rows['wf-mixed'], rows['wf-control']
+
+        for key in ('composite', 'quality', 'cost_usd', 'latency_secs', 'ci95'):
+            assert mixed[key] == control[key], key
+        # The refused trial is the cheapest and fastest, yet seeds no floor.
+        assert control['composite'] == pytest.approx(1.0 * 0.6 * 0.8 + 0.4)
+        assert mixed['trials'] == 2
+        assert mixed['workflow_cap_excluded'] == 1
+        assert mixed['plan_quality_cap_excluded'] == 0
+        assert control['workflow_cap_excluded'] == 0
+
+    def test_the_pass_rate_is_over_measured_trials_only(self):
+        from orchestrator.evals.composite_report import build_composite_report
+
+        rows = _rows_by_config(build_composite_report([
+            _refused('wf-mixed', 1, tests_pass=False),
+            _healthy_done('wf-mixed', 2),
+        ]))
+
+        assert rows['wf-mixed']['tests_pass_rate'] == 1.0
+
+    def test_the_table_renders_the_workflow_exclusion_last(self):
+        from orchestrator.evals.composite_report import (
+            _COMPOSITE_COLUMNS,
+            build_composite_report,
+            format_composite_table,
+        )
+
+        assert _COMPOSITE_COLUMNS[-1] == 'wf_excluded'
+        assert _COMPOSITE_COLUMNS[4] == 'pq_excluded'
+        out = format_composite_table(build_composite_report([
+            _refused('wf-mixed', 1),
+            _healthy_done('wf-mixed', 2),
+            _arch('p1', 'arch-mixed', 1, plan_quality=None, cost_usd=0.0,
+                  duration_ms=0, cap_tainted=True),
+            _arch('p1', 'arch-mixed', 2, plan_quality=0.7, cost_usd=0.3,
+                  duration_ms=60000),
+        ]))
+
+        assert _table_row_cells(out, 'wf-mixed')[-1] == '1'
+        assert _table_row_cells(out, 'arch-mixed')[-1] == '0'
+        assert _table_row_cells(out, 'arch-mixed')[4] == '1'
 
 
 # ---------------------------------------------------------------------------

@@ -133,14 +133,18 @@ async def _fake_create_wt(*_a, **_k):
     return Path('/fake/wt'), 'run-mu'
 
 
-async def _fake_collect(_wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind):
+async def _fake_collect(
+    _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind, outcome,
+):
     return EvalMetrics(
         role_under_test=role, replay_frame=replay_frame,
         sandbox_backend=sandbox_backend, endpoint_kind=endpoint_kind,
     )
 
 
-async def _raising_collect(_wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind):
+async def _raising_collect(
+    _wf, _wt, _task, *, role, replay_frame=None, sandbox_backend, endpoint_kind, outcome,
+):
     raise RuntimeError('metric collection exploded')
 
 

@@ -335,6 +335,7 @@ def _wf_metrics() -> MagicMock:
     wm.judge_cost_usd = 0.0
     wm.judge_early_exits = 0
     wm.bridge_settings = None
+    wm.failed_invocations = ()
     return wm
 
 
@@ -369,7 +370,7 @@ async def _collect_recovered(tmp_path: Path, task: dict, wf: MagicMock) -> EvalM
         return await collect_metrics(
             wf, worktree, {**task, 'pre_task_commit': base},
             role=RoleUnderTest.IMPLEMENTER, sandbox_backend='none',
-            endpoint_kind=EndpointKind.NATIVE_ANTHROPIC,
+            endpoint_kind=EndpointKind.NATIVE_ANTHROPIC, outcome='done',
         )
 
 

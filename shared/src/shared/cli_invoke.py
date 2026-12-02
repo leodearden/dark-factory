@@ -62,11 +62,14 @@ logger = logging.getLogger(__name__)
 
 _CAP_HIT_COOLDOWN_SECS = 5.0
 _MAX_CAP_COOLDOWN_SECS = 300.0
-# The backends that spend the leased Claude OAuth token, so only their caps are
-# a Claude account's caps: claude via CLAUDE_CODE_OAUTH_TOKEN, pi via
-# ANTHROPIC_OAUTH_TOKEN (orchestrator/src/orchestrator/agents/invoke.py::_invoke_pi).
-# codex bills the ChatGPT login and gemini a Google account; a cap there is the
-# backend's own window, waited out without touching the account pool.
+# The backends that spend the leased Claude OAuth token, so only their caps and
+# their auth rejections (401/403) are a Claude account's: claude via
+# CLAUDE_CODE_OAUTH_TOKEN, pi via ANTHROPIC_OAUTH_TOKEN
+# (orchestrator/src/orchestrator/agents/invoke.py::_invoke_pi). codex, gemini,
+# zcode and mimo bill their own credentials (the ChatGPT login, a Google
+# account, a Z.ai key, a MiMo key); a cap there is the backend's own window,
+# waited out without touching the account pool, and a 401/403 there is
+# returned terminally.
 ACCOUNT_POOL_BACKENDS = frozenset({'claude', 'pi'})
 # Bounded retry budget for a pre-turn CLI rejection (task 3143 / esc-3118-1):
 # the CLI exited on argument validation before contacting the API, so nothing
@@ -1960,8 +1963,9 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
        the retry loop already gave up on — and the deferral matches
        ``classify_invocation``'s ModelNotFound > ServerError ranking, INV-5).
     7. ``result.api_error_status`` set, OR the outcome is ``AuthFailed`` →
-       ``API_ERROR`` (status code in the summary; 401/403 are failed over by
-       ``invoke_with_cap_retry``'s ``AuthFailed`` branch, other 4xx/429 are
+       ``API_ERROR`` (status code in the summary; a pool backend's 401/403
+       are failed over by ``invoke_with_cap_retry``'s ``AuthFailed`` branch;
+       any other backend's is returned terminally; other 4xx/429 are
        not transient — see ``scheduler.py::is_transient_api_requeue``).
        ``AuthFailed`` ({401, 403}) is a
        strict subset of "api_error_status is not None", so the ``OR`` never
@@ -2875,7 +2879,19 @@ async def invoke_with_cap_retry(
                 # unconditionally; an unresolvable token means the account
                 # vanished/refreshed, so failing over is safe and
                 # self-terminating (no separate unattributed fall-through).
+                # Only a pool backend's 401/403 is the account's (see
+                # ACCOUNT_POOL_BACKENDS); any other backend's rejects its own
+                # provider credential and is returned terminally, like
+                # ModelNotFound.
                 if isinstance(outcome, AuthFailed):
+                    if backend not in ACCOUNT_POOL_BACKENDS:
+                        logger.warning(
+                            f'{label}: {backend} rejected its own provider credential '
+                            f'(HTTP {result.api_error_status}) — not a Claude account '
+                            f'auth failure; terminal, account {account_name} left in service',
+                        )
+                        slot.confirm(result.cost_usd)
+                        break
                     slot.report(outcome)
                     _reset_for_fresh_retry(invoke_kwargs, original_prompt)
                     logger.warning(

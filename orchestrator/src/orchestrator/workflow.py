@@ -1277,6 +1277,16 @@ def evaluate_merge_thrash(
     return LedgerVerdict(ledger=new_ledger, escalate=escalate, trigger=trigger)
 
 
+@dataclass(frozen=True)
+class FailedInvocation:
+    """An agent invocation that returned without success: the role, the backend it
+    ran on, and what it returned."""
+
+    role: str
+    backend: str
+    result: AgentResult
+
+
 @dataclass
 class WorkflowMetrics:
     total_cost_usd: float = 0.0
@@ -1312,9 +1322,12 @@ class WorkflowMetrics:
     # One entry per returned invocation; read by evals/runner.py::collect_metrics.
     dispatched_routes: list[DispatchedRoute] = field(default_factory=list)
     bridge_settings: BridgeSettings | None = None
+    failed_invocations: tuple[FailedInvocation, ...] = ()
 
-    def record_invocation(self, result: AgentResult, route: DispatchedRoute) -> None:
-        """Fold one returned invocation into the totals."""
+    def record_invocation(
+        self, result: AgentResult, route: DispatchedRoute, *, backend: str,
+    ) -> None:
+        """Fold one returned invocation into the totals, and keep each unsuccessful one."""
         self.total_cost_usd += result.cost_usd
         self.total_duration_ms += result.duration_ms
         self.agent_invocations += 1
@@ -1325,6 +1338,8 @@ class WorkflowMetrics:
         self.total_cache_read_tokens += result.cache_read_tokens or 0
         self.total_cache_create_tokens += result.cache_create_tokens or 0
         self.bridge_settings = combine_bridge_settings(self.bridge_settings, result.bridge_settings)
+        if not result.success:
+            self.failed_invocations += (FailedInvocation(route.role_name, backend, result),)
 
 
 class _PriorImplStatus(NamedTuple):
@@ -15907,7 +15922,9 @@ class TaskWorkflow:
         # do not advance either field).
         self._last_completed_role = role.name
 
-        self.metrics.record_invocation(result, DispatchedRoute(role.name, decision, result.model_id))
+        self.metrics.record_invocation(
+            result, DispatchedRoute(role.name, decision, result.model_id), backend=backend_val,
+        )
 
         logger.info(
             'Task %s [%s]: success=%s cost=$%.2f turns=%d timeout=%.0fs',
