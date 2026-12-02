@@ -12,9 +12,20 @@ from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import FakeVerifier, lane_scene_config, make_lane, merge_through_lane
+from _merge_lane_fakes import (
+    FakeRemoteRunner,
+    FakeVerifier,
+    TreeReportingVerifier,
+    hangs_until,
+    lane_scene_config,
+    make_lane,
+    merge_through_lane,
+    running_lane,
+)
+from _orch_helpers import wait_responsive
 
-from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import (
     POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
@@ -22,7 +33,7 @@ from orchestrator.merge_lane import (
     MergeRequest,
     QueuedBranch,
 )
-from orchestrator.merge_lane.gates import PostMergePyrightResult
+from orchestrator.merge_lane.gates import PostMergePyrightResult, note_queue_verified_main_tip
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
@@ -377,3 +388,174 @@ async def test_a_gate_outside_a_git_worktree_reports_no_tree(
 
     assert (passing.checked_tree, passing.failing_subprojects) == (None, [])
     assert (failing.checked_tree, failing.failing_subprojects) == (None, ['pkg'])
+
+
+# ─── Whether a landing re-runs the check (task 10998) ───────────────────────
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> EventStore:
+    return EventStore(tmp_path / 'runs.db', 'run-10998')
+
+
+def _traced(trace: Path) -> ModuleConfig:
+    """A module whose type check leaves one line per run in the trace."""
+    return _module('pkg', type_cmd=f'echo ran >> {_at(trace, "checks")}')
+
+
+def _check_runs(trace: Path) -> int:
+    path = trace / 'checks'
+    return len(path.read_text().splitlines()) if path.exists() else 0
+
+
+def _attempts(store: EventStore, task_id: str) -> list[dict[str, Any]]:
+    return [
+        row['data'] for row in store.fetch_events_by_type(EventType.merge_attempt)
+        if row['task_id'] == task_id
+    ]
+
+
+def _done_row(store: EventStore, task_id: str) -> dict[str, Any]:
+    [row] = [row for row in _attempts(store, task_id) if row['outcome'] == 'done']
+    return row
+
+
+async def _land(
+    git_ops: GitOps,
+    request: MergeRequest,
+    store: EventStore,
+    *,
+    verifier: FakeVerifier,
+    remote: FakeRemoteRunner | None = None,
+) -> MergeOutcome:
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    remotes = {} if remote is None else {'remote_runners': [remote]}
+    lane = make_lane(git_ops, queue, verifier=verifier, event_store=store, **remotes)
+    return await merge_through_lane(lane, queue, request, timeout=60)
+
+
+async def _git(repo: Path, *argv: str) -> str:
+    """Run one git command in *repo*, retrying while a live lane holds its index lock."""
+    deadline = asyncio.get_running_loop().time() + 30
+    while True:
+        proc = await asyncio.create_subprocess_exec(
+            'git', *argv, cwd=repo,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await proc.communicate()
+        if proc.returncode == 0:
+            return out.decode().strip()
+        message = err.decode()
+        assert 'index.lock' in message and asyncio.get_running_loop().time() < deadline, message
+        await asyncio.sleep(0.05)
+
+
+@pytest.mark.asyncio
+async def test_a_front_request_verified_on_the_laptop_skips_the_check(
+    git_ops: GitOps, trace: Path, store: EventStore,
+) -> None:
+    task_id = 'tc10998-laptop'
+    worktree = await _branch_with(git_ops, task_id, 'mod.txt')
+    config = _config(git_ops.project_root, verify_host_policy='prefer_remote')
+    remote = FakeRemoteRunner('laptop', gate_tree_repo=git_ops.project_root)
+
+    outcome = await _land(
+        git_ops, _request(task_id, worktree, config, [_traced(trace)]), store,
+        verifier=FakeVerifier(), remote=remote,
+    )
+
+    assert outcome.status == 'done', outcome
+    assert remote.calls == [await git_ops.get_main_sha()]
+    assert _check_runs(trace) == 0
+    assert _done_row(store, task_id)['post_landing_typecheck'] == 'skipped_tree_verified'
+
+
+@pytest.mark.asyncio
+async def test_a_front_request_verified_on_the_workstation_skips_the_check(
+    git_ops: GitOps, trace: Path, store: EventStore,
+) -> None:
+    task_id = 'tc10998-workstation'
+    worktree = await _branch_with(git_ops, task_id, 'mod.txt')
+    config = _config(git_ops.project_root, verify_host_policy='prefer_local')
+    verifier = TreeReportingVerifier()
+
+    outcome = await _land(
+        git_ops, _request(task_id, worktree, config, [_traced(trace)]), store,
+        verifier=verifier,
+    )
+
+    assert outcome.status == 'done', outcome
+    assert verifier.verified == [task_id]
+    assert _check_runs(trace) == 0
+    assert _done_row(store, task_id)['post_landing_typecheck'] == 'skipped_tree_verified'
+
+
+@pytest.mark.asyncio
+async def test_a_verify_that_reports_no_tree_leaves_the_check_running(
+    git_ops: GitOps, trace: Path, store: EventStore,
+) -> None:
+    task_id = 'tc10998-no-tree'
+    worktree = await _branch_with(git_ops, task_id, 'mod.txt')
+    config = _config(git_ops.project_root, verify_host_policy='prefer_remote')
+    remote = FakeRemoteRunner('laptop')
+
+    outcome = await _land(
+        git_ops, _request(task_id, worktree, config, [_traced(trace)]), store,
+        verifier=FakeVerifier(), remote=remote,
+    )
+
+    assert outcome.status == 'done', outcome
+    assert len(remote.calls) == 1
+    assert _check_runs(trace) == 1
+    assert _done_row(store, task_id)['post_landing_typecheck'] == 'ran'
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_runs_and_fails_records_its_row_as_before(
+    git_ops: GitOps, store: EventStore,
+) -> None:
+    task_id = 'tc10998-broken'
+    worktree = await _branch_with(git_ops, task_id, '.BROKEN_UNION')
+    config = _config(git_ops.project_root)
+    request = _request(task_id, worktree, config, [_module('pkg', type_cmd=BROKEN_CMD)])
+
+    outcome = await _land(git_ops, request, store, verifier=FakeVerifier())
+
+    assert outcome.status == 'blocked', outcome
+    assert outcome.push_status is None
+    assert _attempts(store, task_id) == [{'outcome': 'post_merge_pyright_broken'}]
+
+
+@pytest.mark.asyncio
+async def test_a_front_rebased_and_cleared_without_a_verify_runs_the_check(
+    git_ops: GitOps, trace: Path, store: EventStore,
+) -> None:
+    task_id = 'tc10998-rebased'
+    repo = git_ops.project_root
+    worktree = await _branch_with(git_ops, task_id, 'mod.txt')
+    config = _config(
+        repo, merge_verify_breadth='scoped', merge_deep=MergeDeepConfig(chain_cap=0),
+        verify_host_policy='prefer_local',
+    )
+    request = _request(task_id, worktree, config, [_traced(trace)])
+    release, entered = asyncio.Event(), asyncio.Event()
+    verifier = TreeReportingVerifier(scripts={task_id: hangs_until(release, entered=entered)})
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(git_ops, queue, verifier=verifier, event_store=store)
+
+    async with running_lane(lane) as run:
+        await queue.put(request)
+        await wait_responsive(entered.wait(), label='the front verify under way')
+        (repo / 'foreign.txt').write_text('landed elsewhere\n')
+        await _git(repo, 'add', 'foreign.txt')
+        await _git(repo, 'commit', '-m', 'Foreign landing')
+        note_queue_verified_main_tip(repo, await _git(repo, 'rev-parse', 'HEAD'))
+        release.set()
+        outcome = await run.outcome(request, timeout=60)
+
+    assert outcome.status == 'done', outcome
+    assert verifier.verified == [task_id]
+    assert [row.get('gate_clearance') for row in _attempts(store, task_id)
+            if row['outcome'] == 'gate_retry'] == ['disjoint']
+    assert _check_runs(trace) == 1
+    assert _done_row(store, task_id)['post_landing_typecheck'] == 'ran'

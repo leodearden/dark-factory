@@ -31,7 +31,9 @@ branch and returns the ``MergeRequest`` that merges it.
 verified tree's content -- the ``*.txt`` names at its root, read by
 ``worktree_tree`` and ``commit_tree`` -- through an injected ``TreeVerdict``,
 so a red is caused by a file and not by a call's position; ``TreeTest``
-selects trees (``no_tree`` selects none).
+selects trees (``no_tree`` selects none). A passing verify reports the tree
+its unscoped type gate passed on only when a test opts in: ``FakeRemoteRunner``
+through *gate_tree_repo*, and the local host through ``TreeReportingVerifier``.
 
 Since task 5037 every merge-lane module, and ``suffix_graph``, logs under
 exactly ``'orchestrator.merge_lane'``; filter caplog by that name. A
@@ -79,7 +81,7 @@ from orchestrator.merge_lane.types import (
     SpeculativeItem,
 )
 from orchestrator.merge_lane.verify_failure_outcome import MAIN_HEALTH_PROBE_PENDING_NOTE
-from orchestrator.merge_lane.worker import SpeculativeMergeWorker
+from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_runner import RunnerUnavailable
@@ -437,6 +439,32 @@ async def _nothing() -> None:
     return None
 
 
+class TreeReportingVerifier(FakeVerifier):
+    """A ``FakeVerifier`` whose unscoped type gate is production's, over no module.
+
+    The production gate then runs no command, yet reports the tree of the
+    worktree it was handed, so a passing local verify carries the tree its
+    type gate passed on, as a production verify does.
+    """
+
+    async def run_unscoped_typechecks(
+        self, worktree: Path, config: Any, module_configs: list[Any], **options: Any,
+    ) -> PostMergePyrightResult:
+        return await PRODUCTION_VERIFIER.run_unscoped_typechecks(worktree, config, [], **options)
+
+
+async def _commit_tree_sha(repo: Path, rev: str) -> str:
+    """The sha of *rev*'s tree in *repo*."""
+    proc = await asyncio.create_subprocess_exec(
+        'git', 'rev-parse', f'{rev}^{{tree}}', cwd=repo,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f'git rev-parse {rev}^{{tree}} failed: {err.decode().strip()}')
+    return out.decode().strip()
+
+
 class FakeRemoteRunner:
     """A remote verify host, duck-typed to ``verify_runner.py::VerifyRunner``.
 
@@ -450,7 +478,9 @@ class FakeRemoteRunner:
     in-flight id is; ``cancels`` records whether each remote cancel found a
     verify still live to abort, and ``clean_probes`` counts clean-probes.
     ``reap_idle_gates`` is the no-op a running lane's reprobe loop calls on
-    every remote.
+    every remote. With *gate_tree_repo* a passing verify reports the tree of
+    the merge commit it verified, resolved in that repository, as the tree
+    its type gate passed on; without one it reports none.
 
     It exposes no ``dispatch_in_flight``, which the lane reads as a live
     dispatch (``orchestrator/merge_lane/types.py::remote_dispatch_live``), so
@@ -467,12 +497,14 @@ class FakeRemoteRunner:
         entered: asyncio.Event | None = None,
         unreachable: bool = False,
         cancel_rc: int = 0,
+        gate_tree_repo: Path | None = None,
     ) -> None:
         self.name = name
         self.release = release
         self.entered = entered
         self.unreachable = unreachable
         self.cancel_rc = cancel_rc
+        self.gate_tree_repo = gate_tree_repo
         self.calls: list[str] = []
         self.live = False
         self.cancels: list[bool] = []
@@ -502,9 +534,13 @@ class FakeRemoteRunner:
                 self.entered.set()
             if self.release is not None:
                 await self.release.wait()
+            gate_tree = (
+                None if self.gate_tree_repo is None
+                else await _commit_tree_sha(self.gate_tree_repo, merge_sha)
+            )
             return VerifyResult(
                 passed=True, test_output='', lint_output='', type_output='',
-                summary=f'green on {self.name}',
+                summary=f'green on {self.name}', typecheck_gate_passed_tree=gate_tree,
             )
         finally:
             self.live = False
