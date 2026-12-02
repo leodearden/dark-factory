@@ -2771,8 +2771,9 @@ async def invoke_with_cap_retry(
     # Re-dispatches consult the caller's builder; the first dispatch does not.
     dispatches = 0
     retry_aborted = False
-    # True from a dispatch until its row is written: before the next dispatch,
-    # or in the `finally` that every exit, raising or not, passes through.
+    # True from a dispatch until its row is written: before a cap cooldown,
+    # before the next dispatch, or in the `finally` that every exit, raising
+    # or not, passes through.
     row_owed = False
 
     def _record_dispatch(started_at: str) -> _DispatchedAttempt:
@@ -2805,6 +2806,11 @@ async def invoke_with_cap_retry(
                 role=role,
                 backend=backend,
             )
+
+    async def _cool_down(secs: float) -> None:
+        """Wait out a cap with the capped attempt's spend already in the store."""
+        await _write_owed_row()
+        await asyncio.sleep(secs)
 
     # Default to Claude-specific invocation when no invoke_fn was provided
     invoke: Callable[..., Awaitable[AgentResult]] = invoke_fn or invoke_claude_agent
@@ -3121,7 +3127,7 @@ async def invoke_with_cap_retry(
                         )
                         now = time.monotonic()
                         _check_cap_wait(now, now - retry_start, wait, consecutive_cap_hits)
-                        await asyncio.sleep(wait)
+                        await _cool_down(wait)
                         continue
 
                     if (
@@ -3348,7 +3354,7 @@ async def invoke_with_cap_retry(
                         elapsed = now - retry_start
                         _check_cap_wait(now, elapsed, cooldown, consecutive_cap_hits)
 
-                        await asyncio.sleep(cooldown)
+                        await _cool_down(cooldown)
                         continue
 
                     # Heuristic safety net: a zero-cost, near-instant, ≤1-turn result
@@ -3441,7 +3447,7 @@ async def invoke_with_cap_retry(
                                 elapsed = now - retry_start
                                 _check_cap_wait(now, elapsed, cooldown, consecutive_cap_hits)
 
-                                await asyncio.sleep(cooldown)
+                                await _cool_down(cooldown)
                                 continue
 
                     # Server-side API error is TERMINAL for this loop (task 3314,

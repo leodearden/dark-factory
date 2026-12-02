@@ -92,6 +92,20 @@ async def test_superseded_capped_attempt_row_names_the_account_cap(arm):
     assert (returned['capped'], returned['capped_reason']) == (False, None)
 
 
+@pytest.mark.parametrize('arm', _CAP_ARMS)
+async def test_capped_attempt_row_is_written_before_its_cooldown(arm):
+    cost_store = make_mock_cost_store()
+    rows_when_sleeping: list[int] = []
+
+    async def _sleep(_secs: float) -> None:
+        rows_when_sleeping.append(cost_store.save_invocation.await_count)
+
+    with patch(_SLEEP_PATCH, new=_sleep):
+        await _cap_then_success(arm, cost_store)
+
+    assert rows_when_sleeping == [1]
+
+
 async def test_cap_storm_that_raises_still_writes_every_attempt():
     gate = make_gate_mock(account_count=2, detect_cap_hit=MagicMock(return_value=True))
     cost_store = make_mock_cost_store()
