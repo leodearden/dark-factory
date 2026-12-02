@@ -113,6 +113,7 @@ from orchestrator.background_service import (
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
 from orchestrator.chain_telemetry import ChainTelemetry
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+from orchestrator.cold_fallback import ColdFallbackReporter
 from orchestrator.config import (
     OrchestratorConfig,
     apply_reload,
@@ -1713,6 +1714,9 @@ class Harness:
         # included (D9: read once at startup). Pass 0 when the knob is off so GitOps leaves
         # warm_lane_pool=None — non-dispatch call sites (cli.py verify-merge,
         # recover_main.py, evals/runner.py) default to size=0 and stay on cold path.
+        # One reporter for every warm-lane fallback site, bound once in
+        # _start_escalation_server (cold_fallback.py).
+        self._cold_fallbacks = ColdFallbackReporter(project_id=config.fused_memory.project_id)
         self.git_ops = GitOps(
             config.git,
             config.project_root,
@@ -1736,6 +1740,7 @@ class Harness:
             # The 3 non-dispatch construction sites (cli/recover/evals) omit this
             # kwarg and stay inert — byte-identical to before.
             transcript_archive=config.transcript_archive,
+            cold_fallbacks=self._cold_fallbacks,
         )
         # Constructor-injected callback bundle (task 2235, W10-α): all nine
         # Harness↔Scheduler hooks are wired in ONE SchedulerCallbacks(...) at
@@ -12488,6 +12493,7 @@ class Harness:
             screen=MergeScreen(
                 self.git_ops, event_store=self.event_store,
                 escalation_queue=self._escalation_queue,
+                cold_fallbacks=self._cold_fallbacks,
             ),
         )
         # Manage every remote host from the start, so a task-path bench before
@@ -13341,6 +13347,13 @@ class Harness:
         # SpeculativeMergeWorker, so the worker's copy of the attribute
         # updates automatically.
         self._provenance_conflict_sink.escalation_queue = self._escalation_queue
+
+        # Late-bound like the provenance-conflict sink above; run() created the event store first.
+        self._cold_fallbacks.bind(
+            escalation_queue=self._escalation_queue,
+            event_store=self.event_store,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
 
         # Wire escalation queue into review checkpoint so it can triage
         # escalations the deep reviewer emits against the synthetic review
