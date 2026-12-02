@@ -429,6 +429,55 @@ class TestRestartSoak:
         assert record["cycles"][0]["outcome"]["exit_code"] == 139
         assert record["crashed_by_signal_lines"] == 1
 
+    def test_a_stalled_boot_that_exits_at_the_deadline_is_not_killed_and_the_soak_goes_on(
+            self, tmp_path: Path) -> None:
+        deadline_poll = 120 // POLL_SECS + 1
+        docker = FakeDocker({NAME: [Boot(), Boot(loading_polls=1000, exit_after_polls=deadline_poll), Boot()]})
+        out = tmp_path / "rec.json"
+
+        rc = _main(docker, FakeClock(), *_soak_argv(out, restarts=2, mode="term"))
+
+        assert rc == 1
+        assert docker.issued("docker", "kill") == []
+        record = _record(out)
+        assert [cycle["outcome"]["kind"] for cycle in record["cycles"]] == ["stalled", "served"]
+        assert record["aborted"] is None
+
+    def test_a_docker_failure_mid_soak_keeps_the_cycles_already_recorded(self, tmp_path: Path) -> None:
+        docker = FakeDocker({NAME: [Boot()]})
+        restarts = 0
+
+        def second_restart_fails(argv: Sequence[str]) -> CommandResult:
+            nonlocal restarts
+            if argv[1] == "restart":
+                restarts += 1
+                if restarts == 2:
+                    return CommandResult(1, "", "Error response from daemon: no space left on device")
+            return docker(argv)
+
+        out = tmp_path / "rec.json"
+        rc = main([*_soak_argv(out, restarts=3, mode="term"), "--poll-secs", str(POLL_SECS)],
+                  run=second_restart_fails, clock=FakeClock().monotonic, sleep=FakeClock().sleep)
+
+        assert rc == 2
+        record = _record(out)
+        assert [cycle["cycle"] for cycle in record["cycles"]] == [1]
+        assert record["tallies"] == {"served": 1, "exited": 0, "stalled": 0}
+        assert "no space left on device" in record["aborted"]
+        assert record["manifest_after"] == MANIFEST
+
+    def test_crash_lines_logged_before_the_soak_are_not_counted_as_its_own(self, tmp_path: Path) -> None:
+        docker = FakeDocker({NAME: [Boot()]})
+        docker.containers[NAME].logs.extend([CRASH_LINE, CRASH_LINE])
+        out = tmp_path / "rec.json"
+
+        rc = _main(docker, FakeClock(), *_soak_argv(out, restarts=2, mode="kill"))
+
+        assert rc == 0
+        record = _record(out)
+        assert record["crashed_by_signal_lines"] == 0
+        assert record["crashed_by_signal_lines_before_soak"] == 2
+
     def test_a_manifest_rewritten_during_the_soak_is_reported(self, tmp_path: Path) -> None:
         docker = FakeDocker({NAME: [Boot(), Boot(manifest=REWRITTEN_MANIFEST)]})
         out = tmp_path / "rec.json"

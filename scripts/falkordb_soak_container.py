@@ -214,47 +214,76 @@ class StopMode(enum.Enum):
     KILL = "kill"
 
 
+@dataclass(frozen=True)
+class SoakStart:
+    """What restart_soak reads before its first cycle, so the record can report only the soak's own changes."""
+
+    manifest: str | None
+    crash_lines: int
+
+
 def restart_soak(args: argparse.Namespace, harness: Harness) -> int:
+    """Run the cycles; a failure part-way still writes every finished cycle, with the failure as ``aborted``."""
     name = require_private_name(args.name)
     mode = StopMode(args.stop_mode)
-    manifest_before = _read_manifest(harness, name)
-    cycles = []
-    for cycle in range(1, args.restarts + 1):
-        began = harness.clock()
-        _stop_and_start(harness, name, mode)
-        command_secs = harness.clock() - began
-        outcome = harness.wait_until_served(name, args.deadline_secs)
-        if outcome.kind is OutcomeKind.STALLED:
-            harness.check(["docker", "kill", name])
-        cycles.append({"cycle": cycle, "command_secs": round(command_secs, 3), "outcome": outcome_record(outcome)})
-        log(f"{name} cycle {cycle}/{args.restarts} ({mode.value}): {outcome.kind.value} after {outcome.seconds:.1f}s")
-    manifest_after = _read_manifest(harness, name)
-    tallies = {kind.value: sum(c["outcome"]["kind"] == kind.value for c in cycles) for kind in OutcomeKind}
-    unchanged = None if manifest_before is None or manifest_after is None else manifest_before == manifest_after
-    record = {
-        "name": name,
-        "stop_mode": mode.value,
-        "restarts": args.restarts,
-        "deadline_secs": args.deadline_secs,
-        "cycles": cycles,
-        "tallies": tallies,
-        "manifest_before": manifest_before,
-        "manifest_after": manifest_after,
-        "manifest_unchanged": unchanged,
-        "crashed_by_signal_lines": _crash_lines(harness, name),
-    }
+    head = {"name": name, "stop_mode": mode.value, "restarts": args.restarts, "deadline_secs": args.deadline_secs}
+    before = SoakStart(_read_manifest(harness, name), _crash_lines(harness, name))
+    cycles: list[dict[str, Any]] = []
+    try:
+        for cycle in range(1, args.restarts + 1):
+            cycles.append(_soak_cycle(harness, name, mode, cycle, args.deadline_secs))
+            outcome = cycles[-1]["outcome"]
+            log(f"{name} cycle {cycle}/{args.restarts} ({mode.value}): {outcome['kind']} after "
+                f"{outcome['seconds']:.1f}s")
+    except BaseException as exc:
+        aborted = f"{type(exc).__name__}: {exc}"
+        write_record(args.out, {**head, **_soak_result(harness, name, before, cycles, aborted=aborted)})
+        raise
+    record = {**head, **_soak_result(harness, name, before, cycles, aborted=None)}
     write_record(args.out, record)
-    log(f"{name}: tallies {tallies}, manifest unchanged: {unchanged}")
-    return 0 if tallies[OutcomeKind.SERVED.value] == args.restarts and unchanged else 1
+    log(f"{name}: tallies {record['tallies']}, manifest unchanged: {record['manifest_unchanged']}")
+    return 0 if record["tallies"][OutcomeKind.SERVED.value] == args.restarts and record["manifest_unchanged"] else 1
+
+
+def _soak_cycle(harness: Harness, name: str, mode: StopMode, cycle: int, deadline_secs: float) -> dict[str, Any]:
+    began = harness.clock()
+    _stop_and_start(harness, name, mode)
+    command_secs = harness.clock() - began
+    outcome = harness.wait_until_served(name, deadline_secs)
+    if outcome.kind is OutcomeKind.STALLED:
+        _kill_if_running(harness, name)
+    return {"cycle": cycle, "command_secs": round(command_secs, 3), "outcome": outcome_record(outcome)}
+
+
+def _soak_result(harness: Harness, name: str, before: SoakStart, cycles: list[dict[str, Any]], *,
+                 aborted: str | None) -> dict[str, Any]:
+    manifest_after = _read_manifest(harness, name)
+    crash_lines_after = _crash_lines(harness, name)
+    return {
+        "aborted": aborted,
+        "cycles": cycles,
+        "tallies": {kind.value: sum(c["outcome"]["kind"] == kind.value for c in cycles) for kind in OutcomeKind},
+        "manifest_before": before.manifest,
+        "manifest_after": manifest_after,
+        "manifest_unchanged": None if before.manifest is None or manifest_after is None
+        else before.manifest == manifest_after,
+        "crashed_by_signal_lines": crash_lines_after - before.crash_lines,
+        "crashed_by_signal_lines_before_soak": before.crash_lines,
+    }
 
 
 def _stop_and_start(harness: Harness, name: str, mode: StopMode) -> None:
     if mode is StopMode.TERM:
         harness.check(["docker", "restart", "-t", RESTART_STOP_TIMEOUT_SECS, name])
         return
+    _kill_if_running(harness, name)
+    harness.check(["docker", "start", name])
+
+
+def _kill_if_running(harness: Harness, name: str) -> None:
+    """docker refuses to kill a container that is not running, so one that already exited is left as it is."""
     if ContainerState.read(harness.run, name).status == "running":
         harness.check(["docker", "kill", name])
-    harness.check(["docker", "start", name])
 
 
 def _read_manifest(harness: Harness, name: str) -> str | None:
