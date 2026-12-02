@@ -35,7 +35,7 @@ from typing import (
 from shared.git_async import run_git
 from shared.safe_io import atomic_write_text
 
-from orchestrator.cold_fallback import ColdFallbackReporter
+from orchestrator.cold_fallback import reporter_or_log_only
 from orchestrator.config import VerifyTaskHostPolicy
 from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
 from orchestrator.task_verify_spec import (
@@ -561,7 +561,7 @@ class TaskVerifyDispatcher(DispatchRecords):
         self._verify_cache = verify_cache
         self._priority_wiring = priority_wiring
         self._lane_alarm = lane_alarm if lane_alarm is not None else DegradedLaneAlarm(
-            ColdFallbackReporter(project_id=git_ops.project_root.name),
+            reporter_or_log_only(None, project_root=git_ops.project_root),
         )
         self._decisions: dict[tuple[str, int], DispatchDecision] = {}
         self._warned_overrides: set[CollapsedOverride] = set()
