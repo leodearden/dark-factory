@@ -442,8 +442,10 @@ class TestLandedRowChainFacts:
 
         row = LandedOutbox(path).lookup('7')
 
-        assert row == LandedRow(task_id='7', branch_tip_sha='a', advanced_sha='b', landed_at=1.0)
-        assert (row.request_id, row.landed_via_chain, row.vouched_by) == (None, None, None)
+        assert row == LandedRow(
+            task_id='7', branch_tip_sha='a', advanced_sha='b', landed_at=1.0,
+            request_id=None, landed_via_chain=None, vouched_by=None,
+        )
 
     @pytest.mark.parametrize(
         'vouched_by',

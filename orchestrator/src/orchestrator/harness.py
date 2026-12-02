@@ -13793,6 +13793,11 @@ class Harness:
 
         Delegates to ``recover_pending_merges`` which:
         - Drops records whose branch is missing or already landed on main.
+          A dropped request already on main whose landed-outbox row proves it
+          advanced main gets its ``merge_finalized`` 'done' (task 7810).  The
+          row is read through ``landed_lookup=MergeProvenance.lookup``, which
+          the merge worker binds at startup step 1b, before this step (1c0a);
+          unbound, the lookup returns None and the drop stays silent.
         - Collapses per-branch duplicate journal entries through the SHARED
           in-flight registry BEFORE enqueue (task 2926, C3 γ): the descendant-
           most snapshot tip enqueues once and the rest attach as peer waiters,
@@ -13846,6 +13851,7 @@ class Harness:
             registry=self._merge_inflight_registry,
             enqueue_merge_request=enqueue_merge_request,
             select_recovery_winner=select_recovery_winner,
+            landed_lookup=MergeProvenance.lookup,
         )
         requests = report.get('requests', [])
         holds = RecoveredMergeHolds(
