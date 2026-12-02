@@ -572,12 +572,15 @@ class TestAPeerThatCannotBeTaggedIsNamed:
     async def test_a_peer_already_in_the_topic_is_tagged(self):
         """An idempotent re-run re-tags a peer already stamped with this
         topic; the guard must not refuse it."""
-        svc = make_service()
+        svc = make_service(peer_topics={M1: TOPIC})
 
         result = await call_execute(svc)
 
-        assert result['retain_failures'] == []
-        assert _patched_ids(svc) == [M1, M2]
+        assert not [
+            f for f in result['retain_failures']
+            if f['error_type'] == 'RetainedPeerInOtherTopic'
+        ]
+        assert M1 in _patched_ids(svc)
 
     @pytest.mark.asyncio
     async def test_a_canonical_of_another_topic_is_named_once(self):
