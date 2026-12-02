@@ -602,6 +602,17 @@ curator:
     cooldown_seconds: 3600
     batch_limit: 100
 
+  # Held-follow-up packing sweep — see middleware/pack_sweep.py and
+  # plans/followup-packing-sweep-prd.md §4.3. Every leaf is read per tick, so
+  # `mode: off` through reload_config is the hot kill switch. The two pack
+  # bounds stay at their code defaults, the generator's own limits.
+  pack_sweep:
+    mode: observe
+    interval_seconds: 86400
+    max_packs_per_run: 10
+    max_judge_calls_per_run: 25
+    write_failure_streak: 3
+
 # Periodic entity-summary rebuild — scheduled staleness backstop (fix (b),
 # task 1958; follow-up to task 1949's fix (a) best-effort post-ingestion
 # refresh). Calls memory_service.rebuild_entity_summaries(project_id, force)

@@ -25,6 +25,7 @@ from fused_memory.config.overlay import (
 )
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
+from fused_memory.middleware.followup_packing import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
 # The ONE topic-slug namespace (task 3198, PRD D4). Imported from the
 # stdlib-only leaf, NOT from fused_memory.memory_metadata: that module
@@ -2541,6 +2542,61 @@ class SummaryRebuildConfig(BaseModel):
     force: bool = Field(default=False)
 
 
+PackSweepMode = Literal['off', 'observe', 'enforce']
+
+_PACK_SWEEP_PRD = 'plans/followup-packing-sweep-prd.md §4.3'
+
+
+class PackSweepConfig(BaseModel):
+    """The held-follow-up packing sweep (middleware/pack_sweep.py), read fresh at every tick.
+
+    Not frozen: a config reload mutates the live object in place, and the sweep holds that object.
+    """
+
+    mode: PackSweepMode = Field(
+        default='off',
+        description=(
+            f"'off' writes nothing, 'observe' judges and records proposals, 'enforce' also applies "
+            f'them; read per tick, so off is a hot kill switch. {_PACK_SWEEP_PRD}.'
+        ),
+    )
+    interval_seconds: float = Field(
+        default=86400.0,
+        gt=0,
+        description=f'Seconds between sweeps; read before every sleep. {_PACK_SWEEP_PRD}.',
+    )
+    max_pack_items: int = Field(
+        default=PACK_MAX_ITEMS,
+        ge=1,
+        le=PACK_MAX_ITEMS,
+        description=f'Most follow-up items in one pack; may tighten the generator bound, never loosen it. {_PACK_SWEEP_PRD}.',
+    )
+    max_union_keys: int = Field(
+        default=PACK_MAX_UNION_KEYS,
+        ge=1,
+        le=PACK_MAX_UNION_KEYS,
+        description=f'Most lock keys one pack may union; may tighten the generator bound, never loosen it. {_PACK_SWEEP_PRD}.',
+    )
+    max_packs_per_run: int = Field(
+        default=10,
+        ge=0,
+        description=f'Enforce: proposals applied per project per tick; read per tick. {_PACK_SWEEP_PRD}.',
+    )
+    max_judge_calls_per_run: int = Field(
+        default=25,
+        ge=0,
+        description=f'Judge calls per project per tick; read per tick. {_PACK_SWEEP_PRD}.',
+    )
+    write_failure_streak: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            f'Enforce: consecutive partial applies that stop a tick and escalate; read per tick. '
+            f'{_PACK_SWEEP_PRD}.'
+        ),
+    )
+
+
 class CuratorConfig(BaseModel):
     """Task curator gate — LLM-judged drop/combine/create decision on task creation.
 
@@ -2755,6 +2811,9 @@ class CuratorConfig(BaseModel):
 
     # Background janitor that surfaces failed tickets to the orchestrator.
     janitor: TicketJanitorConfig = Field(default_factory=TicketJanitorConfig)
+
+    # Periodic sweep packing coherent held follow-ups into one survivor.
+    pack_sweep: PackSweepConfig = Field(default_factory=PackSweepConfig)
 
     # Zero-output-timeout (ZOT) circuit-breaker watchdog.
     # ZOTs are an accepted, recurring transient pre-turn hang on the curator's
