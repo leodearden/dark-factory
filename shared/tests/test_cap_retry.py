@@ -3250,7 +3250,8 @@ class TestEndpointRoutedClaudeLeavesThePoolAlone:
     """A claude invocation sent to an explicit endpoint (``endpoint=``, or an
     endpoint variable in ``env_overrides``) presents that endpoint's
     credential, not the leased account's, so the endpoint's verdicts are never
-    the account's: a 401/403 is terminal and the pool is untouched."""
+    the account's: a 401/403 is terminal, a cap is waited out on the same
+    account, and an instant failure never trips the heuristic net."""
 
     @staticmethod
     def _endpoint_rejected(status: int) -> AgentResult:
@@ -3295,6 +3296,47 @@ class TestEndpointRoutedClaudeLeavesThePoolAlone:
         assert got.success is True
         assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-b']
         assert gate.auth_failed_account_names == ('a',)
+
+    @pytest.mark.parametrize('route', _ENDPOINT_ROUTES)
+    async def test_endpoint_cap_is_waited_out_on_the_same_account(self, route):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(make_cap_result(), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='claude',
+                park_on_frozen_pool=False, prompt='hi', **route,
+            )
+
+        assert got.success is True
+        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-a']
+        assert mock_sleep.await_count == 1
+        assert gate.active_account_name == 'a'
+        assert gate.soonest_resets_at is None
+        assert gate.is_paused is False
+
+    @pytest.mark.parametrize('route', _ENDPOINT_ROUTES)
+    async def test_endpoint_instant_failure_skips_the_heuristic_net(self, route):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(
+            make_result(
+                success=False, output='claude: unexpected failure',
+                cost_usd=0.0, turns=0, duration_ms=800,
+            ),
+            make_result(output='complete'),
+        )
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='claude',
+                park_on_frozen_pool=False, prompt='hi', **route,
+            )
+
+        assert len(cli.calls) == 1
+        assert got.success is False
+        assert got.output == 'claude: unexpected failure'
+        assert gate.active_account_name == 'a'
+        assert gate.is_paused is False
+        assert gate.soonest_resets_at is None
+        mock_sleep.assert_not_awaited()
 
 
 # ===================================================================
