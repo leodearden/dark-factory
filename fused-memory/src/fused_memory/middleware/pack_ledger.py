@@ -255,10 +255,11 @@ _INSERT_PROPOSAL = (
     f'VALUES ({", ".join("?" for _ in _PROPOSAL_COLUMNS)})'
 )
 # Every proposal joined to its latest outcome; the outcome row always exists (record_judgement).
-_LEDGERED_SELECT = (
-    'SELECT p.*, o.state AS state FROM proposals AS p JOIN outcomes AS o ON o.outcome_id = '
+_WITH_LATEST_OUTCOME = (
+    'FROM proposals AS p JOIN outcomes AS o ON o.outcome_id = '
     '(SELECT MAX(outcome_id) FROM outcomes WHERE proposal_id = p.proposal_id)'
 )
+_LEDGERED_SELECT = f'SELECT p.*, o.state AS state {_WITH_LATEST_OUTCOME}'
 
 
 _SCHEMA = """
@@ -556,7 +557,13 @@ class PackLedger:
 
     def known_pack_keys(self, project_id: str) -> Mapping[str, ProposalState]:
         """Each pack_key of *project_id* to its latest proposal's state: the no-re-judge rule's input."""
-        return {row.proposal.pack_key: row.state for row in self.proposals(project_id)}
+        with self._connection() as conn:
+            rows = conn.execute(
+                f'SELECT p.pack_key, o.state {_WITH_LATEST_OUTCOME} '
+                'WHERE p.project_id = ? ORDER BY p.proposal_id',
+                (project_id,),
+            ).fetchall()
+        return {row['pack_key']: ProposalState(row['state']) for row in rows}
 
     def stale_proposals(self, project_id: str) -> list[LedgeredProposal]:
         return self._ledgered_where(
