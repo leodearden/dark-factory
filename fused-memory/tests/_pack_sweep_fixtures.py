@@ -15,15 +15,14 @@ import contextlib
 import hashlib
 import json
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 from unittest.mock import AsyncMock
 
 from _curator_helpers import agent_result, make_config
-from fused_memory.middleware.pack_sweep import PackSweep
 from shared.cli_invoke import AgentResult
 from shared.cost_store import CostStore
 from shared.prompt_artifact import PromptArtifactStore
@@ -31,6 +30,7 @@ from shared.prompt_artifact import PromptArtifactStore
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.pack_ledger import LEDGER_FILENAME, PackLedger
+from fused_memory.middleware.pack_sweep import PackSweep, TaskRows
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.scope import resolve_project_id
@@ -82,6 +82,37 @@ async def no_pending_tickets() -> Collection[str]:
 
 def tasks_db_row_hash_of(rows: list[Mapping[str, Any]]) -> str:
     return hashlib.sha256(json.dumps(rows, sort_keys=True, default=str).encode()).hexdigest()
+
+
+@dataclass
+class StoreDouble:
+    """The sweep's task reads over *backend*: each read's root recorded, *failing_roots*' raising."""
+
+    backend: SqliteTaskBackend
+    failing_roots: frozenset[str] = frozenset()
+    reads: list[str] = field(default_factory=list)
+
+    async def get_tasks(
+        self,
+        project_root: str,
+        tag: str | None = None,
+        statuses: list[str] | None = None,
+        fields: Sequence[str] | None = None,
+    ) -> Mapping[str, Any]:
+        self.reads.append(project_root)
+        if project_root in self.failing_roots:
+            raise RuntimeError(f'task store unreadable at {project_root}')
+        return await self.backend.get_tasks(project_root, tag=tag, statuses=statuses, fields=fields)
+
+
+def build_curator(config: FusedMemoryConfig, tmp_path: Path, invoke: AsyncMock) -> TaskCurator:
+    """A real curator over *config* whose LLM is *invoke*, its stores under *tmp_path*."""
+    return TaskCurator(
+        config,
+        prompt_store=PromptArtifactStore(tmp_path / 'prompts'),
+        cost_store=CostStore(tmp_path / 'costs.db'),
+        invoke=invoke,
+    )
 
 
 @dataclass
@@ -151,6 +182,7 @@ class SweepWorld:
     def build_sweep(
         self,
         *,
+        tasks: TaskRows | None = None,
         curator: Callable[[], Awaitable[TaskCurator | None]] | None = None,
         projects_with_pending_tickets: Callable[[], Awaitable[Collection[str]]] = no_pending_tickets,
         known_projects: Mapping[str, str] | None = None,
@@ -165,7 +197,7 @@ class SweepWorld:
 
         return PackSweep(
             self.config,
-            tasks=self.backend,
+            tasks=tasks or self.backend,
             ledger=self.ledger,
             curator=curator or this_curator,
             projects_with_pending_tickets=projects_with_pending_tickets,
@@ -188,12 +220,7 @@ async def sweep_world(tmp_path: Path) -> AsyncIterator[SweepWorld]:
     config = sweep_config()
     interceptor = TaskInterceptor(backend, None, event_buffer, config)
     invoke = AsyncMock(side_effect=judge_whole_pack)
-    curator = TaskCurator(
-        config,
-        prompt_store=PromptArtifactStore(tmp_path / 'prompts'),
-        cost_store=CostStore(tmp_path / 'costs.db'),
-        invoke=invoke,
-    )
+    curator = build_curator(config, tmp_path, invoke)
     try:
         yield SweepWorld(
             tmp_path=tmp_path,

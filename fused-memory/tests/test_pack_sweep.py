@@ -6,16 +6,31 @@ the judge stubbed at the LLM boundary, and reads the outcome back through the pa
 
 from __future__ import annotations
 
+import itertools
 import json
-from collections.abc import AsyncIterator, Sequence
+import logging
+from collections.abc import AsyncIterator, Callable, Collection, Sequence
 from datetime import datetime
+from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from _pack_sweep_fixtures import ObservePool, SweepWorld, seed_observe_pool, sweep_world
+from _curator_helpers import prepared, zot_agent_result
+from _pack_sweep_fixtures import (
+    ObservePool,
+    StoreDouble,
+    SweepWorld,
+    build_curator,
+    judge_whole_pack,
+    seed_observe_pool,
+    sweep_world,
+)
+from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.followup_items import FollowupItem, merge_items, task_items
 
+from fused_memory.middleware.curation_deferral import DeferReason
 from fused_memory.middleware.curator_types import RewrittenTask
 from fused_memory.middleware.followup_packing import PackExclusion, member_text_fp
 from fused_memory.middleware.pack_ledger import (
@@ -23,7 +38,11 @@ from fused_memory.middleware.pack_ledger import (
     PackMemberImage,
     PackOutcome,
     ProposalState,
+    RunRecord,
+    RunTally,
+    SweepStop,
 )
+from fused_memory.middleware.task_curator import TaskCurator
 
 
 @pytest_asyncio.fixture
@@ -39,6 +58,29 @@ async def pool(world: SweepWorld) -> ObservePool:
 
 def _by_members(rows: Sequence[LedgeredProposal]) -> dict[tuple[int, ...], LedgeredProposal]:
     return {tuple(image.task_id for image in row.proposal.members): row for row in rows}
+
+
+def _tally(run: RunRecord) -> RunTally:
+    assert run.tally is not None, f'run {run.run_id} never finished'
+    return run.tally
+
+
+def _judged_packs(world: SweepWorld) -> list[tuple[int, ...]]:
+    return list(_by_members(world.ledger.proposals(world.project_id)))
+
+
+def _failing_on_call(call: int, failure: BaseException | AgentResult) -> Callable[..., AgentResult]:
+    """An ``invoke`` answer judging every pack whole, except call *call*, which meets *failure*."""
+    calls = itertools.count(1)
+
+    def answer(**kwargs: Any) -> AgentResult:
+        if next(calls) != call:
+            return judge_whole_pack(**kwargs)
+        if isinstance(failure, BaseException):
+            raise failure
+        return failure
+
+    return answer
 
 
 async def _pending_since(world: SweepWorld, task_id: int) -> datetime:
@@ -237,3 +279,153 @@ class TestReimage:
         last_run = world.ledger.runs(world.project_id)[-1]
         assert last_run.tally is not None
         assert (last_run.tally.reimaged, last_run.tally.judged) == (0, 1)
+
+
+class TestJudgeStops:
+    @pytest.mark.asyncio
+    async def test_a_capped_pool_ends_the_tick_and_a_later_tick_judges_the_rest(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        world.invoke.side_effect = _failing_on_call(
+            2, AllAccountsCappedException(retries=3, elapsed_secs=120.0, label='curator-pack'),
+        )
+        sweep = world.build_sweep()
+
+        await sweep.tick()
+
+        [run] = world.ledger.runs(world.project_id)
+        assert (_tally(run).judged, _tally(run).stopped_reason) == (1, DeferReason.ALL_ACCOUNTS_CAPPED)
+        assert world.invoke.await_count == 2
+        assert _judged_packs(world) == [pool.pack_a]
+
+        world.invoke.side_effect = judge_whole_pack
+        await sweep.tick()
+
+        assert world.invoke.await_count == 4
+        assert set(_judged_packs(world)) == {pool.pack_a, pool.pack_b, pool.recipe}
+
+    @pytest.mark.asyncio
+    async def test_a_failed_llm_call_ends_the_tick_and_records_no_reject(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        world.invoke.side_effect = _failing_on_call(1, AgentResult(
+            success=False, output='the judge fell over', subtype='', turns=1, cost_usd=0.01,
+        ))
+
+        await world.build_sweep().tick()
+
+        [run] = world.ledger.runs(world.project_id)
+        assert (_tally(run).judged, _tally(run).rejected) == (0, 0)
+        assert _tally(run).stopped_reason == DeferReason.LLM_FAILED
+        assert world.invoke.await_count == 1
+        assert world.ledger.proposals(world.project_id) == []
+
+    @pytest.mark.asyncio
+    async def test_the_judge_call_cap_stops_the_tick_and_the_next_tick_judges_the_next_pack(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        world.config.curator.pack_sweep.max_judge_calls_per_run = 1
+        sweep = world.build_sweep()
+
+        await sweep.tick()
+
+        [run] = world.ledger.runs(world.project_id)
+        assert (_tally(run).candidates, _tally(run).judged) == (3, 1)
+        assert _tally(run).stopped_reason == SweepStop.JUDGE_CALL_CAP
+        assert world.invoke.await_count == 1
+        assert _judged_packs(world) == [pool.pack_a]
+
+        await sweep.tick()
+
+        assert world.invoke.await_count == 2
+        assert _judged_packs(world) == [pool.pack_a, pool.pack_b]
+
+
+class TestSkips:
+    @pytest.mark.asyncio
+    async def test_a_project_with_a_pending_curator_ticket_is_skipped_on_a_finished_run(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        store = StoreDouble(world.backend)
+
+        async def pending_here() -> Collection[str]:
+            return {world.project_id}
+
+        await world.build_sweep(tasks=store, projects_with_pending_tickets=pending_here).tick()
+
+        [run] = world.ledger.runs(world.project_id)
+        assert _tally(run).stopped_reason == SweepStop.CURATOR_TICKETS_PENDING
+        assert store.reads == []
+        world.invoke.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_open_zero_output_breaker_skips_the_project(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        world.config.curator.zero_output_breaker_threshold = 1
+        invoke = AsyncMock(return_value=zot_agent_result())
+        curator = build_curator(world.config, world.tmp_path / 'zot', invoke)
+        [opener] = await curator.curate_prepared([prepared('Breaker opener')], world.project_id, world.root)
+        assert opener.degraded_by_zot
+
+        async def zot_curator() -> TaskCurator | None:
+            return curator
+
+        await world.build_sweep(curator=zot_curator).tick()
+
+        [run] = world.ledger.runs(world.project_id)
+        assert _tally(run).stopped_reason == DeferReason.ZERO_OUTPUT_BREAKER_OPEN
+        invoke.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_no_curator_skips_the_project(self, world: SweepWorld, pool: ObservePool) -> None:
+        async def no_curator() -> TaskCurator | None:
+            return None
+
+        await world.build_sweep(curator=no_curator).tick()
+
+        [run] = world.ledger.runs(world.project_id)
+        assert _tally(run).stopped_reason == SweepStop.CURATOR_UNAVAILABLE
+        world.invoke.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_store_read_is_recorded_and_the_next_project_is_still_swept(
+        self, world: SweepWorld, pool: ObservePool,
+    ) -> None:
+        broken_root = world.tmp_path / 'broken'
+        broken_root.mkdir()
+        store = StoreDouble(world.backend, failing_roots=frozenset({str(broken_root)}))
+
+        await world.build_sweep(
+            tasks=store,
+            known_projects={'broken': str(broken_root), world.project_id: world.root},
+        ).tick()
+
+        [broken] = world.ledger.runs('broken')
+        assert _tally(broken).stopped_reason == SweepStop.STEP_FAILED
+        [swept] = world.ledger.runs(world.project_id)
+        assert (_tally(swept).judged, _tally(swept).stopped_reason) == (3, None)
+        assert world.invoke.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_a_phantom_root_is_skipped_with_a_warning_and_no_run(
+        self, world: SweepWorld, pool: ObservePool, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        ghost_root = str(world.tmp_path / 'never-created')
+        store = StoreDouble(world.backend)
+
+        with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.pack_sweep'):
+            await world.build_sweep(
+                tasks=store,
+                known_projects={'ghost': ghost_root, world.project_id: world.root},
+            ).tick()
+
+        assert any(
+            record.levelno == logging.WARNING and ghost_root in record.getMessage()
+            for record in caplog.records
+        )
+        assert world.ledger.runs('ghost') == []
+        assert ghost_root not in store.reads
+        [swept] = world.ledger.runs(world.project_id)
+        assert _tally(swept).judged == 3
+        assert world.invoke.await_count == 3
