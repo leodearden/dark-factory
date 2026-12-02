@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import functools
 import os
 import shutil
 import signal
@@ -181,6 +182,30 @@ class Submitted:
     state: str
 
 
+class DeployOutcome(enum.StrEnum):
+    """How a deploy's request stands."""
+
+    LANDED = "landed"
+    IN_FLIGHT = "in_flight"
+    NOT_LANDED = "not_landed"
+
+
+@dataclass(frozen=True)
+class DeployStatus:
+    """One deploy branch and how its request stands: the queue's *state* and
+    *request_id* for it (None when the queue was not asked, or the poll was
+    dropped), the commit main carries it as once *outcome* is LANDED, and the
+    queue's own *reason* once it is NOT_LANDED."""
+
+    branch: str
+    tip_sha: str
+    outcome: DeployOutcome
+    state: str | None
+    request_id: str | None
+    landed_as: str | None
+    reason: str | None
+
+
 def land_files(
     repo: str, files: Mapping[str, bytes], base_sha: str, *,
     port: str, label: str, message: str,
@@ -245,28 +270,61 @@ def land_file(
     )
 
 
+def deploy_statuses(repo: str, label: str, *, port: str,
+                    main_branch: str = "main") -> tuple[DeployStatus, ...]:
+    """How the request of every deploy branch of *label* in the checkout
+    *repo* stands, once every deploy that can no longer land is torn down.
+
+    A deploy *main_branch* carries has LANDED, and the queue is not asked.
+    Otherwise the queue of the orchestrator whose escalation MCP listens on
+    127.0.0.1:*port* is asked about its branch: a request it reports in
+    flight, or whose poll the transport dropped, is IN_FLIGHT and kept; one
+    it reports settled has LANDED if main now carries it, and is NOT_LANDED
+    otherwise.
+    """
+    return _deploy_statuses(Path(repo), label, main_branch,
+                            queue=functools.cache(lambda: _MergeQueue.connect(port)))
+
+
 def reclaim_retained_deploys(repo: str, label: str, *, port: str,
                              main_branch: str = "main") -> tuple[str, ...]:
     """The deploy branches of *label* in the checkout *repo* whose request may
-    still land, once every other one is torn down.
+    still land: the IN_FLIGHT ones of `deploy_statuses`."""
+    return tuple(status.branch
+                 for status in deploy_statuses(repo, label, port=port, main_branch=main_branch)
+                 if status.outcome is DeployOutcome.IN_FLIGHT)
 
-    A deploy that can no longer land is torn down: *main_branch* carries its
-    tip, or the queue of the orchestrator whose escalation MCP listens on
-    127.0.0.1:*port* reports its request settled. One the queue reports in
-    flight, or whose poll the transport dropped, is kept.
-    """
-    checkout = Path(repo)
-    queue: _MergeQueue | None = None
-    kept: list[str] = []
-    for branch in _deploy_branches_of(checkout, label):
-        if not _main_carries(checkout, main_branch, branch):
-            queue = queue or _MergeQueue.connect(port)
-            reply = queue.poll(_status_handle(branch))
-            if reply is None or _may_still_land(reply.get("state")):
-                kept.append(branch)
-                continue
-        _reclaim(checkout, branch)
-    return tuple(kept)
+
+def _deploy_statuses(repo: Path, label: str, main_branch: str, *,
+                     queue: Callable[[], _MergeQueue]) -> tuple[DeployStatus, ...]:
+    """deploy_statuses, asking the merge queue *queue* gives, which it calls
+    only once a deploy needs asking about."""
+    statuses: list[DeployStatus] = []
+    for branch in _deploy_branches_of(repo, label):
+        status = _status_of(repo, branch, main_branch, queue)
+        if status.outcome is not DeployOutcome.IN_FLIGHT:
+            _reclaim(repo, branch)
+        statuses.append(status)
+    return tuple(statuses)
+
+
+def _status_of(repo: Path, branch: str, main_branch: str,
+               queue: Callable[[], _MergeQueue]) -> DeployStatus:
+    tip = _git(repo, "rev-parse", f"refs/heads/{branch}")
+    stands = functools.partial(DeployStatus, branch, tip)
+    landed_as = _landed_as(repo, main_branch, tip)
+    if landed_as is not None:
+        return stands(DeployOutcome.LANDED, None, None, landed_as, None)
+    reply = queue().poll(_status_handle(branch))
+    if reply is None:
+        return stands(DeployOutcome.IN_FLIGHT, None, None, None, None)
+    state, request_id = reply.get("state"), reply.get("request_id")
+    if _may_still_land(state):
+        return stands(DeployOutcome.IN_FLIGHT, state, request_id, None, None)
+    landed_as = _landed_as(repo, main_branch, tip)
+    if landed_as is not None:
+        return stands(DeployOutcome.LANDED, state, request_id, landed_as, None)
+    return stands(DeployOutcome.NOT_LANDED, state, request_id, None, reply.get("reason") or None)
 
 
 def _reclaim(repo: Path, branch: str) -> None:
@@ -576,12 +634,30 @@ class _Target:
 
 
 def _main_carries(repo: Path, main_branch: str, tip: str) -> bool:
-    """Whether *main_branch* holds *tip*: as an ancestor, or as an equal patch
-    (the queue may land a rebased copy)."""
+    return _landed_as(repo, main_branch, tip) is not None
+
+
+def _landed_as(repo: Path, main_branch: str, tip: str) -> str | None:
+    """The commit *main_branch* carries the commit *tip* as, or None when it
+    carries it neither as an ancestor nor as an equal patch.
+
+    As an ancestor: the oldest merge on main's ancestry path from *tip* that
+    names *tip* as a merged-in parent, else *tip* itself (a fast-forward). As
+    an equal patch (the queue may land a rebased copy), once every commit of
+    *tip*'s side is one: the oldest main-side commit equal to one of them.
+    """
     if _run_git(repo, "merge-base", "--is-ancestor", tip, main_branch).returncode == 0:
-        return True
+        path = _git(repo, "rev-list", "--ancestry-path", "--parents", "--reverse",
+                    f"{tip}..{main_branch}").splitlines()
+        merges = (commit for commit, *parents in map(str.split, path) if tip in parents[1:])
+        return next(merges, tip)
     cherry = _git(repo, "cherry", main_branch, tip).splitlines()
-    return bool(cherry) and all(line.startswith("-") for line in cherry)
+    if not cherry or not all(line.startswith("-") for line in cherry):
+        return None
+    marked = _git(repo, "rev-list", "--left-only", "--cherry-mark", "--no-merges",
+                  f"{main_branch}...{tip}").splitlines()
+    equal = [line.removeprefix("=") for line in marked if line.startswith("=")]
+    return equal[-1] if equal else None
 
 
 def _holds(on_disk: Path, content: bytes | None) -> bool:

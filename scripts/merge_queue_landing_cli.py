@@ -25,7 +25,13 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
-from _merge_queue_landing import LandingFailure, LandingNotConfirmed, Submitted, submit_files
+from _merge_queue_landing import (
+    LandingFailure,
+    LandingNotConfirmed,
+    Submitted,
+    deploy_statuses,
+    submit_files,
+)
 
 EXIT_ANSWERED = 0
 EXIT_REFUSED = 1
@@ -50,6 +56,11 @@ def _submit(args: argparse.Namespace) -> dict:
     )
     return {"outcome": "submitted" if isinstance(outcome, Submitted) else "landed",
             **asdict(outcome)}
+
+
+def _status(args: argparse.Namespace) -> dict:
+    statuses = deploy_statuses(args.repo, args.label, port=args.port, main_branch=args.main_branch)
+    return {"deploys": [asdict(status) for status in statuses]}
 
 
 def _contents(pairs: list[list[str]]) -> dict[str, bytes]:
@@ -99,6 +110,13 @@ def _parser() -> argparse.ArgumentParser:
         help="land CONTENT_FILE's bytes as PATH, relative to the checkout (repeatable)",
     )
     submit.set_defaults(operation=_submit)
+
+    status = operations.add_parser(
+        "status", help="report how each deploy of the label stands, tearing down every one "
+                       "that can no longer land",
+    )
+    _target_arguments(status)
+    status.set_defaults(operation=_status)
     return parser
 
 
