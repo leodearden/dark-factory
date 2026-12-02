@@ -2657,8 +2657,10 @@ class TestDeadLetterHook:
             # The COMMITTED attempt count, matching the row and the WARN line —
             # not the pre-increment value the claimed item carried.
             assert event.attempts == 1
-            assert event.error is not None
-            assert event.error.startswith('RuntimeError: boom'), event.error
+            assert event.failure == dq_module.WriteFailure(
+                error_class='RuntimeError', message='boom',
+            )
+            assert event.error == 'RuntimeError: boom'
             assert event.write_op_id == 'W1'
             assert event.value == value
             assert json.loads(event.raw_payload) == json.loads(value.to_json())
@@ -2797,9 +2799,45 @@ class TestDeadLetterHook:
             assert len(events) == 1
             event = events[0]
             assert event.post_execute is True
-            assert event.error is not None
-            assert event.error.startswith(dq_module.POST_EXECUTE_DEAD_PREFIX)
-            assert 'callback keeps failing' in event.error
+            assert event.failure == dq_module.WriteFailure(
+                error_class='RuntimeError', message='callback keeps failing',
+            )
+            assert event.error == (
+                dq_module.POST_EXECUTE_DEAD_PREFIX + 'RuntimeError: callback keeps failing'
+            )
+        finally:
+            await q.close()
+
+    @pytest.mark.asyncio
+    async def test_the_journal_and_the_alarm_report_one_error_text(self, tmp_path):
+        """The journal write-back and the alarm derive the reported text from
+        one composition, so a post-execute death cannot read one way in the
+        journal and another in the escalation."""
+        events, hook = self._recorder()
+        outcomes: list = []
+
+        async def on_terminal(write_op_id, status, error):
+            outcomes.append((write_op_id, status, error))
+
+        async def exploding_callback(_value, _result):
+            raise RuntimeError('callback keeps failing')
+
+        q = self._queue(
+            tmp_path,
+            hook=hook,
+            execute_write=AsyncMock(return_value={'episode_uuid': 'ep-1'}),
+            on_terminal=on_terminal,
+        )
+        q.register_callback(QueueCallback.DUAL_WRITE_EPISODE, exploding_callback)
+        await q.initialize()
+        await q.start()
+        try:
+            await q.enqueue(queued('add_episode', {'content': 'the write landed', '_write_op_id': 'W8'}, group_id='proj1'), callback=QueueCallback.DUAL_WRITE_EPISODE)
+            await poll_until_dead(q, group_id='proj1', expected_dead=1)
+            await poll_until(lambda: len(events) >= 1, timeout=20.0, interval=0.05)
+
+            [event] = events
+            assert outcomes == [('W8', 'dead', event.error)]
         finally:
             await q.close()
 
@@ -3276,6 +3314,7 @@ class TestTypedRowBoundary:
         )
         [event] = events
         assert event.operation == operation
+        assert event.failure.error_class == error_prefix.removesuffix(': ')
         assert event.raw_payload == payload_text
         assert event.value is None
         assert event.write_op_id is None
