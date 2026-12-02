@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import _init_harness_state_for_test
+from _packaged_defaults import load_packaged_defaults
 from pydantic import ValidationError
 
 from orchestrator.config import OrchestratorConfig
@@ -83,6 +84,18 @@ class TestTransientRequeueCapConfig:
     def test_zero_raises_validation_error(self, tmp_path: Path):
         with pytest.raises(ValidationError):
             OrchestratorConfig(project_root=tmp_path, transient_requeue_cap=0)
+
+
+@pytest.mark.usefixtures('code_default_config')
+class TestRequeueCapConfig:
+    def test_default_is_10(self):
+        assert OrchestratorConfig().requeue_cap == 10
+
+    def test_field_default_agrees_with_packaged_defaults(self):
+        assert (
+            OrchestratorConfig.model_fields['requeue_cap'].default
+            == load_packaged_defaults()['requeue_cap']
+        )
 
 
 # --- is_transient_api_requeue predicate --------------------------------------
@@ -994,6 +1007,31 @@ class TestHarnessIntegration:
         assert call.kwargs['run_id'] == 'run-test'
         # cumulative cost summed across all 3 attempts
         assert call.kwargs['cost_usd'] == pytest.approx(3 * (5.0 + 2.5))
+
+    @pytest.mark.usefixtures('code_default_config')
+    @pytest.mark.asyncio
+    async def test_shipped_default_cap_fires_on_tenth_requeue(self, tmp_path: Path):
+        from orchestrator.workflow import WorkflowOutcome
+
+        cfg = OrchestratorConfig(max_per_module=1, project_root=tmp_path)
+        harness = _make_harness(cfg)
+        trigger = AsyncMock()
+        harness.scheduler.trigger_retry_cap_exhausted = trigger  # type: ignore[method-assign]
+
+        for _ in range(9):
+            requeued = await harness._apply_retry_cap(
+                't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            )
+            assert requeued is True
+        assert trigger.await_count == 0
+
+        requeued_after_10 = await harness._apply_retry_cap(
+            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+        )
+        assert requeued_after_10 is False
+        assert trigger.await_count == 1
+        assert trigger.await_args is not None
+        assert trigger.await_args.kwargs['cap'] == 10
 
     @pytest.mark.asyncio
     async def test_done_clears_counter(self, config: OrchestratorConfig):
