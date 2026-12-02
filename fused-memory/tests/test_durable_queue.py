@@ -2834,7 +2834,7 @@ class TestDeadLetterHook:
         try:
             await q.enqueue(queued('add_episode', {'content': 'the write landed', '_write_op_id': 'W8'}, group_id='proj1'), callback=QueueCallback.DUAL_WRITE_EPISODE)
             await poll_until_dead(q, group_id='proj1', expected_dead=1)
-            await poll_until(lambda: len(events) >= 1, timeout=20.0, interval=0.05)
+            await poll_until(lambda: events)
 
             [event] = events
             assert outcomes == [('W8', 'dead', event.error)]
