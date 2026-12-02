@@ -19267,7 +19267,7 @@ class Harness:
             window_start = self._last_digest_window_end_iso
             if not window_start:
                 # First digest: use 24h ago as window start.
-                window_start = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+                window_start = (window_end_at - timedelta(hours=24)).isoformat()
 
             # (6) Gather escalation stats (fail-open via aggregate_escalations).
             escalations_dir = escalation_queue_dir(self.config.project_root)

@@ -23,7 +23,6 @@ from orchestrator.run_store import RunStore
 
 _RUN_ID = 'digest-window-run'
 _LOOKBACK = timedelta(hours=24)
-_CLOCK_SLACK = timedelta(seconds=30)
 
 
 def _harness(tmp_path: Path) -> Harness:
@@ -56,7 +55,7 @@ def _stored_window_end(tmp_path: Path) -> datetime | None:
 
 
 def _assert_looked_back_24h(start: datetime, end: datetime) -> None:
-    assert abs((end - start) - _LOOKBACK) < _CLOCK_SLACK, (start, end)
+    assert end - start == _LOOKBACK, (start, end)
 
 
 class TestRestartedDigestWindow:
