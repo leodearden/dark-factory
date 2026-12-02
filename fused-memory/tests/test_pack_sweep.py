@@ -27,6 +27,7 @@ from _pack_sweep_fixtures import (
     StoreDouble,
     SweepWorld,
     build_curator,
+    item_record,
     judge_whole_pack,
     prompt_members,
     seed_five_member_pack,
@@ -42,6 +43,7 @@ from shared.task_statuses import TaskStatus
 from fused_memory.config.reload import apply_reload
 from fused_memory.middleware.curation_deferral import DeferReason
 from fused_memory.middleware.curator_types import RewrittenTask
+from fused_memory.middleware.followup_hold import held_by
 from fused_memory.middleware.followup_packing import (
     PackExclusion,
     PackMember,
@@ -289,6 +291,8 @@ class TestNoRejudge:
         await sweep.tick()
 
         assert world.invoke.await_count == calls + 1
+        assert _tally(world.ledger.runs(world.project_id)[-1]).candidates == 3
+        assert held_by(await world.row(pool.pack_b[0])) is not None
         rows = world.ledger.proposals(world.project_id)
         [rejudged] = rows[3:]
         assert tuple(image.task_id for image in rejudged.proposal.members) == pool.pack_a
@@ -296,6 +300,17 @@ class TestNoRejudge:
         assert world.ledger.known_pack_keys(world.project_id)[first_a.proposal.pack_key] is (
             ProposalState.PROPOSED
         )
+
+
+def _metadata_only_edit(pool: ObservePool, edited: str) -> tuple[tuple[int, int], int, dict[str, Any]]:
+    """The pack, the member and the metadata of one edit that leaves every member's text alone."""
+    if edited == 'files':
+        return pool.pack_b, pool.pack_b[1], {'files': ['pb/shared_b.py', 'pb/other.py', 'pb/third.py']}
+    files = ('pa/shared_a.py', 'pa/k3.py', 'pa/k4.py')
+    return pool.pack_a, pool.pack_a[1], {'followup_items': [
+        item_record('a2-item', parent=501, files=files),
+        item_record('a2-extra', parent=501, files=files[1:2]),
+    ]}
 
 
 class TestReimage:
@@ -345,6 +360,40 @@ class TestReimage:
         last_run = world.ledger.runs(world.project_id)[-1]
         assert last_run.tally is not None
         assert (last_run.tally.reimaged, last_run.tally.judged) == (0, 1)
+
+    @pytest.mark.parametrize('edited', ['files', 'followup_items'])
+    @pytest.mark.asyncio
+    async def test_a_stale_proposal_whose_member_metadata_changed_is_judged_anew_with_it(
+        self, world: SweepWorld, pool: ObservePool, edited: str,
+    ) -> None:
+        pack, member, metadata = _metadata_only_edit(pool, edited)
+        sweep = world.build_sweep()
+        await sweep.tick()
+        stale = _by_members(world.ledger.proposals(world.project_id))[pack]
+        world.ledger.record_outcome(PackOutcome(
+            proposal_id=stale.proposal_id, state=ProposalState.STALE, at=world.sweep_now,
+        ))
+        await world.backend.update_task(str(member), world.root, metadata=json.dumps(metadata))
+        calls = world.invoke.await_count
+
+        await sweep.tick()
+
+        assert world.invoke.await_count == calls + 1
+        rows = {row.proposal_id: row for row in world.ledger.proposals(world.project_id)}
+        assert rows[stale.proposal_id].state is ProposalState.STALE
+        rejudged = rows[max(rows)]
+        assert (_member_ids(rejudged), rejudged.state) == (pack, ProposalState.PROPOSED)
+        assert rejudged.proposal.pack_key == stale.proposal.pack_key
+        survivor, other = _survivor_first(rejudged.proposal.survivor_id, pack)
+        assert rejudged.proposal.members == (await _image(world, pack[0]), await _image(world, pack[1]))
+        assert rejudged.proposal.union_keys == await _union_keys(world, pack)
+        assert rejudged.proposal.items == merge_items(
+            await _items(world, survivor), await _items(world, other),
+        )
+        assert (rejudged.proposal.union_keys, rejudged.proposal.items) != (
+            stale.proposal.union_keys, stale.proposal.items,
+        )
+        assert _tally(world.ledger.runs(world.project_id)[-1]).reimaged == 0
 
 
 class TestJudgeStops:

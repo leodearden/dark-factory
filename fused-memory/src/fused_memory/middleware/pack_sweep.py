@@ -76,7 +76,7 @@ from fused_memory.models.scope import is_phantom_project_root
 
 logger = logging.getLogger(__name__)
 
-__all__ = ['HeldTask', 'PackSweep', 'PoolPlan', 'TaskRows', 'judgement_rows', 'plan_pool']
+__all__ = ['HeldTask', 'PackSweep', 'PoolPlan', 'TaskRows', 'plan_pool']
 
 _METADATA_SOURCE: Final = 'pack_sweep'
 _FILES_KEYS: Final = ('files', 'files_to_modify')
@@ -328,20 +328,41 @@ def _image(task: HeldTask) -> PackMemberImage:
     )
 
 
+def _judged_as(image: PackMemberImage) -> tuple[str, tuple[int, ...], tuple[str, ...]]:
+    return image.text_fp, image.dependencies, image.item_keys
+
+
 def _fresh_images(
     stored: PackProposal, held: Mapping[int, HeldTask],
 ) -> tuple[PackMemberImage, ...] | None:
-    """Fresh images of *stored*'s members, or None when one left the pool or its text or deps moved."""
+    """Fresh images of *stored*'s members, or None when re-imaging would re-propose a stale payload.
+
+    That is when a member left the pool, when a member's text, dependencies or items moved, or
+    when the members no longer give *stored* the lock keys, files and priority it carries.
+    """
     fresh: list[PackMemberImage] = []
     for image in stored.members:
         task = held.get(image.task_id)
         if task is None:
             return None
         current = _image(task)
-        if (current.text_fp, current.dependencies) != (image.text_fp, image.dependencies):
+        if _judged_as(current) != _judged_as(image):
             return None
         fresh.append(current)
-    return tuple(fresh)
+    return tuple(fresh) if _carries_its_members(stored, held) else None
+
+
+def _carries_its_members(stored: PackProposal, held: Mapping[int, HeldTask]) -> bool:
+    """Whether *stored* carries what its held members give a proposal now, the judge's words aside."""
+    member_ids = [image.task_id for image in stored.members]
+    tasks = [held[task_id] for task_id in _survivor_first(stored.survivor_id, member_ids)]
+    if stored.union_keys != _union_keys(tasks):
+        return False
+    words = stored.rewrite
+    return words is None or (words, stored.items) == (
+        _rewrite(tasks, title=words.title, description=words.description, details=words.details),
+        _merged_items(tasks),
+    )
 
 
 def _unjudged(
@@ -360,6 +381,23 @@ def _merged_items(tasks: Sequence[HeldTask]) -> tuple[FollowupItem, ...]:
     for task in tasks:
         merged = merge_items(merged, task.items)
     return merged
+
+
+def _union_keys(tasks: Iterable[HeldTask]) -> tuple[str, ...]:
+    return tuple(sorted({key for task in tasks for key in task.member.lock_keys}))
+
+
+def _rewrite(
+    tasks: Sequence[HeldTask], *, title: str, description: str, details: str,
+) -> RewrittenTask:
+    """*tasks*, survivor first, as one task in the judge's words."""
+    return RewrittenTask(
+        title=title,
+        description=description,
+        details=details,
+        files_to_modify=sorted({path for task in tasks for path in task.files}),
+        priority=tasks[0].priority,
+    )
 
 
 @dataclass(frozen=True)
@@ -383,16 +421,16 @@ class _Judged:
         items: tuple[FollowupItem, ...],
     ) -> PackProposal:
         """The ledger row over *member_ids*, keyed, imaged and bounded by those members alone."""
-        members = [self.held[task_id].member for task_id in member_ids]
+        tasks = [self.held[task_id] for task_id in member_ids]
         return PackProposal(
             run_id=self.run.run_id,
             project_id=self.run.project_id,
-            pack_key=pack_key(members),
+            pack_key=pack_key([task.member for task in tasks]),
             generator=self.pack.generator,
             key=self.pack.key,
             survivor_id=survivor,
-            members=tuple(_image(self.held[task_id]) for task_id in member_ids),
-            union_keys=tuple(sorted({key for member in members for key in member.lock_keys})),
+            members=tuple(_image(task) for task in tasks),
+            union_keys=_union_keys(tasks),
             rewrite=rewrite,
             items=items,
             rider_decline_hints=tuple(
@@ -430,18 +468,14 @@ class _Judged:
             verdict='pack',
             justification=group.justification,
             degraded=None,
-            rewrite=RewrittenTask(
-                title=group.title,
-                description=group.description,
-                details=group.details,
-                files_to_modify=sorted({path for task in tasks for path in task.files}),
-                priority=self.held[survivor].priority,
+            rewrite=_rewrite(
+                tasks, title=group.title, description=group.description, details=group.details,
             ),
             items=_merged_items(tasks),
         )
 
 
-def judgement_rows(
+def _judgement_rows(
     pack: CandidatePack,
     verdict: PackVerdict,
     call: JudgeCall,
@@ -650,7 +684,7 @@ class PackSweep:
             except CuratorFailureError as exc:
                 logger.warning('pack_sweep: judging %s failed: %s', list(pack.members), exc)
                 return DeferReason.LLM_FAILED
-            judged, groups = judgement_rows(pack, verdict, call, held, run)
+            judged, groups = _judgement_rows(pack, verdict, call, held, run)
             await asyncio.to_thread(self._ledger.record_judgement, judged, groups, at=self._clock())
             counts.record(judged, groups)
         return None
