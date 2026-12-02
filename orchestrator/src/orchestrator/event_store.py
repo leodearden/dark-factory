@@ -382,6 +382,8 @@ class EventType(StrEnum):
     # Payload: {host, kind, reason, sticky, code_sha, identity} where identity
     # is GateIdentityPair.to_wire() or null.
     verify_host_skew = 'verify_host_skew'
+    # A verify wanted a warm lane and built cold (task 11488). Payload: cold_fallback.py::ColdFallback.event_data.
+    cold_build_fallback = 'cold_build_fallback'
     # Emitted from enqueue_merge_request's terminal done-callback when a
     # MergeRequest future reaches its final state (resolved, cancelled, or
     # exception).  Payload shape: {request_id, branch, state, snapshot_tip,
