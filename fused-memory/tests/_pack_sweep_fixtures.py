@@ -183,6 +183,7 @@ class SweepWorld:
         self,
         *,
         tasks: TaskRows | None = None,
+        ledger: PackLedger | None = None,
         curator: Callable[[], Awaitable[TaskCurator | None]] | None = None,
         projects_with_pending_tickets: Callable[[], Awaitable[Collection[str]]] = no_pending_tickets,
         known_projects: Mapping[str, str] | None = None,
@@ -198,7 +199,7 @@ class SweepWorld:
         return PackSweep(
             self.config,
             tasks=tasks or self.backend,
-            ledger=self.ledger,
+            ledger=ledger or self.ledger,
             curator=curator or this_curator,
             projects_with_pending_tickets=projects_with_pending_tickets,
             known_projects=known_projects or {self.project_id: self.root},

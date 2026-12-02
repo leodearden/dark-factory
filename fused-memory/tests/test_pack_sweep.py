@@ -10,6 +10,7 @@ import asyncio
 import itertools
 import json
 import logging
+import sqlite3
 from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -50,6 +51,7 @@ from fused_memory.middleware.followup_packing import (
 )
 from fused_memory.middleware.pack_ledger import (
     LedgeredProposal,
+    PackLedger,
     PackMemberImage,
     PackOutcome,
     ProposalState,
@@ -639,6 +641,13 @@ class _UnreadableOnce(Mapping[str, str]):
         return iter(self._projects)
 
 
+class _LockedLedger(PackLedger):
+    """A ledger whose last-run read always meets a locked database."""
+
+    def last_run_started_at(self) -> datetime | None:
+        raise sqlite3.OperationalError('database is locked')
+
+
 async def _run_until_cancelled(world: SweepWorld, time: LoopTime, **build: Any) -> None:
     with pytest.raises(asyncio.CancelledError):
         await world.build_sweep(clock=time.clock, sleep=time.sleep, **build).run_loop()
@@ -740,3 +749,18 @@ class TestRunLoop:
         }
         assert [run.mode for run in world.ledger.runs(world.project_id)] == ['observe', 'enforce']
         assert time.delays == [0.0, DAY, 3600.0]
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_last_run_times_the_loop_from_its_own_ticks(
+        self, world: SweepWorld, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        world.config.curator.pack_sweep.mode = 'off'
+        time = LoopTime(now=world.sweep_now, cancel_after=2)
+
+        with caplog.at_level(logging.ERROR, logger='fused_memory.middleware.pack_sweep'):
+            await _run_until_cancelled(
+                world, time, ledger=_LockedLedger(world.tmp_path / 'locked' / 'pack_sweep.db'),
+            )
+
+        assert time.delays == [0.0, DAY, DAY]
+        assert any('last run' in record.getMessage() for record in caplog.records)

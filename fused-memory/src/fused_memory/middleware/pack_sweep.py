@@ -14,7 +14,7 @@ import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Final, Protocol
 
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
@@ -532,6 +532,35 @@ class PackSweep:
         self._known_projects = known_projects
         self._clock = clock
         self._sleep = sleep
+
+    async def run_loop(self) -> None:
+        """Tick whenever a tick is due, forever: cancellation is the only exit.
+
+        A tick is due an interval after the latest start of either the ledger's last run, which
+        survives a restart, or this loop's last tick, which mode off records nowhere else. The
+        interval is read before every sleep, so a reload lands at the next one.
+        """
+        last_tick: datetime | None = None
+        while True:
+            await self._sleep(await self._seconds_until_due(last_tick))
+            last_tick = self._clock()
+            try:
+                await self.tick()
+            except Exception:
+                logger.exception('pack_sweep: tick raised; continuing')
+
+    async def _seconds_until_due(self, last_tick: datetime | None) -> float:
+        interval = self._config.curator.pack_sweep.interval_seconds
+        try:
+            last_run = await asyncio.to_thread(self._ledger.last_run_started_at)
+        except Exception:
+            logger.exception('pack_sweep: reading the last run failed; timing from this loop alone')
+            last_run = None
+        starts = [start for start in (last_run, last_tick) if start is not None]
+        if not starts:
+            return 0.0
+        remaining = (max(starts) + timedelta(seconds=interval) - self._clock()).total_seconds()
+        return min(interval, max(0.0, remaining))
 
     async def tick(self) -> None:
         for project_id, root in list(self._known_projects.items()):
