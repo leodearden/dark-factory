@@ -16,7 +16,12 @@ import tempfile
 import merge_queue_landing_cli
 import pytest
 from config_reload_script_fakes import FakeEscalationMcp, commit_config, git, init_repo
-from merge_queue_fakes import FakeMergeQueue, assert_no_landing_left_behind, deploy_tmpdir_env
+from merge_queue_fakes import (
+    TRANSPORT_FAULT,
+    FakeMergeQueue,
+    assert_no_landing_left_behind,
+    deploy_tmpdir_env,
+)
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -34,6 +39,7 @@ DOCS = {
 }
 DEPLOY_BRANCH = re.compile(rf"task/deploy-{LABEL}-\d{{8}}T\d{{6}}Z")
 REFUSAL_KEYS = {"outcome", "failure", "state", "reason", "detail"}
+STATUS_KEYS = {"branch", "tip_sha", "outcome", "state", "request_id", "landed_as", "reason"}
 
 
 @pytest.fixture
@@ -228,6 +234,149 @@ def test_a_submit_the_server_refuses_names_its_reason(repo, scratch, tmp_path, c
 
     _assert_refused(code, answer, "submit_rejected", repo, scratch)
     assert answer["reason"] == refusal, answer
+
+
+# ---------------------------------------------------------------------------
+# status: how each deploy of the label settled
+# ---------------------------------------------------------------------------
+
+def _submitted(repo, queue, tmp_path, capsys):
+    """The answer of a submit that left its request in flight through *queue*."""
+    code, answer, _ = _submit(repo, queue, tmp_path, capsys)
+    assert code == 0 and answer["outcome"] == "submitted", answer
+    return answer
+
+
+def _status(repo, queue, capsys, *, label=LABEL):
+    """`status` of *label* through a fresh server over *queue*. Returns (the
+    deploys it reported, the tool calls it made)."""
+    argv_of_port = lambda port: [  # noqa: E731
+        "status", "--repo", str(repo), "--port", str(port), "--label", label,
+    ]
+    code, answer, calls = _run(queue, argv_of_port, capsys)
+    assert code == 0, answer
+    assert set(answer) == {"deploys"}, answer
+    for deploy in answer["deploys"]:
+        assert set(deploy) == STATUS_KEYS, deploy
+    return answer["deploys"], calls
+
+
+def _assert_torn_down(repo, scratch):
+    assert_no_landing_left_behind(repo)
+    _assert_scratch_empty(scratch)
+
+
+def _assert_kept(repo, queue, submitted):
+    assert _branch_exists(repo, submitted["branch"])
+    (request,) = queue.calls_to("merge_request")
+    assert pathlib.Path(request["worktree"]).is_dir(), "a deploy that may still land lost its worktree"
+
+
+def test_a_deploy_the_status_poll_finds_landed_reports_its_merge(repo, scratch, tmp_path, capsys):
+    queue = FakeMergeQueue(repo, states=["done"], landing="merge")
+    submitted = _submitted(repo, queue, tmp_path, capsys)
+
+    (deploy,), _ = _status(repo, queue, capsys)
+
+    assert deploy["branch"] == submitted["branch"]
+    assert deploy["tip_sha"] == submitted["tip_sha"]
+    assert deploy["outcome"] == "landed", deploy
+    assert deploy["request_id"] == queue.request_id
+    assert deploy["landed_as"] == queue.merge_sha == _main(repo)
+    _assert_torn_down(repo, scratch)
+
+
+def test_a_rebased_landing_reports_the_patch_equal_commit_on_main(repo, scratch, tmp_path,
+                                                                    capsys):
+    queue = FakeMergeQueue(repo, states=["done"], landing="cherry_pick")
+    submitted = _submitted(repo, queue, tmp_path, capsys)
+
+    (deploy,), _ = _status(repo, queue, capsys)
+
+    assert deploy["outcome"] == "landed", deploy
+    assert deploy["landed_as"] == _main(repo)
+    assert deploy["landed_as"] != submitted["tip_sha"]
+    _assert_torn_down(repo, scratch)
+
+
+def test_a_deploy_main_already_carries_is_landed_without_asking_the_queue(repo, scratch,
+                                                                          tmp_path, capsys):
+    queue = FakeMergeQueue(repo, states=["verifying"])
+    submitted = _submitted(repo, queue, tmp_path, capsys)
+    git(repo, "merge", "--no-ff", "-q", "-m", "land the deploy", submitted["branch"])
+    merge = _main(repo)
+    (repo / "unrelated.txt").write_text("a later change\n")
+    git(repo, "add", "unrelated.txt")
+    git(repo, "commit", "-q", "-m", "a later change on main")
+
+    (deploy,), calls = _status(repo, queue, capsys)
+
+    assert deploy["outcome"] == "landed", deploy
+    assert deploy["landed_as"] == merge != _main(repo)
+    assert calls == []
+    _assert_torn_down(repo, scratch)
+
+
+def test_a_deploy_the_queue_still_verifies_is_in_flight_and_kept(repo, scratch, tmp_path,
+                                                                  capsys):
+    queue = FakeMergeQueue(repo, states=["verifying"])
+    submitted = _submitted(repo, queue, tmp_path, capsys)
+
+    (deploy,), _ = _status(repo, queue, capsys)
+
+    assert deploy["outcome"] == "in_flight", deploy
+    assert deploy["state"] == "verifying"
+    assert deploy["request_id"] == queue.request_id
+    assert deploy["landed_as"] is None
+    _assert_kept(repo, queue, submitted)
+
+
+def test_a_deploy_whose_status_poll_is_dropped_is_in_flight_and_kept(repo, scratch, tmp_path,
+                                                                     capsys):
+    """A dropped poll cannot rule out that the request lands."""
+    queue = FakeMergeQueue(repo, states=[TRANSPORT_FAULT])
+    submitted = _submitted(repo, queue, tmp_path, capsys)
+
+    (deploy,), _ = _status(repo, queue, capsys)
+
+    assert deploy["outcome"] == "in_flight", deploy
+    assert deploy["state"] is None
+    _assert_kept(repo, queue, submitted)
+
+
+@pytest.mark.parametrize("settled", [
+    {"state": "conflict", "reason": "rebase conflict in Dockerfile"},
+    {"state": "abandoned", "reason": "cancelled by operator"},
+], ids=lambda settled: settled["state"])
+def test_a_deploy_that_settled_without_landing_names_the_queues_reason(repo, scratch, tmp_path,
+                                                                       capsys, settled):
+    before = _main(repo)
+    queue = FakeMergeQueue(repo, states=[settled])
+    _submitted(repo, queue, tmp_path, capsys)
+
+    (deploy,), _ = _status(repo, queue, capsys)
+
+    assert deploy["outcome"] == "not_landed", deploy
+    assert deploy["state"] == settled["state"]
+    assert deploy["reason"] == settled["reason"]
+    assert deploy["landed_as"] is None
+    assert _main(repo) == before
+    _assert_torn_down(repo, scratch)
+
+
+def test_a_checkout_without_a_deploy_of_the_label_reports_none_and_asks_nothing(repo, scratch,
+                                                                                tmp_path, capsys):
+    other = f"task/deploy-{LABEL}-x-20261114T050000Z"
+    worktree = tmp_path / "other-label-worktree"
+    git(repo, "branch", "--no-track", other, "main")
+    git(repo, "worktree", "add", "-q", str(worktree), other)
+
+    deploys, calls = _status(repo, FakeMergeQueue(repo, states={}), capsys)
+
+    assert deploys == []
+    assert calls == []
+    assert worktree.is_dir()
+    assert _branch_exists(repo, other)
 
 
 # ---------------------------------------------------------------------------
