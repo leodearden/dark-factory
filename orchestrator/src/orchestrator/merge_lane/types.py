@@ -32,6 +32,7 @@ from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvi
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
+from orchestrator.merge_lane.vouching_verdict import VouchingVerdict, finalized_fields
 from orchestrator.merge_verify_facts import ChainDepthReason, RemergeReason
 from orchestrator.remote_gate import GateIdentityPair, RunnerUnavailableKind
 from orchestrator.verify import VerifyResult, merge_verify_command_budget_secs
@@ -231,6 +232,53 @@ class TerminalOutcomeRecord:
     tiers of ONE record: the ring is documented as lossless on eviction
     precisely because an evicted id falls through to the durable row, so a
     field on one tier and not the other would break that equivalence."""
+    vouched_by: VouchingVerdict | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.vouched_by`, for the same two-tier reason."""
+
+    @classmethod
+    def of_outcome(
+        cls,
+        *,
+        request_id: str,
+        task_id: str,
+        branch: str,
+        snapshot_tip: str | None,
+        generation: int,
+        outcome: MergeOutcome,
+    ) -> TerminalOutcomeRecord:
+        """The record of a request that resolved with *outcome*."""
+        return cls(
+            request_id=request_id,
+            task_id=task_id,
+            branch=branch,
+            state=outcome.status,
+            snapshot_tip=snapshot_tip,
+            merge_sha=outcome.merge_sha,
+            superseded_by=outcome.superseded_by,
+            generation=generation,
+            reason=outcome.reason or None,
+            landed_via_chain=outcome.landed_via_chain,
+            vouched_by=outcome.vouched_by,
+        )
+
+    def merge_finalized_data(
+        self, *, absorbed_request_ids: list[str], queue_to_land_secs: float | None,
+    ) -> dict[str, Any]:
+        """The ``merge_finalized`` payload: the one serializer of this record."""
+        return {
+            'request_id': self.request_id,
+            'branch': self.branch,
+            'state': self.state,
+            'snapshot_tip': self.snapshot_tip,
+            'merge_sha': self.merge_sha,
+            'superseded_by': self.superseded_by,
+            'generation': self.generation,
+            'reason': self.reason,
+            'landed_via_chain': self.landed_via_chain,
+            'absorbed_request_ids': absorbed_request_ids,
+            'queue_to_land_secs': queue_to_land_secs,
+            **finalized_fields(self.vouched_by),
+        }
 
 
 class TerminalOutcomeRetention:
@@ -1242,6 +1290,20 @@ class MergeOutcome:
     a needs-rebase bounce conflicted on, recorded into runs.db; ``None`` when
     no conflict was probed, the probe failed open, or git could not name the
     paths (task 7302)."""
+    vouched_by: VouchingVerdict | None = None
+    """The verify this request landed on when it was not its own, else
+    ``None`` (task 7810). Set only through :meth:`landed_on`."""
+
+    def landed_on(self, verdict: VouchingVerdict | None) -> MergeOutcome:
+        """This outcome, landed on *verdict*'s green rather than its own verify.
+
+        The ONE write site of :attr:`vouched_by`: every path that lands a
+        request on another verify's green calls it (the adopted head, the
+        chain link, the startup recovery, and any later adoption path).
+        """
+        if verdict is None:
+            return self
+        return dataclasses.replace(self, vouched_by=verdict)
 
 
 @dataclass
