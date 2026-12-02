@@ -23,6 +23,7 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _orch_helpers import wait_responsive
+from _poll_responsive import poll_responsive
 
 from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -429,25 +430,29 @@ async def _land(
     remote: FakeRemoteRunner | None = None,
 ) -> MergeOutcome:
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    remotes = {} if remote is None else {'remote_runners': [remote]}
-    lane = make_lane(git_ops, queue, verifier=verifier, event_store=store, **remotes)
-    return await merge_through_lane(lane, queue, request, timeout=60)
+    lane = make_lane(
+        git_ops, queue, verifier=verifier, event_store=store,
+        remote_runners=None if remote is None else [remote],
+    )
+    return await merge_through_lane(lane, queue, request)
+
+
+def _git_attempt(repo: Path, argv: tuple[str, ...]) -> tuple[str] | None:
+    """One git command in *repo*: its stdout, or None while a live lane holds the index lock."""
+    done = subprocess.run(['git', *argv], cwd=repo, capture_output=True, text=True)
+    if done.returncode == 0:
+        return (done.stdout.strip(),)
+    assert 'index.lock' in done.stderr, done.stderr
+    return None
 
 
 async def _git(repo: Path, *argv: str) -> str:
     """Run one git command in *repo*, retrying while a live lane holds its index lock."""
-    deadline = asyncio.get_running_loop().time() + 30
-    while True:
-        proc = await asyncio.create_subprocess_exec(
-            'git', *argv, cwd=repo,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        out, err = await proc.communicate()
-        if proc.returncode == 0:
-            return out.decode().strip()
-        message = err.decode()
-        assert 'index.lock' in message and asyncio.get_running_loop().time() < deadline, message
-        await asyncio.sleep(0.05)
+    attempt = await poll_responsive(
+        lambda: _git_attempt(repo, argv), label=f'git {argv[0]} in the scene repo',
+    )
+    assert attempt is not None
+    return attempt[0]
 
 
 @pytest.mark.asyncio
@@ -551,7 +556,7 @@ async def test_a_front_rebased_and_cleared_without_a_verify_runs_the_check(
         await _git(repo, 'commit', '-m', 'Foreign landing')
         note_queue_verified_main_tip(repo, await _git(repo, 'rev-parse', 'HEAD'))
         release.set()
-        outcome = await run.outcome(request, timeout=60)
+        outcome = await run.outcome(request)
 
     assert outcome.status == 'done', outcome
     assert verifier.verified == [task_id]
