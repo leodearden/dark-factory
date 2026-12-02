@@ -1148,7 +1148,7 @@ def _read_ticket_rows_readonly(
 
 
 async def _build_ticket_probe(
-    db_path: Path, refs: Iterable[str]
+    db_path: Path | None, refs: Iterable[str]
 ) -> Callable[[str], dict[str, Any] | None | Any]:
     """Build the ticket probe, probing store AVAILABILITY exactly once.
 
@@ -1174,8 +1174,14 @@ async def _build_ticket_probe(
     rows: dict[str, dict[str, Any] | None] = {}
     available = False
     try:
-        rows = await asyncio.to_thread(_read_ticket_rows_readonly, db_path, refs)
-        available = True
+        if db_path is None:
+            logger.warning(
+                'no ticket db path (config did not load); every ticket claim '
+                'is UNVERIFIABLE (never a mismatch)'
+            )
+        else:
+            rows = await asyncio.to_thread(_read_ticket_rows_readonly, db_path, refs)
+            available = True
     except FileNotFoundError:
         logger.warning(
             'no ticket store at %s; every ticket claim is UNVERIFIABLE '
@@ -1378,7 +1384,7 @@ async def _run(
                 project_roots, refs_by_project
             ),
             ticket_probe=await _build_ticket_probe(
-                Path(_default_ticket_db_path(args.config)), ticket_refs
+                _default_ticket_db_path(args.config), ticket_refs
             ),
             commit_probe=_build_commit_probe(project_roots),
         )
@@ -1518,11 +1524,12 @@ def vars_of(finding: Finding) -> dict[str, Any]:
     }
 
 
-def _default_ticket_db_path(config_path: str | None = None) -> str:
-    """The shared tickets.db path, best effort.
+def _default_ticket_db_path(config_path: str | None = None) -> Path | None:
+    """The shared tickets.db path as the server resolves it, or ``None``.
 
-    Missing is a NORMAL outcome here, not an error: it lands every ticket claim
-    on UNVERIFIABLE via :func:`_build_ticket_probe`.
+    ``None`` means the config could not be loaded, so no path is known; the
+    caller lands every ticket claim on UNVERIFIABLE via
+    :func:`_build_ticket_probe` rather than guessing a path.
 
     *config_path* is threaded EXPLICITLY rather than inherited from the
     ``CONFIG_PATH`` env var :func:`_load_config` sets: that side effect only
@@ -1531,16 +1538,13 @@ def _default_ticket_db_path(config_path: str | None = None) -> str:
     the packaged default and report every ticket claim against the wrong data
     dir.
     """
+    from fused_memory.config.checkout_anchor import resolve_data_dir
+
     try:
-        config = _load_config(config_path)
-        recon = getattr(config, 'reconciliation', None)
-        data_dir = getattr(recon, 'data_dir', None) if recon else None
-        # tickets.db is a sibling of reconciliation.db inside the recon data
-        # dir — the construction at server/main.py:1546.
-        return str(Path(data_dir or './data') / 'tickets.db')
+        return resolve_data_dir(_load_config(config_path)) / 'tickets.db'
     except Exception:
         logger.warning('could not resolve the ticket db path', exc_info=True)
-    return str(Path('./data') / 'tickets.db')
+        return None
 
 
 def main() -> int:

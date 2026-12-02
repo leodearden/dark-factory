@@ -35,5 +35,9 @@ def test_a_relative_value_that_bypassed_the_validator_is_anchored_at_use(
     assert resolve_data_dir(_config(MagicMock(data_dir='rel/recon'))) == CHECKOUT_ROOT / 'rel' / 'recon'
 
 
-def test_without_reconciliation_the_stores_live_under_the_checkout_data_dir():
-    assert resolve_data_dir(_config(None)) == CHECKOUT_ROOT / 'data'
+def test_the_default_config_resolves_to_a_reconciliation_subdir_of_data():
+    """The fallback branch once resolved to ``data/``, disagreeing with the schema default."""
+    resolved = resolve_data_dir(FusedMemoryConfig())
+
+    assert resolved.is_absolute()
+    assert resolved.parts[-2:] == ('data', 'reconciliation')

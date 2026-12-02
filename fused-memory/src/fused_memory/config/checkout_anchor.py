@@ -32,10 +32,10 @@ def anchor_at_checkout(path: str) -> str:
 
 
 def resolve_data_dir(config: FusedMemoryConfig) -> Path:
-    """The server's absolute reconciliation data dir: ``reconciliation.data_dir`` when reconciliation is configured, else ``<checkout>/data``.
+    """The server's absolute reconciliation data dir: ``reconciliation.data_dir``, anchored at the checkout.
 
     It holds the reconciliation-family stores: journal, ledger, event buffer,
     tickets, curator and report state, write journal, topic clusters and the
     markup residue spool.
     """
-    return Path(anchor_at_checkout(config.reconciliation.data_dir if config.reconciliation else 'data'))
+    return Path(anchor_at_checkout(config.reconciliation.data_dir))

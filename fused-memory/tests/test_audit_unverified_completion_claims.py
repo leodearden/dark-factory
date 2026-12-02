@@ -1703,6 +1703,30 @@ class TestProbeBuilders:
         # TicketStore.initialize() would have mkdir'd and CREATE TABLE'd here.
         assert not db_path.exists()
 
+    async def test_ticket_probe_without_a_db_path_is_unresolvable(self) -> None:
+        probe = await _mod._build_ticket_probe(None, ['tkt_ANY'])
+        assert probe('tkt_ANY') is UNRESOLVABLE
+
+    def test_failing_config_load_resolves_no_ticket_db_path(
+        self, monkeypatch
+    ) -> None:
+        def boom(config_path=None):
+            raise RuntimeError('config unreadable')
+
+        monkeypatch.setattr(_mod, '_load_config', boom)
+        assert _mod._default_ticket_db_path(None) is None
+
+    def test_loaded_config_resolves_ticket_db_via_resolve_data_dir(
+        self, monkeypatch, tmp_path
+    ) -> None:
+        from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
+
+        config = FusedMemoryConfig(
+            reconciliation=ReconciliationConfig(data_dir=str(tmp_path))
+        )
+        monkeypatch.setattr(_mod, '_load_config', lambda config_path=None: config)
+        assert _mod._default_ticket_db_path(None) == tmp_path / 'tickets.db'
+
     async def test_ticket_probe_unopenable_db_is_unresolvable(self, tmp_path) -> None:
         """A corrupt/foreign file is an unreadable registry, not a fabrication."""
         db_path = tmp_path / 'tickets.db'
