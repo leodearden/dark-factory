@@ -1,0 +1,18 @@
+{
+  "task_id": "7810",
+  "reason": "Net-additive: an adopted head is stamped landed_via_chain and both the head and each chain link name the green tip's verdict (task 7810). The rise is two new homes in types.py: the InflightEntry.lands_via_chain property (the single head-side 'counts toward chain yield' decision) and tip_vouch_of, which keeps _finalize_inflight's frozen cognitive flat; worker.py's inline chain-links condition was replaced by the property, so worker cognitive fell.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 107,
+      "current": 110
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5603,
+      "current": 5605
+    }
+  ]
+}

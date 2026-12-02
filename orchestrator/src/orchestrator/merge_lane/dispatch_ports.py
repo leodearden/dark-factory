@@ -41,6 +41,7 @@ from orchestrator.merge_lane.types import (
     VerifyBaseDivergence,
 )
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
+from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_verify_facts import ChainDepthReason
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
@@ -59,7 +60,9 @@ class DispatchCustody:
     requeue_from_verify: Callable[[RealMergeItem, InflightEntrySlot | None], Awaitable[None]]
     bench_from_verify: Callable[[InflightEntrySlot | None, RunnerUnavailable], Awaitable[None]]
     bench_unavailable_runner: Callable[[str, RunnerUnavailable], None]
-    adopt_head_on_tip_authority: Callable[[RealMergeItem], Awaitable[object]]
+    adopt_head_on_tip_authority: Callable[[RealMergeItem, VouchingVerdict], Awaitable[object]]
+    """``(tip, verdict)``: claim the head inside the green chain *tip*, which
+    then lands on *verdict* (tasks 3186, 7810)."""
     admission_halted: Callable[[], bool]
     requeue_built_item: Callable[[SpeculativeItem], None]
     retire_item: Callable[[str], None]

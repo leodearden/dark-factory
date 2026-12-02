@@ -59,6 +59,7 @@ from orchestrator.merge_lane.types import (
     remote_dispatch_live,
 )
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
+from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_pool_facts import with_chain_members
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
 from orchestrator.teardown import complete_despite_cancellation
@@ -894,8 +895,13 @@ class InflightVerifyRun:
                 '_finalize_inflight',
                 req.task_id, self._merge_commit[:8], chain_depth,
             )
-            await lane.custody.adopt_head_on_tip_authority(self._item)
-            return InflightVerifyResult(outcome=None, merge_wt=self._item.merge_wt, spec_warm=False)
+            verdict = VouchingVerdict(
+                request_id=req.request_id, merge_sha=self._merge_commit, host=self._lease.name,
+            )
+            await lane.custody.adopt_head_on_tip_authority(self._item, verdict)
+            return InflightVerifyResult(
+                outcome=None, merge_wt=self._item.merge_wt, spec_warm=False, tip_vouch=verdict,
+            )
         logger.info(
             'Task %s: deep tip verify end (tip=%s, items=%d, passed=False) '
             '— re-queuing; a red tip names no culprit, so every chained '
