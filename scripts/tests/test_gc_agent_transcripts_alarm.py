@@ -17,7 +17,9 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import gc_agent_transcripts_alarm as alarm
 import pytest
@@ -269,12 +271,12 @@ class TestEscalationArguments:
 
 class _Recorder:
     def __init__(self, reply: object = None, raises: Exception | None = None) -> None:
-        self.calls: list[tuple[str, dict]] = []
+        self.calls: list[tuple[str, dict[str, Any]]] = []
         self._reply = {'status': 'queued'} if reply is None else reply
         self._raises = raises
 
-    def __call__(self, base_url: str, arguments: dict) -> object:
-        self.calls.append((base_url, arguments))
+    def __call__(self, base_url: str, arguments: Mapping[str, object]) -> object:
+        self.calls.append((base_url, dict(arguments)))
         if self._raises is not None:
             raise self._raises
         return self._reply
