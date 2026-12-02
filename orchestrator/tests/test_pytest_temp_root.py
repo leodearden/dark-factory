@@ -487,3 +487,68 @@ async def test_an_unexpected_failure_removing_the_root_reaches_the_leg(
     with pytest.raises(Unexpected):
         async with private_pytest_temp_root():
             pass
+
+
+def _legacy_roots_dir(temp_dir: Path) -> Path:
+    return temp_dir / f'df-pytest-temproots-{os.getuid()}'
+
+
+def _aged_root_in(parent: Path, name: str, *, by_secs: float) -> Path:
+    root = parent / name
+    root.mkdir()
+    build_pytest_shaped_tree(root)
+    _age(root, by_secs)
+    return root
+
+
+async def test_a_leg_ending_reaps_stale_roots_in_the_legacy_roots_dir_and_keeps_younger_ones(
+    temp_dir: Path,
+) -> None:
+    legacy = _legacy_roots_dir(temp_dir)
+    legacy.mkdir(mode=0o700)
+    _aged_root_in(legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
+    _aged_root_in(legacy, 'young', by_secs=0.5 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root():
+        pass
+
+    assert [entry.name for entry in legacy.iterdir()] == ['young']
+
+
+async def test_the_legacy_roots_dir_is_removed_once_its_last_root_is_reaped(temp_dir: Path) -> None:
+    legacy = _legacy_roots_dir(temp_dir)
+    legacy.mkdir(mode=0o700)
+    _aged_root_in(legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root():
+        pass
+
+    assert not os.path.lexists(legacy)
+    assert private_roots_dir().is_dir()
+
+
+async def test_a_host_without_a_legacy_roots_dir_reaps_without_a_warning(
+    temp_dir: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
+        async with private_pytest_temp_root():
+            pass
+
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+    assert not os.path.lexists(_legacy_roots_dir(temp_dir))
+
+
+async def test_a_legacy_roots_dir_another_user_could_control_is_neither_reaped_nor_removed(
+    tmp_path: Path, temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy = _legacy_roots_dir(temp_dir)
+    elsewhere = _symlinked_to_a_dir_elsewhere(legacy, tmp_path, monkeypatch)
+    aged = elsewhere / 'aged'
+    aged.mkdir()
+    _age(aged, 2 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root() as root:
+        assert root.path is not None
+
+    assert aged.is_dir()
+    assert legacy.is_symlink()
