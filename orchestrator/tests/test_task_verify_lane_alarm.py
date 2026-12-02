@@ -54,6 +54,7 @@ class _RecordingQueue(EscalationQueue):
         self.observation = 0
         self.touches: list[tuple[int, int]] = []
         self.read_fails = read_fails
+        self.fail_next_resolve: Exception | None = None
 
     def note_touch(self) -> None:
         self.touches.append((self.observation, threading.get_ident()))
@@ -73,6 +74,9 @@ class _RecordingQueue(EscalationQueue):
 
     def resolve(self, escalation_id: str, resolution: str, dismiss: bool = False, **kwargs: Any) -> Escalation | None:
         self.note_touch()
+        failure, self.fail_next_resolve = self.fail_next_resolve, None
+        if failure is not None:
+            raise failure
         return super().resolve(escalation_id, resolution, dismiss, **kwargs)
 
     def touched_at(self) -> set[int]:
@@ -229,6 +233,35 @@ class TestDegradedLaneL1:
             record.name == _ALARM_LOGGER and record.levelno == logging.WARNING
             for record in caplog.records
         )
+
+    async def test_a_failed_resolve_is_retried_at_the_next_healthy_result(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        queue = _RecordingQueue(tmp_path / 'esc')
+        alarm = DegradedLaneAlarm()
+        alarm.bind_queue(queue)
+        caplog.set_level(logging.WARNING, logger=_ALARM_LOGGER)
+        await alarm.observe('laptop', _KEPT)
+        await _degraded_times(alarm, 2)
+        [filed] = pending(queue, 'laptop')
+
+        queue.fail_next_resolve = OSError('disk gone')
+        await alarm.observe('laptop', _KEPT)
+        assert any(
+            record.name == _ALARM_LOGGER and record.levelno == logging.WARNING
+            for record in caplog.records
+        )
+        assert [record.id for record in pending(queue, 'laptop')] == [filed.id]
+
+        await alarm.observe('laptop', _KEPT)
+        assert pending(queue, 'laptop') == []
+        resolved = queue.get(filed.id)
+        assert resolved is not None
+        assert resolved.status == 'resolved'
+
+        touches = len(queue.touches)
+        await alarm.observe('laptop', _KEPT)
+        assert len(queue.touches) == touches
 
 
 async def _degraded_times(alarm: DegradedLaneAlarm, n: int, host: str = 'laptop') -> None:
