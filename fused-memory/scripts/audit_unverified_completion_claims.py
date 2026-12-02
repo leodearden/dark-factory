@@ -1171,17 +1171,17 @@ async def _build_ticket_probe(
     registry as a side effect of opening it — a write, in a script whose whole
     premise is that it performs none.
     """
+    if db_path is None:
+        logger.warning(
+            'no ticket db path; every ticket claim is UNVERIFIABLE (never a mismatch)'
+        )
+        return lambda _ref: UNRESOLVABLE
+
     rows: dict[str, dict[str, Any] | None] = {}
     available = False
     try:
-        if db_path is None:
-            logger.warning(
-                'no ticket db path (config did not load); every ticket claim '
-                'is UNVERIFIABLE (never a mismatch)'
-            )
-        else:
-            rows = await asyncio.to_thread(_read_ticket_rows_readonly, db_path, refs)
-            available = True
+        rows = await asyncio.to_thread(_read_ticket_rows_readonly, db_path, refs)
+        available = True
     except FileNotFoundError:
         logger.warning(
             'no ticket store at %s; every ticket claim is UNVERIFIABLE '
