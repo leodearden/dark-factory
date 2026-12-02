@@ -271,7 +271,10 @@ parameter, the γ2 auto-chain through `_GenerationChainContext`.
 | `ReverifyGateDecision` | merge_lane/reverify_gate_decision.py | The facts one gate decision was made on; `event_data()` is the `merge_reverify_gate` payload |
 | `emit_reverify_gate_decision()` | merge_lane/reverify_gate_decision.py | Writes a decision as a `merge_reverify_gate` event (no-op without a store) |
 | `HistoryLegRunner` | merge_lane/history_leg.py | A `VerifyRunner` that runs only the project's `merge_gate_history_test_command`; `run_post_merge_verify` selects it by `history_leg_command` (task 7248) |
-| `_check_post_merge_pyright()` | merge_lane/gates.py | Post-merge Decision-3: unscoped package-wide type-check against the advanced main SHA |
+| `_check_post_merge_pyright()` | merge_lane/gates.py | Post-merge Decision-3: unscoped package-wide type-check against the advanced main SHA; skipped when a passed merge verify's type gate covers the landing (task 10998) |
+| `PostLandingTypecheck` | merge_lane/typecheck_coverage.py | What a landing did about the post-landing type-check: `ran`, `skipped_tree_verified` or `skipped_vouched`; the done `merge_attempt` row's `post_landing_typecheck` key (task 10998) |
+| `TypecheckCoverage` | merge_lane/typecheck_coverage.py | A passed merge verify's type gate: the commit it was dispatched on and the tree its fail-closed unscoped type gate passed on; travels from the verify to `_finalize_advanced_merge` (task 10998) |
+| `post_landing_typecheck()` | merge_lane/typecheck_coverage.py | The pure decision: no coverage runs the check; the gate's tree skips it as tree verified; a landing below the gated commit whose own tree is the gate's skips it as vouched (task 10998) |
 | `_resolve_second_parent()` | merge_lane/gates.py | Second parent (`sha^2`) of a `--no-ff` merge commit, for equivalence-gate tip resolution |
 | `_commit_is_linear()` | merge_lane/gates.py | True iff a commit has ≤1 parent (task-1928 worktree-HEAD-fallback fail-safe gate) |
 | `_finalize_advanced_merge()` | merge_lane/gates.py | Post-advance success block: runs the equivalence + pyright gates, returns `MergeOutcome` |

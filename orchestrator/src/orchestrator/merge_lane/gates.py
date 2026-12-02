@@ -750,7 +750,9 @@ ran), so we do NOT revert.  We skip ``push_main`` (same as the equivalence
 check), emit an L1 blocked outcome, and route to human / auto-watcher for a
 fix-forward task.  Consistent with ``POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX``:
 a landed merge must never be blocked by a flaky hang or infra error, so the
-check fails open on timeouts and worktree-create exceptions."""
+check fails open on timeouts and worktree-create exceptions.  Whether a landing
+runs it at all is decided by
+``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``."""
 
 
 @dataclass
@@ -4252,7 +4254,9 @@ async def _check_post_merge_pyright(
       treat as clean.
 
     The merge has already landed via ``update-ref`` before this runs; we NEVER
-    block a landed merge on a flaky hang or transient infra error.
+    block a landed merge on a flaky hang or transient infra error.  A covered
+    landing never reaches it; see
+    ``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``.
 
     .. note::
         **Pre-condition**: This check has no baseline. If a subproject's
