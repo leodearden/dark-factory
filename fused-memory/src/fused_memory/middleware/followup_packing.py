@@ -18,14 +18,13 @@ from enum import StrEnum
 from typing import Final, Literal, TypeVar, get_args
 
 from shared.declared_scope import DeclaredScopeBand
-from shared.followup_items import MAX_FOLLOWUP_ITEMS
 from shared.locking import files_to_modules, strip_directory_locks
 from shared.task_statuses import TaskStatus
 
+from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
+
 __all__ = [
     'HUB_SHARE',
-    'PACK_MAX_ITEMS',
-    'PACK_MAX_UNION_KEYS',
     'RIDER_RESERVE_DAYS',
     'RECIPES',
     'RIDER_RESERVE_MAX_DECLINES',
@@ -46,8 +45,6 @@ __all__ = [
     'title_recipe',
 ]
 
-PACK_MAX_ITEMS: Final = MAX_FOLLOWUP_ITEMS
-PACK_MAX_UNION_KEYS = 15
 HUB_SHARE = 0.02
 RIDER_RESERVE_DAYS = 14
 RIDER_RESERVE_MAX_DECLINES = 3

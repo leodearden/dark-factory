@@ -25,7 +25,7 @@ from fused_memory.config.overlay import (
 )
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
-from fused_memory.middleware.followup_packing import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
+from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
 # The ONE topic-slug namespace (task 3198, PRD D4). Imported from the
 # stdlib-only leaf, NOT from fused_memory.memory_metadata: that module

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -10,7 +12,7 @@ from pydantic import ValidationError
 
 from fused_memory.config.reload import RELOADABLE_FIELDS, apply_reload
 from fused_memory.config.schema import FusedMemoryConfig, PackSweepConfig
-from fused_memory.middleware.followup_packing import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
+from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
 SHIPPED_CONFIG_YAML = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
 
@@ -100,3 +102,16 @@ def test_a_reload_applies_the_mode_and_the_interval_with_no_restart() -> None:
         'curator.pack_sweep.interval_seconds': {'old': 86400.0, 'new': 3600.0},
     }
     assert report['restart_required'] == {}
+
+
+def test_the_config_schema_loads_no_middleware_for_the_pack_bounds() -> None:
+    probe = (
+        'import sys, fused_memory.config.schema; '
+        'print(sorted(m for m in sys.modules if m.startswith("fused_memory.middleware")))'
+    )
+
+    loaded = subprocess.run(
+        [sys.executable, '-c', probe], capture_output=True, text=True, check=True, timeout=120,
+    )
+
+    assert loaded.stdout.strip() == '[]'

@@ -35,7 +35,7 @@ from fused_memory.config.schema import (
     FusedMemoryConfig,
     PackSweepConfig,
 )
-from fused_memory.middleware.followup_packing import PACK_MAX_ITEMS
+from fused_memory.pack_bounds import PACK_MAX_ITEMS
 from fused_memory.server.entity_mint_authz import resolve_entity_mint_authorization
 from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorization
 from fused_memory.server.near_duplicate_guard import (

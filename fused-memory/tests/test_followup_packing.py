@@ -24,8 +24,6 @@ from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.followup_packing import (
     HUB_SHARE,
-    PACK_MAX_ITEMS,
-    PACK_MAX_UNION_KEYS,
     RIDER_RESERVE_DAYS,
     RIDER_RESERVE_MAX_DECLINES,
     CandidatePack,
@@ -42,6 +40,7 @@ from fused_memory.middleware.followup_packing import (
     survivor_of,
     title_recipe,
 )
+from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
 NOW = datetime(2026, 11, 4, tzinfo=UTC)
 FIXTURES = Path(__file__).parent / 'fixtures'
