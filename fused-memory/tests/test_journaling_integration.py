@@ -956,6 +956,14 @@ async def _write_op_rows(write_journal, cid: str) -> list[dict]:
     return [o for o in await write_journal.get_ops_by_causation(cid) if o['layer'] == 'write_op']
 
 
+async def _until_in_flight(task: asyncio.Future, in_flight: asyncio.Event) -> None:
+    """Return once *in_flight* is set; fail if *task* finished without setting it."""
+    reached = asyncio.ensure_future(in_flight.wait())
+    await asyncio.wait({task, reached}, return_when=asyncio.FIRST_COMPLETED)
+    reached.cancel()
+    assert in_flight.is_set(), f'the call finished before reaching its hanging fake: {task!r}'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('site', RAISING_SITES, ids=lambda site: site.id)
 async def test_a_failed_op_leaves_exactly_one_failed_row(service, write_journal, site):
@@ -980,13 +988,13 @@ async def test_a_cancelled_op_leaves_exactly_one_failed_row(service, write_journ
 
     async def _hang(*_args, **_kwargs):
         in_flight.set()
-        await asyncio.sleep(30)
+        await asyncio.Event().wait()
 
     _replace_target(service, site, _hang)
 
     call = asyncio.create_task(site.call(service, cid))
     try:
-        await asyncio.wait_for(in_flight.wait(), 10)
+        await _until_in_flight(call, in_flight)
     finally:
         call.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1045,12 +1053,12 @@ async def _cancel_once_in_flight(service, owner: str, method: str, call) -> None
 
     async def _hang(*_args, **_kwargs):
         in_flight.set()
-        await asyncio.sleep(30)
+        await asyncio.Event().wait()
 
     setattr(getattr(service, owner), method, _hang)
     task = asyncio.create_task(call)
     try:
-        await asyncio.wait_for(in_flight.wait(), 10)
+        await _until_in_flight(task, in_flight)
     finally:
         task.cancel()
     with pytest.raises(asyncio.CancelledError):

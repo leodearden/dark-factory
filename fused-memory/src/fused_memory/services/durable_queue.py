@@ -716,9 +716,10 @@ class DurableWriteQueue:
         in a pool shared across every group.
 
         A raising hook is logged and swallowed. A value with no
-        ``write_op_id`` (``replay_from_store``, ``mem0_classify_and_add``) or a
-        row that could not be decoded is skipped silently: there is nothing to
-        join back to.
+        ``write_op_id`` (``replay_from_store``, or a ``mem0_classify_and_add``
+        row enqueued before each extracted fact carried its own id) or a row
+        that could not be decoded is skipped silently: there is nothing to join
+        back to.
         """
         if self._on_terminal is None or not write_op_id:
             return
@@ -777,9 +778,10 @@ class DurableWriteQueue:
         That guard is right for the journal write-back, which has nothing to
         join an outcome back to without a key. It is wrong for an alarm, which
         needs no join key at all — and inheriting it would silently exempt
-        every ``mem0_classify_and_add`` (one per extracted fact per episode)
-        and every ``replay_from_store`` from the only push signal they have.
-        Those deaths currently reach nothing but a WARNING log.
+        every ``replay_from_store`` and every legacy ``mem0_classify_and_add``
+        row (one enqueued before each extracted fact carried its own
+        ``_write_op_id``) from the only push signal they have, leaving their
+        deaths to a WARNING log.
 
         A raising hook is logged and swallowed. Unlike the journal write-back,
         a raise here would not merely lose one record: it escapes

@@ -248,8 +248,10 @@ def _count_add_memory(op: dict) -> bool:
       dead-lettered drain must not count. This branch is not ``_landed``-gated
       either, so ``success`` is the only signal that would catch it.
     * ``services/memory_service.py::MemoryService._execute_mem0_classify_and_add``
-      (``provenance='derived'``) is also single-leg, but journals
-      ``success=True`` unconditionally, so no gate can bear on it.
+      (``source='dual_write'``, ``provenance='derived'``) is also single-leg
+      and journals ``success=0`` for a failed attempt under the fact's own
+      ``write_op_id``. Its ``source`` leaves it ungated here; a failed attempt
+      journals ``result_summary=None``, so the evidence gate rejects it anyway.
 
     Both single-leg producers journal ``result_summary=str(result)[:500]`` — a
     Python repr, which ``_parse_result_summary`` cannot decode — so today they

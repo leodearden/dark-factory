@@ -1455,16 +1455,16 @@ class TestAddMemoryGraphitiLegDeadLetterIsObservable:
         """The neutral default, so an operator is not told a lie was told when
         it wasn't.
 
-        `mem0_classify_and_add` carries no `_write_op_id` and makes no
-        synchronous promise to anybody — it is enqueued by
-        `_dual_write_callback`, long after the caller has gone.
+        `mem0_classify_and_add` makes no synchronous promise to anybody — it
+        is enqueued by `_dual_write_callback`, long after the caller has gone.
         """
         svc, _journal = escalating_service
         svc.mem0.add = AsyncMock(side_effect=RuntimeError('mem0 is down'))
 
-        # Enqueued directly, exactly as `_dual_write_callback` does it: one
-        # item per extracted fact, in the project's mem0_ group, with no
-        # `_write_op_id` because there is no write_ops row to join back to.
+        # Enqueued directly in the legacy shape: one item per extracted fact,
+        # in the project's mem0_ group, with no `_write_op_id`. A fact
+        # `_dual_write_callback` enqueues carries its own id
+        # (`QueuedMem0Fact.extracted`); a legacy row without one still drains.
         await svc.durable_queue.enqueue(queued('mem0_classify_and_add', {'fact_text': 'a derived fact nobody will ever see',
                      'project_id': 'main'}, group_id='mem0_main'))
 
@@ -1473,8 +1473,8 @@ class TestAddMemoryGraphitiLegDeadLetterIsObservable:
 
         assert "operation='mem0_classify_and_add'" in detail, detail
         assert 'write_op_id=None' in detail, (
-            'the operation 3582\'s terminal hook skips — and the hole this '
-            'alarm exists to close'
+            'a legacy id-less row is one 3582\'s terminal hook skips, and the '
+            'alarm must still fire for it'
         )
         assert _REPORTED_TO_CALLER_DEFAULT in detail, detail
 

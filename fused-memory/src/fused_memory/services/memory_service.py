@@ -2755,9 +2755,9 @@ class MemoryService:
         Passed to ``DurableWriteQueue(on_dead_letter=...)`` in ``__init__``.
         Because it lives at the queue seam, every enqueue site inherits the
         alarm — ``add_episode``, ``add_memory``'s Graphiti leg, and each derived
-        ``mem0_classify_and_add`` alike — including the ones carrying no
-        ``_write_op_id``, which the terminal-outcome hook beside this one
-        correctly skips.
+        ``mem0_classify_and_add`` alike — including ``replay_from_store`` and
+        legacy rows enqueued without a ``_write_op_id``, which the
+        terminal-outcome hook beside this one correctly skips.
 
         PROJECT ROOT resolution has NO FALLBACK, exactly as in
         ``_record_entity_mint``. Falling back to
@@ -10959,10 +10959,10 @@ class MemoryService:
             mentions_redirected, residual_relationships_destroyed,
             duplicate_edges_removed, surviving_summary}.
 
-            This dict is exactly what log_write_op persists as `result_summary`
-            below, so the merge's provenance record — including the deprecated
-            node's summary text, which nothing else preserves — is durable in the
-            write journal and not only in the backend's log line.
+            This dict is exactly what the journaled op persists as
+            `result_summary` below, so the merge's provenance record — including
+            the deprecated node's summary text, which nothing else preserves — is
+            durable in the write journal and not only in the backend's log line.
         """
         async with self._journaled_op(
             'merge_entities', {'deprecated_uuid': deprecated_uuid, 'surviving_uuid': surviving_uuid},
