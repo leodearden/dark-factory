@@ -215,3 +215,118 @@ class TestDeferReviewSuggestions:
 
         assert disposition is SuggestionDisposition.NONE
         assert _queue(scene.wf) == []
+
+
+class _FlushScene:
+    """``task/42`` with C1 adding 20-line ``src/a.py`` and C2 changing line 5 only."""
+
+    def __init__(self, scene: _Scene) -> None:
+        self.scene = scene
+        self.wf = scene.wf
+        self.c1 = scene.c1
+        self.c2 = _commit(scene.repo, {'src/a.py': _numbered(20, changed=5)}, 'change line 5')
+        self.route = AsyncMock(return_value=SuggestionDisposition.CURATOR)
+        self.wf._route_review_suggestions_to_curator = self.route
+
+    def queue(self, *entries: DeferredSuggestion) -> None:
+        assert self.wf.artifacts is not None
+        self.wf.artifacts.append_deferred_suggestions([e.to_record() for e in entries])
+
+    async def flush(self) -> SuggestionDisposition:
+        return await self.wf._route_deferred_review_suggestions(self.c2)
+
+    def routed(self) -> list[dict]:
+        self.route.assert_awaited_once()
+        [aggregation] = self.route.await_args.args
+        assert aggregation.has_blocking_issues is False
+        return aggregation.suggestions
+
+
+@pytest.fixture
+def flush_scene(scene: _Scene) -> _FlushScene:
+    return _FlushScene(scene)
+
+
+@pytest.mark.asyncio
+class TestRouteDeferredReviewSuggestions:
+    async def test_a_line_the_later_commits_rewrote_is_noted_not_routed(self, flush_scene):
+        suggestion = _located('src/a.py:5')
+        flush_scene.queue(DeferredSuggestion(suggestion, flush_scene.c1))
+
+        disposition = await flush_scene.flush()
+
+        note = UnfiledSuggestion(suggestion, NotFiledReason.REWRITTEN_SINCE_RAISED).note()
+        assert disposition is SuggestionDisposition.NOT_FILED
+        flush_scene.route.assert_not_awaited()
+        flush_scene.wf.scheduler.update_task.assert_awaited_once_with(
+            flush_scene.wf.task_id, {NOT_FILED_METADATA_KEY: [note]}, append=True,
+        )
+        assert _noted(flush_scene.wf) == [note]
+
+    async def test_a_line_the_later_commits_left_alone_is_routed(self, flush_scene):
+        suggestion = _located('src/a.py:18')
+        flush_scene.queue(DeferredSuggestion(suggestion, flush_scene.c1))
+
+        disposition = await flush_scene.flush()
+
+        assert disposition is SuggestionDisposition.CURATOR
+        assert flush_scene.routed() == [suggestion]
+
+    async def test_a_suggestion_raised_at_the_reviewed_head_is_routed(self, flush_scene):
+        suggestion = _located('src/a.py:5')
+        flush_scene.queue(DeferredSuggestion(suggestion, flush_scene.c2))
+
+        await flush_scene.flush()
+
+        assert flush_scene.routed() == [suggestion]
+
+    async def test_a_suggestion_raised_twice_is_routed_once_by_its_latest_raise(self, flush_scene):
+        suggestion = _located('src/a.py:5')
+        flush_scene.queue(
+            DeferredSuggestion(suggestion, flush_scene.c1),
+            DeferredSuggestion(dict(suggestion), flush_scene.c2),
+        )
+
+        await flush_scene.flush()
+
+        assert flush_scene.routed() == [suggestion]
+
+    async def test_a_raise_git_cannot_diff_is_routed(self, flush_scene):
+        suggestion = _located('src/a.py:5')
+        flush_scene.queue(DeferredSuggestion(suggestion, '0' * 40))
+
+        await flush_scene.flush()
+
+        assert flush_scene.routed() == [suggestion]
+
+    async def test_after_the_merge_a_suggestion_on_a_branch_commit_is_dropped_outright(
+        self, flush_scene,
+    ):
+        flush_scene.queue(
+            DeferredSuggestion(_located(f'git log {flush_scene.c1[:7]}'), flush_scene.c1),
+        )
+        flush_scene.scene.merge_to_main()
+
+        disposition = await flush_scene.flush()
+
+        assert disposition is SuggestionDisposition.NOT_FILED
+        flush_scene.route.assert_not_awaited()
+        flush_scene.wf.scheduler.update_task.assert_not_awaited()
+        assert _noted(flush_scene.wf) == []
+
+    async def test_a_flush_empties_the_queue_so_a_second_flush_routes_nothing(self, flush_scene):
+        flush_scene.queue(DeferredSuggestion(_located('src/a.py:18'), flush_scene.c1))
+        await flush_scene.flush()
+        flush_scene.route.reset_mock()
+
+        disposition = await flush_scene.flush()
+
+        assert _queue(flush_scene.wf) == []
+        assert disposition is SuggestionDisposition.NONE
+        flush_scene.route.assert_not_awaited()
+
+    async def test_an_empty_queue_routes_nothing(self, flush_scene):
+        disposition = await flush_scene.flush()
+
+        assert disposition is SuggestionDisposition.NONE
+        flush_scene.route.assert_not_awaited()
