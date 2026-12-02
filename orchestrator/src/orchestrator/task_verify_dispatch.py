@@ -19,7 +19,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -224,6 +224,8 @@ class DispatchDecision:
             )
         if self.remote_wait_secs is not None and self.remote_wait_secs < 0:
             raise ValueError(f'remote_wait_secs must be >= 0, got {self.remote_wait_secs!r}')
+        if self.recorded_at.utcoffset() != timedelta(0):
+            raise ValueError(f'recorded_at must be a UTC time, got {self.recorded_at!r}')
         if self.remote_runner is None and (
             self.host_lane or self.host_lane_kept or self.host_lane_note
         ):

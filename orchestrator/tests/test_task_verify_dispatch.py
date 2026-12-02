@@ -21,7 +21,7 @@ import subprocess
 import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -102,6 +102,19 @@ _SIDECAR_KEYS = {
     'host_lane_note',
 }
 _RECORDED_AT = datetime(2026, 12, 1, 9, 30, tzinfo=UTC)
+
+
+class _NoOffset(tzinfo):
+    """A tzinfo that knows no offset, so a datetime carrying it is still naive."""
+
+    def utcoffset(self, dt: datetime | None) -> None:
+        return None
+
+    def dst(self, dt: datetime | None) -> None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> None:
+        return None
 
 
 def _decision(reason, **overrides) -> DispatchDecision:
@@ -272,6 +285,19 @@ class TestDispatchDecision:
             _decision('not_eligible', **{fact: value})
 
         assert repr(value) in str(excinfo.value)
+
+    @pytest.mark.parametrize('recorded_at', [
+        pytest.param(datetime(2026, 12, 1, 9, 30), id='naive'),
+        pytest.param(datetime(2026, 12, 1, 9, 30, tzinfo=_NoOffset()), id='tzinfo-without-offset'),
+        pytest.param(
+            datetime(2026, 12, 1, 9, 30, tzinfo=timezone(timedelta(hours=2))), id='not-utc',
+        ),
+    ])
+    def test_a_recorded_at_that_is_not_utc_is_refused(self, recorded_at: datetime) -> None:
+        with pytest.raises(ValueError, match='recorded_at') as excinfo:
+            _decision('not_eligible', recorded_at=recorded_at)
+
+        assert repr(recorded_at) in str(excinfo.value)
 
     def test_a_local_decision_renders_no_remote_wait(self) -> None:
         assert _decision('local_granted_first').to_dict()['remote_wait_secs'] is None
@@ -1824,9 +1850,6 @@ class TestLaneFactsOnTheRecord:
         _recorded_at(sidecar)
 
 
-_DEGRADED_LANE = {'host_lane': '', 'host_lane_kept': False, 'host_lane_note': 'no_free_lane'}
-
-
 def _bound_lane_alarm(tmp_path: Path) -> tuple[DegradedLaneAlarm, EscalationQueue]:
     queue = EscalationQueue(tmp_path / 'esc')
     alarm = DegradedLaneAlarm()
@@ -1844,7 +1867,7 @@ class TestDegradedLaneAlarmFromTheDispatcher:
         self, tmp_path: Path,
     ) -> None:
         alarm, queue = _bound_lane_alarm(tmp_path)
-        degraded = dataclasses.replace(_result(True), **_DEGRADED_LANE)
+        degraded = _with_lane(_result(True), note='no_free_lane')
         h = _harness(
             tmp_path, _ORCH_ONLY, transport=_Transport(verify=_answers(degraded)),
             lane_alarm=alarm,
@@ -1878,7 +1901,7 @@ class TestDegradedLaneAlarmFromTheDispatcher:
         self, tmp_path: Path, knobs: dict[str, Any], remote: VerifyResult,
     ) -> None:
         alarm, queue = _bound_lane_alarm(tmp_path)
-        degraded = dataclasses.replace(remote, **_DEGRADED_LANE)
+        degraded = _with_lane(remote, note='no_free_lane')
         h = _harness(
             tmp_path, dataclasses.replace(_ORCH_ONLY, **knobs),
             transport=_Transport(verify=_answers(degraded)), lane_alarm=alarm,
@@ -1895,7 +1918,7 @@ class TestDegradedLaneAlarmFromTheDispatcher:
         self, tmp_path: Path,
     ) -> None:
         alarm, queue = _bound_lane_alarm(tmp_path)
-        degraded = _answers(dataclasses.replace(_result(True), **_DEGRADED_LANE))
+        degraded = _answers(_with_lane(_result(True), note='no_free_lane'))
         h = _harness(tmp_path, _ORCH_ONLY, transport=_Transport(verify=degraded), lane_alarm=alarm)
 
         await h.call(attempt_id=1)
@@ -1904,6 +1927,7 @@ class TestDegradedLaneAlarmFromTheDispatcher:
         h.transport.verify = _exits(255)
         await h.call(attempt_id=2)
         assert h.only_sidecar(attempt_id=2)['reason'] == 'runner_unavailable'
+        assert _pending_lane_alarms(queue) == []
         h.quarantine.discard('laptop')
 
         h.transport.verify = degraded
