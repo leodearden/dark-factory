@@ -3217,7 +3217,7 @@ class GitOps:
         self.project_root = project_root
         # Reports a warm lane wanted and not obtained (cold_fallback.py).  The
         # cli/recover/evals sites pass none and get a log-only reporter.
-        self._cold_fallbacks = reporter_or_log_only(cold_fallbacks, project_id=project_root.name)
+        self._cold_fallbacks = reporter_or_log_only(cold_fallbacks, project_root=project_root)
         self.proc_root = proc_root
         self.holder_scanner = holder_scanner
         # Teardown-archival backstop config (task 2786,

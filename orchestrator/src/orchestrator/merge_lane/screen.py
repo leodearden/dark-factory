@@ -314,9 +314,7 @@ class MergeScreen:
         cold_fallbacks: ColdFallbackReporter | None = None,
     ) -> None:
         self._git_ops = git_ops
-        self._cold_fallbacks = reporter_or_log_only(
-            cold_fallbacks, project_id=git_ops.project_root.name,
-        )
+        self._cold_fallbacks = reporter_or_log_only(cold_fallbacks, project_root=git_ops.project_root)
         self._event_store = event_store
         self._escalation_queue = escalation_queue
         self._run_ids = run_ids

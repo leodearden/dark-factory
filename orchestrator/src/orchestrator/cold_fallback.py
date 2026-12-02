@@ -65,6 +65,8 @@ from escalation.file_or_refresh import RefreshableAlarm, file_or_refresh
 from orchestrator.event_store import EventType
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from escalation.queue import EscalationQueue
 
     from orchestrator.event_store import EventStore
@@ -216,10 +218,13 @@ def _utc_now() -> datetime:
 
 
 def reporter_or_log_only(
-    reporter: ColdFallbackReporter | None, *, project_id: str,
+    reporter: ColdFallbackReporter | None, *, project_root: Path,
 ) -> ColdFallbackReporter:
-    """*reporter*, else one that is never bound and so only logs: the default where no harness builds the site."""
-    return reporter if reporter is not None else ColdFallbackReporter(project_id=project_id)
+    """*reporter*, else one that is never bound and so only logs: the default where no harness builds the site.
+
+    *project_root* is read only for that default, so a site handed a reporter never touches it.
+    """
+    return reporter if reporter is not None else ColdFallbackReporter(project_id=project_root.name)
 
 
 class ColdFallbackReporter:
