@@ -2,43 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-import pytest_asyncio
-from _task_facts_store import TaskFactsStore, open_task_facts_store
+from _task_facts_store import TaskFactsStore
 from mcp.server.fastmcp import FastMCP
 
 from fused_memory.config.schema import Mem0UpdateConfig
 from fused_memory.models.memory import AddEpisodeResponse, EpisodeStatus
 from fused_memory.server.tools import create_mcp_server
+from server.task_facts_harness import NO_STORE, served, task_facts_store_fixture
 from server.write_triage_harness import configure_pass_through_add_memory, configure_triage_config
 
 PROJECT = 'dark_factory'
 AGENT = 'claude-interactive'
-NO_STORE = {'unavailable': 'no task store configured'}
 MEMORY_IDS = ['mem-1']
 
-
-@pytest_asyncio.fixture
-async def store(tmp_path: Path) -> AsyncIterator[TaskFactsStore]:
-    async with open_task_facts_store(tmp_path, PROJECT) as opened:
-        yield opened
-
-
-def _interceptor(store: TaskFactsStore) -> AsyncMock:
-    interceptor = AsyncMock()
-    interceptor.get_task_facts = AsyncMock(side_effect=store.backend.get_task_facts)
-    return interceptor
-
-
-def _served(store: TaskFactsStore, service: Any) -> tuple[FastMCP, AsyncMock]:
-    interceptor = _interceptor(store)
-    server = create_mcp_server(service, task_interceptor=interceptor, known_projects=store.known_projects)
-    return server, interceptor
+store = task_facts_store_fixture(PROJECT)
 
 
 class TestAddMemory:
@@ -64,7 +45,7 @@ class TestAddMemory:
         store.merge(task_id, 'abc123def')
         content = f'Task {task_id} is still pending'
         service = self._service()
-        server, _ = _served(store, service)
+        server, _ = served(store, service)
 
         reply = await self._call(server, content)
 
@@ -79,7 +60,7 @@ class TestAddMemory:
     @pytest.mark.asyncio
     async def test_a_declared_task_is_structural(self, store: TaskFactsStore):
         task_id = await store.add('Wire the reply')
-        server, _ = _served(store, self._service())
+        server, _ = served(store, self._service())
 
         reply = await self._call(
             server, f'Task {task_id} needs a second reviewer', entities=[{'kind': 'task', 'id': int(task_id)}],
@@ -90,7 +71,7 @@ class TestAddMemory:
 
     @pytest.mark.asyncio
     async def test_text_naming_no_task_gets_no_field(self, store: TaskFactsStore):
-        server, _ = _served(store, self._service())
+        server, _ = served(store, self._service())
 
         reply = await self._call(server, 'Leo prefers small commits')
 
@@ -107,7 +88,7 @@ class TestAddMemory:
     @pytest.mark.asyncio
     async def test_a_rejected_write_gets_no_field_and_reads_no_task(self, store: TaskFactsStore):
         service = self._service()
-        server, interceptor = _served(store, service)
+        server, interceptor = served(store, service)
 
         reply = await self._call(server, 'Task 12 is still pending', category='not_a_category')
 
@@ -140,7 +121,7 @@ class TestAddEpisode:
         store.merge(task_id, 'abc123def')
         content = f'Task {task_id} is still pending'
         service = self._service()
-        server, _ = _served(store, service)
+        server, _ = served(store, service)
 
         reply = await self._call(server, content)
 
@@ -154,7 +135,7 @@ class TestAddEpisode:
     @pytest.mark.asyncio
     async def test_a_declared_task_is_structural(self, store: TaskFactsStore):
         task_id = await store.add('Wire the reply')
-        server, _ = _served(store, self._service())
+        server, _ = served(store, self._service())
 
         reply = await self._call(
             server, f'Task {task_id} needs a second reviewer', entities=[{'kind': 'task', 'id': int(task_id)}],
@@ -165,7 +146,7 @@ class TestAddEpisode:
 
     @pytest.mark.asyncio
     async def test_text_naming_no_task_gets_no_field(self, store: TaskFactsStore):
-        server, _ = _served(store, self._service())
+        server, _ = served(store, self._service())
 
         reply = await self._call(server, 'Leo prefers small commits')
 
@@ -182,7 +163,7 @@ class TestAddEpisode:
     @pytest.mark.asyncio
     async def test_a_rejected_episode_gets_no_field_and_reads_no_task(self, store: TaskFactsStore):
         service = self._service()
-        server, interceptor = _served(store, service)
+        server, interceptor = served(store, service)
 
         reply = await self._call(server, 'Task 12 is still pending', temporal_context='someday')
 
@@ -220,7 +201,7 @@ class TestUpdateMemory:
         task_id = await store.add('Ship the fix')
         store.merge(task_id, 'abc123def')
         service = self._service()
-        server, _ = _served(store, service)
+        server, _ = served(store, service)
 
         reply = await self._call(server, content=f'Task {task_id} is still pending', reason='correction')
 
@@ -236,7 +217,7 @@ class TestUpdateMemory:
             'status': 'updated', 'store': 'mem0', 'id': self.MEMORY_ID,
             'content_amended': False, 'metadata_patched': True,
         })
-        server, interceptor = _served(store, service)
+        server, interceptor = served(store, service)
 
         reply = await self._call(server, metadata_patch={'topic': 'some-topic'})
 
@@ -248,7 +229,7 @@ class TestUpdateMemory:
     async def test_an_error_envelope_gets_no_field(self, store: TaskFactsStore):
         task_id = await store.add('Ship the fix')
         service = self._service({'error': 'no such memory', 'error_type': 'MemoryNotFound'})
-        server, interceptor = _served(store, service)
+        server, interceptor = served(store, service)
 
         reply = await self._call(server, content=f'Task {task_id} is still pending', reason='correction')
 

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-import pytest_asyncio
-from _task_facts_store import TaskFactsStore, open_task_facts_store
+from _task_facts_store import TaskFactsStore
 from orchestrator.completion_record import completion_record_metadata
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
@@ -20,16 +19,13 @@ from fused_memory.middleware.task_facts import TaskFactsReader
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.server.task_facts_reply import task_facts_field, written_task_facts
+from server.task_facts_harness import NO_STORE, task_facts_store_fixture, without_read_at
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 PROJECT = 'dark_factory'
 
-
-@pytest_asyncio.fixture
-async def store(tmp_path: Path) -> AsyncIterator[TaskFactsStore]:
-    async with open_task_facts_store(tmp_path, PROJECT) as opened:
-        yield opened
+store = task_facts_store_fixture(PROJECT)
 
 
 async def _field(
@@ -92,7 +88,7 @@ async def test_structural_and_mentioned_tasks_carry_their_live_facts(store: Task
 async def test_no_reader_is_unavailable_whatever_the_results_say(store: TaskFactsStore, content: str):
     reply = await _field(store, [_note('m1', content)], None)
 
-    assert reply == {'unavailable': 'no task store configured'}
+    assert reply == NO_STORE
 
 
 @pytest.mark.asyncio
@@ -161,12 +157,6 @@ async def _written(
     )
 
 
-def _without_read_at(reply: dict[str, Any] | None) -> dict[str, Any]:
-    assert reply is not None
-    datetime.fromisoformat(reply['read_at'])
-    return {key: value for key, value in reply.items() if key != 'read_at'}
-
-
 class TestWrittenTaskFacts:
     """``written_task_facts``: the C3 field a write tool's reply echoes for the text it stored."""
 
@@ -182,7 +172,7 @@ class TestWrittenTaskFacts:
             reader=store.backend,
         )
 
-        assert _without_read_at(reply) == {
+        assert without_read_at(reply) == {
             'tasks': [
                 {
                     'ref': f'{PROJECT}:{declared_task}', 'binding': 'structural', 'result_ids': ['m1', 'm2'],
@@ -207,7 +197,7 @@ class TestWrittenTaskFacts:
             declared=[{'kind': 'task', 'id': 132, 'project_id': 'reify'}], reader=store.backend,
         )
 
-        assert _without_read_at(reply)['tasks'] == [
+        assert without_read_at(reply)['tasks'] == [
             {
                 'ref': 'reify:132', 'binding': 'structural', 'result_ids': ['m1'],
                 'lookup': 'could_not_check', 'reason': 'project not registered',
@@ -222,7 +212,7 @@ class TestWrittenTaskFacts:
             store, 'Merged the fix.', metadata=completion_record_metadata(recorded), reader=store.backend,
         )
 
-        [entry] = _without_read_at(reply)['tasks']
+        [entry] = without_read_at(reply)['tasks']
         assert (entry['ref'], entry['binding'], entry['lookup']) == (f'{PROJECT}:{recorded}', 'structural', 'found')
 
     @pytest.mark.asyncio
@@ -233,13 +223,13 @@ class TestWrittenTaskFacts:
     async def test_no_reader_is_unavailable_even_for_text_naming_no_task(self, store: TaskFactsStore):
         reply = await _written(store, 'Leo prefers small commits', reader=None)
 
-        assert reply == {'unavailable': 'no task store configured'}
+        assert reply == NO_STORE
 
     @pytest.mark.asyncio
     async def test_an_ambiguous_number_alone_still_gives_the_field(self, store: TaskFactsStore):
         reply = await _written(store, 'reify:3674 blocks task 3674', reader=store.backend)
 
-        field = _without_read_at(reply)
+        field = without_read_at(reply)
         assert (field['tasks'], field['ambiguous']) == ([], ['3674'])
 
     @pytest.mark.asyncio
@@ -248,7 +238,7 @@ class TestWrittenTaskFacts:
 
         reply = await _written(store, f'Task {named} still waits', written_ids=(), reader=store.backend)
 
-        [entry] = _without_read_at(reply)['tasks']
+        [entry] = without_read_at(reply)['tasks']
         assert entry['result_ids'] == ['']
 
     @pytest.mark.asyncio
