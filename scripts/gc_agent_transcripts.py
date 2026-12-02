@@ -554,6 +554,48 @@ def required_max_task_dirs(
     return math.ceil(peak_per_day * max_age_days * safety_factor)
 
 
+def summarize_derived_bound(
+    task_dirs: list[tuple[Path, float]],
+    max_age_days: int,
+    max_task_dirs: int,
+) -> dict:
+    """Re-measure the count cap's derived bound against this sweep's scan (pure).
+
+    This is the nightly re-measurement that replaced the verify-time live guard
+    (plans/transcript-preservation-seam-prd.md D11). ``breached`` means the
+    applied ``max_task_dirs`` could no longer hold a full ``max_age_days``
+    window at the observed raw-max daily peak x :data:`RETENTION_SAFETY_FACTOR`:
+    the count cap has not necessarily bound yet, but it is now sized below its
+    own derivation and will truncate the window if the peak is sustained.
+
+    The rate is :func:`observed_daily_rate` and the requirement is
+    :func:`required_max_task_dirs`, so the formula lives in one place. A
+    requirement exists only when the rate is measurable and both caps are
+    positive: a disabled count axis prunes nothing, and a disabled age axis
+    has no window to hold.
+
+    Returns a STABLE eight-key block under the same contract as
+    :func:`summarize_count_cap`: measurements that do not exist are ``None``,
+    never ``0``, and readers branch on values, never on key presence.
+    """
+    rate = observed_daily_rate(task_dirs)
+    required = None
+    if rate is not None and max_age_days > 0 and max_task_dirs > 0:
+        required = required_max_task_dirs(
+            rate.peak_per_day, max_age_days, RETENTION_SAFETY_FACTOR
+        )
+    return {
+        'measured': rate is not None,
+        'peak_per_day': rate.peak_per_day if rate is not None else None,
+        'mean_per_day': rate.mean_per_day if rate is not None else None,
+        'complete_days': rate.complete_days if rate is not None else None,
+        'safety_factor': RETENTION_SAFETY_FACTOR,
+        'required_max_task_dirs': required,
+        'max_task_dirs': max_task_dirs,
+        'breached': required is not None and required > max_task_dirs,
+    }
+
+
 @dataclass
 class PruneOutcome:
     """Result of a :func:`prune_task_dirs` sweep.
@@ -689,6 +731,10 @@ def build_gc_report(
     the count axis TRUNCATED the advertised retention window. The block is
     always present under a stable schema, so a reader keys on
     ``count_cap['bound']`` rather than on key presence.
+
+    ``derived_bound`` (see :func:`summarize_derived_bound`) is the third: it
+    re-measures the cap's derivation from this same scan and says, in
+    ``breached``, whether the cap has fallen below it before it ever binds.
     """
     max_age_days, max_task_dirs = caps
     reason_counts: dict[str, int] = {}
@@ -705,6 +751,9 @@ def build_gc_report(
         'reason_counts': reason_counts,
         'count_cap': summarize_count_cap(
             scanned, decision, now, max_task_dirs, max_age_days
+        ),
+        'derived_bound': summarize_derived_bound(
+            scanned, max_age_days, max_task_dirs
         ),
         'removed': len(outcome.removed),
         'removed_paths': [str(p) for p in outcome.removed],
