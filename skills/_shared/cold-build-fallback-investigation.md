@@ -35,9 +35,12 @@ either linked to the task that owns it, filed as a fix task, or filed as a desig
   `n_free=0` means every lane was held. This site cannot tell a dispatched holder from a stuck
   one, so held lanes count as `n_unknown_dispatch`: a steady `n_free=0` with little merge traffic
   points at a leak.
-- **The full series.** The record's window is per orchestrator process and restarts with it.
-  Every occurrence is one `cold_build_fallback` event in `<project_root>/data/orchestrator/runs.db`;
-  OPERATIONS.md §"5c. Cold-build fallbacks" has the per-site-per-day count.
+- **The full series.** The record's occurrence lines cover only this record, as one
+  orchestrator process saw them: the window restarts with the process and whenever a new record
+  is filed. Every occurrence is one `cold_build_fallback` event in
+  `<project_root>/data/orchestrator/runs.db`; OPERATIONS.md §"5c. Cold-build fallbacks" has the
+  per-site-per-day count. That query is a `sqlite3` read, which only an operator can run: the
+  L1 rotation holds no `sqlite3` grant.
 
 ## Investigating
 
@@ -50,8 +53,10 @@ Use the L1 rotation's read-only toolset
    "warm base absent"), then `mcp__fused-memory__get_task` on each candidate — is an open task
    already on this cause? Task 11485, which owned the `_spec-` pool leak, is the shape to look
    for.
-3. The `cold_build_fallback` events, read with the OPERATIONS.md §"5c. Cold-build fallbacks"
-   query — is this a burst, one host, one commit, or a steady rate?
+3. Is this a burst, one host, one commit, or a steady rate? The rotation reads it from the
+   record's occurrence lines and `dedupe_count`, and from the earlier records step 1 listed. The
+   full series is the `cold_build_fallback` events, read with the OPERATIONS.md
+   §"5c. Cold-build fallbacks" query (an operator runs it; the rotation has no `sqlite3` grant).
 4. Read the code at the site the module docstring names for this `<site>`, and the cause text in
    the occurrence lines.
 5. For `task_verify_lane`, the lane state lives on the named host:
