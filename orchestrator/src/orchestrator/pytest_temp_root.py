@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import secrets
 import shutil
 import stat
 import tempfile
@@ -31,9 +32,12 @@ PYTEST_TEMP_ROOT_ENV = 'PYTEST_DEBUG_TEMPROOT'
 
 STALE_ROOT_AGE_SECS = 24 * 3600.0
 
+_LEG_DIR_NAME_BYTES = 2
+_LEG_DIR_NAME_ATTEMPTS = 100
+
 
 def private_roots_dir() -> Path:
-    return Path(tempfile.gettempdir()) / f'df-pytest-temproots-{os.getuid()}'
+    return Path(tempfile.gettempdir()) / f'dfpt-{os.getuid()}'
 
 
 @dataclass(frozen=True)
@@ -52,7 +56,19 @@ def _allocate() -> Path:
     parent = private_roots_dir()
     parent.mkdir(mode=0o700, exist_ok=True)
     _require_private_dir(parent)
-    return Path(tempfile.mkdtemp(dir=parent))
+    return _make_leg_dir(parent)
+
+
+def _make_leg_dir(parent: Path) -> Path:
+    """A new empty directory in *parent* under a short random name; a name already taken is never adopted."""
+    for _ in range(_LEG_DIR_NAME_ATTEMPTS):
+        leg = parent / secrets.token_hex(_LEG_DIR_NAME_BYTES)
+        try:
+            os.mkdir(leg, 0o700)
+        except FileExistsError:
+            continue
+        return leg
+    raise FileExistsError(f'all {_LEG_DIR_NAME_ATTEMPTS} leg directory names tried in {parent} were taken')
 
 
 def _allocate_or_warn() -> Path | None:
