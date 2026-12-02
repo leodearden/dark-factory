@@ -390,14 +390,11 @@ class TimeoutsConfig(BaseModel):
     triage: float = Field(default=300.0)
     module_tagger: float = Field(default=300.0)
     judge: float = Field(default=300.0, description=_EVAL_ONLY_JUDGE_DESCRIPTION)
-    # Dedicated per-role knob (deliberately decoupled from
-    # OrchestratorConfig.invocation_timeout — see that field's docstring):
-    # today simple_task's timeout comes from the getattr(timeouts_cfg,
-    # role_key, self.config.invocation_timeout) fallback, so at stock config
-    # (invocation_timeout=7200.0) this literal is byte-equivalent.
+    # Dedicated per-role knob, deliberately decoupled from
+    # OrchestratorConfig.invocation_timeout.
     simple_task: float = Field(default=7200.0)
-    # Classification-only adjudicator dispatched through
-    # workflow.py::TaskWorkflow._invoke; matches the shipped reviewer ceiling.
+    # Per-invocation ceiling of the classification-only adjudicator
+    # dispatched through workflow.py::TaskWorkflow._invoke.
     resettled_adjudicator: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
