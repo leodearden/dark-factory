@@ -1,0 +1,16 @@
+{
+  "recorded_at": "2026-12-02T16:12Z",
+  "server": "falkordb-soak-12459-suite621 (6.2.1-redis sha256:50f95836…, empty, compose args), throwaway graphs soak_ft_syntax_probe / soak_ft_syntax_probe2, deleted after",
+  "question": "Which node/relationship FULLTEXT creation forms does 6.2.1 accept? fused-memory's falkor_indices.plan_index_statements emits CALL db.idx.fulltext.createNodeIndex({label: <L>, stopwords: [...]}, <field>, ...) for node FULLTEXT specs.",
+  "results": [
+    {"statement": "CALL db.idx.fulltext.createNodeIndex('Entity', 'name')", "v621": "Received 2 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1"},
+    {"statement": "CALL db.idx.fulltext.createNodeIndex({label: 'Entity', stopwords: ['a']}, 'name')", "v621": "Received 2 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1"},
+    {"statement": "CREATE FULLTEXT INDEX FOR (n:Entity) ON (n.name, n.summary)", "v621": "Indices created: 2; CALL db.indexes() lists Entity [name, summary] FULLTEXT OPERATIONAL"},
+    {"statement": "CREATE FULLTEXT INDEX FOR ()-[e:RELATES_TO]-() ON (e.fact, e.name)", "v621": "Indices created: 2; OPERATIONAL"},
+    {"statement": "CALL db.idx.fulltext.createRelationshipIndex('RELATES_TO', 'fact')", "v621": "Unknown function 'db.idx.fulltext.createRelationshipIndex' (fused-memory does not use it; listed for completeness)"},
+    {"statement": "CREATE FULLTEXT INDEX FOR (n:Episodic) ON (n.content, n.group_id) OPTIONS {stopwords: ['a', 'the']}", "v621": "Indices created: 2 (accepted; whether the stopword list is applied was NOT verified, db.indexes() options shows {content: {}, group_id: {}})"}
+  ],
+  "seed_aof_shape_refusals": "shape-seed.json: 18 of 180 statements refused over 6 cycles, all node FULLTEXT createNodeIndex calls with 3, 4 or 5 arguments",
+  "existing_indexes_survive_load": "indexes created by 4.18.0 and carried in the RDB/AOF load on 6.2.1 and serve queries: census-v621.json lists the full expected set OPERATIONAL on every registered graph, and the workload's search_nodes (db.idx.fulltext.queryNodes) ran error-free",
+  "consequence": "on 6.2.1 fused-memory cannot create a node FULLTEXT index: a new project graph, a re-provisioned graph and the scratch reference seed would lack Entity/Episodic/Community/Saga node fulltext indexes; suite-compat.json cause node_fulltext_procedure_refused (75 tests)"
+}

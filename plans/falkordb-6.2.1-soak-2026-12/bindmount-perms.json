@@ -1,0 +1,29 @@
+{
+  "recorded_at": "2026-12-02T16:00Z",
+  "question": "What does the 6.2.1-redis entrypoint do to a host bind-mounted data dir (production binds fused-memory/data/falkordb)?",
+  "image": "falkordb/falkordb@sha256:50f95836dbd6b6624f407ffdf1372dfc076bd0c57588a7eb3c610345a431dc0c",
+  "probes": {
+    "default": {
+      "container": "falkordb-soak-12459-bindprobe, -v /tmp/falkordb-soak-12459/bindprobe:/var/lib/falkordb/data, compose REDIS_ARGS/FALKORDB_ARGS, one write then SAVE",
+      "host_dir_owner_after": "999:999 (was 1000:1000), mode drwxrwxr-x",
+      "appendonlydir": "drwx------ 999:999",
+      "dump.rdb": "-rw------- 999:999",
+      "host_reads_as_leo_uid_1000": {"ls appendonlydir": "Permission denied", "cat appendonly.aof.manifest": "Permission denied", "head dump.rdb": "Permission denied"},
+      "server_process_user": "uid 999 (gosu falkordb; host name dnsmasq)"
+    },
+    "SKIP_DROP_PRIVS=1": {
+      "container": "falkordb-soak-12459-bindprobe2, same plus -e SKIP_DROP_PRIVS=1",
+      "host_dir_owner_after": "1000:1000 (unchanged)",
+      "appendonlydir": "drwx------ 0:0",
+      "dump.rdb": "-rw------- 0:0",
+      "host_reads_as_leo_uid_1000": {"ls appendonlydir": "Permission denied", "head dump.rdb": "Permission denied"}
+    }
+  },
+  "control_4.18.0": "falkordb-soak-12459-v418 runs redis-server as root with umask 0022: dump.rdb -rw-r--r-- 0:0 (docker exec ls -lan); production's files are root-owned and world-readable (plan premises, 2026-12-02)",
+  "cause_in_run_sh": "6.2.1 run.sh: fix_data_dir_perms chowns the data dir to falkordb when it holds only *.rdb, nodes*.conf and appendonlydir; then 'if [ \"$(umask)\" = \"0022\" ]; then umask 0077; fi' applies whether or not root is dropped; exec gosu falkordb redis-server ...",
+  "host_tools_that_read_the_data_dir_as_the_invoking_user": [
+    "scripts/falkordb_aof_gate.py::_manifest_bytes_on_host (reads <data_mount>/appendonlydir/<manifest>)",
+    "scripts/falkordb_export_copy.py (shutil.copy2 of dump.rdb and AOF files from the host data mount)",
+    "scripts/falkordb_soak_container.py copy-out (same)"
+  ]
+}

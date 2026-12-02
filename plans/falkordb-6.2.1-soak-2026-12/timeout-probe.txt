@@ -1,0 +1,22 @@
+=== falkordb-soak-12459-v418
+OK
+-- write under TIMEOUT 1:
+Nodes created: 300000
+Query internal execution time: 314.707855 milliseconds
+-- read under TIMEOUT 1:
+Query timed out
+
+OK
+TIMEOUT 30000 
+OK
+=== falkordb-soak-12459-v621
+OK
+-- write under TIMEOUT 1:
+Nodes created: 300000
+Query internal execution time: 647.753921 milliseconds
+-- read under TIMEOUT 1:
+Query timed out
+
+OK
+TIMEOUT 30000 
+OK
