@@ -449,7 +449,7 @@ def _record_inflight_verifies(
     worker: SpeculativeMergeWorker, monkeypatch: pytest.MonkeyPatch, calls: list[dict],
 ) -> None:
     """Record each ``run_inflight_verify`` call into *calls*: its keywords, its
-    lease's locality, its result and the chain it verified.
+    lease's locality and name, its result and the chain it verified.
 
     Install it ONCE per worker: re-wrapping it per round would capture the
     previous round's recorder as ``real_verify`` and nest one wrapper deeper
@@ -460,6 +460,7 @@ def _record_inflight_verifies(
     async def _recording(item: RealMergeItem, lease: Any, **kwargs: Any) -> Any:
         rec = dict(kwargs)
         rec['lease_is_local'] = lease.is_local
+        rec['lease_name'] = lease.name
         rec['chain'] = kwargs.get('chain')
         calls.append(rec)
         try:

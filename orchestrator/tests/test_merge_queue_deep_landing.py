@@ -1962,6 +1962,18 @@ async def _adopt_and_land(s: dict) -> dict:
     return s
 
 
+def _tips_vouch(s: dict) -> VouchingVerdict:
+    """The verdict the scene's green chain tip renders: its dispatching request,
+    the tip commit it verified, and the local lease :func:`_adopt_and_land` uses."""
+    return VouchingVerdict(
+        request_id=s['reqs']['101'].request_id, merge_sha=s['chain'].tip, host='local',
+    )
+
+
+def _vouching(row: dict) -> tuple[object, object, object]:
+    return row['vouching_request_id'], row['vouching_merge_sha'], row['vouching_host']
+
+
 def _delivered_terminal_task(reason: str):
     """A head verify that ALREADY DELIVERED a terminal ``'blocked'`` outcome.
 
@@ -2140,24 +2152,30 @@ class TestHeadCancelOnAdoption:
         by_branch = {r['branch']: r for r in _finalized_rows(s['db_path'])}
         assert by_branch['100']['state'] == 'done'
 
-    async def test_the_head_landing_is_not_attributed_to_the_chain(
+    async def test_the_adopted_head_lands_on_the_tips_verdict(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
     ) -> None:
-        """(b) The head is I0, NOT a chain link — the canary must not count it.
+        """(b) The adopted head is part of the tip verify's yield (task 7810).
 
-        `landed_via_chain` sums to items-landed-per-deep-verify
-        (scripts/merge-deep-canary-predicate.sh:89-91).  The head carries no
-        chain of its own, so stamping it would inflate that ratio by one on
-        every deep round for an item the walk never touched.
+        Its own verify was torn down, so the tip's deep verify is the only one
+        it landed on: it is stamped ``landed_via_chain`` and names that
+        verdict.  The owner landed on the verify it dispatched itself, so it
+        names none; every link names the same verdict as the head.
         """
         s = await _adopt_and_land(await _head_and_prefix_scene(
             git_repo, tmp_path, monkeypatch, db_name='delta-head-canary.db',
         ))
         by_branch = {r['branch']: r for r in _finalized_rows(s['db_path'])}
+        tip = _tips_vouch(s)
+        tips_vouch = (tip.request_id, tip.merge_sha, tip.host)
 
-        assert by_branch['100']['landed_via_chain'] is None
-        for tid in ('101', *_DELTA_LINKS):
+        assert by_branch['100']['landed_via_chain'] == 1
+        assert _vouching(by_branch['100']) == tips_vouch
+        assert by_branch['101']['landed_via_chain'] == 1
+        assert _vouching(by_branch['101']) == (None, None, None)
+        for tid in _DELTA_LINKS:
             assert by_branch[tid]['landed_via_chain'] == 1
+            assert _vouching(by_branch[tid]) == tips_vouch
 
     async def test_a_red_head_verdict_does_not_block_the_prefix(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
@@ -2193,6 +2211,11 @@ class TestHeadCancelOnAdoption:
         assert head_outcome.status == 'done', (
             f'a red head verdict must not survive a green tip; got {head_outcome!r}'
         )
+        tip = _tips_vouch(s)
+        by_branch = {r['branch']: r for r in _finalized_rows(s['db_path'])}
+        assert _vouching(by_branch['100']) == (tip.request_id, tip.merge_sha, tip.host), (
+            'the declined-red head landed on the tip\'s verdict, not its own'
+        )
         assert await _rev_parse(s['repo'], 'main') == s['chain'].tip
         for tid in ('101', *_DELTA_LINKS):
             assert s['reqs'][tid].result.result().status == 'done'
@@ -2218,7 +2241,7 @@ class TestHeadCancelOnAdoption:
         await _deliver_terminal_blocked(s, 'dead/hung verify cap-out x3')
         worker, head = s['worker'], s['head_entry']
 
-        adopted = await worker._adopt_head_on_tip_authority(s['spec_item'])
+        adopted = await worker._adopt_head_on_tip_authority(s['spec_item'], _tips_vouch(s))
 
         assert adopted is None, (
             'a head whose outcome is already delivered must not be adopted; '
@@ -2272,6 +2295,9 @@ class TestHeadCancelOnAdoption:
         by_branch = {r['branch']: r for r in _finalized_rows(s['db_path'])}
         assert by_branch['100']['state'] == 'blocked'
         assert by_branch['100']['landed_via_chain'] is None
+        assert _vouching(by_branch['100']) == (None, None, None), (
+            'a delivered head is never adopted, so it names no verdict'
+        )
 
     async def test_no_link_is_cased_against_the_declined_heads_merge_commit(
         self, git_repo: Path, tmp_path: Path, monkeypatch,
@@ -2332,7 +2358,7 @@ class TestHeadCancelOnAdoption:
         assert s['head_task'].done()
         assert not s['reqs']['100'].result.done(), 'future deliberately UNresolved'
 
-        adopted = await s['worker']._adopt_head_on_tip_authority(s['spec_item'])
+        adopted = await s['worker']._adopt_head_on_tip_authority(s['spec_item'], _tips_vouch(s))
 
         assert adopted is s['head_entry']
         assert s['head_entry'].chain_adopted is True
@@ -2347,10 +2373,11 @@ class TestHeadCancelOnAdoption:
         assert not s['head_task'].done()
         assert not s['reqs']['100'].result.done()
 
-        adopted = await s['worker']._adopt_head_on_tip_authority(s['spec_item'])
+        adopted = await s['worker']._adopt_head_on_tip_authority(s['spec_item'], _tips_vouch(s))
 
         assert adopted is s['head_entry']
         assert s['head_entry'].chain_adopted is True
+        assert s['head_entry'].vouched_by == _tips_vouch(s)
         assert s['head_entry'].verify_task is None, 'torn down, per topology 1'
 
     async def test_a_non_speculative_tip_adopts_nothing_ahead_of_it(
@@ -2386,7 +2413,7 @@ class TestHeadCancelOnAdoption:
             s['spec_item'], speculative=False, permit=None, base_sha=s['main_sha'],
         )
 
-        adopted = await s['worker']._adopt_head_on_tip_authority(chained_head)
+        adopted = await s['worker']._adopt_head_on_tip_authority(chained_head, _tips_vouch(s))
 
         assert adopted is None
         assert requeued.chain_adopted is False
