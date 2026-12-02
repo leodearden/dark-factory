@@ -22,6 +22,16 @@ MEMORY_IDS = ['mem-1']
 store = task_facts_store_fixture(PROJECT)
 
 
+def _failing(interceptor: AsyncMock) -> None:
+    interceptor.get_task_facts.side_effect = RuntimeError('store is down')
+
+
+def _assert_could_not_check(field: dict[str, Any], task_id: str) -> None:
+    [entry] = field['tasks']
+    assert (entry['ref'], entry['lookup']) == (f'{PROJECT}:{task_id}', 'could_not_check'), entry
+    assert 'RuntimeError' in entry['reason'], entry
+
+
 class TestAddMemory:
     @staticmethod
     def _service() -> AsyncMock:
@@ -96,6 +106,18 @@ class TestAddMemory:
         assert 'task_facts' not in reply
         service.add_memory.assert_not_awaited()
         interceptor.get_task_facts.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_task_store_read_still_returns_the_stored_write(self, store: TaskFactsStore):
+        service = self._service()
+        server, interceptor = served(store, service)
+        _failing(interceptor)
+
+        reply = await self._call(server, 'Task 12 is still pending')
+
+        service.add_memory.assert_awaited_once()
+        assert reply['memory_ids'] == MEMORY_IDS
+        _assert_could_not_check(reply['task_facts'], '12')
 
 
 class TestAddEpisode:
@@ -172,6 +194,18 @@ class TestAddEpisode:
         service.add_episode.assert_not_awaited()
         interceptor.get_task_facts.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_a_failed_task_store_read_still_returns_the_queued_episode(self, store: TaskFactsStore):
+        service = self._service()
+        server, interceptor = served(store, service)
+        _failing(interceptor)
+
+        reply = await self._call(server, 'Task 12 is still pending')
+
+        service.add_episode.assert_awaited_once()
+        assert reply['episode_id'] == 'corr_test'
+        _assert_could_not_check(reply['task_facts'], '12')
+
 
 class TestUpdateMemory:
     MEMORY_ID = '77a3f6bc-0000-0000-0000-000000000000'
@@ -210,6 +244,34 @@ class TestUpdateMemory:
         assert {key: entry[key] for key in ('ref', 'binding', 'result_ids', 'status')} == {
             'ref': f'{PROJECT}:{task_id}', 'binding': 'mentioned', 'result_ids': [self.MEMORY_ID], 'status': 'done',
         }
+
+    @pytest.mark.asyncio
+    async def test_text_naming_no_task_gets_no_field(self, store: TaskFactsStore):
+        server, _ = served(store, self._service())
+
+        reply = await self._call(server, content='Leo prefers small commits', reason='correction')
+
+        assert reply == self.AMENDED
+
+    @pytest.mark.asyncio
+    async def test_no_task_store_is_unavailable(self):
+        server = create_mcp_server(self._service())
+
+        reply = await self._call(server, content='Task 12 is still pending', reason='correction')
+
+        assert reply == {**self.AMENDED, 'task_facts': NO_STORE}
+
+    @pytest.mark.asyncio
+    async def test_a_failed_task_store_read_still_returns_the_amend(self, store: TaskFactsStore):
+        service = self._service()
+        server, interceptor = served(store, service)
+        _failing(interceptor)
+
+        reply = await self._call(server, content='Task 12 is still pending', reason='correction')
+
+        service.update_memory.assert_awaited_once()
+        assert {key: value for key, value in reply.items() if key != 'task_facts'} == self.AMENDED
+        _assert_could_not_check(reply['task_facts'], '12')
 
     @pytest.mark.asyncio
     async def test_a_metadata_only_patch_gets_no_field(self, store: TaskFactsStore):
