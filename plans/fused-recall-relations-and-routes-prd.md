@@ -113,7 +113,8 @@ class Declaration:
   leading `/` and no `..`; at most ten file entries. A bad shape is a `ValidationError`. This check sits in
   the entities gate (`server/entities_gate.py::entities_gate`), which rejects unconditionally; it does not
   depend on the metadata vocabulary's `enforce` switch, which is off in production.
-- `canonical_labels.Referent` and `ReferentSet` stay free of relations and files. The text scan and the code
+- `canonical_labels.Referent`, and the `ReferentSet` alias built on it in `referent_resolution.py`, stay
+  free of relations and files. The text scan and the code
   that checks and repairs graph edges compare task referents and must not see either.
 - The same task declared twice with different relations is a `ValidationError`. Today's de-duplication
   would keep one silently. The same task with the same relation twice collapses to one.
@@ -139,7 +140,8 @@ of a `dual_write`, and a write that write triage files as a child of an existing
 - A task reference is written `project:id` with the project always explicit, the form plan 1's reply
   already uses, so a record later moved to another project still points where its writer meant.
 - The three keys join `memory_metadata.py::SERVER_STAMPED_KEYS`. A caller-supplied value is removed before
-  the stamp. `update_memory` can neither set nor remove them: they are dropped from a metadata patch and
+  the stamp. That set only classifies keys today; leaf α builds the removal, as
+  `MemoryService._stamp_unverified_claim` does for its one key. `update_memory` can neither set nor remove them: they are dropped from a metadata patch and
   carried over in replace mode.
 - One function stamps them and one reads them
   (`memory_metadata.py::declaration(metadata) -> Declaration`). Every key of the relation map must be a
@@ -153,7 +155,8 @@ of a `dual_write`, and a write that write triage files as a child of an existing
   `reconciliation/consolidation_auto_executor.py::run_auto_consolidation`), the canonical carries the union
   of the group's links; a relation two members disagree on is dropped and the bare link kept. A record
   that was replaced by a newer one (`x_superseded_by`) does not pass its links on: its replacement has its
-  own.
+  own. When consolidation only tags a group and writes no canonical, nothing is carried: each record that
+  is kept still has its own links.
 
 **Graph store.** `services/declared_link_registry.py` (new): a SQLite table keyed by
 `(episode_uuid, task reference)` holding the relation, written in
@@ -255,8 +258,8 @@ step of the schema ladder in `backends/sqlite_task_backend.py`.
 - **Only `merged` completions are indexed.** A task closed as "found on main" names a commit that is often
   another task's merge, so indexing it would credit the wrong task.
 - **Repair and backfill:** `fused-memory/scripts/rebuild_task_landed_files.py` fills rows for `merged` done
-  tasks that have none. It is the one-off backfill (under a minute for 4,498 merges) and runs nightly
-  before the adjudicator's sweep (C7), which also reads the index.
+  tasks that have none. It is the one-off backfill (under a minute for 4,498 merges), and the adjudicator's
+  nightly timer (C7, leaf ζ) runs it before each sweep, because the sweep also reads the index.
 - **Why not `metadata.files`:** that list is the scheduler's lock list, several writers overwrite it, and on
   a done task without a merge commit it holds what was declared, not what landed.
 - **Reader:** tool `find_tasks_by_landed_files(paths, since, project_root, exclude_task_ids, limit)`:
@@ -273,6 +276,8 @@ step of the schema ladder in `backends/sqlite_task_backend.py`.
   `indexed_through` is null when no landing has ever been recorded, and `unindexed_merged_tasks` counts
   `merged` done tasks with no rows; a reader must show both as different from "nothing landed on these
   files". At most 200 paths.
+- A few merges land several tasks at once (16 tasks shared 6 merge commits in November). Each of those
+  tasks is credited with the whole merge's files.
 - Not in the index: commits made directly to main (65 a day, mostly documents), which name no task; a
   rename shows as a removed and an added path; a revert that lands as a task is listed like any landing.
 
@@ -369,9 +374,11 @@ Three consequences of using the existing amendment form, accepted here:
   or rewrite. Curators already handle this for triage children.
 
 **Shadow and switch-on.** `overtaken_claims.writes` is a switch per kind and ships off. In shadow the job
-records verdicts and writes a report. A **calibration record** is a ledger row holding the kind, the
-identity, how many verdicts were rated, the agreement figure, the share of `overtaken` verdicts observed,
-who ruled and when. It is created only by leaf λ from gate θ's ruling. If the model or the prompt changes
+records verdicts and writes a report. A **calibration record** is an entry in a tracked file,
+`fused-memory/calibration/overtaken_claims_calibration.json`, holding the kind, the identity, how many
+verdicts were rated, the agreement figure, the share of `overtaken` verdicts observed, who ruled and when.
+It is a tracked file, as link-heal's calibration data is, because the ledger lives in an untracked
+directory that a merged task cannot write. It is created only by leaf λ from gate θ's ruling. If the model or the prompt changes
 afterwards, the identity no longer matches, writes stop, and an alarm of its own says so.
 
 **Alarms**, each with a minimum sample, filed to the home project's escalation queue at level 1 (the queue
@@ -518,7 +525,8 @@ Sizes are expected changed lines. The Greek labels are this plan's own and unrel
 - **α — Keep the declared links on every memory.** fused-memory: `utils/referent_resolution.py`,
   `server/entities_gate.py`, `memory_metadata.py`, `services/memory_service.py`,
   `services/declared_link_registry.py` (new), `services/queued_writes.py`,
-  `services/consolidation_ops.py`, `server/tools.py`; orchestrator: `agents/roles.py` (the writing
+  `services/consolidation_ops.py`, `server/tools.py`, and `server/main.py` if the registry needs the same
+  startup wiring as the planned-episode registry; orchestrator: `agents/roles.py` (the writing
   instructions say when to declare a relation and when to declare a file); documents:
   `.claude/commands/memory.md`, `CLAUDE.md`; tests, including the one that today pins "a notes write is
   never rejected for a contradicted declaration". ~1,800. Contracts C1, C2. Intermediate: unlocks β and ζ.
@@ -538,7 +546,9 @@ Sizes are expected changed lines. The Greek labels are this plan's own and unrel
   `maintenance/overtaken_claim_candidates.py`, `maintenance/overtaken_claim_adjudicator.py`,
   `maintenance/overtaken_claim_sweep.py`, `maintenance/overtaken_claim_ledger.py` (new),
   `scripts/overtaken_claims.py` (new), `config/config.yaml`, `config/schema.py`, the judge's brief; repo
-  root: `scripts/fused-memory-overtaken-claims.service` and `.timer` (new), `OPERATIONS.md`; tests. ~2,800.
+  root: `scripts/fused-memory-overtaken-claims.service`, `.timer`, their wrapper script and timer installer
+  (new, the four-file convention in `OPERATIONS.md`), an entry in `scripts/expected_user_timers.py`,
+  `OPERATIONS.md`; tests. The timer's wrapper runs δ's rebuild script before the sweep. ~2,800.
   Contract C7. Signal: with a note declaring `blocker` on a task that is then set done, one sweep in shadow
   records one ledger row with a verdict, writes no memory and lists the candidate in its report; with
   writes on and a calibration record present, the same sweep adds one amendment, a search for the note
@@ -556,13 +566,14 @@ Sizes are expected changed lines. The Greek labels are this plan's own and unrel
   observations recorded on the task. Prereqs: ω.
 - **θ — Gate: review the shadow verdicts and rule on turning writes on.** A human decision gate that opens
   30 days after π, or earlier at the operator's request once the ledger holds 40 `task_link` verdicts. The
-  packet: the verdicts per kind, an agent rater's labels against the note texts, the agreement figure, how
+  session that handles the gate assembles the packet: the verdicts per kind, an agent rater's labels against the note texts, the agreement figure, how
   often readers met an overtaken reading (C3's counts), and task-search use. Leo rules per kind: on, or
   stays off. A kind with too few verdicts to judge stays off, and the ruling says when to look again.
   Signal: the ruling recorded on the task. Prereqs: π.
-- **λ — Apply the ruling.** Records the calibration record(s) and sets `overtaken_claims.writes` as ruled.
-  A small code-and-config leaf; cancelled if the ruling is "off" for every kind. Signal: the next sweep
-  after deployment writes an amendment for an `overtaken` verdict of a switched-on kind. Prereqs: θ.
+- **λ — Apply the ruling.** Adds the calibration record(s) to the tracked calibration file and sets
+  `overtaken_claims.writes` as ruled. A small config leaf; cancelled if the ruling is "off" for every kind.
+  Signal: main holds a calibration record and `writes` on for each ruled kind, and the first sweep report
+  after the memory server reloads its config says writes are on for that kind. Prereqs: θ.
 
 Edges: η→10085 · γ→η · δ→γ · ε→γ,δ · α→δ,10085 · β→α · ζ→α,δ · ω→β,ε,ζ,η · π→ω · θ→π · λ→θ.
 Ready when 10085 lands: η. The two recall routes (γ, δ, ε) need nothing from the declared-link work and

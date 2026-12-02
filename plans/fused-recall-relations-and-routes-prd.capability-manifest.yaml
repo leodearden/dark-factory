@@ -1,0 +1,645 @@
+# Machine-readable twin of fused-recall-relations-and-routes-prd.capability-manifest.md
+prd: plans/fused-recall-relations-and-routes-prd.md
+schema_version: 1
+signal_leaves: ["ω", "π"]
+tasks:
+  - label: "η"
+    task_id: null
+    title: "Retire the completion-claim check's task part; keep its commit and ticket parts"
+    note: "Depends on task 10085 (plan 1's write echo, out of batch, in progress on 2026-12-02). Its reply echo is the replacement this leaf's signal reads."
+    capabilities:
+      - name: "gate-site"
+        binding: "`grep:fused-memory/src/fused_memory/server/tools.py` (_completion_claim_gate and _claim_task_statuses, nested in the tool registration; called from the add_memory and add_episode bodies)"
+        verdict: PASS
+      - name: "claim-verifier"
+        binding: "`grep:fused-memory/src/fused_memory/services/completion_claim_gate.py::verify_claims` (calls _verify_task, _verify_ticket and _verify_commit)"
+        verdict: PASS
+      - name: "unverified-tag-stamp"
+        binding: "`grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService.add_memory` (calls _stamp_unverified_claim)"
+        verdict: PASS
+      - name: "policy-row-site"
+        binding: "`grep:escalation/src/escalation/authority.py::_MOVED_ROWS` (holds the completion_claim_true PolicyRow)"
+        verdict: PASS
+      - name: "audit-script-and-docs"
+        binding: "`grep:fused-memory/scripts/audit_unverified_completion_claims.py` `grep:docs/escalation-standing-policy.md` `grep:skills/escalation-watcher/SKILL.md` (the script passes a task-status probe to verify_claims; the policy doc lists completion_claim_true)"
+        verdict: PASS
+      - name: "write-reply-echo"
+        binding: "producer:task-10085 upstream (out of batch: plan 1's η, the add_memory/add_episode/update_memory reply echo of live task facts; edge η→10085 is wired at filing)"
+        verdict: PASS
+      - name: "task-verifier-removed"
+        binding: "built here; present on main f7cf796a39, must become absent"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def _verify_task\\("
+          paths: ["fused-memory/src/fused_memory/services/completion_claim_gate.py"]
+          expect: absent
+      - name: "claim-task-statuses-removed"
+        binding: "built here; present on main f7cf796a39, must become absent"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "_claim_task_statuses"
+          paths: ["fused-memory/src/fused_memory/server/"]
+          expect: absent
+      - name: "task-status-probe-removed"
+        binding: "built here; present on main f7cf796a39 (server/tools.py and services/completion_claim_gate.py only), must become absent"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "task_status_probe"
+          paths: ["fused-memory/src/fused_memory/"]
+          expect: absent
+      - name: "policy-row-removed"
+        binding: "built here; present on main f7cf796a39, must become absent"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "'completion_claim_true'"
+          paths: ["escalation/src/escalation/authority.py"]
+          expect: absent
+      - name: "task-claims-dropped-commit-claims-kept"
+        binding: "built here; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Behavioural: a task claim is stored untagged and files nothing while a commit claim in the same sentence is still tagged. The removal greps cannot show the commit arm survived; boundary rows B16 and B17 test it."
+  - label: "γ"
+    task_id: null
+    title: "Task reads for briefings: get_task_facts, search_tasks(similar_to=…), a journal row per task search"
+    capabilities:
+      - name: "task-facts-read"
+        binding: "`grep:fused-memory/src/fused_memory/server/task_facts_reply.py::_contained_field` `grep:fused-memory/src/fused_memory/middleware/task_facts.py::Lookup` (_contained_field calls read_task_facts; Lookup holds no_such_task and could_not_check, and an unregistered project reads as could_not_check)"
+        verdict: PASS
+      - name: "task-search-path"
+        binding: "`grep:fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor.search_tasks` `grep:fused-memory/src/fused_memory/middleware/task_curator.py::TaskCurator.search_corpus`"
+        verdict: PASS
+      - name: "stored-vector-by-point-id"
+        binding: "`grep:fused-memory/src/fused_memory/middleware/task_curator.py::TaskCurator._corpus_point` (writes each task's point under _point_id); qdrant-client 1.17.1 in the root venv: AsyncQdrantClient.query_points takes an existing point id as query, so no embedding call is needed"
+        verdict: PASS
+      - name: "read-journal-gate"
+        binding: "`grep:fused-memory/src/fused_memory/services/write_journal.py::WriteJournal.log_write_op` (consults read_rollup.keeps_read_row, i.e. READ_OPERATIONS_KEPT_PER_ROW)"
+        verdict: PASS
+      - name: "caller-identity-precedent"
+        binding: "`grep:fused-memory/src/fused_memory/server/tools.py` (the search tool body takes caller_agent_id and caller_task_id; search_tasks is registered in the same module)"
+        verdict: PASS
+      - name: "orchestrator-task-search-caller"
+        binding: "`grep:orchestrator/src/orchestrator/chronic_flake.py::SchedulerChronicFlakeTaskClient.search_tasks`"
+        verdict: PASS
+      - name: "reviewed-tool-list"
+        binding: "`grep:fused-memory/tests/_fused_memory_tool_surface.py::REVIEWED_FUSED_MEMORY_STAGE_SAFE`"
+        verdict: PASS
+      - name: "get-task-facts-tool"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def get_task_facts\\("
+          paths: ["fused-memory/src/fused_memory/server/tools.py"]
+          expect: present
+      - name: "similar-to-mode"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "similar_to"
+          paths: ["fused-memory/src/fused_memory/server/tools.py"]
+          expect: present
+      - name: "no-stored-vector-answer"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "NoStoredVector"
+          paths: ["fused-memory/src/fused_memory/"]
+          expect: present
+      - name: "task-search-journaled"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "'search_tasks'"
+          paths: ["fused-memory/src/fused_memory/services/read_rollup.py"]
+          expect: present
+      - name: "orchestrator-passes-caller"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "caller_task_id"
+          paths: ["orchestrator/src/orchestrator/chronic_flake.py"]
+          expect: present
+      - name: "get-task-facts-reviewed"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "'get_task_facts'"
+          paths: ["fused-memory/tests/_fused_memory_tool_surface.py"]
+          expect: present
+      - name: "task-search-hit-summary"
+        binding: "built here; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "The summariser's name is the implementer's; boundary row B19 checks one journal row naming the caller."
+  - label: "δ"
+    task_id: null
+    title: "The landed-files index: table, writer at the done write, rebuild script, find_tasks_by_landed_files"
+    capabilities:
+      - name: "schema-ladder"
+        binding: "`grep:fused-memory/src/fused_memory/backends/sqlite_task_backend.py::_migrate` `grep:fused-memory/src/fused_memory/backends/sqlite_task_backend.py::_SCHEMA_VERSION`"
+        verdict: PASS
+      - name: "protocol-and-pass-through"
+        binding: "`grep:fused-memory/src/fused_memory/backends/task_backend_protocol.py::TaskBackendProtocol` `grep:fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor`"
+        verdict: PASS
+      - name: "merged-commit-check-at-done"
+        binding: "`grep:fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._apply_status_transition` `grep:shared/src/shared/task_metadata.py::DoneProvenance` (the transition calls validate_done_provenance, which resolves and ancestor-checks the commit; kind merged requires the merge commit)"
+        verdict: PASS
+      - name: "tool-registration-and-list"
+        binding: "`grep:fused-memory/src/fused_memory/server/tools.py` `grep:fused-memory/tests/_fused_memory_tool_surface.py::REVIEWED_FUSED_MEMORY_STAGE_SAFE`"
+        verdict: PASS
+      - name: "landed-files-table"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "task_landed_files"
+          paths: ["fused-memory/src/fused_memory/backends/sqlite_task_backend.py"]
+          expect: present
+      - name: "protocol-declares-landed-files"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "landed_files"
+          paths: ["fused-memory/src/fused_memory/backends/task_backend_protocol.py"]
+          expect: present
+      - name: "writer-at-done"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "landed_files"
+          paths: ["fused-memory/src/fused_memory/middleware/task_interceptor.py"]
+          expect: present
+      - name: "read-tool"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def find_tasks_by_landed_files\\("
+          paths: ["fused-memory/src/fused_memory/server/tools.py"]
+          expect: present
+      - name: "read-tool-reviewed"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "'find_tasks_by_landed_files'"
+          paths: ["fused-memory/tests/_fused_memory_tool_surface.py"]
+          expect: present
+      - name: "rebuild-script"
+        binding: "built here; path absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["fused-memory/scripts/rebuild_task_landed_files.py"]
+          expect: present
+      - name: "ranking-and-gap-fields"
+        binding: "built here; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Behavioural: rows equal the merge's files, the busy-file ranking, null indexed_through, and no rows for a found_on_main close. Boundary rows B20 to B22 test it."
+  - label: "ε"
+    task_id: null
+    title: "Briefings print dependencies with status, similar tasks and tasks that changed your files"
+    note: "Release precondition, not a capability: R1's briefing re-measurement (PRD Pre-conditions). File ε behind a measurement gate task if the fleet has not restarted onto task 10084's code."
+    capabilities:
+      - name: "dependency-line-site"
+        binding: "`grep:orchestrator/src/orchestrator/agents/briefing.py::BriefingAssembler._format_task` (prints the bare-number Dependencies line)"
+        verdict: PASS
+      - name: "plan-briefed-roles"
+        binding: "`grep:orchestrator/src/orchestrator/agents/briefing.py::_plan_scope`"
+        verdict: PASS
+      - name: "recall-call-path"
+        binding: "`grep:orchestrator/src/orchestrator/agents/briefing.py::BriefingAssembler._get_memory_context` `grep:orchestrator/src/orchestrator/agents/memory_recall.py::MemoryRecall._call_tool` (the 10-second per-call limit)"
+        verdict: PASS
+      - name: "title-limit"
+        binding: "`grep:orchestrator/src/orchestrator/agents/live_task_status.py::TITLE_LIMIT`"
+        verdict: PASS
+      - name: "task-reads"
+        binding: "producer:γ upstream (get_task_facts, search_tasks similar_to), producer:δ upstream (find_tasks_by_landed_files)"
+        verdict: PASS
+      - name: "similar-tasks-block"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "Most similar other tasks"
+          paths: ["orchestrator/src/orchestrator/agents/"]
+          expect: present
+      - name: "changed-files-block"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "Tasks that recently landed changes to your files"
+          paths: ["orchestrator/src/orchestrator/agents/"]
+          expect: present
+      - name: "dependencies-read-facts"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "get_task_facts"
+          paths: ["orchestrator/src/orchestrator/agents/"]
+          expect: present
+      - name: "similar-tasks-read"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "similar_to"
+          paths: ["orchestrator/src/orchestrator/agents/"]
+          expect: present
+      - name: "changed-files-read"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "find_tasks_by_landed_files"
+          paths: ["orchestrator/src/orchestrator/agents/"]
+          expect: present
+      - name: "one-line-forms"
+        binding: "built here; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "The could-not-be-read and no-landing-recorded lines are wording the implementer chooses. Boundary rows B22 and B23 test them."
+  - label: "α"
+    task_id: null
+    title: "Keep the declared links on every memory (relation word, file entry, notes keys, graph registry)"
+    note: "Depends on task 10085 and on δ for file order only (server/tools.py, entities handling). Neither supplies a capability this leaf's check reads."
+    capabilities:
+      - name: "entities-gate-and-rejection-path"
+        binding: "`grep:fused-memory/src/fused_memory/server/entities_gate.py::entities_gate` `grep:fused-memory/src/fused_memory/utils/referent_resolution.py::_declared_referents` (rejection observed on main: a relation key and a kind file entry each return error_type ValidationError through the closed _DECLARED_ENTRY_KEYS set)"
+        verdict: PASS
+      - name: "gate-call-sites"
+        binding: "`grep:fused-memory/src/fused_memory/server/tools.py` (the add_memory body computes declaration_recorded and calls entities_gate; add_episode calls it too)"
+        verdict: PASS
+      - name: "notes-write-paths"
+        binding: "`grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService.add_memory` `grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService._dual_write_callback` `grep:fused-memory/src/fused_memory/server/tools.py` (the write-triage child write is in the add_memory body)"
+        verdict: PASS
+      - name: "caller-value-strip-precedent"
+        binding: "`grep:fused-memory/src/fused_memory/services/memory_service.py::_stamp_unverified_claim` `grep:fused-memory/src/fused_memory/memory_metadata.py::SERVER_STAMPED_KEYS` (the stamp discards a caller value per key; SERVER_STAMPED_KEYS is a census set and strips nothing by itself)"
+        verdict: PASS
+      - name: "update-memory-site"
+        binding: "`grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService.update_memory`"
+        verdict: PASS
+      - name: "consolidation-mint"
+        binding: "`grep:fused-memory/src/fused_memory/services/consolidation_ops.py::apply_retain_arm` `grep:fused-memory/src/fused_memory/reconciliation/consolidation_auto_executor.py::run_auto_consolidation`"
+        verdict: PASS
+      - name: "graph-write-site-and-registry-model"
+        binding: "`grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService._execute_graphiti_write` `grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService.initialize` (initialize constructs PlannedEpisodeRegistry, the model the new registry follows)"
+        verdict: PASS
+      - name: "write-journal-row"
+        binding: "`grep:fused-memory/src/fused_memory/services/write_journal.py::WriteJournal.log_write_op`"
+        verdict: PASS
+      - name: "lookup-by-list-member"
+        binding: "`grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService.get_memories_by_metadata` (list-member matching on the live notes store is the PRD evidence's measurement, not re-run here)"
+        verdict: PASS
+      - name: "writing-guidance-sites"
+        binding: "`grep:orchestrator/src/orchestrator/agents/roles.py::_MEMORY_INSTRUCTIONS` `grep:.claude/commands/memory.md` `grep:CLAUDE.md`"
+        verdict: PASS
+      - name: "relation-vocabulary"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class Relation\\(StrEnum\\)"
+          paths: ["fused-memory/src/fused_memory/utils/referent_resolution.py"]
+          expect: present
+      - name: "declaration-types"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class DeclaredLink"
+          paths: ["fused-memory/src/fused_memory/utils/referent_resolution.py"]
+          expect: present
+      - name: "declaration-reader"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def declaration\\("
+          paths: ["fused-memory/src/fused_memory/memory_metadata.py"]
+          expect: present
+      - name: "link-keys-server-stamped"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "'task_link_relations'"
+          paths: ["fused-memory/src/fused_memory/memory_metadata.py"]
+          expect: present
+      - name: "declared-link-registry"
+        binding: "built here; path absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["fused-memory/src/fused_memory/services/declared_link_registry.py"]
+          expect: present
+      - name: "recorded-switch-removed"
+        binding: "built here; present on main f7cf796a39 (server/entities_gate.py and server/tools.py), must become absent"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "declaration_recorded"
+          paths: ["fused-memory/src/fused_memory/server/"]
+          expect: absent
+      - name: "writing-guidance-relation"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "relation"
+          paths: ["orchestrator/src/orchestrator/agents/roles.py"]
+          expect: present
+      - name: "declaration-rejections"
+        binding: "built here on the rejection path above; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Rejections: a word outside the four (message lists them), two relations on one task, a bad file path, a file entry on a graph-only write (names dual_write). Messages are the implementer's. α's own check and rows B3, B4, B7, B8 test them."
+      - name: "caller-forgery-and-update-refused"
+        binding: "built here; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "A caller-supplied task_links is dropped before the stamp, update_memory neither sets nor removes the link keys, and the consolidation canonical carries the union of links. Rows B5, B14 and B15 test this; no grep can show a value is absent from a stored record."
+  - label: "β"
+    task_id: null
+    title: "Recall reads declared links: fourth structural source, per-result links, relation readings"
+    capabilities:
+      - name: "declared-links-stored"
+        binding: "producer:α upstream (notes link keys, the declaration reader, the graph registry)"
+        verdict: PASS
+      - name: "result-model"
+        binding: "`grep:fused-memory/src/fused_memory/models/memory.py::MemoryResult`"
+        verdict: PASS
+      - name: "graph-hit-provenance-read"
+        binding: "`grep:fused-memory/src/fused_memory/services/memory_service.py::MemoryService._search_graphiti` (already matches registered episode uuids against edge episode provenance)"
+        verdict: PASS
+      - name: "binder-and-reply"
+        binding: "`grep:fused-memory/src/fused_memory/middleware/recall_annotation.py::_result_links` `grep:fused-memory/src/fused_memory/server/task_facts_reply.py::_contained_field` (_result_links holds the structural sources; _contained_field calls bind_tasks and read_task_facts)"
+        verdict: PASS
+      - name: "search-journal-summary"
+        binding: "`grep:fused-memory/src/fused_memory/services/read_telemetry.py::summarize_search_results` (called from the search tool body in server/tools.py)"
+        verdict: PASS
+      - name: "orchestrator-reader-and-renderer"
+        binding: "`grep:orchestrator/src/orchestrator/agents/memory_recall.py::reported_task_facts` `grep:orchestrator/src/orchestrator/agents/memory_recall.py::_live_task_status` `grep:orchestrator/src/orchestrator/agents/live_task_status.py::combine_task_facts` (parse_task_facts reads keys by name and ignores unknown ones; an unknown binding value is malformed)"
+        verdict: PASS
+      - name: "shared-renderer-fixture"
+        binding: "`grep:shared/tests/fixtures/task_facts/c3_field.json` (the fixture both renderers' tests read)"
+        verdict: PASS
+      - name: "result-declared-links"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "declared_links"
+          paths: ["fused-memory/src/fused_memory/models/memory.py"]
+          expect: present
+      - name: "relation-reading"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "def relation_reading\\("
+          paths: ["fused-memory/src/fused_memory/middleware/recall_annotation.py"]
+          expect: present
+      - name: "reading-words"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "fix not landed"
+          paths: ["fused-memory/src/fused_memory/middleware/recall_annotation.py"]
+          expect: present
+      - name: "per-result-links"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "class ResultLink"
+          paths: ["fused-memory/src/fused_memory/middleware/recall_annotation.py"]
+          expect: present
+      - name: "registry-unavailable-key"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "declared_links_unavailable"
+          paths: ["fused-memory/src/fused_memory/"]
+          expect: present
+      - name: "orchestrator-spells-relations"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "relation"
+          paths: ["orchestrator/src/orchestrator/agents/live_task_status.py"]
+          expect: present
+      - name: "fixture-relation-cases"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "relation"
+          paths: ["shared/tests/fixtures/task_facts/"]
+          expect: present
+      - name: "readings-follow-the-task"
+        binding: "built here; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Behavioural: a reading flips from fix not landed to fix landed when the task is set done, the briefing prints it, and the search journal row counts readings. Rows B9 to B13 test it."
+  - label: "ζ"
+    task_id: null
+    title: "The overtaken-claim adjudicator, in shadow (offline timer job, ledger, alarms)"
+    note: "The timer wiring main's guards require (wrapper .sh, installer, an EXPECTED_TIMERS entry checked by scripts/tests/test_expected_user_timers.py) is part of this leaf's files."
+    capabilities:
+      - name: "declaring-notes"
+        binding: "producer:α upstream (task_link_relations and file_links on notes; the declaration reader)"
+        verdict: PASS
+      - name: "landed-files-and-task-facts"
+        binding: "producer:δ upstream (find_tasks_by_landed_files; titles of tasks that landed on a path), producer:γ upstream through δ (get_task_facts, cross-project)"
+        verdict: PASS
+      - name: "direct-notes-scan"
+        binding: "`grep:fused-memory/src/fused_memory/maintenance/link_heal_defaults.py::qdrant_census` (constructs QdrantLinkCensus)"
+        verdict: PASS
+      - name: "offline-sweep-writes-through-server"
+        binding: "`grep:fused-memory/scripts/link_heal.py::_sweep` `grep:fused-memory/src/fused_memory/maintenance/link_heal_store.py::server_tool_caller` (_sweep calls run_sweep; server_tool_caller calls a running server's tools)"
+        verdict: PASS
+      - name: "judge-batching-and-parsing"
+        binding: "`grep:fused-memory/src/fused_memory/maintenance/link_adjudicator.py::ConfiguredAdjudicator.__call__` (calls adjudicate_links)"
+        verdict: PASS
+      - name: "alarm-filer"
+        binding: "`grep:fused-memory/src/fused_memory/maintenance/link_heal_executor.py::FoldedEscapeFiler` (calls file_folded_escalation)"
+        verdict: PASS
+      - name: "amendment-form-and-grouped-read"
+        binding: "`grep:fused-memory/src/fused_memory/server/grouped_read.py::group_search_results` `grep:fused-memory/src/fused_memory/server/grouped_read.py::AMENDMENT_KIND` `grep:fused-memory/src/fused_memory/server/grouped_read.py::CONTESTED_METADATA_KEY` (group_search_results is called from the search tool body)"
+        verdict: PASS
+      - name: "link-heal-leaves-hand-contests"
+        binding: "`grep:fused-memory/src/fused_memory/maintenance/link_heal.py::_deterministic_row` (reads LinkImage.hand_declared_contest)"
+        verdict: PASS
+      - name: "main-branch-resolution"
+        binding: "`grep:fused-memory/src/fused_memory/middleware/done_provenance.py::validate_done_provenance` (calls _verify_commit_on_main, the branch rule Open question 3 proposes reusing)"
+        verdict: PASS
+      - name: "config-home-precedent"
+        binding: "`grep:fused-memory/src/fused_memory/config/schema.py::LinkHealConfig` `grep:fused-memory/config/config.yaml` (link_heal block)"
+        verdict: PASS
+      - name: "adjudicator-modules"
+        binding: "built here; paths absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths:
+            - "fused-memory/src/fused_memory/maintenance/overtaken_claim_candidates.py"
+            - "fused-memory/src/fused_memory/maintenance/overtaken_claim_adjudicator.py"
+            - "fused-memory/src/fused_memory/maintenance/overtaken_claim_sweep.py"
+            - "fused-memory/src/fused_memory/maintenance/overtaken_claim_ledger.py"
+          expect: present
+      - name: "operator-script"
+        binding: "built here; path absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["fused-memory/scripts/overtaken_claims.py"]
+          expect: present
+      - name: "timer-units"
+        binding: "built here; paths absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: path
+          paths: ["scripts/fused-memory-overtaken-claims.service", "scripts/fused-memory-overtaken-claims.timer"]
+          expect: present
+      - name: "timer-declared-expected"
+        binding: "built here; grep absent on main f7cf796a39 (required by scripts/tests/test_expected_user_timers.py for every committed .timer)"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "overtaken"
+          paths: ["scripts/expected_user_timers.py"]
+          expect: present
+      - name: "config-block"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "^overtaken_claims:"
+          paths: ["fused-memory/config/config.yaml"]
+          expect: present
+      - name: "config-schema"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "overtaken_claims"
+          paths: ["fused-memory/src/fused_memory/config/schema.py"]
+          expect: present
+      - name: "operations-ladder-row"
+        binding: "built here; grep absent on main f7cf796a39"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "overtaken"
+          paths: ["OPERATIONS.md"]
+          expect: present
+      - name: "shadow-writes-and-alarms"
+        binding: "built here; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Behavioural: one ledger row and no write in shadow; one amendment with writes on and a calibration record; stale_input; the reopen amendment; the file_marker gate; the failure and identity alarms. Rows B24 to B30 test it."
+  - label: "ω"
+    task_id: null
+    title: "Integration gate: the boundary test table (B1–B30) on the merged tree"
+    capabilities:
+      - name: "everything-it-runs"
+        binding: "producer:β upstream, producer:ε upstream, producer:ζ upstream, producer:η upstream (and through them α, γ, δ)"
+        verdict: PASS
+      - name: "boundary-suite"
+        binding: "built here; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Test module names are the implementer's; the check is B1 to B30 passing on the merged tree."
+  - label: "π"
+    task_id: null
+    title: "Deployment: restart, backfill, timer, live check (operator leaf, execution_class operational)"
+    capabilities:
+      - name: "merged-code"
+        binding: "producer:ω upstream (and through it every code leaf)"
+        verdict: PASS
+      - name: "backfill-script-and-timer-installer"
+        binding: "producer:δ upstream (rebuild_task_landed_files.py), producer:ζ upstream (the units and their installer)"
+        verdict: PASS
+      - name: "task-search-journal"
+        binding: "producer:γ upstream (one journal row per search_tasks call, with caller)"
+        verdict: PASS
+      - name: "five-live-observations"
+        binding: "built here (by the operator); manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Operator acts on live services: restart onto the merged code, run the rebuild once per registered project, install and enable the timer, see a declared reading in a live search and the three blocks in a fresh briefing, see the first shadow report, and report task-search calls per day by caller. Each is recorded on the task."
+  - label: "θ"
+    task_id: null
+    title: "Gate: review the shadow verdicts and rule on turning writes on (human decision; opens 30 days after π)"
+    capabilities:
+      - name: "live-shadow-verdicts"
+        binding: "producer:π upstream (the timer runs live from π; ζ's ledger and report)"
+        verdict: PASS
+      - name: "reader-exposure-counts"
+        binding: "producer:β upstream through ω and π (search journal rows count readings shown)"
+        verdict: PASS
+      - name: "ruling-packet"
+        binding: "built here (by the gate's handling session); manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "No task in the batch builds the packet. The session that handles θ's escalation runs the agent rater over the ledger's verdicts and note texts and puts together the agreement figure, reading counts and task-search use. θ's description must say so."
+      - name: "ruling-recorded"
+        binding: "built here; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "A human ruling, per kind, recorded in the resolution of the gate's escalation; it has no mechanical twin."
+  - label: "λ"
+    task_id: null
+    title: "Apply the ruling: calibration record(s) and overtaken_claims.writes (cancelled if every kind stays off)"
+    capabilities:
+      - name: "ruling"
+        binding: "producer:θ upstream"
+        verdict: PASS
+      - name: "write-path"
+        binding: "producer:ζ upstream (the writes-on path, re-check and amendment)"
+        verdict: PASS
+      - name: "writes-switch"
+        binding: "built here; manual"
+        verdict: PASS
+        delivered_check:
+          kind: manual
+          reason: "Which kinds are switched on is θ's ruling, unknown at authoring, so no grep can name the expected config value."
+      - name: "calibration-record-file"
+        binding: "built here; path absent on main f7cf796a39 (a tracked calibration file the sweep reads, beside link-heal's calibration data)"
+        verdict: PASS
+        delivered_check:
+          kind: grep
+          pattern: "overtaken"
+          expect: present
+          paths: ["fused-memory/calibration/overtaken_claims_calibration.json"]
