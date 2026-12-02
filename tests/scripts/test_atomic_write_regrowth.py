@@ -65,6 +65,7 @@ still read outside their package.
 import ast
 import functools
 import re
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 from typing import NamedTuple
@@ -544,8 +545,7 @@ def _find_renamers_in_tree(tree: ast.AST) -> list[str]:
     every detector semantic below.
 
     Split out so the batch scan can parse each file ONCE and hand the same tree
-    to both AST tests — see :func:`_scan_source_trees` for the measurement that
-    made that worth doing.
+    to both AST tests — see :func:`_scan_source_trees` for why that matters.
     """
     found: list[str] = []
 
@@ -645,40 +645,40 @@ class _ScannedModule(NamedTuple):
     write_helpers: tuple[tuple[str, bool], ...]
 
 
+# Sound: between a dot and an attribute name Python allows only whitespace, a line continuation,
+# or (inside brackets) newlines and comments; the write-helper finder matches only (_)atomic_write_text defs.
+# A comment runs to its newline, so the gap splits one way only and the search cannot backtrack exponentially.
+_MAY_RENAME_OR_DEFINE_A_WRITER = re.compile(r'\.(?:\s|\\|#[^\n]*\n)*(?:replace|rename)\b|atomic_write_text')
+
+
 def _scan_module(relpath: str, source: str) -> _ScannedModule:
-    raise NotImplementedError
+    """The facts *source* contributes; it is parsed only when it could hold one.
+
+    The source is read as the parser reads identifiers, under NFKC, as
+    ``orchestrator/tests/_tree_scan.py::ParsedModule.may_name`` does.
+    """
+    names_text = source if source.isascii() else unicodedata.normalize('NFKC', source)
+    if not _MAY_RENAME_OR_DEFINE_A_WRITER.search(names_text):
+        return _ScannedModule(relpath, (), ())
+    tree = ast.parse(source)
+    return _ScannedModule(relpath, tuple(_find_renamers_in_tree(tree)), tuple(_find_write_helpers(source, tree)))
 
 
 @functools.cache
 def _scan_source_trees() -> tuple[_ScannedModule, ...]:
-    """Parse every file in ``_SRC_TREES`` exactly ONCE and cache the derived facts.
+    """Scan every file in ``_SRC_TREES`` once and cache the derived facts.
 
-    WHY THIS EXISTS AND WHY IT CACHES FACTS RATHER THAN TREES — measured on
-    this worktree, because the answer is not the obvious one.  Walking and
-    reading the six trees is 509 files / 21.2 MB / 0.36s; ``ast.parse``-ing
-    the same 509 files is 10.05s.  So the dominant cost was never the I/O the
-    ``_read_tree`` cache above removes — it was the two AST tests each parsing
-    the whole corpus.  They now share one pass, which is worth ~10s of this
-    module's wall clock against ~1s for de-duplicating the reads.  Under
-    ``-n auto --dist loadgroup`` the cache is per worker, so the pass is shared
-    only because both tests carry ``_SWEEP_GROUP_NAME``.
+    Parsing, not reading, dominates this guard's cost, so each file is parsed
+    at most once for both AST tests, and a file that cannot hold a finding is
+    not parsed at all (:func:`_scan_module`).  Under ``-n auto --dist
+    loadgroup`` the cache is per worker, so the pass is shared only because
+    both tests carry ``_SWEEP_GROUP_NAME``.
 
-    Caching the parsed trees instead would save the same 10s and retain
-    352.5 MB (tracemalloc, same 509 files) for the rest of the pytest session,
-    on a box this suite already shares with concurrent verify legs.  The
-    per-file facts below are a few KB.  Re-measure before trading that back.
+    It caches facts rather than trees: the parsed trees would stay resident
+    for the rest of the pytest session, hundreds of MB on a box this suite
+    shares with concurrent verify legs, while the facts are a few KB.
     """
-    scanned = []
-    for relpath, source in _walk_trees(_SRC_TREES):
-        tree = ast.parse(source)
-        scanned.append(
-            _ScannedModule(
-                relpath,
-                tuple(_find_renamers_in_tree(tree)),
-                tuple(_find_write_helpers(source, tree)),
-            )
-        )
-    return tuple(scanned)
+    return tuple(_scan_module(relpath, source) for relpath, source in _walk_trees(_SRC_TREES))
 
 
 _SWEEP_GROUP_NAME = 'atomic_write_regrowth_sweep'
