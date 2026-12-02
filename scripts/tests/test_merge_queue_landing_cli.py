@@ -380,6 +380,61 @@ def test_a_checkout_without_a_deploy_of_the_label_reports_none_and_asks_nothing(
 
 
 # ---------------------------------------------------------------------------
+# submit: a second submit of a label is reported, not stacked
+# ---------------------------------------------------------------------------
+
+SECOND = {PRD: b"# Demo PRD\n\nDecomposed again.\n"}
+
+
+def _deploy_branches(repo):
+    refs = git(repo, "for-each-ref", "--format=%(refname:short)", f"refs/heads/task/deploy-{LABEL}-")
+    return [branch for branch in refs.split() if DEPLOY_BRANCH.fullmatch(branch)]
+
+
+def test_a_second_submit_while_the_first_may_still_land_is_refused(repo, scratch, tmp_path,
+                                                                    capsys):
+    queue = FakeMergeQueue(repo, states=["verifying"])
+    first = _submitted(repo, queue, tmp_path, capsys)
+
+    code, answer, _ = _submit(repo, queue, tmp_path, capsys, SECOND)
+
+    assert code == 1, answer
+    assert set(answer) == REFUSAL_KEYS | {"in_flight"}, answer
+    assert answer["outcome"] == "refused"
+    assert answer["failure"] == "deploy_in_flight", answer
+    assert first["branch"] in answer["detail"], answer
+    assert answer["in_flight"] == [{
+        "branch": first["branch"],
+        "tip_sha": first["tip_sha"],
+        "outcome": "in_flight",
+        "state": "verifying",
+        "request_id": queue.request_id,
+        "landed_as": None,
+        "reason": None,
+    }]
+    assert len(queue.calls_to("merge_request")) == 1
+    assert _deploy_branches(repo) == [first["branch"]]
+    _assert_kept(repo, queue, first)
+
+
+def test_a_second_submit_after_the_first_settled_tears_it_down_and_submits(repo, scratch,
+                                                                           tmp_path, capsys):
+    queue = FakeMergeQueue(repo, states=[{"state": "abandoned", "reason": "cancelled by operator"}])
+    _submitted(repo, queue, tmp_path, capsys)
+    (first_request,) = queue.calls_to("merge_request")
+
+    code, answer, _ = _submit(repo, queue, tmp_path, capsys, SECOND)
+
+    assert code == 0, answer
+    assert answer["outcome"] == "submitted"
+    assert not pathlib.Path(first_request["worktree"]).exists(), "the settled deploy was kept"
+    assert _deploy_branches(repo) == [answer["branch"]]
+    assert git(repo, "rev-parse", answer["branch"]).strip() == answer["tip_sha"]
+    second_request = queue.calls_to("merge_request")[-1]
+    assert pathlib.Path(second_request["worktree"]).is_dir()
+
+
+# ---------------------------------------------------------------------------
 # The cross-project invocation form: the script run by path
 # ---------------------------------------------------------------------------
 

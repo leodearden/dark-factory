@@ -1316,4 +1316,5 @@ def test_failure_tags_are_the_wire_vocabulary():
         "invalid_change",
         "scratch_write_failed",
         "git_failed",
+        "deploy_in_flight",
     }
