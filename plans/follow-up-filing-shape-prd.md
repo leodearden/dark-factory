@@ -434,7 +434,7 @@ interfaces `submit_task`, `resolve_ticket`, `get_task`, `add_dependency`, `remov
 | 8 | `add_dependency(new_task, held)` from a pending task | scenario 1 | `held` is ready next tick; `followup_hold.promoted.by == 'dependent'`; `pending_since` unchanged; event emitted |
 | 8b | `add_dependency(task, held)` from an in-progress or blocked task | scenario 1 | `held` promoted at the edge, `by == 'dependent'` |
 | 9 | `add_dependency(deferred_batch_task, held)` then the batch task reaches pending by `commit_planning`, by a plain `set_task_status`, or by the deferral-flip path | planning batch | not promoted at the edge; promoted at the flip by every one of the three paths, `by == 'dependent'` |
-| 9b | X is held, X depends on held H, X is promoted by citation | both held; X has no other unmet dependency | H is promoted too, `by == 'dependent'`, `ref == X`; X is a dispatch candidate next tick |
+| 9b | X is held, X depends on held H, X is promoted by citation | both held; X has no other unmet dependency | H is promoted too, `by == 'dependent'`, `ref == X`; X becomes a dispatch candidate once H lands (Leo, 2026-12-02, esc-8420-2: candidacy waits for H to land, per §2) |
 | 9c | a done or cancelled task gains `add_dependency(task, held)`, then is reopened to pending | scenario 1 | not promoted at the edge; promoted at the reopen, `by == 'dependent'` |
 | 10 | a parent edge is added between two held follow-ups (6072 shape) | both held | neither promoted on insert |
 | 11 | `update_task(held, metadata gains x_finding_key)` on a held task without `finding_set_hold` | scenario 1 | promoted `by == 'citation'`, `ref == the key` |
