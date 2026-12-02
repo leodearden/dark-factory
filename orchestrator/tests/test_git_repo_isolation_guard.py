@@ -44,31 +44,14 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import (
     NonIsolatedGitRepoError,
     assert_isolated_git_repo,
     git_env_with_ceiling,
 )
 
-
-def _init_repo(path: Path) -> Path:
-    """``git init`` a fresh repo at *path* with one commit.  Creates its own
-    target, so it cannot escape into an enclosing repo.
-    """
-    path.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['git', 'init', '-b', 'main'], cwd=path, check=True, capture_output=True)
-    subprocess.run(
-        ['git', 'config', 'user.email', 'test@test.com'], cwd=path, check=True, capture_output=True,
-    )
-    subprocess.run(
-        ['git', 'config', 'user.name', 'Test'], cwd=path, check=True, capture_output=True,
-    )
-    (path / 'README.md').write_text('# sentinel\n')
-    subprocess.run(['git', 'add', '-A'], cwd=path, check=True, capture_output=True)
-    subprocess.run(
-        ['git', 'commit', '-m', 'initial'], cwd=path, check=True, capture_output=True,
-    )
-    return path
+_SENTINEL_SEED = RepoSeed(files=(('README.md', '# sentinel\n'),), message='initial')
 
 
 def _add_linked_worktree(repo: Path, name: str) -> Path:
@@ -86,7 +69,7 @@ class TestAssertIsolatedGitRepo:
 
     def test_accepts_normal_repo_root(self, tmp_path: Path):
         """A normal checkout root (``.git`` is a DIRECTORY) is accepted."""
-        repo = _init_repo(tmp_path / 'repo')
+        repo = seed_repo(tmp_path / 'repo', _SENTINEL_SEED)
         assert (repo / '.git').is_dir(), 'precondition: normal checkout has a .git dir'
 
         assert_isolated_git_repo(repo)  # must not raise
@@ -100,7 +83,7 @@ class TestAssertIsolatedGitRepo:
         gitdir *file*, not a directory.  A naive ``.git``-is-a-directory check
         would reject correct callers.
         """
-        repo = _init_repo(tmp_path / 'repo')
+        repo = seed_repo(tmp_path / 'repo', _SENTINEL_SEED)
         wt = _add_linked_worktree(repo, 'linked-wt')
         assert (wt / '.git').is_file(), 'precondition: linked worktree has a .git file'
 
@@ -122,7 +105,7 @@ class TestAssertIsolatedGitRepo:
         happily mutated it.  The rejection message must name the rejected path
         so the failure is self-diagnosing.
         """
-        sentinel = _init_repo(tmp_path / 'live-worktree')
+        sentinel = seed_repo(tmp_path / 'live-worktree', _SENTINEL_SEED)
         nested = sentinel / '.pytest-tmp' / 'test_x0'
         nested.mkdir(parents=True)
 
@@ -141,7 +124,7 @@ class TestAssertIsolatedGitRepo:
         Naming the victim is what turns "this call was refused" into "this call
         was about to write into <that repo>".
         """
-        sentinel = _init_repo(tmp_path / 'live-worktree')
+        sentinel = seed_repo(tmp_path / 'live-worktree', _SENTINEL_SEED)
         nested = sentinel / '.pytest-tmp' / 'test_x0'
         nested.mkdir(parents=True)
 
@@ -161,7 +144,7 @@ class TestAssertIsolatedGitRepo:
         to contain.  Sabotage every spawn path and assert the guard still
         reaches its verdict.
         """
-        sentinel = _init_repo(tmp_path / 'live-worktree')
+        sentinel = seed_repo(tmp_path / 'live-worktree', _SENTINEL_SEED)
         nested = sentinel / '.pytest-tmp' / 'test_x0'
         nested.mkdir(parents=True)
 
@@ -188,7 +171,7 @@ class TestAssertIsolatedGitRepo:
         ``_inject_uu_state`` stringifies its cwd for ``subprocess.run``; callers
         elsewhere in the suite pass either shape.
         """
-        repo = _init_repo(tmp_path / 'repo')
+        repo = seed_repo(tmp_path / 'repo', _SENTINEL_SEED)
 
         assert_isolated_git_repo(str(repo))  # type: ignore[arg-type]
 
@@ -233,7 +216,7 @@ class TestGitEnvWithCeiling:
         A git child spawned with a blank env loses PATH, HOME and the git config
         discovery it needs; the ceiling has to be an *addition* to os.environ.
         """
-        repo = _init_repo(tmp_path / 'repo')
+        repo = seed_repo(tmp_path / 'repo', _SENTINEL_SEED)
         monkeypatch.setenv('DF_3182_SENTINEL', 'present')
 
         env = git_env_with_ceiling(repo)
@@ -243,7 +226,7 @@ class TestGitEnvWithCeiling:
 
     def test_does_not_mutate_os_environ(self, tmp_path: Path):
         """It returns a COPY — the caller's own process env is left alone."""
-        repo = _init_repo(tmp_path / 'repo')
+        repo = seed_repo(tmp_path / 'repo', _SENTINEL_SEED)
         before = os.environ.get('GIT_CEILING_DIRECTORIES')
 
         env = git_env_with_ceiling(repo)
@@ -254,7 +237,7 @@ class TestGitEnvWithCeiling:
 
     def test_ceiling_is_the_parent_of_cwd(self, tmp_path: Path):
         """The ceiling is cwd's PARENT: git may inspect cwd, never above it."""
-        repo = _init_repo(tmp_path / 'repo')
+        repo = seed_repo(tmp_path / 'repo', _SENTINEL_SEED)
 
         env = git_env_with_ceiling(repo)
 
@@ -264,7 +247,7 @@ class TestGitEnvWithCeiling:
         """git ignores non-absolute ceiling entries outright, so relative in →
         absolute out is load-bearing, not cosmetic.
         """
-        repo = _init_repo(tmp_path / 'repo')
+        repo = seed_repo(tmp_path / 'repo', _SENTINEL_SEED)
         monkeypatch.chdir(repo)
 
         env = git_env_with_ceiling(Path('.'))
@@ -278,7 +261,7 @@ class TestGitEnvWithCeiling:
         An unresolved entry silently never matches, so the containment would be
         inert — a fail-open no-one would notice.
         """
-        _init_repo(tmp_path / 'real' / 'repo')
+        seed_repo(tmp_path / 'real' / 'repo', _SENTINEL_SEED)
         link_dir = tmp_path / 'link'
         link_dir.symlink_to(tmp_path / 'real', target_is_directory=True)
 
@@ -288,7 +271,7 @@ class TestGitEnvWithCeiling:
 
     def test_normal_repo_root_still_resolves(self, tmp_path: Path):
         """A legitimate caller at a normal repo root is unaffected by the ceiling."""
-        repo = _init_repo(tmp_path / 'repo')
+        repo = seed_repo(tmp_path / 'repo', _SENTINEL_SEED)
 
         proc = subprocess.run(
             ['git', 'rev-parse', '--show-toplevel'],
@@ -305,7 +288,7 @@ class TestGitEnvWithCeiling:
         sites at test_git_ops.py:787 and :5116 if the ceiling were set one level
         too low, so it is pinned explicitly rather than assumed.
         """
-        repo = _init_repo(tmp_path / 'repo')
+        repo = seed_repo(tmp_path / 'repo', _SENTINEL_SEED)
         wt = _add_linked_worktree(repo, 'linked-wt')
 
         proc = subprocess.run(
@@ -324,7 +307,7 @@ class TestGitEnvWithCeiling:
         anything — the object store is the assertion that matters, not the exit
         code.
         """
-        sentinel = _init_repo(tmp_path / 'live-worktree')
+        sentinel = seed_repo(tmp_path / 'live-worktree', _SENTINEL_SEED)
         nested = sentinel / '.pytest-tmp' / 'test_x0'
         nested.mkdir(parents=True)
         before = _object_store(sentinel)
@@ -350,7 +333,7 @@ class TestGitEnvWithCeiling:
         without this case a future reader cannot tell whether the test above
         proves anything or merely reflects the ambient directory layout.
         """
-        sentinel = _init_repo(tmp_path / 'live-worktree')
+        sentinel = seed_repo(tmp_path / 'live-worktree', _SENTINEL_SEED)
         nested = sentinel / '.pytest-tmp' / 'test_x0'
         nested.mkdir(parents=True)
         before = _object_store(sentinel)
