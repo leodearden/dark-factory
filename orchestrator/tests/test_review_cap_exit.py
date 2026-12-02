@@ -167,7 +167,7 @@ async def test_esc_4223_1_shape_one_blocking_eight_suggestions(tmp_path: Path):
         _spy_on_deferral(wf)
         wf._review = AsyncMock(return_value=_blocking(suggestions))  # type: ignore[method-assign]
         outcome = await wf._execute_verify_review_loop()
-        assert server.tool_call_arguments('submit_task') == []
+        assert not server.tool_call_arguments('submit_task')
         flushed = await wf._route_deferred_review_suggestions(_HEAD)
 
     assert outcome == WorkflowOutcome.ESCALATED

@@ -871,8 +871,7 @@ class TestDoneBranchCallSiteViaWorkflow:
     ``_verify_debugfix_loop`` returning DONE, stubbed ``_review`` returning a
     real ``ReviewAggregation``, and stubbed ``_suggestions_in_scope`` returning
     ``[]`` so the amendment branch is skipped.  Only the two DONE-branch
-    routing methods are patched, so the real call site at lines 2437-2440 of
-    workflow.py is exercised.
+    sinks are patched, so the real call site in workflow.py is exercised.
     """
 
     def _make_e2e_workflow(self, tmp_path: Path):
@@ -920,11 +919,12 @@ class TestDoneBranchCallSiteViaWorkflow:
     async def test_done_branch_routing_via_real_workflow(
         self, tmp_path, suggestions, route_n, write_n
     ):
-        """DONE-branch call site at workflow.py:2437-2440: curator vs memory routing.
+        """DONE-branch call site: deferral vs memory routing.
 
-        With non-empty suggestions the real call site routes to
-        ``_route_review_suggestions_to_curator``; with an empty list it routes
-        to ``_write_suggestions_to_memory``.  ``_execute_verify_review_loop``
+        With non-empty suggestions the real call site defers them through
+        ``_defer_review_suggestions`` until the task merges (task 8031) and
+        the curator router is not awaited; with an empty list it routes to
+        ``_write_suggestions_to_memory``.  ``_execute_verify_review_loop``
         is driven end-to-end, so a regression (swapped branches, dropped
         ``await``, inverted condition) causes this test to fail.
         """
@@ -939,18 +939,21 @@ class TestDoneBranchCallSiteViaWorkflow:
 
         wf._review = AsyncMock(return_value=reviews)  # type: ignore[method-assign]
 
+        defer_mock = AsyncMock(return_value=SuggestionDisposition.DEFERRED)
         route_mock = AsyncMock()
         write_mock = AsyncMock()
+        wf._defer_review_suggestions = defer_mock  # type: ignore[method-assign]
         wf._route_review_suggestions_to_curator = route_mock  # type: ignore[method-assign]
         wf._write_suggestions_to_memory = write_mock  # type: ignore[method-assign]
 
         outcome = await wf._execute_verify_review_loop()
 
         assert outcome == WorkflowOutcome.DONE
-        assert route_mock.await_count == route_n
+        assert defer_mock.await_count == route_n
         assert write_mock.await_count == write_n
+        route_mock.assert_not_awaited()
         if route_n:
-            route_mock.assert_awaited_once_with(reviews)
+            defer_mock.assert_awaited_once_with(reviews)
         else:
             write_mock.assert_awaited_once_with(reviews)
 

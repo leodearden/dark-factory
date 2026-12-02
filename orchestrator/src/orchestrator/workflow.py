@@ -9547,10 +9547,11 @@ class TaskWorkflow:
                         self.task_id, amendment_round,
                         len(in_scope), len(reviews.suggestions),
                     )
-                    # Task 2640 (source point 2): file THIS round's out-of-scope
-                    # complement to the curator at the source, BEFORE _amend, so a
-                    # follow-up skipped as out-of-scope is captured deterministically
-                    # even if the in-scope amendment below escalates.  The residual
+                    # Task 2640 (source point 2): defer THIS round's out-of-scope
+                    # complement at the source, BEFORE _amend, until the task merges
+                    # (task 8031), so a follow-up skipped as out-of-scope is captured
+                    # deterministically even if the in-scope amendment below
+                    # escalates.  The residual
                     # drop task 2750 does not deterministically close: 2750 only
                     # recovers these downstream IF the post-amendment re-review
                     # repeats them as out-of-delta.  Object-identity complement:
@@ -9559,18 +9560,16 @@ class TaskWorkflow:
                     # and cannot mis-drop a genuinely out-of-scope suggestion that is
                     # content-equal to an in-scope one (a value-based `not in`
                     # could).  Mirrors _apply_amendment_delta_scope's out-of-delta
-                    # routing — parent linkage (spawned_from), priority=low, verbatim
-                    # description, no-mcp fallback, and the in-task
-                    # _last_routed_suggestion_hash dedup all come from the shared
-                    # method (the dedup also absorbs the round-0-out-of-scope ==
-                    # round-1-out-of-delta double-file case).
+                    # deferral; the merge-time flush collapses the queue per
+                    # suggestion, which absorbs the round-0-out-of-scope ==
+                    # round-1-out-of-delta double-file case.
                     in_scope_ids = {id(x) for x in in_scope}
                     out_of_scope = [
                         s for s in reviews.suggestions
                         if id(s) not in in_scope_ids
                     ]
                     if out_of_scope:
-                        await self._route_review_suggestions_to_curator(
+                        await self._defer_review_suggestions(
                             ReviewAggregation(
                                 has_blocking_issues=False,
                                 blocking_issues=[],
@@ -9621,13 +9620,10 @@ class TaskWorkflow:
 
                 self._emit_review_completed(review_cycle + 1, reviews)
                 # Cap exhausted or nothing in-scope — existing DONE path.
-                # Route suggestions directly to the curator intake (awaited;
-                # the disposition reports delivery); fall back to memory
-                # write when there are none.
-                # _escalate_suggestions is retained as the steward fallback
-                # but is no longer called from this path.
+                # Suggestions are deferred until the task merges (task 8031);
+                # fall back to memory write when there are none.
                 if reviews.suggestions:
-                    await self._route_review_suggestions_to_curator(reviews)
+                    await self._defer_review_suggestions(reviews)
                 else:
                     await self._write_suggestions_to_memory(reviews)
                 # Record the non-blocking verdict keyed by the committed tree
@@ -11870,9 +11866,9 @@ class TaskWorkflow:
         finding's ``location`` (``file:line``) falls within the amendment's
         NEW-side changed line ranges (``{pre_amendment_head}..HEAD``).  In-delta
         suggestions stay in the returned verdict; out-of-delta suggestions are
-        routed to the curator via the existing
-        :meth:`_route_review_suggestions_to_curator` path so they neither
-        re-arm the amendment loop nor bloat the DONE-path verdict.
+        deferred until the task merges (task 8031), through
+        :meth:`_defer_review_suggestions`, so they neither re-arm the amendment
+        loop nor bloat the DONE-path verdict.
 
         Blocking findings are NEVER filtered — ``blocking_issues`` /
         ``has_blocking_issues`` pass through unchanged (the safety valve).
@@ -11901,7 +11897,7 @@ class TaskWorkflow:
             context_lines=_AMENDMENT_DELTA_CONTEXT_LINES,
         )
         if out_of_delta:
-            await self._route_review_suggestions_to_curator(
+            await self._defer_review_suggestions(
                 ReviewAggregation(
                     has_blocking_issues=False,
                     blocking_issues=[],
@@ -11912,7 +11908,7 @@ class TaskWorkflow:
             )
         logger.info(
             'Task %s: post-amendment review scoped to amendment delta — '
-            '%d in-delta suggestion(s) kept, %d out-of-delta routed to curator',
+            '%d in-delta suggestion(s) kept, %d out-of-delta deferred until merge',
             self.task_id, len(in_delta), len(out_of_delta),
         )
         return replace(reviews, suggestions=in_delta)
@@ -19456,6 +19452,7 @@ class TaskWorkflow:
     ) -> SuggestionDisposition:
         """Hand review suggestions to the curator intake and report whether they landed.
 
+        Its sole caller is ``_route_deferred_review_suggestions``, at the merge.
         One ``submit_task`` per suggestion, AWAITED, so the disposition states
         delivery rather than intent: CURATOR only when every suggestion holds a
         curator ticket, UNDELIVERED when any does not.  ``submit_task`` only
@@ -19622,10 +19619,10 @@ class TaskWorkflow:
         amendment_ctx: AmendmentReviewContext | None,
         amendment_round: int,
     ) -> WorkflowOutcome:
-        """The review-cap exit: scope and route suggestions like the DONE exit, then escalate.
+        """The review-cap exit: scope and defer suggestions like the DONE exit, then escalate.
 
-        Scoping and routing are best-effort; the blocking escalation is
-        mandatory and inlines exactly the set this exit routed — every
+        Scoping and deferral are best-effort; the blocking escalation is
+        mandatory and inlines exactly the set this exit deferred — every
         suggestion when scoping itself failed — and counts the ones scoping
         removed, so its total still matches the archived review.
         """
@@ -19634,10 +19631,10 @@ class TaskWorkflow:
             scoped = await self._scope_review_suggestions(
                 reviews, amendment_ctx, amendment_round,
             )
-            disposition = await self._route_review_suggestions_to_curator(scoped)
+            disposition = await self._defer_review_suggestions(scoped)
         except Exception:
             logger.warning(
-                'Task %s: suggestion routing failed at the review-cap exit; '
+                'Task %s: suggestion deferral failed at the review-cap exit; '
                 'escalating with the content inlined',
                 self.task_id, exc_info=True,
             )
