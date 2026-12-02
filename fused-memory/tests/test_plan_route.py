@@ -5,6 +5,7 @@ work and pages L2; it never falls back onto OPENAI_API_KEY.
 """
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -15,10 +16,12 @@ import openai
 import pydantic
 import pytest
 from _fm_helpers import make_usage_limit_reached_error
+from _fm_polling import poll_until
 from _mock_openai_server import MockOpenAIServer, chat_completion_body, mock_openai_server
 
 from fused_memory.config.schema import FusedMemoryConfig, PlanRouteConfig
 from fused_memory.services.plan_route import (
+    DetachedPlanCapListener,
     PlanRoute,
     PlanRouteParkGuard,
     PlanRouteSite,
@@ -548,3 +551,103 @@ class TestACapTheGateAnsweredItself:
 
     def test_a_cap_the_proxy_reported_is_not_a_gate_answer(self) -> None:
         assert not _plan_cap().answered_by_gate
+
+
+_ROUTE_LOGGER = 'fused_memory.services.plan_route'
+_CAPPED = PlanRouteSnapshot(
+    state=PlanRouteStateName.CAPPED, proxy_host='proxy', capped_since=_START,
+    next_probe_at=_START + timedelta(seconds=_INTERVAL),
+)
+_CONFIRMED = PlanRouteSnapshot(
+    state=PlanRouteStateName.CAPPED, proxy_host='proxy', capped_since=_START,
+    next_probe_at=_START + timedelta(seconds=2 * _INTERVAL),
+)
+_RECOVERED = PlanRouteSnapshot(state=PlanRouteStateName.OK, proxy_host='proxy')
+
+
+class _GatedListener:
+    """Records (name, snapshot) like _Listener once its gate opens, the way a
+    paging listener finishes only once its I/O does."""
+
+    def __init__(self, *, gate: asyncio.Event | None = None, failing: str | None = None) -> None:
+        self.gate = gate
+        self.failing = failing
+        self.started: list[str] = []
+        self.calls: list[tuple[str, PlanRouteSnapshot]] = []
+
+    async def on_capped(self, snapshot: PlanRouteSnapshot) -> None:
+        await self._hook('capped', snapshot)
+
+    async def on_cap_confirmed(self, snapshot: PlanRouteSnapshot) -> None:
+        await self._hook('confirmed', snapshot)
+
+    async def on_recovered(self, snapshot: PlanRouteSnapshot) -> None:
+        await self._hook('recovered', snapshot)
+
+    async def _hook(self, name: str, snapshot: PlanRouteSnapshot) -> None:
+        self.started.append(name)
+        if self.gate is not None:
+            await self.gate.wait()
+        if name == self.failing:
+            raise RuntimeError(f'the {name} hook failed')
+        self.calls.append((name, snapshot))
+
+
+class TestADetachedListener:
+    """A listener that does I/O hears each transition off the call that reported it."""
+
+    @pytest.mark.asyncio
+    async def test_a_hook_blocked_on_its_io_does_not_hold_the_caller(self) -> None:
+        gate = asyncio.Event()
+        inner = _GatedListener(gate=gate)
+        detached = DetachedPlanCapListener(inner)
+
+        report = asyncio.ensure_future(detached.on_capped(_CAPPED))
+        await poll_until(report.done, message='the report waited on the blocked hook')
+
+        assert not gate.is_set()
+        assert inner.calls == []
+
+        gate.set()
+
+        await poll_until(lambda: inner.calls == [('capped', _CAPPED)])
+
+    @pytest.mark.asyncio
+    async def test_transitions_reach_the_inner_listener_one_at_a_time_in_report_order(
+        self,
+    ) -> None:
+        gate = asyncio.Event()
+        inner = _GatedListener(gate=gate)
+        detached = DetachedPlanCapListener(inner)
+
+        await detached.on_capped(_CAPPED)
+        await detached.on_cap_confirmed(_CONFIRMED)
+        await detached.on_recovered(_RECOVERED)
+        await poll_until(lambda: inner.started)
+
+        assert inner.started == ['capped']
+
+        gate.set()
+
+        await poll_until(lambda: len(inner.calls) == 3)
+        assert inner.calls == [
+            ('capped', _CAPPED), ('confirmed', _CONFIRMED), ('recovered', _RECOVERED),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_raising_hook_is_logged_and_later_transitions_still_arrive(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        inner = _GatedListener(failing='capped')
+        detached = DetachedPlanCapListener(inner)
+
+        with caplog.at_level(logging.ERROR, logger=_ROUTE_LOGGER):
+            await detached.on_capped(_CAPPED)
+            await detached.on_cap_confirmed(_CONFIRMED)
+
+            await poll_until(lambda: inner.calls == [('confirmed', _CONFIRMED)])
+
+        assert [
+            record for record in caplog.records
+            if record.name == _ROUTE_LOGGER and record.levelno == logging.ERROR
+        ]
