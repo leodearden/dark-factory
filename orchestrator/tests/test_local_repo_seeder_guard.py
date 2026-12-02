@@ -38,7 +38,6 @@ _NOT_YET_MIGRATED = frozenset({
     'test_roles_ancestry_check.py',  # debt: task 11025
     'test_roles_staging_command.py',  # debt: task 11026
     'test_scheduler_park_owner_state.py',  # debt: task 11026
-    'test_session_hooks_install.py',
     'test_verify_events_units.py',  # debt: task 11025
 })
 
