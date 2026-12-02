@@ -14,9 +14,11 @@ plan never falls back onto OPENAI_API_KEY.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -92,13 +94,55 @@ class PlanRouteSnapshot:
 
 
 class PlanCapListener(Protocol):
-    """Told of each latch transition, awaited inline on the call that caused it."""
+    """Told of each latch transition, awaited inline on the call that caused it,
+    so a listener that does I/O is wired through :class:`DetachedPlanCapListener`."""
 
     async def on_capped(self, snapshot: PlanRouteSnapshot) -> None: ...
 
     async def on_cap_confirmed(self, snapshot: PlanRouteSnapshot) -> None: ...
 
     async def on_recovered(self, snapshot: PlanRouteSnapshot) -> None: ...
+
+
+_Hook = Callable[[PlanRouteSnapshot], Awaitable[None]]
+
+
+class DetachedPlanCapListener:
+    """Hands each latch transition to an inner listener off the call that reported it.
+
+    One courier task delivers the backlog one transition at a time, in report
+    order, and ends when the backlog is empty; a transition still undelivered
+    when the event loop shuts down is abandoned.
+    """
+
+    def __init__(self, inner: PlanCapListener) -> None:
+        self._inner = inner
+        self._backlog: deque[tuple[_Hook, PlanRouteSnapshot]] = deque()
+        self._courier: asyncio.Task[None] | None = None
+
+    async def on_capped(self, snapshot: PlanRouteSnapshot) -> None:
+        self._hand_off(self._inner.on_capped, snapshot)
+
+    async def on_cap_confirmed(self, snapshot: PlanRouteSnapshot) -> None:
+        self._hand_off(self._inner.on_cap_confirmed, snapshot)
+
+    async def on_recovered(self, snapshot: PlanRouteSnapshot) -> None:
+        self._hand_off(self._inner.on_recovered, snapshot)
+
+    def _hand_off(self, hook: _Hook, snapshot: PlanRouteSnapshot) -> None:
+        self._backlog.append((hook, snapshot))
+        if self._courier is None or self._courier.done():
+            self._courier = asyncio.create_task(self._deliver_backlog())
+
+    async def _deliver_backlog(self) -> None:
+        while self._backlog:
+            hook, snapshot = self._backlog.popleft()
+            try:
+                await hook(snapshot)
+            except Exception:
+                logger.exception(
+                    'plan route: the cap listener failed; later transitions are still delivered',
+                )
 
 
 class _Admission(Enum):
