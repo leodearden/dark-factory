@@ -291,6 +291,7 @@ absolute paths rather than `cd`-ing into it. The full rule's single home is
 - **Decisions made** — immediately, don't wait until session end
 - **Conventions discovered** — coding patterns, naming rules, project norms
 - **Session end** — reflect and write observations, summaries of what was accomplished
+- **What to record** — what happened, with its date, and the task it is about, declared in `entities`. Leave a task's status to the task store: status words go stale. A write reply that names or declares a task carries `task_facts`, that task's live facts; read it. Full text: `/memory` (`.claude/commands/memory.md`).
 - **Tagging a write** — `add_memory` takes an optional `metadata` dict with five reserved keys: `topic`, `canonical`, `kind`, `parent_id`, `supersedes`. A small blessed set of conventional keys (`task_id`, `source`, `transition`, `stage` and a few more) is already known and does not warn — use those spellings rather than an `x_` variant; any key outside that set warns to a census line unless you prefix it `x_`. `fused-memory/src/fused_memory/memory_metadata.py` is the single normative source for their shapes and rules (contract: `docs/prds/memory-metadata-vocabulary.md` V1) — read it there rather than from a summary.
 - **Before writing a gotcha-class `procedural_knowledge` or `preferences_and_norms` entry** — `search()` first for existing coverage; if a near-duplicate already exists, consolidate into/update it instead of writing a new one. (`fused-memory/scripts/audit_duplicate_memories.py` is the automated backstop sweep for whatever slips through.) `add_memory` now ENFORCES this at write time with two guards of different scope: (1) a deterministic topic-cluster guard covering BOTH categories, which soft-blocks content matching a known-contradictory topic cluster (error_type `ProceduralKnowledgeKnownTopicClusterWriteRejected`); and (2) a cosine near-duplicate guard that remains `procedural_knowledge`-only, which soft-blocks content matching an existing entry at high similarity. Both guards fire only on an explicit `category=` argument — a `category=None` write that auto-classifies to `procedural_knowledge` is covered by neither. Override either with `metadata={'allow_near_duplicate': True}` only for genuinely distinct content. Full statement: `fused-memory/src/fused_memory/server/tools.py::add_memory` docstring.
 
@@ -324,8 +325,12 @@ trigger targeted reconciliation automatically.
 **When filing a task with dependencies, wire them under
 `planning_mode=True` → `add_dependency` → `commit_planning`** — a plain
 `submit_task` followed by `add_dependency` races the scheduler. Verify a
-filed batch with `get_task` (not `search_tasks`, whose corpus excludes
-`deferred`/uncommitted tasks).
+filed batch with `get_task`, not `search_tasks`. The search corpus holds
+every task `submit_task` filed outside planning mode, whatever its status
+since (`deferred` included), but it gains a planning-mode batch only at
+`commit_planning`
+(`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor.index_committed_tasks`),
+and its hits are ranked by similarity rather than looked up by id.
 
 The full task-authoring reference — field shapes, validation rules, and
 dispatch policies for cross-project `"project_id:task_id"` external deps,
