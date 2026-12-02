@@ -1,0 +1,683 @@
+{
+  "label": "r2-v621",
+  "round": 2,
+  "graph": "dark_factory",
+  "seed": 12459,
+  "shape": {
+    "read_iterations": 200,
+    "write_iterations": 50,
+    "concurrency": 8,
+    "concurrent_ops": 400
+  },
+  "dropped_ops": {
+    "add_episode extraction": "LLM entity/edge extraction, dedup prompts and summaries are excluded by design: their latency is the LLM, the same on both versions, and nondeterministic"
+  },
+  "server": {
+    "redis_version": "8.10.2",
+    "run_id": "971fa2208b56244b157a51b3390bdf2430285087",
+    "graph_module_version": 60201
+  },
+  "loadavg_start": [
+    198.1630859375,
+    253.82958984375,
+    248.4931640625
+  ],
+  "started_at": "2026-12-02T15:45:02+00:00",
+  "sequential": {
+    "search_edges": {
+      "kind": "read",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 724.5150180533528,
+        "p95_ms": 1091.2069929763675,
+        "max_ms": 1478.0026096850634
+      },
+      "errors": {}
+    },
+    "search_nodes": {
+      "kind": "read",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 317.09421891719103,
+        "p95_ms": 467.3229204490781,
+        "max_ms": 861.816187389195
+      },
+      "errors": {}
+    },
+    "search_centered": {
+      "kind": "traversal",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 701.1737795546651,
+        "p95_ms": 1019.2853007465601,
+        "max_ms": 1385.896253399551
+      },
+      "errors": {}
+    },
+    "retrieve_episodes": {
+      "kind": "read",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 82.81821757555008,
+        "p95_ms": 140.30957594513893,
+        "max_ms": 270.57215478271246
+      },
+      "errors": {}
+    },
+    "entity_by_uuid": {
+      "kind": "read",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 2.2715535014867783,
+        "p95_ms": 13.07469978928566,
+        "max_ms": 267.8272882476449
+      },
+      "errors": {}
+    },
+    "valid_edges_for_node": {
+      "kind": "traversal",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 1.4718994498252869,
+        "p95_ms": 32.2688827291131,
+        "max_ms": 302.7785597369075
+      },
+      "errors": {}
+    },
+    "connected_entities": {
+      "kind": "traversal",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 0.8263522759079933,
+        "p95_ms": 4.291797988116741,
+        "max_ms": 227.6522247120738
+      },
+      "errors": {}
+    },
+    "edges_by_node": {
+      "kind": "traversal",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 13.52845598012209,
+        "p95_ms": 366.5200471878052,
+        "max_ms": 5618.104078806937
+      },
+      "errors": {}
+    },
+    "edge_bfs_d1": {
+      "kind": "traversal",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 258.0335736274719,
+        "p95_ms": 353.2470213249326,
+        "max_ms": 596.4965717867017
+      },
+      "errors": {}
+    },
+    "edge_bfs_d2": {
+      "kind": "traversal",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 13.189165852963924,
+        "p95_ms": 56.584736332297325,
+        "max_ms": 324.6700642630458
+      },
+      "errors": {}
+    },
+    "edge_bfs_d3": {
+      "kind": "traversal",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 200,
+        "p50_ms": 22.078107111155987,
+        "p95_ms": 101.12867504358292,
+        "max_ms": 701.6823999583721
+      },
+      "errors": {}
+    },
+    "episode_write": {
+      "kind": "write",
+      "warm_up_errors": {},
+      "summary": {
+        "n": 50,
+        "p50_ms": 1889.359775930643,
+        "p95_ms": 2432.3284355923533,
+        "max_ms": 2835.955726914108
+      },
+      "errors": {}
+    }
+  },
+  "concurrent": {
+    "wall_s": 65.4153505237773,
+    "ops_per_s": 6.1147727069750575,
+    "ops": {
+      "search_edges": {
+        "summary": {
+          "n": 37,
+          "p50_ms": 1244.3026071414351,
+          "p95_ms": 2082.81194511801,
+          "max_ms": 2327.847473323345
+        },
+        "errors": {}
+      },
+      "search_nodes": {
+        "summary": {
+          "n": 35,
+          "p50_ms": 828.7708563730121,
+          "p95_ms": 1542.7952511236072,
+          "max_ms": 1694.4843269884586
+        },
+        "errors": {}
+      },
+      "search_centered": {
+        "summary": {
+          "n": 33,
+          "p50_ms": 1681.1148161068559,
+          "p95_ms": 2819.429472088814,
+          "max_ms": 2944.043790921569
+        },
+        "errors": {}
+      },
+      "retrieve_episodes": {
+        "summary": {
+          "n": 33,
+          "p50_ms": 461.92296501249075,
+          "p95_ms": 1119.0162217244506,
+          "max_ms": 1225.3086240962148
+        },
+        "errors": {}
+      },
+      "entity_by_uuid": {
+        "summary": {
+          "n": 31,
+          "p50_ms": 130.92983327805996,
+          "p95_ms": 776.6109528020024,
+          "max_ms": 1012.2536402195692
+        },
+        "errors": {}
+      },
+      "valid_edges_for_node": {
+        "summary": {
+          "n": 32,
+          "p50_ms": 274.33110401034355,
+          "p95_ms": 1084.005968645215,
+          "max_ms": 1145.6618085503578
+        },
+        "errors": {}
+      },
+      "connected_entities": {
+        "summary": {
+          "n": 27,
+          "p50_ms": 29.555629938840866,
+          "p95_ms": 562.9069050773978,
+          "max_ms": 674.8924199491739
+        },
+        "errors": {}
+      },
+      "edges_by_node": {
+        "summary": {
+          "n": 27,
+          "p50_ms": 249.08774811774492,
+          "p95_ms": 1947.875151410699,
+          "max_ms": 2009.3997418880463
+        },
+        "errors": {}
+      },
+      "edge_bfs_d1": {
+        "summary": {
+          "n": 37,
+          "p50_ms": 562.3086933046579,
+          "p95_ms": 1440.738015808165,
+          "max_ms": 1822.6359328255057
+        },
+        "errors": {}
+      },
+      "edge_bfs_d2": {
+        "summary": {
+          "n": 47,
+          "p50_ms": 289.4701547920704,
+          "p95_ms": 840.8421510830522,
+          "max_ms": 1172.0904503017664
+        },
+        "errors": {}
+      },
+      "edge_bfs_d3": {
+        "summary": {
+          "n": 35,
+          "p50_ms": 85.57194471359253,
+          "p95_ms": 930.4012972861528,
+          "max_ms": 1019.2674333229661
+        },
+        "errors": {}
+      },
+      "episode_write": {
+        "summary": {
+          "n": 26,
+          "p50_ms": 10839.627468958497,
+          "p95_ms": 13523.129052482545,
+          "max_ms": 13931.257438845932
+        },
+        "errors": {}
+      }
+    }
+  },
+  "finished_at": "2026-12-02T15:55:56+00:00",
+  "loadavg_end": [
+    151.59716796875,
+    178.470703125,
+    210.42431640625
+  ],
+  "plans": [
+    {
+      "ops": [
+        "search_edges",
+        "search_centered"
+      ],
+      "cypher": "CALL db.idx.fulltext.queryRelationships('RELATES_TO', $query) YIELD relationship AS e, score WITH *, startNode(e) AS n, endNode(e) AS m WHERE n:Entity AND m:Entity AND ((e.invalid_at IS NULL)) AND e.group_id IN $group_ids RETURN \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes ORDER BY e.uuid IN $promoted_uuids DESC, score DESC LIMIT $limit",
+      "operators": [
+        "Limit",
+        "Sort",
+        "Project",
+        "Filter",
+        "Project",
+        "Edge By Fulltext Index Scan"
+      ]
+    },
+    {
+      "ops": [
+        "search_edges",
+        "search_centered"
+      ],
+      "cypher": "MATCH ()-[e:RELATES_TO]->() WHERE e.group_id IN $group_ids WITH e, (2 - vec.cosineDistance(e.fact_embedding, vecf32($search_vector)))/2 AS score WHERE score > $min_score WITH *, startNode(e) AS n, endNode(e) AS m WHERE n:Entity AND m:Entity AND ((e.invalid_at IS NULL)) RETURN \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes ORDER BY score DESC LIMIT $limit",
+      "operators": [
+        "Limit",
+        "Sort",
+        "Project",
+        "Filter",
+        "Project",
+        "Filter",
+        "Project",
+        "Filter",
+        "Edge By Index Scan | (@anon_0)-[e:RELATES_TO]->(@anon_1)"
+      ]
+    },
+    {
+      "ops": [
+        "search_nodes",
+        "episode_write"
+      ],
+      "cypher": "CALL db.idx.fulltext.queryNodes('Entity', $query)YIELD node AS n, score WHERE n.group_id IN $group_ids\n            WITH n, score\n            ORDER BY score DESC\n            LIMIT $limit\n            RETURN\n            \n        n.uuid AS uuid,\n        n.name AS name,\n        n.group_id AS group_id,\n        n.created_at AS created_at,\n        n.summary AS summary,\n        labels(n) AS labels,\n        properties(n) AS attributes\n    ",
+      "operators": [
+        "Project",
+        "Limit",
+        "Sort",
+        "Project",
+        "Filter",
+        "Node By Fulltext Index Scan"
+      ]
+    },
+    {
+      "ops": [
+        "search_nodes",
+        "episode_write"
+      ],
+      "cypher": "\n                                                                                                                                    MATCH (n:Entity)\n                                                                                                                                     WHERE n.group_id IN $group_ids\n            WITH n, (2 - vec.cosineDistance(n.name_embedding, vecf32($search_vector)))/2 AS score\n            WHERE score > $min_score\n            RETURN\n            \n        n.uuid AS uuid,\n        n.name AS name,\n        n.group_id AS group_id,\n        n.created_at AS created_at,\n        n.summary AS summary,\n        labels(n) AS labels,\n        properties(n) AS attributes\n    \n            ORDER BY score DESC\n            LIMIT $limit\n            ",
+      "operators": [
+        "Limit",
+        "Sort",
+        "Project",
+        "Filter",
+        "Project",
+        "Filter",
+        "Node By Index Scan | (n:Entity)"
+      ]
+    },
+    {
+      "ops": [
+        "search_centered"
+      ],
+      "cypher": "\n    UNWIND $node_uuids AS node_uuid\n    MATCH (center:Entity {uuid: $center_uuid})-[:RELATES_TO]-(n:Entity {uuid: node_uuid})\n    RETURN 1 AS score, node_uuid AS uuid\n    ",
+      "operators": [
+        "Project",
+        "Filter",
+        "Conditional Traverse | (center)-(n:Entity)",
+        "Filter",
+        "Node By Index Scan | (center:Entity)",
+        "Unwind"
+      ]
+    },
+    {
+      "ops": [
+        "retrieve_episodes"
+      ],
+      "cypher": "MATCH (e:Episodic) WHERE e.group_id IN $group_ids RETURN DISTINCT\n    e.uuid AS uuid,\n    e.name AS name,\n    e.group_id AS group_id,\n    e.created_at AS created_at,\n    e.source AS source,\n    e.source_description AS source_description,\n    e.content AS content,\n    e.valid_at AS valid_at,\n    e.entity_edges AS entity_edges\nORDER BY created_at DESC, uuid DESC LIMIT $limit",
+      "operators": [
+        "Limit",
+        "Sort",
+        "Distinct",
+        "Project",
+        "Filter",
+        "Node By Index Scan | (e:Episodic)"
+      ]
+    },
+    {
+      "ops": [
+        "entity_by_uuid"
+      ],
+      "cypher": "\n            MATCH (n:Entity {uuid: $uuid})\n            RETURN\n            \n        n.uuid AS uuid,\n        n.name AS name,\n        n.group_id AS group_id,\n        n.created_at AS created_at,\n        n.summary AS summary,\n        labels(n) AS labels,\n        properties(n) AS attributes\n    ",
+      "operators": [
+        "Project",
+        "Filter",
+        "Node By Index Scan | (n:Entity)"
+      ]
+    },
+    {
+      "ops": [
+        "valid_edges_for_node"
+      ],
+      "cypher": "MATCH (n:Entity {uuid: $uuid})-[e:RELATES_TO]-() WHERE ((e.invalid_at IS NULL)) RETURN e.uuid, e.fact, e.name, e.valid_at, e.invalid_at",
+      "operators": [
+        "Project",
+        "Filter",
+        "Conditional Traverse | (n)-[e:RELATES_TO]-(@anon_0)",
+        "Filter",
+        "Node By Index Scan | (n:Entity)"
+      ]
+    },
+    {
+      "ops": [
+        "connected_entities"
+      ],
+      "cypher": "MATCH (n:Entity {uuid: $uuid})-[e:RELATES_TO]-(m:Entity) WHERE ((e.invalid_at IS NULL)) AND m.uuid <> $uuid RETURN DISTINCT m.uuid",
+      "operators": [
+        "Distinct",
+        "Project",
+        "Filter",
+        "Conditional Traverse | (n)-[e:RELATES_TO]-(m:Entity)",
+        "Filter",
+        "Node By Index Scan | (n:Entity)"
+      ]
+    },
+    {
+      "ops": [
+        "edges_by_node"
+      ],
+      "cypher": "\n            MATCH (n:Entity {uuid: $node_uuid})-[e:RELATES_TO]-(m:Entity)\n        \n            RETURN\n            \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes",
+      "operators": [
+        "Project",
+        "Conditional Traverse | (n)-[e:RELATES_TO]-(m:Entity)",
+        "Filter",
+        "Node By Index Scan | (n:Entity)"
+      ]
+    },
+    {
+      "ops": [
+        "edge_bfs_d1"
+      ],
+      "cypher": "CALL { MATCH path = (origin:Entity)-[:RELATES_TO|MENTIONS*1..1]->(:Entity) WHERE origin.uuid IN $bfs_origin_node_uuids UNWIND relationships(path) AS e WITH e WHERE type(e) = 'RELATES_TO' RETURN e UNION MATCH path = (origin:Episodic)-[:RELATES_TO|MENTIONS*1..1]->(:Entity) WHERE origin.uuid IN $bfs_origin_node_uuids UNWIND relationships(path) AS e WITH e WHERE type(e) = 'RELATES_TO' RETURN e } WITH *, startNode(e) AS n, endNode(e) AS m WHERE n:Entity AND m:Entity AND ((e.invalid_at IS NULL)) AND e.group_id IN $group_ids RETURN \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes LIMIT $limit",
+      "operators": [
+        "Limit",
+        "Project",
+        "Filter",
+        "Project",
+        "Apply",
+        "Argument",
+        "Project",
+        "Distinct",
+        "Union",
+        "Project",
+        "Filter",
+        "Project",
+        "Unwind",
+        "PathBuilder",
+        "Filter",
+        "Conditional Traverse | (origin)->(@anon_1:Entity)",
+        "Project",
+        "Argument",
+        "Project",
+        "Filter",
+        "Project",
+        "Unwind",
+        "PathBuilder",
+        "Filter",
+        "Conditional Traverse | (origin)->(@anon_3:Entity)",
+        "Project",
+        "Argument"
+      ]
+    },
+    {
+      "ops": [
+        "edge_bfs_d2"
+      ],
+      "cypher": "CALL { MATCH path = (origin:Entity)-[:RELATES_TO|MENTIONS*1..2]->(:Entity) WHERE origin.uuid IN $bfs_origin_node_uuids UNWIND relationships(path) AS e WITH e WHERE type(e) = 'RELATES_TO' RETURN e UNION MATCH path = (origin:Episodic)-[:RELATES_TO|MENTIONS*1..2]->(:Entity) WHERE origin.uuid IN $bfs_origin_node_uuids UNWIND relationships(path) AS e WITH e WHERE type(e) = 'RELATES_TO' RETURN e } WITH *, startNode(e) AS n, endNode(e) AS m WHERE n:Entity AND m:Entity AND ((e.invalid_at IS NULL)) AND e.group_id IN $group_ids RETURN \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes LIMIT $limit",
+      "operators": [
+        "Limit",
+        "Project",
+        "Filter",
+        "Project",
+        "Apply",
+        "Argument",
+        "Project",
+        "Distinct",
+        "Union",
+        "Project",
+        "Filter",
+        "Project",
+        "Unwind",
+        "Conditional Variable Length Traverse | (origin)-[@anon_0:RELATES_TO",
+        "Filter",
+        "Node By Index Scan | (origin:Entity)",
+        "Project",
+        "Argument",
+        "Project",
+        "Filter",
+        "Project",
+        "Unwind",
+        "Conditional Variable Length Traverse | (origin)-[@anon_2:RELATES_TO",
+        "Filter",
+        "Node By Index Scan | (origin:Episodic)",
+        "Project",
+        "Argument"
+      ]
+    },
+    {
+      "ops": [
+        "edge_bfs_d3"
+      ],
+      "cypher": "CALL { MATCH path = (origin:Entity)-[:RELATES_TO|MENTIONS*1..3]->(:Entity) WHERE origin.uuid IN $bfs_origin_node_uuids UNWIND relationships(path) AS e WITH e WHERE type(e) = 'RELATES_TO' RETURN e UNION MATCH path = (origin:Episodic)-[:RELATES_TO|MENTIONS*1..3]->(:Entity) WHERE origin.uuid IN $bfs_origin_node_uuids UNWIND relationships(path) AS e WITH e WHERE type(e) = 'RELATES_TO' RETURN e } WITH *, startNode(e) AS n, endNode(e) AS m WHERE n:Entity AND m:Entity AND ((e.invalid_at IS NULL)) AND e.group_id IN $group_ids RETURN \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes LIMIT $limit",
+      "operators": [
+        "Limit",
+        "Project",
+        "Filter",
+        "Project",
+        "Apply",
+        "Argument",
+        "Project",
+        "Distinct",
+        "Union",
+        "Project",
+        "Filter",
+        "Project",
+        "Unwind",
+        "Conditional Variable Length Traverse | (origin)-[@anon_0:MENTIONS",
+        "Filter",
+        "Node By Index Scan | (origin:Entity)",
+        "Project",
+        "Argument",
+        "Project",
+        "Filter",
+        "Project",
+        "Unwind",
+        "Conditional Variable Length Traverse | (origin)-[@anon_2:RELATES_TO",
+        "Filter",
+        "Node By Index Scan | (origin:Episodic)",
+        "Project",
+        "Argument"
+      ]
+    },
+    {
+      "ops": [
+        "episode_write"
+      ],
+      "cypher": "\n            MATCH (n:Entity {uuid: $source_node_uuid})-[e:RELATES_TO]->(m:Entity {uuid: $target_node_uuid})\n        \n            RETURN\n            \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes",
+      "operators": [
+        "Project",
+        "Filter",
+        "Conditional Traverse | (n)-[e:RELATES_TO]->(m:Entity)",
+        "Filter",
+        "Node By Index Scan | (n:Entity)"
+      ]
+    },
+    {
+      "ops": [
+        "episode_write"
+      ],
+      "cypher": "CALL db.idx.fulltext.queryRelationships('RELATES_TO', $query) YIELD relationship AS e, score WITH *, startNode(e) AS n, endNode(e) AS m WHERE n:Entity AND m:Entity AND e.uuid in $edge_uuids AND e.group_id IN $group_ids RETURN \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes ORDER BY e.uuid IN $promoted_uuids DESC, score DESC LIMIT $limit",
+      "operators": [
+        "Limit",
+        "Sort",
+        "Project",
+        "Filter",
+        "Project",
+        "Edge By Fulltext Index Scan"
+      ]
+    },
+    {
+      "ops": [
+        "episode_write"
+      ],
+      "cypher": "MATCH ()-[e:RELATES_TO]->() WHERE e.group_id IN $group_ids WITH e, (2 - vec.cosineDistance(e.fact_embedding, vecf32($search_vector)))/2 AS score WHERE score > $min_score WITH *, startNode(e) AS n, endNode(e) AS m WHERE n:Entity AND m:Entity AND e.uuid in $edge_uuids RETURN \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes ORDER BY score DESC LIMIT $limit",
+      "operators": [
+        "Limit",
+        "Sort",
+        "Project",
+        "Filter",
+        "Project",
+        "Filter",
+        "Project",
+        "Filter",
+        "Edge By Index Scan | (@anon_0)-[e:RELATES_TO]->(@anon_1)"
+      ]
+    },
+    {
+      "ops": [
+        "episode_write"
+      ],
+      "cypher": "CALL db.idx.fulltext.queryRelationships('RELATES_TO', $query) YIELD relationship AS e, score WITH *, startNode(e) AS n, endNode(e) AS m WHERE n:Entity AND m:Entity AND e.group_id IN $group_ids RETURN \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes ORDER BY e.uuid IN $promoted_uuids DESC, score DESC LIMIT $limit",
+      "operators": [
+        "Limit",
+        "Sort",
+        "Project",
+        "Filter",
+        "Project",
+        "Edge By Fulltext Index Scan"
+      ]
+    },
+    {
+      "ops": [
+        "episode_write"
+      ],
+      "cypher": "MATCH ()-[e:RELATES_TO]->() WHERE e.group_id IN $group_ids WITH e, (2 - vec.cosineDistance(e.fact_embedding, vecf32($search_vector)))/2 AS score WHERE score > $min_score WITH *, startNode(e) AS n, endNode(e) AS m WHERE n:Entity AND m:Entity RETURN \n        e.uuid AS uuid,\n        n.uuid AS source_node_uuid,\n        m.uuid AS target_node_uuid,\n        e.group_id AS group_id,\n        e.created_at AS created_at,\n        e.name AS name,\n        e.fact AS fact,\n        e.episodes AS episodes,\n        e.expired_at AS expired_at,\n        e.valid_at AS valid_at,\n        e.invalid_at AS invalid_at,\n    properties(e) AS attributes ORDER BY score DESC LIMIT $limit",
+      "operators": [
+        "Limit",
+        "Sort",
+        "Project",
+        "Filter",
+        "Project",
+        "Filter",
+        "Project",
+        "Filter",
+        "Edge By Index Scan | (@anon_0)-[e:RELATES_TO]->(@anon_1)"
+      ]
+    },
+    {
+      "ops": [
+        "episode_write"
+      ],
+      "cypher": "\n                UNWIND $episodes AS episode\n                MERGE (n:Episodic {uuid: episode.uuid})\n                SET n = {uuid: episode.uuid, name: episode.name, group_id: episode.group_id, source_description: episode.source_description, source: episode.source, content: episode.content, \n                entity_edges: episode.entity_edges, created_at: episode.created_at, valid_at: episode.valid_at}\n                RETURN n.uuid AS uuid\n            ",
+      "operators": [
+        "Project",
+        "Commit",
+        "Update",
+        "Merge | (n:Episodic),",
+        "Unwind",
+        "Filter",
+        "Include Pending | (n:Episodic)",
+        "Node By Index Scan | (n:Episodic)",
+        "Argument"
+      ]
+    },
+    {
+      "ops": [
+        "episode_write"
+      ],
+      "cypher": "\n                            UNWIND $nodes AS node\n                            MERGE (n:Entity {uuid: node.uuid})\n                            SET n:Entity\n                            SET n = node\n                            WITH n, node\n                            SET n.name_embedding = vecf32(node.name_embedding)\n                            RETURN n.uuid AS uuid\n                            ",
+      "operators": [
+        "Project",
+        "Commit",
+        "Update",
+        "Project",
+        "Commit",
+        "Update",
+        "Merge | (n:Entity),",
+        "Unwind",
+        "Filter",
+        "Include Pending | (n:Entity)",
+        "Node By Index Scan | (n:Entity)",
+        "Argument"
+      ]
+    },
+    {
+      "ops": [
+        "episode_write"
+      ],
+      "cypher": "\n        UNWIND $episodic_edges AS edge\n        MATCH (episode:Episodic {uuid: edge.source_node_uuid})\n        MATCH (node:Entity {uuid: edge.target_node_uuid})\n        MERGE (episode)-[e:MENTIONS {uuid: edge.uuid}]->(node)\n        SET\n            e.group_id = edge.group_id,\n            e.created_at = edge.created_at\n        RETURN e.uuid AS uuid\n    ",
+      "operators": [
+        "Project",
+        "Commit",
+        "Update",
+        "Merge | (episode)-[e:MENTIONS]->(node),",
+        "Filter",
+        "Node By Index Scan | (node:Entity)",
+        "Filter",
+        "Node By Index Scan | (episode:Episodic)",
+        "Unwind",
+        "Filter",
+        "Expand Into | (episode)-[e:MENTIONS]->(node:Entity)",
+        "Argument"
+      ]
+    },
+    {
+      "ops": [
+        "episode_write"
+      ],
+      "cypher": "\n                UNWIND $entity_edges AS edge\n                MATCH (source:Entity {uuid: edge.source_node_uuid})\n                MATCH (target:Entity {uuid: edge.target_node_uuid})\n                MERGE (source)-[r:RELATES_TO {uuid: edge.uuid}]->(target)\n                SET r = edge\n                SET r.fact_embedding = vecf32(edge.fact_embedding)\n                WITH r, edge\n                RETURN edge.uuid AS uuid\n            ",
+      "operators": [
+        "Project",
+        "Project",
+        "Commit",
+        "Update",
+        "Merge | (source)-[r:RELATES_TO]->(target),",
+        "Filter",
+        "Node By Index Scan | (target:Entity)",
+        "Filter",
+        "Node By Index Scan | (source:Entity)",
+        "Unwind",
+        "Filter",
+        "Expand Into | (source)-[r:RELATES_TO]->(target:Entity)",
+        "Argument"
+      ]
+    }
+  ],
+  "endpoint": "redis://127.0.0.1:32824"
+}

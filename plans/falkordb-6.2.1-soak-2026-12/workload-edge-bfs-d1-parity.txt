@@ -1,0 +1,11 @@
+e8be5d35-790d-4d58-917c-3cd957e2b657 {'equal': True, 'n418': 3, 'n621': 3, 't418': ['Query internal execution time: 36.819578 milliseconds'], 't621': ['Query internal execution time: 255.768423 milliseconds']}
+ba088671-8b87-4f75-b60f-3daca4d01c84 {'equal': True, 'n418': 21, 'n621': 21, 't418': ['Query internal execution time: 15.691991 milliseconds'], 't621': ['Query internal execution time: 253.086735 milliseconds']}
+ccc90fcf-0b56-4379-908e-d6f91b2faf66 {'equal': True, 'n418': 12, 'n621': 12, 't418': ['Query internal execution time: 6.080491 milliseconds'], 't621': ['Query internal execution time: 246.114252 milliseconds']}
+71751bb8-7ff6-419f-abd5-75592997446d {'equal': True, 'n418': 3, 'n621': 3, 't418': ['Query internal execution time: 47.771639 milliseconds'], 't621': ['Query internal execution time: 230.415731 milliseconds']}
+8bdb5b53-1c24-40f6-813a-a6ee87392b97 {'equal': True, 'n418': 117, 'n621': 117, 't418': ['Query internal execution time: 29.910816 milliseconds'], 't621': ['Query internal execution time: 252.660817 milliseconds']}
+cc67e912-6393-4457-ab23-39cb305d05ba {'equal': True, 'n418': 42, 'n621': 42, 't418': ['Query internal execution time: 51.233220 milliseconds'], 't621': ['Query internal execution time: 243.398803 milliseconds']}
+147026a3-3937-4d82-a45e-dfbcf18e321f {'equal': True, 'n418': 30, 'n621': 30, 't418': ['Query internal execution time: 20.727140 milliseconds'], 't621': ['Query internal execution time: 240.795785 milliseconds']}
+2a7d5041-a06a-45f6-bb10-8fa34aa5e99a {'equal': True, 'n418': 3, 'n621': 3, 't418': ['Query internal execution time: 23.135390 milliseconds'], 't621': ['Query internal execution time: 247.696877 milliseconds']}
+eff01958-1749-4ef5-965a-9034297fe896 {'equal': True, 'n418': 2964, 'n621': 2964, 't418': ['Query internal execution time: 49.546304 milliseconds'], 't621': ['Query internal execution time: 253.228032 milliseconds']}
+528c458f-c632-4466-821c-0682499e805e {'equal': True, 'n418': 57, 'n621': 57, 't418': ['Query internal execution time: 15.806341 milliseconds'], 't621': ['Query internal execution time: 260.883578 milliseconds']}
+all_equal True
