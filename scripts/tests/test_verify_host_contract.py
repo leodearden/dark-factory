@@ -68,8 +68,12 @@ P_HOST_CONFIG = """
 """
 
 
-def _roster(tmp_path: Path, *, df: str | None = None, p_host_config: str = P_HOST_CONFIG) -> Path:
+def _roster(
+    tmp_path: Path, *, df: str | None = None, p_host_config: str = P_HOST_CONFIG,
+    waived: dict[str, str] | None = None,
+) -> Path:
     df = df if df is not None else str(tmp_path / 'host' / 'df')
+    waived_line = f'    waived: {json.dumps(waived)}\n' if waived else ''
     text = f"""\
 hosts:
   box:
@@ -78,7 +82,7 @@ hosts:
     wrapper_env:
       ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS: '600'
       SPACED: 'a b'
-    projects:
+{waived_line}    projects:
       p:
         git_remote: box
         config_path: /srv/host/p.yaml
@@ -270,6 +274,17 @@ class TestRenderRefuses:
         roster = tmp_path / 'verify-hosts.yaml'
         roster.write_text('hosts: [unclosed\n')
         assert str(roster) in self._refused(tmp_path, roster)
+
+    def test_a_waiver_naming_no_requirement(self, tmp_path: Path) -> None:
+        message = self._refused(tmp_path, _roster(tmp_path, waived={'memry': 'typo'}))
+        assert all(word in message for word in ('box', 'memry'))
+
+
+def test_the_tracked_example_builds_a_host_spec_for_every_host() -> None:
+    roster = load_roster(REPO_ROOT / 'config' / 'verify-hosts.example.yaml')
+    assert roster.hosts
+    for name in roster.hosts:
+        _contract().HostSpec.from_roster(roster, name)
 
 
 class TestPins:
@@ -571,3 +586,58 @@ class TestPerHostYaml:
 class TestNoCredentials:
     def test_an_agent_credential_file_fails(self, scene: Scene) -> None:
         assert scene.changed('no_credentials', _set('credentials_present', True)) == 'fail'
+
+
+MEMORY_WAIVER = 'ruled 2026-11-28 (esc-1)'
+
+
+def _waiving_memory(roster_text: str) -> str:
+    head, tail = roster_text.split('  box:\n', 1)
+    return f"{head}  box:\n    waived: {{memory: '{MEMORY_WAIVER}'}}\n{tail}"
+
+
+WAIVED_ROSTER = _waiving_memory(VERDICT_ROSTER)
+
+
+def _scene_in(tmp_path: Path, subdir: str, roster_text: str) -> Scene:
+    directory = tmp_path / subdir
+    directory.mkdir()
+    return Scene(directory, roster_text)
+
+
+class TestWaivers:
+    def test_a_waived_failing_row_reports_waived_with_its_reason_and_what_it_observed(self, tmp_path: Path) -> None:
+        short_of_memory = _set('mem_available_kib', 19 * GIB_IN_KIB)
+        verdicts = {}
+        for subdir, roster_text in (('plain', VERDICT_ROSTER), ('waived', WAIVED_ROSTER)):
+            scene = _scene_in(tmp_path, subdir, roster_text)
+            facts = scene.baseline()
+            short_of_memory(facts)
+            verdicts[subdir] = scene.verdict('memory', scene.observation(facts))
+        plain, waived = verdicts['plain'], verdicts['waived']
+        assert plain.verdict == 'fail'
+        assert plain.waiver_reason is None
+        assert waived.verdict == 'waived'
+        assert waived.waiver_reason == MEMORY_WAIVER
+        assert (waived.observed, waived.needed) == (plain.observed, plain.needed)
+
+    def test_a_waived_row_that_passes_stays_ok_without_a_reason(self, tmp_path: Path) -> None:
+        verdict = Scene(tmp_path, WAIVED_ROSTER).verdict('memory')
+        assert (verdict.verdict, verdict.waiver_reason) == ('ok', None)
+
+    def test_a_waived_row_that_warns_stays_warn(self, tmp_path: Path) -> None:
+        verdict = Scene(tmp_path, _waiving_memory(UNSTATED_ROSTER)).verdict('memory')
+        assert (verdict.verdict, verdict.waiver_reason) == ('warn', None)
+
+    def test_a_waiver_leaves_every_other_row_alone(self, tmp_path: Path) -> None:
+        scene = Scene(tmp_path, WAIVED_ROSTER)
+        facts = scene.baseline()
+        _set('disk_free_gib', 49)(facts)
+        disk = scene.verdict('disk', scene.observation(facts))
+        assert (disk.verdict, disk.waiver_reason) == ('fail', None)
+        for row in scene.contract.REQUIREMENTS:
+            if row.id != 'memory':
+                assert scene.verdict(row.id).waiver_reason is None, row.id
+
+    def test_the_waived_map_reaches_the_host_spec(self, tmp_path: Path) -> None:
+        assert Scene(tmp_path, WAIVED_ROSTER).spec.waived == {'memory': MEMORY_WAIVER}
