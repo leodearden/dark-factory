@@ -3268,6 +3268,13 @@ entries:
     origin_phase: ops
     manifested_phase: ops
     note: watcher-rearm.sh was launched with --timeout 3600 and exited 137 (killed by the harness) during the blocking L1 wait, consistent with the entry's documented Bash-kill-of-long-wait mismatch. Digest is thin (n_user_turns 0, guard trips with empty detail), so this is a partial match.
+  - date: '2026-12-01'
+    project: dark_factory
+    session: 8f93b2c4-05db-487d-9148-d3f5fa9fede6/subagents/agent-a4738256f684ab174
+    origin_phase: ops
+    manifested_phase: ops
+    note: 'The watcher''s wait loop runs into the harness''s Bash time limits: a chained `sleep 240` is blocked, and the agent then improvises liveness checks (`pgrep`, `tail --pid`) inside 119s timeouts. This matches the entry''s 2-min Bash kill and improvised liveness-check mechanisms, though the digest concerns a merge-test sweep watcher rather than the escalation watcher.'
+    evidence_quote: 'Blocked: sleep 240 followed by: cd /home/leo/src/dark-factory/data/rotating-merge-test-schedule-2026-12-01/U1b ls -la sweep_j* tail -1 sweep_journal.txt cut -c1-60. To wait for a condition, use Monitor with an until-loop'
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261031
@@ -14468,6 +14475,26 @@ entries:
     manifested_phase: unknown
     note: Guard trip rows render as bare 'blocked:' with the matched substring missing, matching the title's mechanism of guard signals rendered as bare templates.
     evidence_quote: '- (record 47) blocked:'
+  - date: '2026-12-01'
+    project: dark_factory
+    session: dcdd4229-e91c-4a49-abe1-1fe557b5f8a7
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: structured-facts-at-failure
+    note: The digest renders the guard trip and the not-found signals as bare templates with the matched substring missing. The guard line ends at 'blocked:' with no reason, and the not-found lines carry only the generic phrase.
+    evidence_quote: '- (record 722) blocked:
+
+
+      ## Not Found
+
+      - (record 60) no such file or directory'
+  - date: '2026-12-01'
+    project: dark_factory
+    session: 9ab84843-33c1-42dc-ad44-78f0a62db6e5
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The guard trip renders as a bare 'blocked:' template with no matched detail after the colon, which is the bare-template pattern this entry names. The digest is a single line, so this rests on one observation.
+    evidence_quote: '- (record 69) blocked:'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -25284,6 +25311,20 @@ entries:
     manifested_phase: unknown
     note: Digest shows an orchestrated-task sub-agent (0 user turns) logging repeated not-found errors with no other diagnostic signal, which is the symptom this entry names. The digest does not show the underlying cause, so phases are unknown.
     evidence_quote: (record 189) no such file or directory
+  - date: '2026-12-01'
+    project: dark_factory
+    session: 36aff8ef-11d9-4354-90ac-4a0ae652c1d5
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated worktree task with six not_found signals, all 'does not exist' or 'no such file or directory', and no other diagnostic signal. The agent probed .task/iterations.jsonl in a worktree where it is absent.
+    evidence_quote: 'wc: .task/iterations.jsonl: No such file or directory'
+  - date: '2026-12-01'
+    project: dark_factory
+    session: 9480549d-f050-48ce-acd5-dabe0e4052a9
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session in a task worktree (cwd .worktrees/4037) records repeated 'no such file or directory' not-found signals, while tool_error, self_correct, and interrupt are all zero. The digest gives no phase evidence, so both phases are unknown.
+    evidence_quote: '- (record 33) no such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -26654,6 +26695,13 @@ entries:
     manifested_phase: unknown
     note: Agent repeatedly polls background test runs (step-2 and step-4 logs) with foreground Bash tail calls instead of a blocking wait primitive. The digest names the polling pattern but not the phase, so phases are unknown.
     evidence_quote: 'Bash x4: {"command": "tail -c 300 /tmp/6748-step2.log", "description": "Check step-2 test progress"}'
+  - date: '2026-12-01'
+    project: dark_factory
+    session: 8f93b2c4-05db-487d-9148-d3f5fa9fede6/subagents/agent-a4738256f684ab174
+    origin_phase: ops
+    manifested_phase: ops
+    note: The watcher busy-polls a long-running background process (pid 3190349) through repeated foreground Bash calls wrapping `timeout ... tail --pid`, rather than using a blocking wait primitive. The harness itself directs the agent to Monitor or run_in_background.
+    evidence_quote: 'Bash x4: {"command": "timeout 118 tail --pid=3190349 -f /dev/null; date -u +%T; tail -1 /home/leo/src/dark-factory/data/rotating-merge-test-schedule-2026-12-01/U1b/sweep_journal.txt | cut -c1-25", "timeout": 120000}'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -29894,6 +29942,20 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: Digest shows an orchestrated-task sub-agent's read-only git log Bash call denied under don't-ask mode, the mechanism this entry names. The digest does not show the verify-failure diagnosis or blind guessing from the title, and it gives no phase evidence.
+    evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
+  - date: '2026-12-01'
+    project: dark_factory
+    session: de3230a6-6a38-4b97-a32c-e90c87e08f9a
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: An orchestrated-task session's read-only `git ls-tree` Bash call was denied by don't-ask permission mode, and the agent then fell back to guessing paths and globbing, which is the mechanism this entry names.
+    evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
+  - date: '2026-12-01'
+    project: dark_factory
+    session: c2b6bb9b-1dea-4fe0-8c61-2e62475e62b4
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-task session has its read-only git inspection Bash calls denied in don't-ask mode (records 43 and 70), matching the entry's named mechanism. The digest does not show a verify failure or the phase, so both phases are unknown.
     evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
   filed_tickets:
   - ticket: null
