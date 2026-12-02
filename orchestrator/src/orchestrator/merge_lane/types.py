@@ -32,6 +32,7 @@ from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvi
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.vouching_verdict import (
     LandingAttribution,
     VouchingVerdict,
@@ -2006,6 +2007,8 @@ class LandingCandidate:
     ``built_commit`` to offer the warm base (task 6696).
     ``chain_vouch`` is the green chain tip's verdict the chain links land on,
     or ``None`` when the verify chained nothing (task 7810).
+    ``typecheck_coverage`` is the passed type gate this landing may rest on,
+    which decides its post-landing type-check (task 10998).
     """
 
     item: RealMergeItem
@@ -2017,6 +2020,7 @@ class LandingCandidate:
     docs_superseded: tuple[str, ...] = ()
     own_verify_passed: bool = False
     chain_vouch: VouchingVerdict | None = None
+    typecheck_coverage: TypecheckCoverage | None = None
 
     @property
     def built_commit(self) -> str | None:
@@ -2640,6 +2644,9 @@ class InflightVerifyResult:
                   is InflightStatus.RUNNER_UNAVAILABLE; the defaults elsewhere.
     tip_vouch   : the verdict a green chain tip renders for the requests it
                   adopts (task 7810); ``None`` on every other exit.
+    typecheck_coverage: the passed verify's type gate, on the commit it
+                  verified (the tip on a chain), when its runner reported the
+                  tree; ``None`` otherwise (task 10998).
     """
 
     outcome: MergeOutcome | None
@@ -2651,6 +2658,7 @@ class InflightVerifyResult:
     kind: RunnerUnavailableKind = 'transport'
     identity: GateIdentityPair | None = None
     tip_vouch: VouchingVerdict | None = None
+    typecheck_coverage: TypecheckCoverage | None = None
 
     def __post_init__(self) -> None:
         """Enforce status is restricted to the 3 verify-result sentinels (task

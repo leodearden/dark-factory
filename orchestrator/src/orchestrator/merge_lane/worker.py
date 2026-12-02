@@ -207,6 +207,7 @@ from orchestrator.merge_lane.tip_relation import (
     resolve_divergent,
 )
 from orchestrator.merge_lane.train_selection import select_train_members
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
     CHAIN_FAULT_REASONS,
     NO_DEEP_PLACEMENT,
@@ -14192,6 +14193,7 @@ class SpeculativeMergeWorker:
         spec_warm: bool,
         landed_sha: str,
         main_sha: str,
+        typecheck_coverage: TypecheckCoverage | None = None,
     ) -> None:
         """Finalize *item* as landed by its own verified commit, which a later landing carried onto main.
 
@@ -14221,6 +14223,7 @@ class SpeculativeMergeWorker:
             log_label=' (already on main)',
             merged_branch_tip=item.merged_branch_tip,
             advanced_sha=landed_sha,
+            typecheck_coverage=typecheck_coverage,
         )
         self._resolve_or_drop_abandoned(req, outcome)
         if outcome.status == 'done':
@@ -14908,6 +14911,7 @@ class SpeculativeMergeWorker:
                 verified_commit=merge_commit,
                 own_verify_passed=own_verify_passed(vr, chain_adopted=entry.chain_adopted),
                 chain_vouch=tip_vouch_of(vr),
+                typecheck_coverage=vr.typecheck_coverage if vr is not None else None,
             ))
             return advanced
 
@@ -15100,6 +15104,7 @@ class SpeculativeMergeWorker:
             ),
             merged_branch_tip=item.merged_branch_tip,
             advanced_sha=advanced_sha,
+            typecheck_coverage=candidate.typecheck_coverage,
         )
         # ── task 3186 (PRD δ), task 7810: the deep verify's yield ──
         # Stamped BEFORE the resolve, because the resolve is what
@@ -15201,6 +15206,7 @@ class SpeculativeMergeWorker:
             await self._finalize_landed_by_successor(
                 item, candidate.merge_wt, spec_warm=candidate.spec_warm,
                 landed_sha=current_sha, main_sha=rebased_onto,
+                typecheck_coverage=candidate.typecheck_coverage,
             )
             return True
         # INV-3 (task 6273): the rebase superseded current_sha; it will never be on main.

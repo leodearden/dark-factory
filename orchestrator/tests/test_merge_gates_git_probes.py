@@ -218,12 +218,14 @@ def event_store(tmp_path: Path) -> EventStore:
     return EventStore(tmp_path / 'runs.db', run_id='run-6411')
 
 
-def _assert_single_train_tagged_row(event_store: EventStore, outcome: OutcomeKind) -> None:
+def _assert_single_train_tagged_row(
+    event_store: EventStore, outcome: OutcomeKind, **landing_keys: str,
+) -> None:
     rows = event_store.fetch_events_by_type(EventType.merge_attempt)
     assert len(rows) == 1, rows
     row = rows[0]
     assert (row['task_id'], row['phase'], row['data']) == (
-        TASK_ID, 'merge', {'outcome': outcome, **TRAIN_TAGS},
+        TASK_ID, 'merge', {'outcome': outcome, **TRAIN_TAGS, **landing_keys},
     )
     assert row['duration_ms'] is not None
     assert PRETEND_ELAPSED_MS <= row['duration_ms'] <= PRETEND_ELAPSED_MS + REAL_ELAPSED_CEILING_MS
@@ -246,7 +248,7 @@ async def test_done_landing_records_one_merge_attempt_row(
     )
 
     assert outcome.status == 'done'
-    _assert_single_train_tagged_row(event_store, OutcomeKind.done)
+    _assert_single_train_tagged_row(event_store, OutcomeKind.done, post_landing_typecheck='ran')
 
 
 @pytest.mark.asyncio

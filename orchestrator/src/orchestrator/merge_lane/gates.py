@@ -56,6 +56,11 @@ from orchestrator.merge_lane.reverify_gate_decision import (
     ReverifyGateReason,
     emit_reverify_gate_decision,
 )
+from orchestrator.merge_lane.typecheck_coverage import (
+    PostLandingTypecheck,
+    TypecheckCoverage,
+    post_landing_typecheck,
+)
 from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
@@ -255,6 +260,7 @@ def _emit_merge_attempt(
     skew_evidence: SkewEvidence | None = None,
     gate_clearance: GateClearance | None = None,
     conflict_evidence: ConflictEvidence | None = None,
+    post_landing_typecheck: PostLandingTypecheck | None = None,
 ) -> None:
     """Emit a ``merge_attempt`` event for the given outcome.
 
@@ -318,6 +324,11 @@ def _emit_merge_attempt(
     When omitted (every non-conflict call site), no key is added -- existing
     callers' payloads stay byte-identical.
 
+    *post_landing_typecheck* is what a ``done`` landing did about the
+    post-landing type-check (task 10998), written under
+    ``'post_landing_typecheck'``.  When omitted (every other row), no key is
+    added.
+
     This helper is deliberately disposition-AGNOSTIC about evidence: it writes
     whatever bundle it is handed, and deciding *when* to emit at all is the
     caller's guard. That is what lets one code path serve both the
@@ -339,6 +350,8 @@ def _emit_merge_attempt(
             data['probe_host'] = probe_host
         if gate_clearance is not None:
             data['gate_clearance'] = gate_clearance.value
+        if post_landing_typecheck is not None:
+            data['post_landing_typecheck'] = post_landing_typecheck.value
         if skew_evidence is not None:
             for key, items in (
                 ('failing_tests', skew_evidence.failing_tests),
@@ -955,6 +968,7 @@ class _PostAdvanceContext:
     chain_ctx: _GenerationChainContext | None
     merged_branch_tip: str | None
     log_label: str
+    post_landing_typecheck: PostLandingTypecheck = PostLandingTypecheck.ran
 
 
 async def _run_equivalence_gate(ctx: _PostAdvanceContext) -> GateVerdict:
@@ -1026,7 +1040,13 @@ async def _auto_chain_on_equivalence_blocked(ctx: _PostAdvanceContext) -> MergeO
 
 
 async def _run_pyright_gate(ctx: _PostAdvanceContext) -> GateVerdict:
-    """Decision-3 post-merge unscoped type-check gate."""
+    """Decision-3 post-merge unscoped type-check gate, skipped for a covered landing."""
+    if ctx.post_landing_typecheck is not PostLandingTypecheck.ran:
+        logger.info(
+            'Task %s%s: post-merge unscoped type-check skipped on %s (%s)',
+            ctx.req.task_id, ctx.log_label, ctx.advanced_sha[:12], ctx.post_landing_typecheck,
+        )
+        return GateVerdict.ok()
     pyright_result = await _check_post_merge_pyright(
         ctx.advanced_sha, ctx.git_ops, ctx.req.config, ctx.req.module_configs,
         task_id=ctx.req.task_id,
@@ -1080,6 +1100,7 @@ async def _finalize_advanced_merge(
     chain_ctx: _GenerationChainContext | None = None,
     merged_branch_tip: str | None = None,
     advanced_sha: str | None = None,
+    typecheck_coverage: TypecheckCoverage | None = None,
 ) -> MergeOutcome:
     """Post-advance success block shared by MergeWorker and SpeculativeMergeWorker.
 
@@ -1120,6 +1141,11 @@ async def _finalize_advanced_merge(
     itself: ``worker.py::SpeculativeMergeWorker._finalize_landed_by_successor``
     passes a verified commit a later landing already carried onto main, so
     there *advanced_sha* is on main but behind its tip (task 7196).
+
+    *typecheck_coverage* is the passed merge verify's type gate this landing
+    may rest on; ``typecheck_coverage.py::post_landing_typecheck`` decides
+    from it whether the pyright gate runs (task 10998).  ``None`` (trains,
+    and every landing whose verify reported no tree) runs it.
     """
     cas_retries.pop(req.task_id, None)
     timeouts.pop(req.task_id, None)
@@ -1156,6 +1182,7 @@ async def _finalize_advanced_merge(
     if resolved_merged_tip is None and await _commit_is_linear(git_ops, advanced_sha):
         allow_worktree_head_fallback = False
 
+    typecheck = await _decide_post_landing_typecheck(git_ops, advanced_sha, typecheck_coverage)
     ctx = _PostAdvanceContext(
         git_ops=git_ops,
         req=req,
@@ -1170,6 +1197,7 @@ async def _finalize_advanced_merge(
         chain_ctx=chain_ctx,
         merged_branch_tip=merged_branch_tip,
         log_label=log_label,
+        post_landing_typecheck=typecheck,
     )
 
     # Declarative post-advance gate chain (task λ): iterate the registered
@@ -1230,6 +1258,7 @@ async def _finalize_advanced_merge(
         duration_ms=_elapsed_ms(started_monotonic),
         train_id=train_id,
         member_task_ids=member_task_ids,
+        post_landing_typecheck=ctx.post_landing_typecheck,
     )
     # γ2: clean landing — reset the per-branch generation chain counter
     # so consecutive tip-advances count is cleared for this branch.
@@ -1248,6 +1277,32 @@ async def _finalize_advanced_merge(
     note_queue_verified_main_tip(git_ops.project_root, advanced_sha)
     push_status = await git_ops.push_main()
     return MergeOutcome('done', merge_sha=advanced_sha, push_status=push_status)
+
+
+async def _decide_post_landing_typecheck(
+    git_ops: GitOps, advanced_sha: str, coverage: TypecheckCoverage | None,
+) -> PostLandingTypecheck:
+    """Read the git facts ``post_landing_typecheck`` decides *advanced_sha* on.
+
+    Without a *coverage* nothing is read.  The gated commit's tree and the
+    ancestry are read only when the landed tree is not the gate's own.
+    """
+    if coverage is None:
+        return PostLandingTypecheck.ran
+    landed_tree = await _tree_of(advanced_sha, git_ops.project_root)
+    gate_commit_tree: str | None = None
+    landed_below_gate = False
+    if landed_tree != coverage.gate_tree:
+        gate_commit_tree = await _tree_of(coverage.gate_commit, git_ops.project_root)
+        landed_below_gate = (
+            await git_ops.is_ancestor_checked(advanced_sha, coverage.gate_commit) is True
+        )
+    return post_landing_typecheck(
+        coverage,
+        landed_tree=landed_tree,
+        gate_commit_tree=gate_commit_tree,
+        landed_below_gate=landed_below_gate,
+    )
 
 
 async def _map_advance_failure(
