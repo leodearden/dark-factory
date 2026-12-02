@@ -55,6 +55,8 @@ from fused_memory.middleware.pack_judge import (
     JudgeCall,
     PackGroup,
     PackVerdict,
+    VerdictDegrade,
+    VerdictKind,
     judge_pack,
     render_pack_member,
 )
@@ -360,46 +362,83 @@ def _merged_items(tasks: Sequence[HeldTask]) -> tuple[FollowupItem, ...]:
     return merged
 
 
-def _rewritten_row(
-    group: PackGroup,
-    pack: CandidatePack,
-    held: Mapping[int, HeldTask],
-    run: _Run,
-    call: JudgeCall,
-) -> PackProposal:
-    """The proposal one group of the judge's makes: its members rewritten into their survivor."""
-    members = [held[task_id].member for task_id in group.member_ids]
-    survivor = survivor_of(members)
-    tasks = [held[task_id] for task_id in _survivor_first(survivor, group.member_ids)]
-    return PackProposal(
-        run_id=run.run_id,
-        project_id=run.project_id,
-        pack_key=pack_key(members),
-        generator=pack.generator,
-        key=pack.key,
-        survivor_id=survivor,
-        members=tuple(_image(held[task_id]) for task_id in group.member_ids),
-        union_keys=tuple(sorted({key for member in members for key in member.lock_keys})),
-        rewrite=RewrittenTask(
-            title=group.title,
-            description=group.description,
-            details=group.details,
-            files_to_modify=sorted({path for task in tasks for path in task.files}),
-            priority=held[survivor].priority,
-        ),
-        items=_merged_items(tasks),
-        rider_decline_hints=tuple(
-            hint for hint in pack.rider_decline_hints if hint[0] in group.member_ids
-        ),
-        verdict='pack',
-        justification=group.justification,
-        degraded=None,
-        raw_output=call.raw_output,
-        judge_model=call.model,
-        harness_version=call.harness_version,
-        cost_usd=call.cost_usd,
-        mode_at_proposal=run.mode,
-    )
+@dataclass(frozen=True)
+class _Judged:
+    """One judged pack: the pack, the call that judged it, the run it was judged in, the held pool."""
+
+    pack: CandidatePack
+    call: JudgeCall
+    run: _Run
+    held: Mapping[int, HeldTask]
+
+    def row(
+        self,
+        member_ids: Sequence[int],
+        *,
+        survivor: int,
+        verdict: VerdictKind,
+        justification: str,
+        degraded: VerdictDegrade | None,
+        rewrite: RewrittenTask | None,
+        items: tuple[FollowupItem, ...],
+    ) -> PackProposal:
+        """The ledger row over *member_ids*, keyed, imaged and bounded by those members alone."""
+        members = [self.held[task_id].member for task_id in member_ids]
+        return PackProposal(
+            run_id=self.run.run_id,
+            project_id=self.run.project_id,
+            pack_key=pack_key(members),
+            generator=self.pack.generator,
+            key=self.pack.key,
+            survivor_id=survivor,
+            members=tuple(_image(self.held[task_id]) for task_id in member_ids),
+            union_keys=tuple(sorted({key for member in members for key in member.lock_keys})),
+            rewrite=rewrite,
+            items=items,
+            rider_decline_hints=tuple(
+                hint for hint in self.pack.rider_decline_hints if hint[0] in member_ids
+            ),
+            verdict=verdict,
+            justification=justification,
+            degraded=degraded,
+            raw_output=self.call.raw_output,
+            judge_model=self.call.model,
+            harness_version=self.call.harness_version,
+            cost_usd=self.call.cost_usd,
+            mode_at_proposal=self.run.mode,
+        )
+
+    def unrewritten(self, verdict: PackVerdict) -> PackProposal:
+        """A reject, or a split's parent: the whole pack as judged, rewritten into nothing."""
+        return self.row(
+            self.pack.members,
+            survivor=self.pack.survivor,
+            verdict=verdict.verdict,
+            justification=verdict.justification,
+            degraded=verdict.degraded,
+            rewrite=None,
+            items=(),
+        )
+
+    def rewritten(self, group: PackGroup) -> PackProposal:
+        """The proposal one group of the judge's makes: its members rewritten into their survivor."""
+        survivor = survivor_of([self.held[task_id].member for task_id in group.member_ids])
+        tasks = [self.held[task_id] for task_id in _survivor_first(survivor, group.member_ids)]
+        return self.row(
+            group.member_ids,
+            survivor=survivor,
+            verdict='pack',
+            justification=group.justification,
+            degraded=None,
+            rewrite=RewrittenTask(
+                title=group.title,
+                description=group.description,
+                details=group.details,
+                files_to_modify=sorted({path for task in tasks for path in task.files}),
+                priority=self.held[survivor].priority,
+            ),
+            items=_merged_items(tasks),
+        )
 
 
 def judgement_rows(
@@ -410,10 +449,15 @@ def judgement_rows(
     run: _Run,
 ) -> tuple[PackProposal, tuple[PackProposal, ...]]:
     """The ledger rows one judged pack makes: the judged row, and a split's groups."""
-    if verdict.verdict != 'pack':
-        raise ValueError(f'the sweep does not yet record a {verdict.verdict!r} verdict')
-    (group,) = verdict.groups
-    return _rewritten_row(group, pack, held, run, call), ()
+    judged = _Judged(pack=pack, call=call, run=run, held=held)
+    match verdict.verdict:
+        case 'pack':
+            (group,) = verdict.groups
+            return judged.rewritten(group), ()
+        case 'reject':
+            return judged.unrewritten(verdict), ()
+        case 'split':
+            return judged.unrewritten(verdict), tuple(judged.rewritten(g) for g in verdict.groups)
 
 
 @dataclass
