@@ -41,7 +41,10 @@ included; now the marked tests/scripts guards do not run at task role for it,
 so for that leg this is a coverage regression, caught only at the merge gate.
 Task 8503 owns the fix;
 `tests/scripts/test_task_role_floor_narrows_every_leg.py::test_the_scripts_floor_runs_the_tests_scripts_guards`
-is a strict xfail that turns red when it lands.
+is a strict xfail that turns red when it lands. Two of those tests/scripts
+guards, the atomic-write renamer guard and the repo-wide guard-family census,
+now run at every task-role verify as merge screen checks in
+`scripts/merge_screen.yaml` (task 12420), so for them the gap is closed.
 
 Known gap: task 5654 moved the whole-tree gates out of shared/tests, scripts/tests
 and tests/scripts into tests/repo_guards. While they lived in shared/tests they
