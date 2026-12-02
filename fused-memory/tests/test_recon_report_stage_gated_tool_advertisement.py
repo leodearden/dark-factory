@@ -13,13 +13,9 @@ contract equally invisible failures, and this module asserts BOTH:
   test_recon_amend_tool_advertisement.py exists to catch, one namespace over).
 
 The stage-agnostic server-level listing (`RECON_REPORT_INSTRUCTIONS`) is NOT a
-substitute channel for the HOLDS arm. The claude CLI truncates FastMCP server
-`instructions` at 2048 characters; `RECON_REPORT_INSTRUCTIONS` is ~7560, so both
-stage-gated tool NAMES survive (they sit in the `Tools:` roster near the top)
-while every numbered entry carrying their call shape, gating and error codes
-falls past the cut and reaches no agent. The stage prompts are passed as the
-system prompt and are subject to no such cap, so they are the only channel that
-can carry the contract.
+substitute channel for the HOLDS arm. It is held under the CLI's
+server-instructions cap and so, by design, carries only each tool's name and
+stage gating, never its call shape. The stage prompts carry the contract.
 
 There is deliberately NO hand-maintained tool list here, and no hand-maintained
 parameter list either. The (tool, stage) matrix is DERIVED from
@@ -190,8 +186,8 @@ class TestStageGatedToolAdvertisementMatchesTheDisallowLists:
             'can call it. `--disallowed-tools` OMITS denied tools rather than rejecting '
             'calls, so an unadvertised held tool is indistinguishable from one the stage '
             'does not have: the agent never learns it exists. Advertise it in the stage '
-            'prompt — the server-level RECON_REPORT_INSTRUCTIONS listing is truncated by '
-            'the CLI at 2048 chars and does not reach the agent with the call shape.'
+            'prompt — the server-level RECON_REPORT_INSTRUCTIONS listing carries no call '
+            'shapes by design, so the stage prompt must.'
         )
 
     @pytest.mark.parametrize(

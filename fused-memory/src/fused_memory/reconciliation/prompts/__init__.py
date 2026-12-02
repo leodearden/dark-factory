@@ -66,15 +66,11 @@ destroys entities and edges exclusively sourced from that episode.\
 # rejecting a call, so a held-but-unadvertised tool is indistinguishable from
 # one the stage does not have: there is nothing for the agent to probe.
 #
-# The stage-agnostic server-level listing is NOT the channel for this. The
-# claude CLI truncates FastMCP server `instructions` at 2048 characters and
-# RECON_REPORT_INSTRUCTIONS (server/recon_report.py) is ~7560: the tool NAME
-# survives in the roster line near the top, while the numbered entry carrying
-# its call shape, its two-id contract and its error codes sits past the cut and
-# reaches no agent. The stage prompt is passed as the system prompt and is
-# subject to no such cap, so this block is the ONLY channel that delivers the
-# contract — which is why it states the call shape in full rather than
-# deferring to the server listing.
+# The stage-agnostic server-level listing is NOT the channel for this: held
+# under shared/src/shared/mcp_server_instructions.py::CLIENT_INSTRUCTIONS_CAP,
+# RECON_REPORT_INSTRUCTIONS (server/recon_report.py) deliberately carries only
+# tool names and stage gating, never call shapes. So this block states the call
+# shape and the two-id contract in full rather than deferring to the listing.
 #
 # SHARED between Stage 1 and Stage 2 because every sentence below is true
 # verbatim in both: the holding map, the two-id contract, and the reasons
@@ -213,12 +209,11 @@ REFERENT_DECLARATION_GUIDANCE = render_referent_declaration_guidance()
 # different HOLDING SETS (Stage 1 + Stage 2 vs. Stage 2 alone); one merged block
 # would force this text into Stage 1.
 #
-# The server-level listing is not an alternative channel: the claude CLI truncates
-# FastMCP server `instructions` at 2048 characters and RECON_REPORT_INSTRUCTIONS
-# (server/recon_report.py) is ~7560, so this tool's numbered entry — the one carrying
-# its "Stage-2 ONLY" gating and both evidence arms — falls past the cut and reaches no
-# agent. Only the roster line naming it survives. That is why the text below states
-# the contract in full instead of pointing at the listing.
+# The server-level listing is not an alternative channel: held under
+# shared/src/shared/mcp_server_instructions.py::CLIENT_INSTRUCTIONS_CAP,
+# RECON_REPORT_INSTRUCTIONS (server/recon_report.py) carries only this tool's name and
+# its Stage-2-ONLY gating, never its evidence arms or call shape. That is why the text
+# below states the contract in full instead of pointing at the listing.
 #
 # MUST NOT contain the literal '## Available Tools' — build_stage2_system_prompt
 # raises RuntimeError unless that sentinel appears exactly once in
@@ -1130,8 +1125,8 @@ def _render_recon_report_tool_guidance(
     if extra:
         bullets = '\n'.join(f'- `{render_call(tool)}`' for tool in extra)
         sections.append(
-            '\nAlso registered on this server (see the server instructions for full'
-            f' semantics):\n{bullets}'
+            '\nAlso registered on this server (see each tool description for its full'
+            f' contract):\n{bullets}'
         )
 
     return ''.join(sections)

@@ -232,7 +232,9 @@ class TestEveryRegisteredToolIsDocumented:
     """Every live-registered recon-report tool is named in RECON_REPORT_INSTRUCTIONS.
 
     RECON_REPORT_INSTRUCTIONS is the SERVER-level listing FastMCP hands to any
-    MCP client on connect — it is stage-agnostic, so it is the one surface that
+    MCP client on connect, and it arrives whole because
+    test_server_instructions_fit_client_cap.py holds the served text under the
+    client cap — it is stage-agnostic, so it is the one surface that
     must cover ALL registered tools regardless of which stage may call them.
     Unlike the generated guidance block, it is hand-written prose that is never
     generated from the signatures, which makes this assertion fully independent
@@ -922,7 +924,9 @@ class TestEveryRegisteredToolReachesTheAgentSomehow:
     surface its classification requires:
 
     - ALL of them in ``RECON_REPORT_INSTRUCTIONS`` — the stage-agnostic
-      server-level listing FastMCP hands any MCP client on connect.
+      server-level listing FastMCP hands any MCP client on connect, which
+      arrives whole because test_server_instructions_fit_client_cap.py holds
+      the served text under the client cap.
     - every SHARED-GUIDANCE tool additionally in
       ``render_recon_report_tool_guidance()`` — the block interpolated into all
       three stage prompts, which is the only surface a stage agent actually
