@@ -2438,10 +2438,14 @@ ssh leo-laptop env ORCH_GATE_BIN=/home/leo/src/dark-factory-gate/<code-sha>/.ven
     orchestrator verify-lanes reset --config /home/leo/.config/orchestrator/reify-laptop.yaml
 ```
 
-`<code-sha>` is the CODE-SHA of reify's unit in
-`scripts/orchestrator-watchdog.py --report`. Its gate directory exists only
-once that orchestrator has run a remote verify on that commit, so
-`ssh leo-laptop ls /home/leo/src/dark-factory-gate` first. A plain
+`<code-sha>` is the full 40-digit sha of the commit reify's orchestrator
+runs, which names its gate directory. The CODE-SHA column of
+`scripts/orchestrator-watchdog.py --report` shows only its first 12 digits,
+sometimes followed by a `?` or `*` flag, so pasting CODE-SHA in as it stands
+gives a path that does not exist. Drop any flag and list the full name:
+`ssh leo-laptop ls -d '/home/leo/src/dark-factory-gate/<CODE-SHA>*'`. The
+gate directory exists only once that orchestrator has run a remote verify on
+that commit, so `No such file or directory` means none has yet. A plain
 `orchestrator` with no `ORCH_GATE_BIN` runs the shared `df_checkout_path`
 tree instead. That tree is not the code that runs verifies and may lack the
 command. `status` is read-only and prints one JSON object: the lane root,
@@ -2512,6 +2516,10 @@ threshold of 2 absorbs. Reset after:
 - a power loss on the host, which can leave half-written build outputs;
 - a clock step on the host, which breaks the timestamps that freshness
   checks read.
+
+The in-service check exits 1 with `diverged` when any lane run in its window
+disagreed, so after a reset that follows a divergence, re-run it with
+`--since` set to the time of the reset.
 
 ### Verify-host disk hygiene (leo-laptop, task 7269)
 
