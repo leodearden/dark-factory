@@ -1,7 +1,8 @@
 """Tests for dashboard.data.tasks.fetch_statuses.
 
 It walks ``get_statuses``' pagination envelope to one complete status map and
-holds no cache of its own (task 5587).
+holds no cache of its own (task 5587). Since task 9310 it reads the statuses
+of the ids its caller names, never the whole population.
 """
 
 from __future__ import annotations
@@ -53,7 +54,9 @@ class TestFetchStatusesPaging:
         canned = CannedMCP(status_map=population, status_page_size=2000)
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
-            result = await fetch_statuses(dummy_client, dummy_config, '/proj/big')
+            result = await fetch_statuses(
+                dummy_client, dummy_config, '/proj/big', ids=canned.status_map,
+            )
 
         assert result == population, (
             f'expected all {len(population)} statuses merged into one map, '
@@ -77,7 +80,9 @@ class TestFetchStatusesPaging:
                            status_page_size=2000)
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
-            await fetch_statuses(dummy_client, dummy_config, '/proj/big')
+            await fetch_statuses(
+                dummy_client, dummy_config, '/proj/big', ids=canned.status_map,
+            )
 
         requests = self._statuses_calls(canned)
         assert [args.get('offset') for args in requests] == [0, 2000, 4000], (
@@ -114,7 +119,9 @@ class TestFetchStatusesPaging:
                            short_page_by=1)
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
-            result = await fetch_statuses(dummy_client, dummy_config, '/proj/clamped')
+            result = await fetch_statuses(
+                dummy_client, dummy_config, '/proj/clamped', ids=population,
+            )
 
         assert result == population, f'a skipped window under-reports, got {result}'
         offsets = [args.get('offset') for args in self._statuses_calls(canned)]
@@ -144,7 +151,9 @@ class TestFetchStatusesPaging:
             return page
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=_recorded):
-            await fetch_statuses(dummy_client, dummy_config, '/proj/tiled')
+            await fetch_statuses(
+                dummy_client, dummy_config, '/proj/tiled', ids=canned.status_map,
+            )
 
         assert len(envelopes) > 1, envelopes
         for before, after in zip(envelopes, envelopes[1:], strict=False):
@@ -182,7 +191,9 @@ class TestFetchStatusesPaging:
             return page
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=_inconsistent):
-            result = await fetch_statuses(dummy_client, dummy_config, '/proj/clipped')
+            result = await fetch_statuses(
+                dummy_client, dummy_config, '/proj/clipped', ids=canned.status_map,
+            )
 
         assert result.get('offline') is True, (
             f'an inconsistent page must refuse the read, got a map of {len(result)}'
@@ -213,7 +224,9 @@ class TestFetchStatusesPaging:
             return page
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=_garbled):
-            result = await fetch_statuses(dummy_client, dummy_config, '/proj/garbled')
+            result = await fetch_statuses(
+                dummy_client, dummy_config, '/proj/garbled', ids=canned.status_map,
+            )
 
         assert result.get('offline') is True, (
             f'an unreadable envelope must refuse the read, got a map of {len(result)}'
@@ -241,7 +254,9 @@ class TestFetchStatusesPaging:
             return {**page, 'statuses': statuses}
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=_one_bad_id):
-            result = await fetch_statuses(dummy_client, dummy_config, '/proj/odd')
+            result = await fetch_statuses(
+                dummy_client, dummy_config, '/proj/odd', ids=canned.status_map,
+            )
 
         assert result == {1: 'done', 2: 'done', 3: 'done'}
 
@@ -274,7 +289,9 @@ class TestFetchStatusesPaging:
             return {**page, 'pagination': envelope}
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=_uncounted):
-            result = await fetch_statuses(dummy_client, dummy_config, '/proj/uncounted')
+            result = await fetch_statuses(
+                dummy_client, dummy_config, '/proj/uncounted', ids=canned.status_map,
+            )
 
         assert result.get('offline') is True, (
             f'an uncounted page must refuse the read, got a map of {len(result)}'
@@ -306,7 +323,9 @@ class TestFetchStatusesPaging:
             return {**page, 'pagination': {**page['pagination'], 'has_more': True}}
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=_endless):
-            result = await fetch_statuses(dummy_client, dummy_config, '/proj/endless')
+            result = await fetch_statuses(
+                dummy_client, dummy_config, '/proj/endless', ids=population,
+            )
 
         assert result.get('offline') is True, result
         assert 'budget' in str(result.get('error', '')).lower(), result
@@ -331,7 +350,9 @@ class TestFetchStatusesPaging:
         canned = CannedMCP(status_map=population)
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
-            result = await fetch_statuses(dummy_client, dummy_config, '/proj/old')
+            result = await fetch_statuses(
+                dummy_client, dummy_config, '/proj/old', ids=population,
+            )
 
         assert result == population
         assert len(canned.calls_to('get_statuses')) == 1, (
@@ -356,7 +377,9 @@ class TestFetchStatusesPaging:
         canned.fail_when = lambda call: call['args'].get('offset') == 2000
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
-            result = await fetch_statuses(dummy_client, dummy_config, '/proj/broken')
+            result = await fetch_statuses(
+                dummy_client, dummy_config, '/proj/broken', ids=canned.status_map,
+            )
 
         assert result.get('offline') is True, (
             f'a truncated walk must not be served as a map, got {type(result)} '
@@ -371,10 +394,10 @@ class TestFetchStatusesPaging:
                            status_page_size=1)
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
-            first = await fetch_statuses(dummy_client, dummy_config, '/proj/A')
+            first = await fetch_statuses(dummy_client, dummy_config, '/proj/A', ids=(1, 2))
             assert isinstance(first, dict)
             first.clear()
-            second = await fetch_statuses(dummy_client, dummy_config, '/proj/A')
+            second = await fetch_statuses(dummy_client, dummy_config, '/proj/A', ids=(1, 2))
 
         assert second == {1: 'done', 2: 'pending'}, (
             f'the map was mutated through the returned reference: {second}'
@@ -394,10 +417,95 @@ class TestFetchStatusesPaging:
         canned = CannedMCP(status_map={1: 'done'}, status_page_size=2000)
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
-            await fetch_statuses(dummy_client, dummy_config, '/proj/A')
-            await fetch_statuses(dummy_client, dummy_config, '/proj/A')
+            await fetch_statuses(dummy_client, dummy_config, '/proj/A', ids=(1,))
+            await fetch_statuses(dummy_client, dummy_config, '/proj/A', ids=(1,))
 
         assert len(canned.calls_to('get_statuses')) == 2, (
             'a cached read would collapse these to one, and the unit above '
             'would then serve a map older than the as_of it stamps'
         )
+
+
+class TestFetchStatusesByIds:
+    """The ids read: only the named ids cross the wire and come back (task 9310)."""
+
+    async def test_ids_cross_the_wire_sorted_as_strings_beside_the_safe_page_size(
+        self, dummy_client, dummy_config,
+    ):
+        from shared.status_paging import STATUSES_SAFE_PAGE_SIZE
+
+        from dashboard.data.tasks import fetch_statuses
+
+        canned = CannedMCP(status_map={3: 'done', 11: 'pending', 2: 'review'})
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            await fetch_statuses(
+                dummy_client, dummy_config, '/proj/ids', ids={11, 3, 2}, timeout=1.0,
+            )
+
+        [args] = [call['args'] for call in canned.calls_to('get_statuses')]
+        assert args['ids'] == ['2', '3', '11']
+        assert args['page_size'] == STATUSES_SAFE_PAGE_SIZE
+        assert args['project_root'] == '/proj/ids'
+
+    async def test_the_answer_maps_int_ids_to_statuses(self, dummy_client, dummy_config):
+        from dashboard.data.tasks import fetch_statuses
+
+        canned = CannedMCP(status_map={3: 'done', 11: 'pending'})
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            result = await fetch_statuses(dummy_client, dummy_config, '/p', ids=[3, 11])
+
+        assert result == {3: 'done', 11: 'pending'}
+
+    async def test_an_id_the_server_omits_is_absent(self, dummy_client, dummy_config):
+        """get_statuses omits an unknown id; the reader does not invent one."""
+        from dashboard.data.tasks import fetch_statuses
+
+        canned = CannedMCP(status_map={3: 'done'})
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            result = await fetch_statuses(dummy_client, dummy_config, '/p', ids=[3, 99])
+
+        assert result == {3: 'done'}
+
+    @pytest.mark.parametrize('ids', [(), set(), frozenset(), []])
+    async def test_no_ids_answers_empty_without_a_call(self, dummy_client, dummy_config, ids):
+        from dashboard.data.tasks import fetch_statuses
+
+        canned = CannedMCP(status_map={3: 'done'})
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            result = await fetch_statuses(dummy_client, dummy_config, '/p', ids=ids)
+
+        assert result == {}
+        assert canned.calls == []
+
+    async def test_a_paged_answer_repeats_the_ids_on_every_page(
+        self, dummy_client, dummy_config,
+    ):
+        from dashboard.data.tasks import fetch_statuses
+
+        population = {tid: 'done' for tid in range(1, 11)}
+        canned = CannedMCP(status_map=population, status_page_size=4)
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            result = await fetch_statuses(dummy_client, dummy_config, '/p', ids=population)
+
+        assert result == population
+        pages = [call['args'] for call in canned.calls_to('get_statuses')]
+        assert [args['offset'] for args in pages] == [0, 4, 8]
+        expected_ids = [str(tid) for tid in sorted(population)]
+        assert all(args['ids'] == expected_ids for args in pages), pages
+
+    async def test_a_broken_page_returns_the_offline_marker(self, dummy_client, dummy_config):
+        from dashboard.data.tasks import fetch_statuses
+
+        population = {tid: 'done' for tid in range(1, 11)}
+        canned = CannedMCP(status_map=population, status_page_size=4)
+        canned.fail_when = lambda call: call['args'].get('offset') == 4
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            result = await fetch_statuses(dummy_client, dummy_config, '/p', ids=population)
+
+        assert result.get('offline') is True, result
