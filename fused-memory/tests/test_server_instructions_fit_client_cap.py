@@ -12,16 +12,22 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from fastmcp import Client
 from shared.mcp_server_instructions import CLIENT_INSTRUCTIONS_CAP
 
 from fused_memory.server.recon_report import ReconReportState, create_recon_report_server
+from fused_memory.server.tools import create_mcp_server
 
 
 def _recon_report_server() -> Any:
     return create_recon_report_server(ReconReportState(ttl_seconds=300, clock=lambda: 0.0))
+
+
+def _fused_memory_server() -> Any:
+    return create_mcp_server(AsyncMock())
 
 
 async def served_instructions(build_server: Callable[[], Any]) -> str | None:
@@ -34,7 +40,10 @@ async def served_instructions(build_server: Callable[[], Any]) -> str | None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ('server_name', 'build_server'),
-    [pytest.param('recon-report', _recon_report_server, id='recon-report')],
+    [
+        pytest.param('recon-report', _recon_report_server, id='recon-report'),
+        pytest.param('fused-memory', _fused_memory_server, id='fused-memory'),
+    ],
 )
 async def test_served_instructions_fit_the_client_cap(server_name, build_server):
     instructions = await served_instructions(build_server)
