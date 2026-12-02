@@ -649,6 +649,13 @@ CREATE TABLE IF NOT EXISTS main_sweep_cold_control (
     verdict_at  TEXT NOT NULL,
     swept_sha   TEXT NOT NULL
 );
+
+-- Task 8560: the end of the last digest window, so the first digest after a
+-- restart opens where the previous one closed (plans/instruments-honesty-prd.md decision 6).
+CREATE TABLE IF NOT EXISTS digest_window (
+    singleton      INTEGER PRIMARY KEY CHECK (singleton = 1),
+    window_end_iso TEXT NOT NULL
+);
 """ + _SHADOW_CELLS_SCHEMA
 
 
@@ -1259,6 +1266,46 @@ class RunStore:
         if verdict_at.tzinfo is None:
             return verdict_at.replace(tzinfo=UTC)
         return verdict_at
+
+    # ------------------------------------------------------------------ #
+    # Digest window (task 8560)                                           #
+    # ------------------------------------------------------------------ #
+
+    def save_digest_window_end(self, window_end: datetime) -> None:
+        """Persist (last wins) the end of the last digest window; written by harness.py::Harness._maybe_write_digest step 13.
+
+        Raises:
+            ValueError: *window_end* is naive; nothing is written.
+        """
+        if window_end.tzinfo is None:
+            raise ValueError(
+                f'window_end must be timezone-aware; got naive {window_end.isoformat()!r}'
+            )
+        conn = self._connect()
+        try:
+            conn.execute(
+                'INSERT OR REPLACE INTO digest_window (singleton, window_end_iso) VALUES (1, ?)',
+                (window_end.astimezone(UTC).isoformat(),),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def load_digest_window_end(self) -> datetime | None:
+        """The aware end of the last digest window, or ``None``; read by harness.py::Harness._restore_digest_window_end."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                'SELECT window_end_iso FROM digest_window WHERE singleton = 1'
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        window_end = datetime.fromisoformat(row[0])
+        if window_end.tzinfo is None:
+            return window_end.replace(tzinfo=UTC)
+        return window_end
 
     # ------------------------------------------------------------------ #
     # Shadow-eval cells (plans/live-shadow-eval-prd.md C1, task 5382)    #
