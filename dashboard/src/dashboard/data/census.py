@@ -105,7 +105,7 @@ absorbed into another member.
 
 
 class CensusVocabularyError(ValueError):
-    """A status map carried a value outside ``TaskStatus``.
+    """A status map or a status-count reply carried a value outside ``TaskStatus``.
 
     Raised rather than absorbed, deliberately. Dropping the row would
     under-report ``total`` silently — the class of uniform lie this module
@@ -113,9 +113,10 @@ class CensusVocabularyError(ValueError):
     every consumer is being written against, falsifying ``total ==
     sum(counts.values())`` either way.
 
-    Being pure, :func:`build_census` cannot degrade gracefully itself, and it
-    does not need to: the access layer above wraps the call, catches this, and
-    serves the census as an ``unknown``/``stale``
+    Being pure, :func:`build_census` and :func:`census_from_counts` cannot
+    degrade gracefully themselves, and they do not need to: the layer above
+    (``task_snapshot._census_half`` for the counts) wraps the call, catches
+    this, and serves the census as an ``unknown``/``stale``
     :class:`~dashboard.data.datum.Datum` carrying this message verbatim as its
     ``reason``. That is what makes the failure visible instead of fatal —
     and because that message then crosses the wire on every poll, its SIZE is

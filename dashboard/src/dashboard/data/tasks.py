@@ -444,9 +444,9 @@ async def fetch_tasks(
     20).  An offline marker is returned to the caller that met the failure and
     stored nowhere, so the very next call retries.  Every call shapes its rows
     afresh, so no caller shares a list with another through this read.  A
-    caller pairing this read with :func:`fetch_statuses` measures both halves
-    live, and ``task_snapshot``'s ``skew_seconds`` reports the gap between
-    them.
+    caller pairing this read with :func:`fetch_status_counts` measures both
+    halves live, and ``task_snapshot``'s ``skew_seconds`` reports the gap
+    between them.
 
     **Server-side narrowing.**  *statuses* is forwarded to the ``get_tasks``
     MCP tool and is added to the arguments dict only when actually requested,
@@ -604,50 +604,49 @@ async def fetch_statuses(
     config: DashboardConfig,
     project_root: str | bytes | os.PathLike[str],
     *,
-    ids: Collection[int] | None = None,
+    ids: Collection[int],
     timeout: float = DEFAULT_PER_CALL_TIMEOUT,
 ) -> Mapping[Any, Any]:
-    """Fetch a compact ``{int(id): status}`` map for *project_root* via MCP.
+    """Fetch ``{int(id): status}`` for the *ids* of *project_root* via MCP.
 
-    With *ids*, only those tasks' statuses are read, filtered server-side; an
-    id the store does not hold is absent from the answer, and an empty
-    collection answers ``{}`` without a call. The read is bounded by its
-    caller's id set: ``task_snapshot``'s referenced read and
-    ``prd_population``'s confirmation read. Without *ids* the whole
-    population is walked; that path goes once no caller uses it.
+    Only those tasks' statuses are read, filtered server-side; an id the store
+    does not hold is absent from the answer, and an empty collection answers
+    ``{}`` without a call. *ids* is required: the read is bounded by its
+    caller's id set (``task_snapshot``'s referenced read and
+    ``prd_population``'s confirmation read), and nothing reads the whole
+    population this way.
 
     Returns ``{'offline': True, 'error': str}`` if every server fails, or if
-    any page of the walk does — a partial map is never served as a complete
+    any page of the read does — a partial map is never served as a complete
     one (see ``shared/src/shared/status_paging.py::walk_status_pages``).
 
-    **Paging.** The map is assembled by walking
-    ``shared/src/shared/status_paging.py::STATUSES_SAFE_PAGE_SIZE``-sized
-    pages, because an unpaginated read
-    of a large population is rejected wholesale by the MCP transport.  An id
-    set larger than one page is walked the same way, the ids repeated on every
-    page.  Each page is one HTTP request; the WALK is one operation, and the
-    caller bounds it as one — see ``task_snapshot.UNIT_MCP_STAGES``.
+    **Paging.** An id set larger than
+    ``shared/src/shared/status_paging.py::STATUSES_SAFE_PAGE_SIZE`` is read in
+    pages of that size, because an oversized read is rejected wholesale by the
+    MCP transport; the ids are repeated on every page.  Each page is one HTTP
+    request; the READ is one operation, and the caller bounds it as one — see
+    ``task_snapshot.UNIT_MCP_STAGES``.
 
     **No cache.** Reads are live.  The consumer above owns a 15 s TTL over the
     whole snapshot unit, and a second TTL under it is the duplicated staleness
-    the one-datum-one-path PRD removes: it would let that unit serve a map
+    the one-datum-one-path PRD removes: it would let that unit serve statuses
     older than the ``as_of`` it stamps.  The returned mapping is freshly
-    built by the walk, so a caller may mutate it freely.
+    built, so a caller may mutate it freely.
 
     **Per-request budget.** *timeout* bounds ONE page request and is threaded
     into :func:`dashboard.data.memory.mcp_tool_call` exactly as ``fetch_tasks``
     threads its own, defaulting to the same shared
     ``DEFAULT_PER_CALL_TIMEOUT``.  Left on ``mcp_tool_call``'s 10 s default a
     single page could alone exceed the per-project budget its caller's
-    arithmetic claims to bound.  It is deliberately NOT a whole-walk bound:
-    that belongs to the caller, which wraps the walk in one
-    ``asyncio.wait_for`` (``task_snapshot``, design decision 2), and the two
-    layers are complementary rather than redundant.
+    arithmetic claims to bound.  It is deliberately NOT a whole-read bound:
+    that belongs to the caller, which wraps the read in one
+    ``asyncio.wait_for``, and the two layers are complementary rather than
+    redundant.
     """
-    if ids is not None and not ids:
+    if not ids:
         return {}
     project_root_str = str(project_root)
-    filter_args = {} if ids is None else {'ids': [str(task_id) for task_id in sorted(ids)]}
+    asked = [str(task_id) for task_id in sorted(ids)]
 
     async def _page(url: str, offset: int) -> StatusPage[int]:
         """Read ONE page from *url*, shaped and with its envelope kept."""
@@ -655,7 +654,7 @@ async def fetch_statuses(
             client, url, 'get_statuses',
             {
                 'project_root': project_root_str,
-                **filter_args,
+                'ids': asked,
                 'page_size': STATUSES_SAFE_PAGE_SIZE,
                 'offset': offset,
             },
@@ -674,7 +673,7 @@ async def fetch_statuses(
         return StatusPage(out, len(raw), result.get('pagination'))
 
     async def _call(url: str) -> dict[int, str]:
-        """Read the whole map from ONE url, pinned for the duration of the walk."""
+        """Read every page from ONE url, pinned for the duration of the read."""
         return await walk_status_pages(functools.partial(_page, url), project_root_str)
 
     return await first_success(

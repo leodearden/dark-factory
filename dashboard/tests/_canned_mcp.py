@@ -1,8 +1,8 @@
 """The fused-memory substrate dashboard tests drive task reads against.
 
 Shared by every test that patches ``dashboard.data.tasks.mcp_tool_call`` so
-the real ``fetch_tasks`` / ``fetch_statuses`` / cache / fan-out path runs
-underneath — one faithful emulation rather than a hand-rolled fake per test
+the real ``fetch_tasks`` / ``fetch_status_counts`` / ``fetch_statuses`` /
+cache / fan-out path runs underneath — one faithful emulation rather than a hand-rolled fake per test
 module. Its own fidelity tests live in
 ``tests/test_task_snapshot.py::TestCannedMCP``. :func:`canned_get_tasks_result`
 builds the canned two-row ``get_tasks`` answer the cache, narrowing and

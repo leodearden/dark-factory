@@ -1770,15 +1770,15 @@ class TestShapeOneProjectNarrowing:
                 'arithmetic in test_tasks_budget.py does not describe it'
             )
 
-    async def test_the_census_comes_from_the_map_not_the_rows(
+    async def test_the_census_comes_from_the_counts_not_the_rows(
         self, monkeypatch, tmp_path, dummy_client
     ):
-        """(c) The status map has terminal tasks the ROWS can never contain.
+        """(c) The status counts tally terminal tasks the ROWS can never contain.
 
         A count derived from the returned rows is provably wrong here — the
         rows are narrowed to ACTIVE server-side, so every one of the 20 done
         tasks is invisible to them. That is the whole reason the count comes
-        from the compact seam.
+        from the count read.
         """
         rows = [_raw_row(1, 'in-progress')]
         rows += [_raw_row(i, 'done') for i in range(100, 120)]  # 20 done rows
@@ -1793,7 +1793,7 @@ class TestShapeOneProjectNarrowing:
         emitted_done = [r for r in active if r.get('status') == 'done']
         assert emitted_done == [], 'sanity: the rows really are ACTIVE-only'
         assert _measured_census(snapshot).counts[TaskStatus.DONE] == 20, (
-            'the done count must come from the compact status map (20), not '
+            'the done count must come from the status counts (20), not '
             f'from the {len(emitted_done)} done rows the render fetched'
         )
         assert _measured_census(snapshot).total == 21

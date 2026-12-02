@@ -275,8 +275,8 @@ async def api_tasks(
     - ``TASKS_OFFLINE_PROJECTS`` — the roots whose fetch DEMONSTRABLY failed.
       Non-empty with ``TASKS_OFFLINE`` false is the normal partial case.
     - ``TASKS_COUNT_UNKNOWN_PROJECTS`` — roots whose ACTIVE rows loaded fine
-      but whose census has NO value to show: the compact status map did not
-      load and there is no last good one, so the census is UNKNOWN. Neither
+      but whose census has NO value to show: the status-count read failed
+      and there is no last good census, so the census is UNKNOWN. Neither
       offline nor degraded: without a list of their own they would render as a
       healthy project with a confident "0 done".
     - ``TASKS_COUNT_STALE_PROJECTS`` — roots whose row read did not fail and

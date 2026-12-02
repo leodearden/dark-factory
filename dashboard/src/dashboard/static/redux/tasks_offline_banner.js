@@ -93,8 +93,8 @@ function countPhrase(k, total) {
  *                (a project can fail while a different one times out).
  *   'count-unknown'
  *              — the rows for these roots are current, but their census has
- *                no value: the compact status map failed with no last good
- *                one to serve, so the done count was never measured and the
+ *                no value: the status-count read failed with no last good
+ *                census to serve, so the done count was never measured and the
  *                terminal window was skipped. Neither offline nor degraded,
  *                so it never claims an outage either. Without this notice
  *                such a project renders as healthy with a confident "0 done".
