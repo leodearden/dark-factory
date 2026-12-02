@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import uuid
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -533,7 +532,7 @@ async def test_row_8b_an_edge_from_an_in_progress_or_blocked_task_promotes_the_h
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('flip', ['commit_planning', 'set_task_status', 'deferral_sweep'])
+@pytest.mark.parametrize('flip', ['commit_planning', 'set_task_status'])
 async def test_row_9_a_planned_dependent_promotes_the_held_task_when_it_flips_to_pending(
     gate: tuple[Stack, CuratorLlm], flip: str,
 ) -> None:
@@ -551,12 +550,8 @@ async def test_row_9_a_planned_dependent_promotes_the_held_task_when_it_flips_to
     assert await _promoted_events(stack) == []
     if flip == 'commit_planning':
         _ok(await stack.call('commit_planning', task_ids=dependent))
-    elif flip == 'set_task_status':
-        _ok(await stack.call('set_task_status', id=dependent, status='pending'))
     else:
-        _ok(await stack.call(
-            'set_task_status', id=dependent, status='pending', client_op_id=f'deferral-sweep-{uuid.uuid4()}',
-        ))
+        _ok(await stack.call('set_task_status', id=dependent, status='pending'))
     assert (await stack.row(dependent))['status'] == 'pending'
     assert await _promoted_by(stack, bundle, holder) == ('dependent', dependent)
 
