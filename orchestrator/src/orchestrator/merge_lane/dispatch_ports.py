@@ -24,6 +24,7 @@ from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
 from orchestrator.merge_lane.tested_tree import TestedTree
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
     CapPermit,
     ChainPlan,
@@ -60,9 +61,12 @@ class DispatchCustody:
     requeue_from_verify: Callable[[RealMergeItem, InflightEntrySlot | None], Awaitable[None]]
     bench_from_verify: Callable[[InflightEntrySlot | None, RunnerUnavailable], Awaitable[None]]
     bench_unavailable_runner: Callable[[str, RunnerUnavailable], None]
-    adopt_head_on_tip_authority: Callable[[RealMergeItem, VouchingVerdict], Awaitable[object]]
-    """``(tip, verdict)``: claim the head inside the green chain *tip*, which
-    then lands on *verdict* (tasks 3186, 7810)."""
+    adopt_head_on_tip_authority: Callable[
+        [RealMergeItem, VouchingVerdict, TypecheckCoverage | None], Awaitable[object],
+    ]
+    """``(tip, verdict, coverage)``: claim the head inside the green chain
+    *tip*, which then lands on *verdict* (tasks 3186, 7810) with the tip's
+    type-gate *coverage* (task 10998)."""
     admission_halted: Callable[[], bool]
     requeue_built_item: Callable[[SpeculativeItem], None]
     retire_item: Callable[[str], None]

@@ -2234,6 +2234,11 @@ class InflightEntry:
                      names the verdict on the head's outcome.  Never set on a
                      chain LINK — links are landed by the walk and never had
                      an ``InflightEntry`` at all.
+    tip_typecheck_coverage: the green tip's type-gate coverage, written only
+                     together with ``vouched_by`` (task 10998).  Should the two
+                     ever disagree the result is fail-safe: a coverage without
+                     a vouch is still checked by ancestry, and a vouch without
+                     a coverage runs the post-landing type-check.
     verify_base    : the :class:`VerifyBaseFacts` this entry's verify forwarded
                      to classification, published by the verify itself
                      through :class:`InflightEntrySlot` (task 5447).  ``None``
@@ -2269,6 +2274,7 @@ class InflightEntry:
     permit: SpecPermit | None = None        # ζ: speculation-slot token owned by PermitLedger; threaded/released by η
     chain: ChainResult | None = None        # γ (task 3185): the deep chain this verify was redirected onto
     vouched_by: VouchingVerdict | None = None  # δ (task 3186): the green tip's verdict this HEAD lands on
+    tip_typecheck_coverage: TypecheckCoverage | None = None  # task 10998: the green tip's type gate
     verify_wt: VerifyWorktreeHandle | None = None  # the worktree the verify holds until taken (3186, 11485)
     spec_warm: bool = False                 # δ (task 3186): warmth of an ADOPTED head's published merge_wt
     verify_base: VerifyBaseFacts | None = None

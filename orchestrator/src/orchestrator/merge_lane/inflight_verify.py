@@ -916,10 +916,11 @@ class InflightVerifyRun:
             verdict = VouchingVerdict(
                 request_id=req.request_id, merge_sha=self._merge_commit, host=self._lease.name,
             )
-            await lane.custody.adopt_head_on_tip_authority(self._item, verdict)
+            coverage = self._typecheck_coverage()
+            await lane.custody.adopt_head_on_tip_authority(self._item, verdict, coverage)
             return InflightVerifyResult(
                 outcome=None, merge_wt=self._item.merge_wt, spec_warm=False, tip_vouch=verdict,
-                typecheck_coverage=self._typecheck_coverage(),
+                typecheck_coverage=coverage,
             )
         logger.info(
             'Task %s: deep tip verify end (tip=%s, items=%d, passed=False) '
