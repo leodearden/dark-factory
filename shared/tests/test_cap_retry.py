@@ -22,6 +22,7 @@ from _usage_gate_test_helpers import scripted_invoke
 
 import shared.cli_invoke as cli_invoke_module
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
+from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_invoke import (
     _CAP_HIT_COOLDOWN_SECS,
     _MAX_CAP_COOLDOWN_SECS,
@@ -3223,6 +3224,72 @@ class TestNonPoolBackendAuthRejectionIsTerminal:
             got = await invoke_with_cap_retry(
                 gate, 'lbl', invoke_fn=cli, backend='pi',
                 park_on_frozen_pool=False, prompt='hi',
+            )
+
+        assert got.success is True
+        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-b']
+        assert gate.auth_failed_account_names == ('a',)
+
+
+_ENDPOINT_ROUTES = [
+    pytest.param(
+        {'env_overrides': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:8317', 'ANTHROPIC_AUTH_TOKEN': 'proxy-key'}},
+        id='env-base-url-and-token',
+    ),
+    pytest.param({'env_overrides': {'ANTHROPIC_BASE_URL': 'http://127.0.0.1:8317'}}, id='env-base-url-only'),
+    pytest.param({'env_overrides': {'ANTHROPIC_AUTH_TOKEN': 'proxy-key'}}, id='env-token-only'),
+    pytest.param(
+        {'endpoint': ClaudeEndpoint(base_url='http://127.0.0.1:8317', auth_token='proxy-key')},
+        id='endpoint-kwarg',
+    ),
+]
+
+
+@pytest.mark.asyncio
+class TestEndpointRoutedClaudeLeavesThePoolAlone:
+    """A claude invocation sent to an explicit endpoint (``endpoint=``, or an
+    endpoint variable in ``env_overrides``) presents that endpoint's
+    credential, not the leased account's, so the endpoint's verdicts are never
+    the account's: a 401/403 is terminal and the pool is untouched."""
+
+    @staticmethod
+    def _endpoint_rejected(status: int) -> AgentResult:
+        return make_result(
+            success=False, output='Error: Turn execution failed',
+            api_error_status=status, cost_usd=0.0, turns=0, duration_ms=3000,
+        )
+
+    @pytest.mark.defect('explore:20261202T072310:3')
+    @pytest.mark.parametrize('status', [401, 403])
+    @pytest.mark.parametrize('route', _ENDPOINT_ROUTES)
+    async def test_endpoint_rejection_is_terminal_and_leaves_the_pool_alone(self, route, status):
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(self._endpoint_rejected(status), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='claude',
+                park_on_frozen_pool=False, prompt='hi', **route,
+            )
+
+        assert len(cli.calls) == 1
+        for key, value in route.items():
+            assert cli.calls[0][key] == value
+        assert got.success is False
+        assert got.api_error_status == status
+        assert gate.auth_failed_account_names == ()
+        assert gate.active_account_name == 'a'
+        assert gate.is_paused is False
+        mock_sleep.assert_not_awaited()
+
+    async def test_plain_claude_rejection_still_fails_over(self):
+        """Env overrides that select no endpoint leave the verdict the account's."""
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(self._endpoint_rejected(401), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='claude',
+                park_on_frozen_pool=False, prompt='hi',
+                env_overrides={'CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR': '1'},
             )
 
         assert got.success is True
