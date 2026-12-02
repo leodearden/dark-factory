@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import stat
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -695,6 +695,7 @@ ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     'reviews': ArtifactRoot.TASK,
     'verdicts': ArtifactRoot.TASK,
     'review_state.json': ArtifactRoot.TASK,
+    'deferred_suggestions.json': ArtifactRoot.TASK,
     'reconcile_state.json': ArtifactRoot.TASK,
     _REVIEW_ARCHIVE_FAMILY: ArtifactRoot.TASK,
     _RETIRED_REVIEWS_DIR: ArtifactRoot.TASK,
@@ -1570,6 +1571,25 @@ class TaskArtifacts:
         if not isinstance(records, list):
             return ()
         return tuple(record for record in records if isinstance(record, dict))
+
+    def read_deferred_suggestions(self) -> list[dict]:
+        """The queued review-suggestion records, oldest first; [] when absent or malformed.
+
+        The records are opaque here: their schema is owned by
+        ``orchestrator/src/orchestrator/review_suggestions/deferral.py::DeferredSuggestion``.
+        """
+        data = self._read_json_object('deferred_suggestions.json')
+        entries = data.get('entries') if data is not None else None
+        if not isinstance(entries, list):
+            return []
+        return [entry for entry in entries if isinstance(entry, dict)]
+
+    def append_deferred_suggestions(self, records: Sequence[Mapping[str, Any]]) -> None:
+        entries = [*self.read_deferred_suggestions(), *(dict(record) for record in records)]
+        self._write_json('deferred_suggestions.json', {'entries': entries})
+
+    def clear_deferred_suggestions(self) -> None:
+        self._clear_path('deferred_suggestions.json')
 
     def _read_json_object(self, name: str) -> dict | None:
         """The single fail-safe read seam for the whole-file JSON-object
