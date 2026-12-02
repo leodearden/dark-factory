@@ -12,6 +12,7 @@ import pytest
 from _fm_falkor_live import FALKOR_HOST, FALKOR_PORT, falkor_skipif, unique_graph_name
 from _fm_helpers import load_script_module
 from falkordb.asyncio import FalkorDB
+from redis.exceptions import ResponseError
 
 from fused_memory.backends.falkor_indices import expected_index_set, plan_index_statements
 from fused_memory.config.falkordb_endpoints import ProductionFalkorDBTarget
@@ -24,11 +25,14 @@ DELETE = 'GRAPH.DELETE'
 
 
 class RecordingGraph:
-    def __init__(self, name: str, log: list) -> None:
+    def __init__(self, name: str, log: list, refuse: str | None = None) -> None:
         self.name = name
         self.log = log
+        self.refuse = refuse
 
     async def query(self, query: str, params=None):
+        if self.refuse is not None and self.refuse in query:
+            raise ResponseError(f"Received 4 arguments to procedure '{self.refuse}', expected at most 1")
         self.log.append((self.name, query, params))
 
     async def delete(self) -> None:
@@ -36,15 +40,16 @@ class RecordingGraph:
 
 
 class RecordingClient:
-    def __init__(self, existing: tuple[str, ...] = ()) -> None:
+    def __init__(self, existing: tuple[str, ...] = (), refuse: str | None = None) -> None:
         self.existing = list(existing)
+        self.refuse = refuse
         self.log: list = []
 
     async def list_graphs(self) -> list[str]:
         return self.existing
 
     def select_graph(self, name: str) -> RecordingGraph:
-        return RecordingGraph(name, self.log)
+        return RecordingGraph(name, self.log, self.refuse)
 
 
 def _index_blocks(log: list) -> list[tuple[str, list[str]]]:
@@ -124,6 +129,22 @@ class TestSeedAofShape:
         assert result.index_statements == 5 * len(INDEX_STATEMENTS)
         assert result.deletes == len(deletes)
         assert result.surviving_graphs == tuple(alive)
+
+    @pytest.mark.asyncio
+    async def test_a_statement_the_server_refuses_is_recorded_and_the_shape_goes_on(self) -> None:
+        refused_procedure = 'db.idx.fulltext.createNodeIndex'
+        refused = [statement for statement in INDEX_STATEMENTS if refused_procedure in statement]
+        client = RecordingClient(refuse=refused_procedure)
+
+        result = await _mod.seed_aof_shape(client, 4)
+
+        assert refused
+        assert result.index_statements == 4 * (len(INDEX_STATEMENTS) - len(refused))
+        assert result.refused_statements == 4 * len(refused)
+        assert len(result.refusals) == 1 and refused_procedure in result.refusals[0]
+        assert result.deletes == 2
+        assert [graph for graph, query, _ in client.log if query == DELETE]
+        assert len([query for _, query, _ in client.log if ':RELATES_TO' in query and 'CREATE (' in query]) == 4
 
     @pytest.mark.asyncio
     async def test_fewer_than_two_cycles_is_refused(self) -> None:
