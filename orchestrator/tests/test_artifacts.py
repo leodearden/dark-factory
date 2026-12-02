@@ -3313,6 +3313,56 @@ class TestClearReviews(_DualRootLayout):
         assert list((task / 'reviews').iterdir()) == []
 
 
+class TestDeferredSuggestions(_DualRootLayout):
+    """The review-suggestion queue held until the task merges (task 8031): a
+    task-root artifact, so it survives re-dispatch into another lane."""
+
+    _R1 = {'suggestion': {'location': 'src/a.py:1'}, 'raised_at': 'h1'}
+    _R2 = {'suggestion': {'location': 'src/b.py:2'}, 'raised_at': 'h2'}
+    _R3 = {'suggestion': {'location': 'src/c.py:3'}, 'raised_at': 'h2'}
+
+    def test_a_fresh_queue_is_empty(self, arts):
+        assert arts.read_deferred_suggestions() == []
+
+    def test_appends_accumulate_in_order(self, arts):
+        arts.append_deferred_suggestions([self._R1])
+        arts.append_deferred_suggestions([self._R2, self._R3])
+
+        assert arts.read_deferred_suggestions() == [self._R1, self._R2, self._R3]
+
+    def test_the_queue_lives_in_the_task_root_and_another_lane_reads_it(
+        self, arts, wt, task, tmp_path,
+    ):
+        arts.append_deferred_suggestions([self._R1])
+
+        assert arts.artifact_path('deferred_suggestions.json').parent == task
+        other_lane = TaskArtifacts(wt, tmp_path / 'another-lane', task)
+        assert other_lane.read_deferred_suggestions() == [self._R1]
+
+    def test_clear_empties_the_queue(self, arts):
+        arts.append_deferred_suggestions([self._R1])
+
+        arts.clear_deferred_suggestions()
+
+        assert arts.read_deferred_suggestions() == []
+
+    @pytest.mark.parametrize(
+        'content',
+        ['{not valid json', json.dumps({'entries': {'not': 'a list'}}), json.dumps([1, 2])],
+    )
+    def test_a_corrupt_or_malformed_queue_reads_as_empty(self, arts, content):
+        arts.artifact_path('deferred_suggestions.json').write_text(content)
+
+        assert arts.read_deferred_suggestions() == []
+
+    def test_only_object_entries_are_read(self, arts):
+        arts.artifact_path('deferred_suggestions.json').write_text(
+            json.dumps({'entries': [self._R1, 'text', 3, None]}),
+        )
+
+        assert arts.read_deferred_suggestions() == [self._R1]
+
+
 class TestWriteReviewRefusesVanishedRoot:
     """``write_review`` raises instead of skipping when its root is gone, and
     never recreates that root: reviews/ is the review gate's only input, so a
