@@ -21,6 +21,11 @@ hosts:
     # wrapper. The place for a per-host held override.
     wrapper_env:
       ORCH_WATCHDOG_HEARTBEAT_TIMEOUT_SECS: "600"
+    # Optional: requirement ids (verify_host_contract.py requirements) whose
+    # failing row is a ruled exception for this host, each with a one-line
+    # reason citing the ruling. check_verify_host.py prints such a row as waived.
+    waived:
+      memory: "<who ruled it, when, and where the ruling is recorded>"
     projects:
       dark_factory:
         git_remote: example-verify-host

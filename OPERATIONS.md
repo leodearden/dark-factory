@@ -2326,7 +2326,10 @@ key. An `observed` of `not observed: <reason>` means the observation itself
 failed, not the requirement. A `warn` does not fail the check: `memory` warns
 when no project states `verify_cgroup_memory.max_gib`, and `disk` when no
 project states `disk_footprint_gib` or a synchronous write is slower than
-the contract's provisional threshold.
+the contract's provisional threshold. A `waived` row failed its requirement,
+but the host's roster entry records a ruled exception for it (SETUP.md §12);
+it prints the reason and does not fail the check. Re-read the reason when its
+`observed` value changes.
 
 ### Reading a verify-host bench (`quarantine_class`, task 6565)
 
