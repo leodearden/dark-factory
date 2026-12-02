@@ -69,8 +69,23 @@ _MAX_CAP_COOLDOWN_SECS = 300.0
 # zcode and mimo bill their own credentials (the ChatGPT login, a Google
 # account, a Z.ai key, a MiMo key); a cap there is the backend's own window,
 # waited out without touching the account pool, and a 401/403 there is
-# returned terminally.
+# returned terminally. The backend is necessary but not sufficient:
+# _spends_leased_account is the single attribution test.
 ACCOUNT_POOL_BACKENDS = frozenset({'claude', 'pi'})
+
+
+def _spends_leased_account(backend: str, invoke_kwargs: Mapping[str, Any]) -> bool:
+    """Whether this invocation authenticates with the leased pool account, so its caps and 401/403s are that account's.
+
+    A pool backend sent to an explicit endpoint (``endpoint=``, or an
+    AGENT_ENDPOINT_VARS key in ``env_overrides``) presents that endpoint's
+    credential, not the leased account's.
+    """
+    if backend not in ACCOUNT_POOL_BACKENDS:
+        return False
+    if invoke_kwargs.get('endpoint') is not None:
+        return False
+    return AGENT_ENDPOINT_VARS.isdisjoint(invoke_kwargs.get('env_overrides') or {})
 # Bounded retry budget for a pre-turn CLI rejection (task 3143 / esc-3118-1):
 # the CLI exited on argument validation before contacting the API, so nothing
 # was billed and no work was lost — a free retry.  ONE is deliberate: any
@@ -2781,6 +2796,7 @@ async def invoke_with_cap_retry(
 
         _cfg = getattr(usage_gate, '_config', None)
         scope = scope_for(model, _cfg) if (backend == 'claude' and _cfg is not None) else None
+        spends_leased_account = _spends_leased_account(backend, invoke_kwargs)
         while True:
             # An exit stack rather than `async with invoke_slot(...) as slot`, so
             # the handler below covers slot ENTRY only and the body keeps its
@@ -2879,15 +2895,14 @@ async def invoke_with_cap_retry(
                 # unconditionally; an unresolvable token means the account
                 # vanished/refreshed, so failing over is safe and
                 # self-terminating (no separate unattributed fall-through).
-                # Only a pool backend's 401/403 is the account's (see
-                # ACCOUNT_POOL_BACKENDS); any other backend's rejects its own
-                # provider credential and is returned terminally, like
-                # ModelNotFound.
+                # A 401/403 is the account's only when the invocation spent it
+                # (see _spends_leased_account); otherwise it rejects another
+                # credential and is returned terminally, like ModelNotFound.
                 if isinstance(outcome, AuthFailed):
-                    if backend not in ACCOUNT_POOL_BACKENDS:
+                    if not spends_leased_account:
                         logger.warning(
-                            f'{label}: {backend} rejected its own provider credential '
-                            f'(HTTP {result.api_error_status}) — not a Claude account '
+                            f'{label}: {backend} rejected a credential other than the leased '
+                            f"account's (HTTP {result.api_error_status}) — not a Claude account "
                             f'auth failure; terminal, account {account_name} left in service',
                         )
                         slot.confirm(result.cost_usd)
