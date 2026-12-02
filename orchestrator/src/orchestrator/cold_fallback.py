@@ -181,7 +181,10 @@ def alarm_for(site: ColdFallbackSite, reason: ShortfallReason) -> RefreshableAla
 
 @dataclass
 class _OccurrenceWindow:
-    """The occurrences of one (site, reason) this process saw: the first, the latest few, a count."""
+    """The occurrences of one (site, reason) its pending record covers, as this process saw them.
+
+    The first, the latest few, and a count.
+    """
 
     first: ColdFallback
     recent: deque[ColdFallback]
@@ -203,8 +206,8 @@ def _render_detail(latest: ColdFallback, window: _OccurrenceWindow) -> str:
     lines = [
         'A verify wanted a warm lane and built cold.',
         f'site={latest.site.value} reason={latest.reason.value} project={latest.project_id}',
-        f'Occurrences this orchestrator process saw: {window.count}. Every occurrence is '
-        f"a '{EventType.cold_build_fallback.value}' event in the project's runs.db.",
+        f'Occurrences of this record this orchestrator process saw: {window.count}. Every '
+        f"occurrence is a '{EventType.cold_build_fallback.value}' event in the project's runs.db.",
     ]
     if window.count > len(window.recent):
         lines.append(f'First: {window.first.occurrence_line()}')
@@ -287,19 +290,9 @@ class ColdFallbackReporter:
             'cold build fallback: site=%s reason=%s commit=%s host=%s wanted_lane=%s: %s',
             site.value, record.reason.value, commit, record.host, wanted_lane, record.detail,
         )
-        window = self._observe(record)
         self._emit(record)
-        self._file(record, window)
+        self._file(record)
         return record
-
-    def _observe(self, record: ColdFallback) -> _OccurrenceWindow:
-        key = (record.site, record.reason)
-        window = self._windows.get(key)
-        if window is None:
-            window = _OccurrenceWindow(first=record, recent=deque(maxlen=self._recent_limit))
-            self._windows[key] = window
-        window.add(record)
-        return window
 
     def _emit(self, record: ColdFallback) -> None:
         if self._event_store is None:
@@ -309,13 +302,15 @@ class ColdFallbackReporter:
         except Exception as exc:
             logger.warning('cold_fallback: event emit failed: %r', exc, exc_info=True)
 
-    def _file(self, record: ColdFallback, window: _OccurrenceWindow) -> None:
+    def _file(self, record: ColdFallback) -> None:
         if self._queue is None:
             return
         try:
+            alarm = alarm_for(record.site, record.reason)
+            window = self._window_for(record, alarm, self._queue)
             file_or_refresh(
                 self._queue,
-                alarm_for(record.site, record.reason),
+                alarm,
                 summary=_render_summary(record),
                 detail=_render_detail(record, window),
                 filing_claimant_run_id=self._filing_claimant_run_id,
@@ -325,3 +320,18 @@ class ColdFallbackReporter:
                 'cold_fallback: filing the %s/%s escalation failed: %r',
                 record.site.value, record.reason.value, exc, exc_info=True,
             )
+
+    def _window_for(
+        self, record: ColdFallback, alarm: RefreshableAlarm, queue: EscalationQueue,
+    ) -> _OccurrenceWindow:
+        """*record* added to its key's window, restarted when the key has no pending record.
+
+        So a record filed after a close never repeats the occurrences the closed one covered.
+        """
+        key = (record.site, record.reason)
+        window = self._windows.get(key)
+        if window is None or not queue.get_by_task(alarm.task_id, status='pending', level=alarm.level):
+            window = _OccurrenceWindow(first=record, recent=deque(maxlen=self._recent_limit))
+            self._windows[key] = window
+        window.add(record)
+        return window

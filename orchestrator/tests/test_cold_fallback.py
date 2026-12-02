@@ -109,6 +109,9 @@ class TestRepeatsAppendToThePendingRecord:
         [second] = stores.pending(ColdFallbackSite.SPEC_LANE, ShortfallReason.POOL_EXHAUSTED)
         assert second.id != first.id
         assert second.dedupe_count == 0
+        assert _COMMIT_B in second.detail
+        assert _COMMIT_A not in second.detail
+        assert 'Occurrences of this record this orchestrator process saw: 1.' in second.detail
 
 
 class TestEveryOccurrenceIsAnEvent:
