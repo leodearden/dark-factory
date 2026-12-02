@@ -1,0 +1,15 @@
+[Unit]
+Description=Nightly timer for the transcript-archive retention sweep (task 5278)
+
+[Timer]
+# Nightly at 01:15 local time, the free slot ahead of the 02:30 transcript
+# secret sweep, so that sweep never redacts files this one is about to delete;
+# see OPERATIONS.md §12 for the ladder as a whole. Persistent=true catches up a
+# night missed to a sleeping laptop; the randomized delay avoids a thundering
+# herd.
+OnCalendar=*-*-* 01:15:00
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

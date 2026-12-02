@@ -64,6 +64,7 @@ class ExpectedTimer:
 
 
 EXPECTED_TIMERS: tuple[ExpectedTimer, ...] = (
+    ExpectedTimer('scripts/transcript-retention-sweep.timer', 'scripts/install-transcript-retention-sweep-timer.sh'),
     ExpectedTimer('scripts/timeout-headroom-selfcheck.timer', 'scripts/install-timeout-headroom-selfcheck-timer.sh'),
     ExpectedTimer('scripts/lock-charter-drift-check.timer', 'scripts/install-lock-charter-drift-check-timer.sh'),
     ExpectedTimer('scripts/shared-repo-git-maintenance.timer', 'scripts/install-shared-repo-git-maintenance-timer.sh'),

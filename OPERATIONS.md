@@ -5369,6 +5369,7 @@ declared registry and its `LoadState`-aware detector).
 
 | Slot | Job | Units |
 |---|---|---|
+| 01:15 | Transcript archive retention sweep (age/count prune; escalates off its JSON report) | `transcript-retention-sweep.timer` |
 | 01:30 | Timeout-headroom self-check (per-test ceiling anchors and family leg budgets against the verify archive; files `escalate_info`) | `timeout-headroom-selfcheck.timer` |
 | 01:45 | Cross-repo lock-charter drift check (reify vs dark-factory allowlists; files one heal task / escalate_info) | `lock-charter-drift-check.timer` |
 | 02:00 | Shared-repo incremental repack + commit-graph (every orchestrator root, one at a time) | `shared-repo-git-maintenance.timer` |
@@ -5390,7 +5391,8 @@ All timers carry `Persistent=true` (a night missed to a sleeping laptop is
 caught up on next boot/login rather than silently skipped) and
 `RandomizedDelaySec=300`.
 
-Per-job docs: [Timeout headroom self-check (01:30)](#timeout-headroom-self-check-0130)
+Per-job docs: [Transcript retention sweep (01:15)](#transcript-retention-sweep-0115)
+for the 01:15 job; [Timeout headroom self-check (01:30)](#timeout-headroom-self-check-0130)
 for the 01:30 job; [§9a Cross-repo lock-charter reconciliation](#9a-cross-repo-lock-charter-reconciliation)
 for the 01:45 job; [docs/shared-repo-git-maintenance.md](docs/shared-repo-git-maintenance.md)
 for the 02:00 job; [docs/flag-marker-sweep-recurring.md](docs/flag-marker-sweep-recurring.md)
@@ -5438,6 +5440,82 @@ harness deterministic-recon sweep, and fused-memory's Stage 2 task-knowledge
 reconciliation. Those residual units do **not** collide with the new 04:30 job:
 they carry a different unit name, and a re-armed sweep would merely fail
 `203/EXEC` alongside it rather than contend for anything.
+
+### Transcript retention sweep (01:15)
+
+Each night this job prunes the agent-transcript archive,
+`data/orchestrator/agent-transcripts/` in the main checkout (task 5278). The
+script is `scripts/gc_agent_transcripts.py`. Its four files are
+`scripts/transcript-retention-sweep.{sh,service,timer}` and
+`scripts/install-transcript-retention-sweep-timer.sh`, which kicks no immediate
+run. It runs ahead of the 02:30 secret sweep, so that sweep never redacts files
+this one is about to delete. Arming it is a separate deploy step, as described
+above; this section does not claim the timer is armed.
+
+- **What it prunes.** Each `<task_id>` dir is aged by its newest transcript's
+  mtime. A dir is pruned when it is older than 90 days (`max_age_days`) or
+  falls outside the newest 100,000 dirs (`max_task_dirs`): the union of the
+  two, oldest first. The caps are `RetentionConfig`'s defaults, mirrored in the
+  script.
+- **The report is the signal.** The sweep never raises and always exits 0, and
+  so does the wrapper, for the reason every §12 job shares. The sweep prints
+  one JSON report line; the wrapper journals it and hands the same line to
+  `scripts/gc_agent_transcripts_alarm.py` on stdin, then narrates
+  `transcript-retention-sweep: done (sweep=<rc> alarm=<rc>)`. The alarm exits
+  2 when an escalation it owed did not land, and 3 when a dry run would have
+  filed one. It needs Python to start, though:
+  when the wrapper cannot resolve `uv`, or `uv run` cannot start Python, the
+  alarm fails with the sweep and files nothing. That narrated line, both codes
+  non-zero (`sweep=127 alarm=127` for an unresolvable `uv`), is then the only
+  trace in the journal.
+- **What the alarm files.** One `escalate_info` per reason, under task id and
+  agent role `transcript-retention-sweep`, with the kind as its evidence `ref`.
+  A condition that still holds files again the next night.
+
+  | Kind (`ref`) | Category | Keyed on |
+  |---|---|---|
+  | `report-unreadable` | `infra_issue` | No report line, or one missing a field the alarm reads: the sweep did not run to its end. |
+  | `prune-failures` | `infra_issue` | `failed > 0`; the detail quotes the first 20 of `failed_paths`. |
+  | `window-truncated` | `risk_identified` | `count_cap.bound` and not `count_cap.age_axis_disabled`: the count cap dropped dirs the age policy keeps. |
+  | `derived-bound-breached` | `risk_identified` | `derived_bound.breached`: the cap is below `required_max_task_dirs` at the raw-max daily peak x 3, a warning before it binds. |
+
+  `derived_bound` breaches above 100,000 / (90 x 3) = 370.4 dirs/day. It is the
+  nightly form of the live guard that used to run in every merge verify
+  (`plans/transcript-preservation-seam-prd.md` D11). To act on either risk,
+  re-derive the cap as the alarm's detail says: record the peak in
+  `scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY`, and raise every
+  site `git grep -n max_task_dirs` finds in one commit (D8).
+- **A dry run files nothing.** The wrapper passes `--check` to the alarm as well
+  as to the sweep, so the alarm prints what it would file, on stderr, and posts
+  nothing, even when the sweep died before printing a report. A `check: true`
+  report is a dry run for the alarm too.
+
+To look now, deleting nothing and filing nothing:
+
+```bash
+/home/leo/src/dark-factory/scripts/transcript-retention-sweep.sh --check
+```
+
+**First enablement.** The archive has never been pruned, so the first real run
+deletes the whole >90-day backlog at once. The reading taken 2026-12-02 00:36Z
+from task 5278's branch (base main `b41d0999c5`): 7,321 task dirs scanned,
+1,121 would be pruned, all by age (`reason_counts` `{"age": 1121}`),
+`count_cap.bound` false, `failed` 0. `derived_bound` measured a raw-max peak of
+170/day over 136 complete days, requiring 45,900 against the 100,000 cap, so
+not breached. That reading is days old by the time anyone arms the timer, so
+the installer takes its own. It dry-runs the sweep and refuses to arm, exiting
+non-zero with `transcript-retention-sweep.timer NOT armed`, while the dry run's
+alarm would file anything: no readable report, `window-truncated` or
+`derived-bound-breached`. What it would file is printed above that line. A
+`window-truncated` refusal means the first run would delete history the age
+policy keeps: re-derive the cap first.
+
+**Installing** is a post-merge operational deploy:
+`scripts/install-transcript-retention-sweep-timer.sh`, or
+`scripts/user_timers.py arm`, which runs that installer and so the same gate.
+Neither kicks a run; for one now,
+`systemctl --user start transcript-retention-sweep.service`, and read it with
+`journalctl --user -u transcript-retention-sweep.service`.
 
 ### Timeout headroom self-check (01:30)
 

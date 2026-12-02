@@ -443,8 +443,8 @@ def test_default_constants_match_orchestrator_config():
 
     assert agent_transcripts_dir(Path('/p')) == Path('/p') / TranscriptArchiveConfig().root
     assert gct.DEFAULT_MAX_AGE_DAYS == RetentionConfig().max_age_days == 90
-    # max_task_dirs is a DERIVED bound, re-derived against the live archive by
-    # test_max_task_dirs_is_derived_from_live_archive_rate below. Kept as exact
+    # max_task_dirs is a DERIVED bound, re-measured against the live archive
+    # by the nightly sweep's derived_bound report block. Kept as exact
     # equality on both sides: this guard exists to catch one site moving
     # without the others, which an inequality would let through.
     assert gct.DEFAULT_MAX_TASK_DIRS == RetentionConfig().max_task_dirs == 100000
@@ -614,8 +614,9 @@ def _archive_with_daily_arrivals(root: Path, counts: list[int]) -> None:
 
 
 def _rate_for(root: Path):
-    """Derive the observed rate the same way the live guard does: scan the
-    archive with the production scanner, then sample its mtimes."""
+    """Derive the observed rate the same way the nightly sweep's derived_bound
+    block does: scan the archive with the production scanner, then sample its
+    mtimes."""
     return gct.observed_daily_rate(gct.scan_task_dirs(root))
 
 
@@ -735,16 +736,17 @@ def test_observed_rate_is_none_for_single_day_sample(tmp_path):
 # ---------------------------------------------------------------------------
 # step-3 (task 3621): required_max_task_dirs(...) — the NON-VACUITY proof.
 #
-# The live derived-bound guard (below) is inert in a fresh checkout by design:
-# with no archive to measure it skips. So the guarantee that the bound is a
-# REAL check and not arithmetic-on-literals-that-can-never-fail has to be made
-# here, host-independently: over a synthetic archive whose peak is known by
-# construction, the exact comparison the live guard makes is shown to FAIL for
+# The live re-measurement runs on the nightly sweep, not in verify (the
+# report's derived_bound block; plans/transcript-preservation-seam-prd.md D11).
+# So the guarantee that the bound is a REAL check and not
+# arithmetic-on-literals-that-can-never-fail has to be made here,
+# host-independently: over a synthetic archive whose peak is known by
+# construction, the exact comparison derived_bound makes is shown to FAIL for
 # a too-small cap and PASS for an adequate one.
 # ---------------------------------------------------------------------------
 
 def test_required_max_task_dirs_is_falsifiable_against_a_known_peak(tmp_path):
-    """(a)+(b) The live guard's comparison CAN fail.
+    """(a)+(b) The derived-bound comparison CAN fail.
 
     Over an archive whose derived peak is 5/day by construction, a
     deliberately-small cap sits BELOW the requirement and an adequate one
@@ -776,13 +778,14 @@ def test_required_max_task_dirs_is_falsifiable_against_a_known_peak(tmp_path):
     assert required <= gct.DEFAULT_MAX_TASK_DIRS
 
     # AND THE SHIPPED CAP ITSELF IS REACHABLE. The two assertions above show
-    # the COMPARISON can go either way; this one shows the live guard's actual
-    # subject can. A plausible throughput rise — twice the module's recorded
-    # measurement, read from the module rather than copied here so one
-    # re-derivation updates one place — really does exceed the cap we ship.
-    # Without this, raising DEFAULT_MAX_TASK_DIRS to 10**9 would leave every
-    # test in this file green while the live guard became permanently vacuous,
-    # which is the exact failure mode this section exists to rule out.
+    # the COMPARISON can go either way; this one shows the nightly derived
+    # bound's actual subject can. A plausible throughput rise — twice the
+    # module's recorded measurement, read from the module rather than copied
+    # here so one re-derivation updates one place — really does exceed the cap
+    # we ship. Without this, raising DEFAULT_MAX_TASK_DIRS to 10**9 would leave
+    # every test in this file green while the nightly derived_bound became
+    # permanently vacuous, which is the exact failure mode this section exists
+    # to rule out.
     doubled_peak = 2 * gct.MEASURED_PEAK_PER_DAY
     required_at_doubled_peak = gct.required_max_task_dirs(
         doubled_peak, gct.DEFAULT_MAX_AGE_DAYS, gct.RETENTION_SAFETY_FACTOR
@@ -791,9 +794,9 @@ def test_required_max_task_dirs_is_falsifiable_against_a_known_peak(tmp_path):
         f"a {doubled_peak}/day peak requires "
         f"{required_at_doubled_peak} dirs but DEFAULT_MAX_TASK_DIRS is "
         f"{gct.DEFAULT_MAX_TASK_DIRS} — the shipped cap is now so large that "
-        "no realistic archive rate can trip the live derived-bound guard, "
-        "which makes that guard vacuous. Either the cap was raised far beyond "
-        "its derivation, or this test's reference peak needs re-deriving from "
+        "no realistic archive rate can breach the nightly sweep's "
+        "derived_bound, which makes that alarm vacuous. Either the cap was "
+        "raised far beyond its derivation, or this test's reference peak needs re-deriving from "
         "a fresh measurement (see "
         "scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY)."
     )
@@ -802,10 +805,10 @@ def test_required_max_task_dirs_is_falsifiable_against_a_known_peak(tmp_path):
 def test_shipped_cap_clears_the_recorded_peak_measurement():
     """The shipped cap holds a full age window at the last RECORDED live peak.
 
-    Host-independent: the live guard skips wherever there is no archive (any
-    checkout on a host without the live archive, e.g. a fresh clone
-    elsewhere), so this checks the shipped cap against
-    the module's recorded measurement instead. With the falsifiability test
+    Host-independent: the live archive is re-measured only by the nightly
+    sweep's derived_bound block (plans/transcript-preservation-seam-prd.md
+    D11), never in verify, so this checks the shipped cap against the module's
+    recorded measurement instead. With the falsifiability test
     above it holds the cap inside [required(peak), required(2 x peak)).
     """
     peak = gct.MEASURED_PEAK_PER_DAY
@@ -869,87 +872,188 @@ def test_retention_safety_factor_is_at_least_one():
 
 
 # ---------------------------------------------------------------------------
-# step-5 (task 3621): the count cap re-derived against the LIVE archive.
+# task 5278: summarize_derived_bound(task_dirs, max_age_days, max_task_dirs) —
+# the derived bound re-measured on every sweep, as a block of the JSON report.
 #
-# Meaningful on a live host, inert in a fresh checkout: with no archive (or too
-# sparse a one) it SKIPS rather than passing, so silence stays legible in the
-# pytest output as "not measured" instead of masquerading as a green check.
+# The live re-measurement of the count cap runs on the nightly sweep, not in
+# verify (plans/transcript-preservation-seam-prd.md D11): the report carries
+# `derived_bound`, and scripts/gc_agent_transcripts_alarm.py escalates a
+# breach. These tests pin that block over synthetic archives whose peak is
+# known by construction, read back through the production scan_task_dirs.
 # ---------------------------------------------------------------------------
 
-def test_max_task_dirs_is_derived_from_live_archive_rate():
-    """DERIVED BOUND: max_task_dirs must hold a FULL max_age_days window of the
-    archive's real peak throughput, with headroom.
+# Every derived_bound block carries exactly these keys, measured or not, so a
+# machine reader branches on values and never on key presence.
+DERIVED_BOUND_KEYS = {
+    "measured",
+    "peak_per_day",
+    "mean_per_day",
+    "complete_days",
+    "safety_factor",
+    "required_max_task_dirs",
+    "max_task_dirs",
+    "breached",
+}
 
-    The count cap prunes OLDEST-FIRST, so if it binds it truncates the 90-day
-    retention window from the forensic end while the sweep still reports a
-    90-day policy. This guard re-measures the live archive every run, so a
-    fleet that speeds up trips the test instead of silently losing history.
+#                        bnd  <---- interior: 8 days, busiest holds 5 ---->  bnd
+_KNOWN_PEAK_ARRIVALS = [1,   1, 5, 1, 1, 1, 1, 1, 1,                        1]
+_KNOWN_PEAK = 5
+
+
+def _derived_bound_for(root: Path, *, max_age_days: int, max_task_dirs: int) -> dict:
+    return gct.summarize_derived_bound(
+        gct.scan_task_dirs(root), max_age_days, max_task_dirs
+    )
+
+
+def _known_peak_requirement(max_age_days: int = gct.DEFAULT_MAX_AGE_DAYS) -> int:
+    return gct.required_max_task_dirs(
+        _KNOWN_PEAK, max_age_days, gct.RETENTION_SAFETY_FACTOR
+    )
+
+
+def test_derived_bound_breached_when_the_cap_is_below_the_measured_requirement(tmp_path):
+    root = tmp_path / "agent-transcripts"
+    _archive_with_daily_arrivals(root, _KNOWN_PEAK_ARRIVALS)
+    required = _known_peak_requirement()
+
+    block = _derived_bound_for(
+        root, max_age_days=gct.DEFAULT_MAX_AGE_DAYS, max_task_dirs=required - 1
+    )
+
+    assert block["breached"] is True
+    assert block["measured"] is True
+    assert block["peak_per_day"] == _KNOWN_PEAK
+    assert block["mean_per_day"] == pytest.approx(12 / 8)
+    assert block["complete_days"] == 8
+    assert block["required_max_task_dirs"] == required
+    assert block["max_task_dirs"] == required - 1
+    assert block["safety_factor"] == gct.RETENTION_SAFETY_FACTOR
+    assert set(block) == DERIVED_BOUND_KEYS
+
+
+def test_derived_bound_holds_at_a_cap_equal_to_the_requirement(tmp_path):
+    """The boundary: a cap that exactly equals the requirement holds a full
+    window at the measured peak, so it is not a breach."""
+    root = tmp_path / "agent-transcripts"
+    _archive_with_daily_arrivals(root, _KNOWN_PEAK_ARRIVALS)
+    required = _known_peak_requirement()
+
+    block = _derived_bound_for(
+        root, max_age_days=gct.DEFAULT_MAX_AGE_DAYS, max_task_dirs=required
+    )
+
+    assert block["breached"] is False
+    assert block["measured"] is True
+    assert block["required_max_task_dirs"] == required
+    assert set(block) == DERIVED_BOUND_KEYS
+
+
+@pytest.mark.parametrize("archive", ["too_sparse", "absent"])
+def test_derived_bound_unmeasured_sample_reports_none_never_zero(tmp_path, archive):
+    """A sample observed_daily_rate cannot measure is reported as unmeasured.
+
+    Its measurements are None, never 0: a zero peak would make any cap look
+    adequate, so absence must read as absence. An unmeasured bound is never
+    breached — there is nothing to breach it with.
     """
-    root = gct.default_archive_root()
-    if not root.is_dir():
-        pytest.skip(
-            f"no live archive at {root} — nothing to derive the cap from "
-            "(host-independent falsifiability is covered by "
-            "test_required_max_task_dirs_is_falsifiable_against_a_known_peak)"
-        )
+    root = tmp_path / "agent-transcripts"
+    if archive == "too_sparse":
+        _archive_with_daily_arrivals(root, [1] * (gct.MIN_RATE_SAMPLE_DAYS + 1))
 
+    block = _derived_bound_for(
+        root, max_age_days=gct.DEFAULT_MAX_AGE_DAYS, max_task_dirs=1
+    )
+
+    assert block["measured"] is False
+    assert block["peak_per_day"] is None
+    assert block["mean_per_day"] is None
+    assert block["complete_days"] is None
+    assert block["required_max_task_dirs"] is None
+    assert block["breached"] is False
+    assert block["max_task_dirs"] == 1
+    assert block["safety_factor"] == gct.RETENTION_SAFETY_FACTOR
+    assert set(block) == DERIVED_BOUND_KEYS
+
+
+@pytest.mark.parametrize("max_task_dirs", [0, -1])
+def test_derived_bound_never_breaches_a_disabled_count_axis(tmp_path, max_task_dirs):
+    """A non-positive cap disables the count axis: it prunes nothing, so it
+    cannot truncate any window and there is no requirement for it to meet."""
+    root = tmp_path / "agent-transcripts"
+    _archive_with_daily_arrivals(root, _KNOWN_PEAK_ARRIVALS)
+
+    block = _derived_bound_for(
+        root, max_age_days=gct.DEFAULT_MAX_AGE_DAYS, max_task_dirs=max_task_dirs
+    )
+
+    assert block["breached"] is False
+    assert block["required_max_task_dirs"] is None
+    assert block["measured"] is True
+    assert block["peak_per_day"] == _KNOWN_PEAK
+    assert block["max_task_dirs"] == max_task_dirs
+    assert set(block) == DERIVED_BOUND_KEYS
+
+
+@pytest.mark.parametrize("max_age_days", [0, -1])
+def test_derived_bound_has_no_requirement_without_an_age_window(tmp_path, max_age_days):
+    """With the age axis off there is no window for the count cap to hold, so
+    the requirement (window x peak x factor) is undefined rather than zero."""
+    root = tmp_path / "agent-transcripts"
+    _archive_with_daily_arrivals(root, _KNOWN_PEAK_ARRIVALS)
+
+    block = _derived_bound_for(root, max_age_days=max_age_days, max_task_dirs=1)
+
+    assert block["required_max_task_dirs"] is None
+    assert block["breached"] is False
+    assert block["measured"] is True
+    assert set(block) == DERIVED_BOUND_KEYS
+
+
+def test_gc_report_carries_the_derived_bound_block(tmp_path):
+    """build_gc_report measures the derived bound from the scan and caps it
+    already holds — no second scan, no extra arguments."""
+    root = tmp_path / "agent-transcripts"
+    _archive_with_daily_arrivals(root, _KNOWN_PEAK_ARRIVALS)
     scanned = gct.scan_task_dirs(root)
-    rate = gct.observed_daily_rate(scanned)
-    if rate is None:
-        pytest.skip(
-            f"live archive at {root} holds {len(scanned)} task dirs spanning "
-            f"fewer than {gct.MIN_RATE_SAMPLE_DAYS} complete days — too sparse "
-            "to derive a rate from"
-        )
+    caps = (gct.DEFAULT_MAX_AGE_DAYS, _known_peak_requirement() - 1)
 
-    # NON-DEGENERATE before it is consumed. A zero rate would make the bound
-    # below satisfiable by ANY cap, leaving this guard permanently green while
-    # measuring nothing — the exact vacuity trap it exists to avoid.
-    assert rate.sample_dirs > 0, "degenerate sample: no task dirs measured"
-    assert rate.peak_per_day > 0, "degenerate sample: zero peak arrival rate"
-
-    required = gct.required_max_task_dirs(
-        rate.peak_per_day, gct.DEFAULT_MAX_AGE_DAYS, gct.RETENTION_SAFETY_FACTOR
+    report = gct.build_gc_report(
+        root=root,
+        scanned=scanned,
+        decision=select_prunable(scanned, NOW, *caps),
+        outcome=gct.PruneOutcome(),
+        caps=caps,
+        now=NOW,
+        check=True,
     )
 
-    assert required <= gct.DEFAULT_MAX_TASK_DIRS, (
-        "retention count cap is too small for the archive's MEASURED "
-        "throughput: it will prune oldest-first and silently truncate the "
-        f"{gct.DEFAULT_MAX_AGE_DAYS}-day retention window.\n"
-        f"  archive root ..... {root}\n"
-        f"  sample ........... {rate.sample_dirs} task dirs over "
-        f"{rate.span_days} days ({rate.complete_days} complete)\n"
-        f"  observed peak .... {rate.peak_per_day}/day "
-        f"(mean {rate.mean_per_day:.1f}/day)\n"
-        f"  safety factor .... {gct.RETENTION_SAFETY_FACTOR} (provenance is the "
-        "RETENTION_SAFETY_FACTOR comment; the measurement it was derived from "
-        "is scripts/gc_agent_transcripts.py::MEASURED_PEAK_PER_DAY — "
-        "re-measure before trusting it)\n"
-        f"  REQUIRED cap ..... {required} = ceil({rate.peak_per_day}/day"
-        f" x {gct.DEFAULT_MAX_AGE_DAYS} days x {gct.RETENTION_SAFETY_FACTOR})\n"
-        f"  current cap ...... {gct.DEFAULT_MAX_TASK_DIRS}\n"
-        "TO FIX: re-derive the cap from the numbers above (ruling: "
-        "plans/transcript-preservation-seam-prd.md D8) and raise ALL FIVE "
-        "lock-step sites in ONE commit, or any single commit is red:\n"
-        "  1. orchestrator/src/orchestrator/config.py  RetentionConfig.max_task_dirs\n"
-        "  2. scripts/gc_agent_transcripts.py  DEFAULT_MAX_TASK_DIRS and "
-        "MEASURED_PEAK_PER_DAY (record the observed peak above; never lower "
-        "it to follow a smaller re-measurement), plus the module docstring's "
-        "--max-task-dirs usage example\n"
-        "  3. orchestrator/tests/test_transcript_archive_config.py  defaults test\n"
-        "  4. orchestrator/tests/test_transcript_archive_config.py  whole-submodel "
-        "reload rider assertion\n"
-        "  5. scripts/tests/test_transcript_archival_boundary_gate.py  the E8 "
-        "gate's default-caps no-op assertion\n"
-        "  ...plus this file's test_default_constants_match_orchestrator_config "
-        "drift guard.\n"
-        "The authoritative list is whatever "
-        "`grep -rn 'DEFAULT_MAX_TASK_DIRS\\|max_task_dirs' --include='*.py' "
-        "--include='*.yaml'` returns outside plans/ and .worktrees/ — that "
-        "grep found site 5 only AFTER a commit raising the other four left the "
-        "tree red (esc-3621-2). Re-run it; do not trust this list to have "
-        "stayed complete."
+    assert report["derived_bound"] == gct.summarize_derived_bound(scanned, *caps)
+    assert report["derived_bound"]["breached"] is True
+
+
+def test_cli_reports_a_breached_derived_bound_and_still_exits_zero(tmp_path):
+    """The breach is a FORECAST carried in the report: the count cap has not
+    bound yet (14 dirs against a cap of over a thousand), the sweep exits 0,
+    and the report is the only place the signal lives."""
+    root = tmp_path / "agent-transcripts"
+    _archive_with_daily_arrivals(root, _KNOWN_PEAK_ARRIVALS)
+    required = _known_peak_requirement()
+
+    result = _run_cli(
+        "--root", str(root),
+        "--now", str(NOW),
+        "--max-task-dirs", str(required - 1),
+        "--check",
     )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    report = json.loads(result.stdout)
+    assert report["derived_bound"]["breached"] is True
+    assert report["derived_bound"]["peak_per_day"] == _KNOWN_PEAK
+    assert report["derived_bound"]["required_max_task_dirs"] == required
+    assert report["count_cap"]["bound"] is False
+    assert report["pruned"] == 0
 
 
 # ---------------------------------------------------------------------------
