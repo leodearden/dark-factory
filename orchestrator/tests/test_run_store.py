@@ -244,6 +244,8 @@ class TestIncrementalPersistence:
 
         report = _sample_report()
         report.completed_at = '2026-04-10T01:00:00+00:00'
+        report.paused_for_cap = True
+        report.cap_pause_duration_secs = 42.5
         store.finish_run('run-abc', report)
 
         conn = sqlite3.connect(str(tmp_path / 'runs.db'))
@@ -255,6 +257,8 @@ class TestIncrementalPersistence:
         assert row['completed'] == 2
         assert row['blocked'] == 1
         assert row['total_cost_usd'] == pytest.approx(1.50)
+        assert row['paused_for_cap'] == 1
+        assert row['cap_pause_secs'] == pytest.approx(42.5)
 
     def test_full_incremental_lifecycle(self, tmp_path):
         """Simulate the real harness flow: start → task results → finish."""
