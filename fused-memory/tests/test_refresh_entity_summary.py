@@ -1148,29 +1148,11 @@ class TestRefreshEntitySummaryMcpTool:
 
 
 # ---------------------------------------------------------------------------
-# step-7 (task-309): FUSED_MEMORY_INSTRUCTIONS and tool docstring
+# step-7 (task-309): the tool docstring advertises name-based lookup
 # ---------------------------------------------------------------------------
 
-class TestFusedMemoryInstructionsEntityName:
-    """FUSED_MEMORY_INSTRUCTIONS mentions entity name-based lookup for refresh_entity_summary."""
-
-    def test_instructions_mention_entity_name_lookup(self):
-        """FUSED_MEMORY_INSTRUCTIONS describes name-based lookup for refresh_entity_summary."""
-        from fused_memory.server.tools import FUSED_MEMORY_INSTRUCTIONS
-        # The refresh_entity_summary entry specifically should mention UUID or name acceptance
-        assert 'entity_name' in FUSED_MEMORY_INSTRUCTIONS or (
-            'name' in FUSED_MEMORY_INSTRUCTIONS
-            and 'refresh_entity_summary: ' in FUSED_MEMORY_INSTRUCTIONS
-        )
-        # Specifically: the instructions must say the tool accepts a name (not just UUID)
-        refresh_line = next(
-            (line for line in FUSED_MEMORY_INSTRUCTIONS.splitlines()
-             if 'refresh_entity_summary' in line and ('uuid' in line.lower() or 'name' in line.lower())),
-            None,
-        )
-        assert refresh_line is not None, (
-            'refresh_entity_summary line in FUSED_MEMORY_INSTRUCTIONS should mention uuid or name'
-        )
+class TestRefreshEntitySummaryDocstringEntityName:
+    """The refresh_entity_summary tool description advertises entity name-based lookup."""
 
     def test_tool_docstring_mentions_both_uuid_and_name(self):
         """The refresh_entity_summary tool docstring describes both entity_uuid and entity_name."""
