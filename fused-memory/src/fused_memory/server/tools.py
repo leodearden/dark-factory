@@ -571,8 +571,22 @@ async def _open_park_eviction_db(project_root: str) -> aiosqlite.Connection:
     return db
 
 
-def _categories_in(store: frozenset[MemoryCategory]) -> str:
-    return ', '.join(category.value for category in MemoryCategory if category in store)
+_CATEGORY_MEANINGS: Mapping[MemoryCategory, str] = MappingProxyType({
+    MemoryCategory.entities_and_relations: 'facts about things and how they connect',
+    MemoryCategory.temporal_facts: 'state that changes over time',
+    MemoryCategory.decisions_and_rationale: 'choices made and why',
+    MemoryCategory.preferences_and_norms: 'conventions, style rules',
+    MemoryCategory.procedural_knowledge: 'workflows, how-to steps',
+    MemoryCategory.observations_and_summaries: 'high-level takeaways',
+})
+
+
+def _category_lines(primary_categories: frozenset[MemoryCategory], store_name: str) -> str:
+    return ''.join(
+        f'- {category.value} ({store_name}): {_CATEGORY_MEANINGS[category]}\n'
+        for category in MemoryCategory
+        if category in primary_categories
+    )
 
 
 FUSED_MEMORY_INSTRUCTIONS = (
@@ -594,11 +608,11 @@ Conventions:
   covers what you would write, write a peer stamped metadata={'topic': '<slug>'}, not a new
   unstamped entry: unstamped re-emissions regrow the cluster.
 - Never write raw MCP envelope markup into a payload. EVERY tool rejects it in any string
-  parameter (error_type=mcp_markup_detected, or mcp_markup_unrepairable) and returns a
-  repaired_call: resubmit that verbatim rather than rewording. The override
-  metadata={'allow_mcp_markup': True} is only for markup quoted deliberately, never for
-  cleaning up a leaked record: describe the removed fragment in words. Pattern list:
-  fused_memory/server/markup_guard.py.
+  parameter. error_type=mcp_markup_detected carries a repaired_call: resubmit that verbatim
+  rather than rewording. mcp_markup_unrepairable carries none: strip the fragment yourself
+  and resubmit. The override metadata={'allow_mcp_markup': True} is only for markup quoted
+  deliberately, never for cleaning up a leaked record: describe the removed fragment in
+  words. Pattern list: fused_memory/server/markup_guard.py.
 - A store='mem0' delete_memory is refused (error_type=CitationRepointRequired) while a live
   task's metadata cites the entry; delete_memory's description gives the replacement_memory_id
   repoint and the no-survivor override.
@@ -606,9 +620,10 @@ Conventions:
   Tasks may carry memory_hints (search queries plus entity names): prefetch them with search
   and get_entity.
 
+Memory categories (primary store in parentheses):
 """
-    f'Memory categories: {_categories_in(GRAPHITI_PRIMARY)} (Graphiti); '
-    f'{_categories_in(MEM0_PRIMARY)} (Mem0).\n'
+    + _category_lines(GRAPHITI_PRIMARY, 'Graphiti')
+    + _category_lines(MEM0_PRIMARY, 'Mem0')
 )
 
 
