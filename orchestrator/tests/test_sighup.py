@@ -232,6 +232,7 @@ def test_ready_wait_fails_instead_of_blocking(code: str):
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
+        env=workspace_child_env(),
     )
     pgid = proc.pid
     try:

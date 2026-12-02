@@ -187,7 +187,8 @@ PRE_PACKAGE_MODULE_NAMES = (
 def test_no_pre_package_module_name_is_importable(name: str) -> None:
     """A fresh interpreter, so no module this suite already imported can answer."""
     completed = subprocess.run(
-        [sys.executable, '-c', f'import {name}'], capture_output=True, text=True, timeout=120,
+        [sys.executable, '-c', f'import {name}'],
+        capture_output=True, text=True, timeout=120, env=workspace_child_env(),
     )
     assert completed.returncode != 0, f'{name} still imports'
     assert 'ModuleNotFoundError' in completed.stderr, completed.stderr

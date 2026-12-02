@@ -15,6 +15,7 @@ from datetime import datetime
 
 import _hold_history_fixtures as F
 import pytest
+from df_pytest_child_env import workspace_child_env
 
 from orchestrator.event_store import EventStore
 from orchestrator.hold_history import HoldHistory, HoldSpan, iter_hold_spans, modules_of
@@ -777,6 +778,7 @@ def test_the_module_still_stands_alone_without_config():
         ],
         capture_output=True,
         text=True,
+        env=workspace_child_env(),
     )
 
     assert probe.returncode == 0, f'probe failed to import ζ at all: {probe.stderr}'
