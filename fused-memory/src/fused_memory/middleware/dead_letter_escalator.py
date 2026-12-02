@@ -74,7 +74,6 @@ from typing import TYPE_CHECKING
 
 from shared.project_layout import escalation_queue_dir
 
-from fused_memory.services.durable_queue import POST_EXECUTE_DEAD_PREFIX
 from fused_memory.services.queued_writes import QueueOperation
 
 if TYPE_CHECKING:
@@ -172,29 +171,6 @@ def _reported_to_caller(
     return text
 
 
-def _error_class(error: str | None) -> str:
-    """The exception CLASS name out of a queue-reported error string.
-
-    ``_handle_failure`` writes ``f'{type(exc).__name__}: {exc}'``, optionally
-    behind ``POST_EXECUTE_DEAD_PREFIX``. That prefix is imported from
-    ``services.durable_queue`` rather than restated here: it is one constant
-    with one owner, and a local copy would silently stop stripping the day the
-    wording changed.
-
-    Falls back to ``'unknown'`` for ``None`` or an unparseable message, which
-    folds those deaths together rather than dropping them.
-    """
-    if not error:
-        return 'unknown'
-    text = error
-    if text.startswith(POST_EXECUTE_DEAD_PREFIX):
-        text = text[len(POST_EXECUTE_DEAD_PREFIX):]
-    head, sep, _ = text.partition(': ')
-    if not sep or not head or any(c.isspace() for c in head):
-        return 'unknown'
-    return head
-
-
 def emit_dead_letter_escalation(
     project_root,
     *,
@@ -204,6 +180,7 @@ def emit_dead_letter_escalation(
     item_id,
     attempts,
     error,
+    error_class: str,
     post_execute,
     content_preview,
     write_op_id,
@@ -229,8 +206,14 @@ def emit_dead_letter_escalation(
             Graphiti write, ``mem0_{project_id}`` for a Mem0 one.
         item_id: The ``write_queue`` row id, for as long as the row survives.
         attempts: The committed attempt count the item died on.
-        error: The reported error, still carrying ``POST_EXECUTE_DEAD_PREFIX``
-            when applicable; the fold keys on its CLASS only.
+        error: The reported error text, carrying
+            ``services/durable_queue.py::POST_EXECUTE_DEAD_PREFIX`` when
+            applicable. Rendered into the detail and the logs only; never
+            parsed.
+        error_class: The exception class name the queue recorded structurally
+            (``services/durable_queue.py::DeadLetterEvent``'s
+            ``failure.error_class``). Part of the dedupe fold, and named in the
+            summary.
         post_execute: True when the backend write LANDED and only the
             post-execute work kept failing, so a blind replay DUPLICATES it.
         content_preview: A prefix of what was being written, for identifying
@@ -352,7 +335,7 @@ def emit_dead_letter_escalation(
             category=_CATEGORY,
             summary=(
                 f'durable write permanently lost: {operation} in {project_id} '
-                f'died after {attempts} attempt(s) — {_error_class(error)}'
+                f'died after {attempts} attempt(s) — {error_class}'
             ),
             detail=detail,
             suggested_action=(
@@ -390,7 +373,7 @@ def emit_dead_letter_escalation(
                     # all `node <uuid> not found` with a different uuid per
                     # write, so a message-keyed fingerprint would have minted
                     # 28 separate escalations.
-                    f'error:{_error_class(error)}',
+                    f'error:{error_class}',
                 ],
             ),
         )
