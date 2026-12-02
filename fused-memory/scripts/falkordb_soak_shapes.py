@@ -5,7 +5,9 @@ on ``soak_shape_<n>`` graphs, production's own index-creation statements
 (falkor_indices.plan_index_statements: per-property RANGE, verbatim FULLTEXT),
 a few Entity/RELATES_TO writes carrying the indexed properties, and a
 GRAPH.DELETE on alternate cycles, so a deleted name is re-created and at least
-one indexed graph survives. The restart soak then reloads that AOF.
+one indexed graph survives. The restart soak then reloads that AOF. A statement
+the server refuses is recorded and the shape goes on, as production's index
+provisioning does.
 
 ``string-range`` repeats task 7543's measurement on a throwaway graph carrying
 production's RANGE index set: 33 RELATES_TO edges, one per day from 2026-09-30
@@ -32,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from falkordb.asyncio import FalkorDB
+from redis.exceptions import ResponseError
 from shared.cli_boundary import LoudArgumentParser, run_cli
 from shared.safe_io import atomic_write_text
 
@@ -104,6 +107,8 @@ class ShapeGraphExists(RuntimeError):
 class ShapeSeedResult:
     cycles: int
     index_statements: int
+    refused_statements: int
+    refusals: tuple[str, ...]
     deletes: int
     surviving_graphs: tuple[str, ...]
 
@@ -115,12 +120,18 @@ async def seed_aof_shape(client: Any, cycles: int, *, prefix: str = SHAPE_GRAPH_
     names = [f'{prefix}{cycle // 2}' for cycle in range(cycles)]
     await _refuse_existing(client, set(names))
     statements = [statement for statement, _ in plan_index_statements(expected_index_set())]
-    issued = deletes = 0
+    issued = refused = deletes = 0
+    refusals: set[str] = set()
     alive: set[str] = set()
     for cycle, name in enumerate(names):
         graph = client.select_graph(name)
         for statement in statements:
-            await graph.query(statement)
+            try:
+                await graph.query(statement)
+            except ResponseError as exc:
+                refused += 1
+                refusals.add(str(exc))
+                continue
             issued += 1
         await graph.query(SHAPE_WRITE, {'count': SHAPE_EDGES_PER_CYCLE, 'tag': f'{name}-c{cycle}',
                                         'group_id': name, 'at': SHAPE_TIMESTAMP})
@@ -129,7 +140,7 @@ async def seed_aof_shape(client: Any, cycles: int, *, prefix: str = SHAPE_GRAPH_
             await graph.delete()
             deletes += 1
             alive.discard(name)
-    return ShapeSeedResult(cycles, issued, deletes, tuple(sorted(alive)))
+    return ShapeSeedResult(cycles, issued, refused, tuple(sorted(refusals)), deletes, tuple(sorted(alive)))
 
 
 async def _refuse_existing(client: Any, names: set[str]) -> None:
