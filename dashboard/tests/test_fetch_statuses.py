@@ -465,7 +465,7 @@ class TestFetchStatusesByIds:
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
             await fetch_statuses(
-                dummy_client, dummy_config, '/proj/ids', ids={11, 3, 2}, timeout=1.0,
+                dummy_client, dummy_config, '/proj/ids', ids={11, 3, 2},
             )
 
         [args] = [call['args'] for call in canned.calls_to('get_statuses')]

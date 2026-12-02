@@ -1221,7 +1221,7 @@ class TestCountAndReferencedReads:
 
         async def _slow_counts(client, url, tool, args, **kwargs):
             if tool == 'get_status_counts':
-                await asyncio.sleep(0.5)
+                await asyncio.Event().wait()
             return await canned(client, url, tool, args, **kwargs)
 
         later = NOW + timedelta(seconds=20)

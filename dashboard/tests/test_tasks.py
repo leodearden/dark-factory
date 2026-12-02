@@ -11,7 +11,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from dashboard.data.tasks import _shape_task
+from dashboard.data.tasks import DEFAULT_PER_CALL_TIMEOUT, _shape_task
 
 # ---------------------------------------------------------------------------
 # updated_at preservation (step-1/step-2)
@@ -299,11 +299,11 @@ class TestFetchStatusCounts:
         with patch('dashboard.data.tasks.mcp_tool_call', side_effect=_fake):
             async with httpx.AsyncClient() as client:
                 result = await fetch_status_counts(
-                    client, dummy_config, tmp_path / 'proj', timeout=1.5,
+                    client, dummy_config, tmp_path / 'proj', timeout=DEFAULT_PER_CALL_TIMEOUT,
                 )
 
         assert calls == [
-            ('get_status_counts', {'project_root': str(tmp_path / 'proj')}, {'timeout': 1.5}),
+            ('get_status_counts', {'project_root': str(tmp_path / 'proj')}, {'timeout': DEFAULT_PER_CALL_TIMEOUT}),
         ]
         assert dict(result) == {'pending': 2, 'done': 3}
 
@@ -316,7 +316,9 @@ class TestFetchStatusCounts:
 
         with patch('dashboard.data.tasks.mcp_tool_call', side_effect=_fake):
             async with httpx.AsyncClient() as client:
-                result = await fetch_status_counts(client, dummy_config, '/p', timeout=1.0)
+                result = await fetch_status_counts(
+                    client, dummy_config, '/p', timeout=DEFAULT_PER_CALL_TIMEOUT,
+                )
 
         assert not isinstance(result, dict)
         assert dict(result) == {}
@@ -343,7 +345,9 @@ class TestFetchStatusCounts:
 
         with patch('dashboard.data.tasks.mcp_tool_call', side_effect=_two_urls):
             async with httpx.AsyncClient() as client:
-                result = await fetch_status_counts(client, two_url_config, '/p', timeout=1.0)
+                result = await fetch_status_counts(
+                    client, two_url_config, '/p', timeout=DEFAULT_PER_CALL_TIMEOUT,
+                )
 
         assert dict(result) == {'pending': 4}
         assert calls == list(two_url_config.fused_memory_urls)
@@ -360,7 +364,9 @@ class TestFetchStatusCounts:
 
         with patch('dashboard.data.tasks.mcp_tool_call', side_effect=_broken):
             async with httpx.AsyncClient() as client:
-                result = await fetch_status_counts(client, two_url_config, '/p', timeout=1.0)
+                result = await fetch_status_counts(
+                    client, two_url_config, '/p', timeout=DEFAULT_PER_CALL_TIMEOUT,
+                )
 
         assert isinstance(result, dict)
         assert result.get('offline') is True

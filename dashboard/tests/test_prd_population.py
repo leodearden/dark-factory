@@ -215,7 +215,7 @@ class TestAcquirePopulation:
 
         async def _hanging(client, url, tool, args, **kwargs):
             await canned(client, url, tool, args, **kwargs)
-            await asyncio.sleep(5)
+            await asyncio.Event().wait()
 
         with patch('dashboard.data.tasks.mcp_tool_call', new=_hanging):
             datum = await acquire_population(
