@@ -77,15 +77,19 @@ ACCOUNT_POOL_BACKENDS = frozenset({'claude', 'pi'})
 def _spends_leased_account(backend: str, invoke_kwargs: Mapping[str, Any]) -> bool:
     """Whether this invocation authenticates with the leased pool account, so its caps and 401/403s are that account's.
 
-    A pool backend sent to an explicit endpoint (``endpoint=``, or an
+    A claude invocation sent to an explicit endpoint (``endpoint=``, or an
     AGENT_ENDPOINT_VARS key in ``env_overrides``) presents that endpoint's
-    credential, not the leased account's.
+    credential, not the leased account's. pi is never route-checked: it
+    presents the leased token as ANTHROPIC_OAUTH_TOKEN and is not known to
+    honour the endpoint variables, so its verdicts stay the account's.
     """
-    if backend not in ACCOUNT_POOL_BACKENDS:
-        return False
-    if invoke_kwargs.get('endpoint') is not None:
-        return False
-    return AGENT_ENDPOINT_VARS.isdisjoint(invoke_kwargs.get('env_overrides') or {})
+    if backend != 'claude':
+        return backend in ACCOUNT_POOL_BACKENDS
+    return invoke_kwargs.get('endpoint') is None and AGENT_ENDPOINT_VARS.isdisjoint(
+        invoke_kwargs.get('env_overrides') or {},
+    )
+
+
 # Bounded retry budget for a pre-turn CLI rejection (task 3143 / esc-3118-1):
 # the CLI exited on argument validation before contacting the API, so nothing
 # was billed and no work was lost — a free retry.  ONE is deliberate: any

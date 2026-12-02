@@ -100,6 +100,14 @@ def make_cap_result(
     return make_result(success=False, output=output, session_id=session_id, **kw)
 
 
+def make_auth_rejected_result(status: int) -> AgentResult:
+    """A provider's rejection of the presented credential: an HTTP status, no turn, no cost."""
+    return make_result(
+        success=False, output='Error: Turn execution failed',
+        api_error_status=status, cost_usd=0.0, turns=0, duration_ms=3000,
+    )
+
+
 def _mock_gate(**overrides) -> MagicMock:
     """Build a mock ``UsageGate`` wired for ``invoke_slot()`` — see
     :func:`shared.testing.make_gate_mock`, which this now simply delegates to.
@@ -3191,18 +3199,11 @@ class TestNonPoolBackendAuthRejectionIsTerminal:
     pool is untouched. pi spends the token, so its rejection still marks the
     account and fails over."""
 
-    @staticmethod
-    def _provider_rejected(status: int) -> AgentResult:
-        return make_result(
-            success=False, output='Error: Turn execution failed',
-            api_error_status=status, cost_usd=0.0, turns=0, duration_ms=3000,
-        )
-
     @pytest.mark.parametrize('status', [401, 403])
     @pytest.mark.parametrize('backend', ['zcode', 'mimo', 'codex', 'gemini'])
     async def test_rejection_is_returned_without_touching_the_pool(self, backend, status):
         gate = make_gate(['a', 'b'], wait_for_reset=False)
-        cli = scripted_invoke(self._provider_rejected(status), make_result(output='complete'))
+        cli = scripted_invoke(make_auth_rejected_result(status), make_result(output='complete'))
         with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
             got = await invoke_with_cap_retry(
                 gate, 'lbl', invoke_fn=cli, backend=backend,
@@ -3219,7 +3220,7 @@ class TestNonPoolBackendAuthRejectionIsTerminal:
 
     async def test_pi_rejection_still_marks_the_leased_account_and_fails_over(self):
         gate = make_gate(['a', 'b'], wait_for_reset=False)
-        cli = scripted_invoke(self._provider_rejected(401), make_result(output='complete'))
+        cli = scripted_invoke(make_auth_rejected_result(401), make_result(output='complete'))
         with patch(_SLEEP_PATCH, new_callable=AsyncMock):
             got = await invoke_with_cap_retry(
                 gate, 'lbl', invoke_fn=cli, backend='pi',
@@ -3253,19 +3254,12 @@ class TestEndpointRoutedClaudeLeavesThePoolAlone:
     the account's: a 401/403 is terminal, a cap is waited out on the same
     account, and an instant failure never trips the heuristic net."""
 
-    @staticmethod
-    def _endpoint_rejected(status: int) -> AgentResult:
-        return make_result(
-            success=False, output='Error: Turn execution failed',
-            api_error_status=status, cost_usd=0.0, turns=0, duration_ms=3000,
-        )
-
     @pytest.mark.defect('explore:20261202T072310:3')
     @pytest.mark.parametrize('status', [401, 403])
     @pytest.mark.parametrize('route', _ENDPOINT_ROUTES)
     async def test_endpoint_rejection_is_terminal_and_leaves_the_pool_alone(self, route, status):
         gate = make_gate(['a', 'b'], wait_for_reset=False)
-        cli = scripted_invoke(self._endpoint_rejected(status), make_result(output='complete'))
+        cli = scripted_invoke(make_auth_rejected_result(status), make_result(output='complete'))
         with patch(_SLEEP_PATCH, new_callable=AsyncMock) as mock_sleep:
             got = await invoke_with_cap_retry(
                 gate, 'lbl', invoke_fn=cli, backend='claude',
@@ -3285,12 +3279,27 @@ class TestEndpointRoutedClaudeLeavesThePoolAlone:
     async def test_plain_claude_rejection_still_fails_over(self):
         """Env overrides that select no endpoint leave the verdict the account's."""
         gate = make_gate(['a', 'b'], wait_for_reset=False)
-        cli = scripted_invoke(self._endpoint_rejected(401), make_result(output='complete'))
+        cli = scripted_invoke(make_auth_rejected_result(401), make_result(output='complete'))
         with patch(_SLEEP_PATCH, new_callable=AsyncMock):
             got = await invoke_with_cap_retry(
                 gate, 'lbl', invoke_fn=cli, backend='claude',
                 park_on_frozen_pool=False, prompt='hi',
                 env_overrides={'CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR': '1'},
+            )
+
+        assert got.success is True
+        assert [c['oauth_token'] for c in cli.calls] == ['fake-token-a', 'fake-token-b']
+        assert gate.auth_failed_account_names == ('a',)
+
+    @pytest.mark.parametrize('route', _ENDPOINT_ROUTES)
+    async def test_endpoint_routed_pi_rejection_still_fails_over(self, route):
+        """pi is not route-checked: it is not known to honour the endpoint variables."""
+        gate = make_gate(['a', 'b'], wait_for_reset=False)
+        cli = scripted_invoke(make_auth_rejected_result(401), make_result(output='complete'))
+        with patch(_SLEEP_PATCH, new_callable=AsyncMock):
+            got = await invoke_with_cap_retry(
+                gate, 'lbl', invoke_fn=cli, backend='pi',
+                park_on_frozen_pool=False, prompt='hi', **route,
             )
 
         assert got.success is True
