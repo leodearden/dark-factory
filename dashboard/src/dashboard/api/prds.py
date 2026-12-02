@@ -203,7 +203,8 @@ async def _acquire_inputs(
         ),
     )
     keys = open_work_keys(
-        str(root), snapshot.status_map, snapshot.rows.value or [], lineage.value or {},
+        str(root), snapshot.status_map, snapshot.rows.value or [],
+        lineage.value.entries if lineage.value is not None else {},
     )
     documents = await read_prd_documents(
         root, keys, now=now, wait_seconds=PRD_DOCUMENTS_REQUEST_WAIT_SECONDS,
@@ -213,7 +214,7 @@ async def _acquire_inputs(
         status_map=snapshot.status_map,
         census=snapshot.census,
         rows=snapshot.rows,
-        lineage=lineage,
+        lineage=map_datum(lineage, lambda value: value.entries),
         escalations=pending_level2_by_task(reads.corpus, str(root)),
         activity=activity,
         documents=documents,

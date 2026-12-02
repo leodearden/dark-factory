@@ -1,4 +1,7 @@
-"""The task lineage index: every task's PRD provenance and lineage link, per root.
+"""The task lineage index: every task's PRD provenance, lineage link and status, per root.
+
+The status is the one each task had as of the read; the PRD population
+(``prd_population.py``) starts from it and corrects what may have moved since.
 
 ACCESS (PRD ``plans/dashboard-prd-lanes-prd.md`` §4.2, §5.3), and the one
 caller of :func:`dashboard.data.tasks.fetch_metadata_projection`. Each root's
@@ -38,9 +41,11 @@ LINEAGE_TTL_SECONDS = 300.0
 """Age below which a root's last good read is served without a refresh.
 
 Lineage moves only when tasks are filed or relinked, so five minutes of lag
-costs a PRD view little, while one unpaged projected read moves ~1.2 MB
-(measured 2026-11-04: reify 9,734 tasks, 1.24 MB; dark-factory 8,347 tasks,
-1.19 MB) — not a read to repeat on every 3 s poll.
+costs a PRD view little, while one unpaged projected read moves ~2 MB
+(measured 2026-12-02 on dark-factory, 12,384 tasks: 1.95 MB with status,
+1.70 MB without, no measurable time cost for the status) — not a read to
+repeat on every 3 s poll. A status that moves inside the TTL is corrected by
+the PRD population's confirmation read, not by reading lineage sooner.
 """
 
 LINEAGE_FRESHNESS_BOUND_SECONDS = 900
@@ -82,7 +87,18 @@ LINEAGE_RETRY_SECONDS = 30.0
 """Least interval between the start of a failed read and the next attempt,
 so a down substrate is not asked again by every poll."""
 
-TaskLineage = Mapping[int, LineageEntry]
+@dataclass(frozen=True, slots=True)
+class TaskLineage:
+    """One read's index: each task's lineage entry, and its status as of the read.
+
+    ``statuses`` holds only the tasks whose status the read carried as a
+    string. Both mappings are read-only, and the store hands out the same
+    object for as long as it holds the read, so a consumer may memoise on
+    ``entries``' identity.
+    """
+
+    entries: Mapping[int, LineageEntry]
+    statuses: Mapping[int, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +220,12 @@ async def _read(
         )
         if isinstance(rows, TaskReadOffline):
             return rows.detail
-        index = {row.id: lineage_entry(row.metadata, root) for row in rows}
+        lineage = TaskLineage(
+            entries=MappingProxyType({row.id: lineage_entry(row.metadata, root) for row in rows}),
+            statuses=MappingProxyType(
+                {row.id: row.status for row in rows if row.status is not None},
+            ),
+        )
     except TimeoutError:
         return f'lineage read exceeded its {LINEAGE_READ_TIMEOUT}s budget'
     except Exception as exc:
@@ -214,7 +235,7 @@ async def _read(
             root, exc_info=True,
         )
         return f'lineage read raised {type(exc).__name__}: {exc}'
-    return _Measured(MappingProxyType(index), as_of=started)
+    return _Measured(lineage, as_of=started)
 
 
 def _served(state: _RootState) -> Datum[TaskLineage]:

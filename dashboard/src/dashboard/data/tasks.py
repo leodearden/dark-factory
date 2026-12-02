@@ -825,9 +825,10 @@ async def fetch_task(
 
 @dataclass(frozen=True, slots=True)
 class ProjectedTask:
-    """One task's id and the requested metadata keys present on it."""
+    """One task's id, its status, and the requested metadata keys present on it."""
 
     id: int
+    status: str | None
     metadata: Mapping[str, Any]
 
 
@@ -839,13 +840,14 @@ async def fetch_metadata_projection(
     metadata_keys: Sequence[str],
     timeout: float = DEFAULT_PER_CALL_TIMEOUT,
 ) -> tuple[ProjectedTask, ...] | TaskReadOffline:
-    """Read every task's id and *metadata_keys* in ONE unpaged projected ``get_tasks``.
+    """Read every task's id, status and *metadata_keys* in ONE unpaged projected ``get_tasks``.
 
     The wire ``fields`` list is built here from metadata KEYS, so the read
     cannot ask for a field :class:`ProjectedTask` does not carry. Rows are
     never passed through :func:`_shape_task`, which would fabricate a title
-    and a status the projection did not fetch. A row whose id is not an
-    integer is skipped; a row without dict metadata carries ``{}``.
+    the projection did not fetch. A row whose id is not an integer is
+    skipped; a row without dict metadata carries ``{}``, and one whose status
+    is not a string carries ``None``.
 
     Its one caller is ``dashboard.data.task_lineage`` (the access grant in
     ``tests/test_datum_access_paths.py``). *timeout* is per HTTP request; the
@@ -853,7 +855,7 @@ async def fetch_metadata_projection(
     :func:`fetch_tasks`.
     """
     root = str(project_root)
-    fields = ['id', *(f'metadata.{key}' for key in metadata_keys)]
+    fields = ['id', 'status', *(f'metadata.{key}' for key in metadata_keys)]
 
     async def _call(url: str) -> tuple[ProjectedTask, ...]:
         result = await mcp_tool_call(
@@ -882,8 +884,11 @@ def _projected(rows: list[Any]) -> list[ProjectedTask]:
         if task_id is None:
             continue
         metadata = row.get('metadata')
+        status = row.get('status')
         projected.append(ProjectedTask(
-            task_id, MappingProxyType(dict(metadata) if isinstance(metadata, dict) else {}),
+            task_id,
+            status if isinstance(status, str) else None,
+            MappingProxyType(dict(metadata) if isinstance(metadata, dict) else {}),
         ))
     return projected
 
