@@ -23,6 +23,7 @@ from orchestrator.task_verify_dispatch import (
     DispatchDecision,
     RedConfirmation,
 )
+from orchestrator.task_verify_lane import LaneNote
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -47,15 +48,15 @@ def record(
     minutes: int,
     *,
     host: str | None = HOST,
-    host_lane: str = LANE,
-    kept: bool = True,
-    note: str = "",
+    host_lane: str = "",
+    kept: bool = False,
+    note: str = LaneNote.NONE,
     remote_wall_secs: float | None = 60.0,
     cross_check: tuple[bool, bool] | None = None,
     red_confirmed_local_passed: bool | None = None,
     without_lane_keys: bool = False,
 ) -> dict[str, Any]:
-    """One dispatch record as the dispatcher writes it.
+    """One dispatch record as the dispatcher writes it, by default with lanes off.
 
     *cross_check* is (remote_passed, local_passed); a cross-check or a
     red-confirm returns the local verdict, so ``runner`` is the local host
@@ -97,16 +98,16 @@ def record(
     return payload
 
 
-def lane_run(minutes: int, **fields: Any) -> dict[str, Any]:
-    return record(minutes, **fields)
+def lane_run(
+    minutes: int, *, kept: bool = True, note: str = LaneNote.NONE, **fields: Any
+) -> dict[str, Any]:
+    """A record of a verify that ran in LANE, by default reusing its kept directories."""
+    return record(minutes, host_lane=LANE, kept=kept, note=note, **fields)
 
 
-def fallback(minutes: int, note: str = "no_free_lane") -> dict[str, Any]:
-    return record(minutes, host_lane="", kept=False, note=note)
-
-
-def lanes_off(minutes: int, **fields: Any) -> dict[str, Any]:
-    return record(minutes, host_lane="", kept=False, note="", **fields)
+def fallback(minutes: int, note: str = LaneNote.NO_FREE_LANE) -> dict[str, Any]:
+    """A lane-configured record whose verify fell back to a throwaway tree."""
+    return record(minutes, note=note)
 
 
 def write_file(verify_logs: Path, task: str, name: str, text: str) -> None:
@@ -163,9 +164,9 @@ def run_check(
 
 
 def in_service_set() -> list[dict[str, Any]]:
-    """Three kept lane runs, the latest kept, one cross-checked and agreeing: row 0."""
+    """Three lane runs, the first recreated and the latest kept, one agreeing: row 0."""
     return [
-        lane_run(0, kept=False, note="lane_recreated"),
+        lane_run(0, kept=False, note=LaneNote.LANE_RECREATED),
         lane_run(1, cross_check=(True, True)),
         lane_run(2),
     ]
@@ -206,13 +207,13 @@ class TestInService:
 
 class TestNotLaneConfigured:
     def test_every_lane_field_at_its_default(self, tmp_path: Path) -> None:
-        records = [lanes_off(i) for i in range(5)]
+        records = [record(i) for i in range(5)]
         code, report, _ = run_check(write_records(tmp_path, records))
         assert code == 2
         assert report["verdict"] == "not_lane_configured"
 
     def test_records_without_the_lane_keys(self, tmp_path: Path) -> None:
-        records = [lane_run(i, without_lane_keys=True) for i in range(5)]
+        records = [record(i, without_lane_keys=True) for i in range(5)]
         code, report, _ = run_check(write_records(tmp_path, records))
         assert code == 2
         assert report["verdict"] == "not_lane_configured"
@@ -234,6 +235,17 @@ class TestNotYet:
     def test_enough_kept_lane_runs_but_none_compared_locally(self, tmp_path: Path) -> None:
         records = [lane_run(i) for i in range(5)]
         code, report, _ = run_check(write_records(tmp_path, records))
+        assert code == 75
+        assert report["verdict"] == "not_yet"
+
+    def test_the_latest_lane_run_did_not_keep_its_lane(self, tmp_path: Path) -> None:
+        records = [*in_service_set(), lane_run(3, kept=False, note=LaneNote.LANE_RECREATED)]
+        code, report, _ = run_check(write_records(tmp_path, records))
+        assert code == 75
+        assert report["verdict"] == "not_yet"
+
+    def test_the_latest_record_has_lanes_off(self, tmp_path: Path) -> None:
+        code, report, _ = run_check(write_records(tmp_path, [*in_service_set(), record(3)]))
         assert code == 75
         assert report["verdict"] == "not_yet"
 
@@ -301,13 +313,13 @@ class TestReport:
     def test_counts_medians_and_latest(self, tmp_path: Path) -> None:
         records = [
             lane_run(-30, remote_wall_secs=200.0),
-            lanes_off(-20, remote_wall_secs=300.0),
-            lane_run(0, kept=False, note="lane_recreated", remote_wall_secs=100.0),
+            record(-20, remote_wall_secs=300.0),
+            lane_run(0, kept=False, note=LaneNote.LANE_RECREATED, remote_wall_secs=100.0),
             lane_run(1, cross_check=(True, True), remote_wall_secs=40.0),
             lane_run(2, remote_wall_secs=60.0),
             fallback(3),
-            lanes_off(4),
-            lane_run(5, without_lane_keys=True),
+            record(4),
+            record(5, without_lane_keys=True),
             lane_run(6, remote_wall_secs=50.0),
         ]
         code, report, _ = run_check(write_records(tmp_path, records))
