@@ -7,15 +7,13 @@ stage behind it runs for real, and what the curator showed the LLM is read from 
 
 from __future__ import annotations
 
-import json
-import os
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple
 
 import pytest
 import pytest_asyncio
-from _curator_helpers import CuratorLlm, pooled_task_ids
+from _curator_helpers import CuratorLlm, combine_audit_records, pooled_task_ids
 from _submit_stack import Stack, built_stack
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
@@ -189,13 +187,6 @@ def _batch_verdict(*decisions: dict[str, Any]) -> dict[str, Any]:
 
 def _batch_key(parent: str, name: str) -> str:
     return _key(_BATCH_ITEMS[name], parent)
-
-
-def _audit_rows() -> list[dict[str, Any]]:
-    path = Path(os.environ['DARK_FACTORY_DATA_DIR']) / 'combine_audit.jsonl'
-    if not path.exists():
-        return []
-    return [json.loads(line) for line in path.read_text().splitlines()]
 
 
 async def _started_parent(stack: Stack) -> str:
@@ -387,7 +378,7 @@ async def test_row_4_two_combinable_siblings_in_one_worker_batch_resolve_as_one_
     assert str(c['task_id']) != survivor
     assert await _stored_keys(stack, survivor) == [_batch_key(parent, 'A'), _batch_key(parent, 'B')]
     assert (await stack.metadata(survivor))[DECLARED_SCOPE_METADATA_KEY]['basis'] == 'combine'
-    [audit] = [row for row in _audit_rows() if row.get('action') == 'combine']
+    [audit] = [row for row in combine_audit_records() if row.get('action') == 'combine']
     assert {key: audit.get(key) for key in ('batch_internal', 'items_before', 'items_after')} == {
         'batch_internal': True,
         'items_before': [_batch_key(parent, 'A')],
@@ -408,7 +399,7 @@ async def test_row_5_a_combine_onto_a_dropped_sibling_is_created_on_its_own(gate
     assert (c['status'], b['status'], a['status']) == ('created', 'combined', 'created'), answered
     assert str(a['task_id']) not in {str(c['task_id']), str(b['task_id'])}
     assert 'batch-target-not-create' in a['reason'], a
-    [refusal] = [row for row in _audit_rows() if row.get('refused_reason')]
+    [refusal] = [row for row in combine_audit_records() if row.get('refused_reason')]
     assert {key: refusal.get(key) for key in ('action', 'refused_reason', 'batch_internal')} == {
         'action': 'combine', 'refused_reason': 'batch-target-not-create', 'batch_internal': True,
     }

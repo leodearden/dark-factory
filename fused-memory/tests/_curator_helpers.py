@@ -6,10 +6,13 @@ A plain module rather than conftest.py, for the reason ``_fm_helpers.py`` gives.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, NoReturn
 from unittest.mock import AsyncMock, MagicMock
 
@@ -236,6 +239,18 @@ class CuratorLlm:
     def prompts(self, role: str) -> list[str]:
         """The prompt of every recorded call of ledger *role*, in call order."""
         return [call.kwargs['prompt'] for call in self.invoke.call_args_list if call.kwargs.get('role') == role]
+
+
+def combine_audit_records() -> list[dict[str, Any]]:
+    """Every record of the combine audit, oldest first; none when no combine has been audited.
+
+    Reads where ``TaskInterceptor`` appends it: ``combine_audit.jsonl`` under
+    ``DARK_FACTORY_DATA_DIR``, which ``conftest.py`` pins under each test's tmp_path.
+    """
+    path = Path(os.environ['DARK_FACTORY_DATA_DIR']) / 'combine_audit.jsonl'
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
 def must_not_invoke() -> AsyncMock:
