@@ -113,15 +113,17 @@ async def _start(stack: Stack, task_id: str) -> None:
 async def _land(stack: Stack, task_id: str) -> None:
     """Settle *task_id* done as a landing would: its declared files exist, and the close cites evidence.
 
-    The stack's root is no git checkout, so the evidence is the no-code close, which needs no commit.
+    The stack's root is no git checkout, so there is no commit to cite. The close is an
+    ``operational-verified`` one, citing a human gate filed and resolved in the stack's own queue.
     """
     for relpath in (await stack.metadata(task_id)).get('files', []):
         landed = Path(stack.root, relpath)
         landed.parent.mkdir(parents=True, exist_ok=True)
         landed.touch()
+    gate = stack.file_resolved_gate(task_id, 'landed in the gate')
     _ok(await stack.call(
         'set_task_status', id=task_id, status='done', done_provenance={
-            'kind': 'operational-verified', 'escalation_id': f'esc-{task_id}-1', 'note': 'landed in the gate',
+            'kind': 'operational-verified', 'escalation_id': gate, 'note': 'landed in the gate',
         },
     ))
     assert (await stack.row(task_id))['status'] == 'done', task_id

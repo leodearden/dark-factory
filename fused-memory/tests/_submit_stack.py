@@ -48,6 +48,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from _curator_helpers import ExhaustibleEmbedder, file_as_one_batch, in_memory_corpus_curator
+from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from orchestrator.dependency_verdict import deps_verdict
@@ -136,9 +137,22 @@ class Stack:
             if holders.intersection(str(dependency) for dependency in task.get('dependencies') or [])
         ]
 
+    def escalation_queue(self) -> EscalationQueue:
+        """This project's escalation queue."""
+        return EscalationQueue(escalation_queue_dir(self.root))
+
     def pending_escalations(self) -> list[Escalation]:
         """Every pending escalation in this project's queue."""
-        return EscalationQueue(escalation_queue_dir(self.root)).get_pending()
+        return self.escalation_queue().get_pending()
+
+    def file_resolved_gate(self, task_id: str, resolution: str) -> str:
+        """The id of a human gate on *task_id*, filed in this project's queue already resolved by *resolution*."""
+        queue = self.escalation_queue()
+        gate = Escalation(
+            id=queue.make_id(task_id), task_id=task_id, agent_role='interactive', severity='blocking',
+            category=EscalationCategory.MILESTONE_GATE, summary=f'Confirm task {task_id} landed', level=2,
+        )
+        return queue.submit_resolved(gate, resolution, resolved_by='interactive', resolution_class='addressed').id
 
     async def seed(self, title: str, metadata: dict[str, Any], **fields: str) -> str:
         """A row written straight to the store, past every submit-boundary guard.
