@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import shlex
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -29,15 +28,21 @@ from _merge_lane_fakes import (
     running_lane,
 )
 from _orch_helpers import wait_responsive
+from _typecheck_scene import (
+    landing_decision,
+    runs_store,
+    scene_git,
+    traced_checks,
+    traced_type_module,
+)
 
 from orchestrator.config import (
     DepthRow,
     GitConfig,
     MergeDeepConfig,
-    ModuleConfig,
     OrchestratorConfig,
 )
-from orchestrator.event_store import EventStore, EventType
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gates import _finalize_advanced_merge
 from orchestrator.merge_lane.typecheck_coverage import (
@@ -46,6 +51,7 @@ from orchestrator.merge_lane.typecheck_coverage import (
     post_landing_typecheck,
 )
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.verify_cache import tree_objects
 
 _GATE = TypecheckCoverage(gate_commit='c-gate', gate_tree='t1')
 
@@ -163,26 +169,16 @@ class _Scene:
     store: EventStore
     trace: Path
 
+    @property
+    def repo(self) -> Path:
+        return self.git_ops.project_root
+
     def checks(self) -> list[str]:
         """The traced requests whose post-landing check ran, in run order."""
-        path = self.trace / 'checks'
-        return path.read_text().split() if path.exists() else []
+        return traced_checks(self.trace)
 
     def decision(self, task_id: str) -> str:
-        [row] = [
-            row['data'] for row in self.store.fetch_events_by_type(EventType.merge_attempt)
-            if row['task_id'] == task_id and row['data']['outcome'] == 'done'
-        ]
-        return row['post_landing_typecheck']
-
-    async def git(self, *argv: str) -> str:
-        proc = await asyncio.create_subprocess_exec(
-            'git', *argv, cwd=self.git_ops.project_root,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        out, err = await proc.communicate()
-        assert proc.returncode == 0, err.decode()
-        return out.decode().strip()
+        return landing_decision(self.store, task_id)
 
 
 def _scene(tmp_path: Path) -> _Scene:
@@ -199,17 +195,14 @@ def _scene(tmp_path: Path) -> _Scene:
     assert config.merge_deep.model_dump() == deep.model_dump()
     trace = tmp_path / 'trace'
     trace.mkdir()
-    return _Scene(GitOps(_GIT, repo), config, EventStore(tmp_path / 'runs.db', 'run-10998'), trace)
+    return _Scene(GitOps(_GIT, repo), config, runs_store(tmp_path), trace)
 
 
 async def _request(scene: _Scene, name: str, *, traced: bool) -> MergeRequest:
     worktree = (await scene.git_ops.create_worktree(name)).path
     (worktree / f'{name}.txt').write_text(f'{name}\n')
     await scene.git_ops.commit(worktree, f'{name}: own work')
-    command = f'echo {name} >> {shlex.quote(str(scene.trace / "checks"))}'
-    modules = [ModuleConfig(
-        prefix='pkg', test_command=None, lint_command=None, type_check_command=command,
-    )] if traced else []
+    modules = [traced_type_module(scene.trace, name)] if traced else []
     return MergeRequest(
         task_id=name,
         branch=QueuedBranch.parse(name, _GIT.branch_prefix),
@@ -230,6 +223,7 @@ class _Round:
 
     reqs: dict[str, MergeRequest]
     release: dict[str, asyncio.Event]
+    remotes: dict[str, FakeRemoteRunner]
 
     async def land(self, name: str) -> MergeOutcome:
         self.release[name].set()
@@ -249,15 +243,15 @@ async def _deep_round(
     reqs = {name: await _request(scene, name, traced=name in traced) for name in names}
     release = {name: asyncio.Event() for name in ('H', 'P', 'S')}
     entered = {name: asyncio.Event() for name in ('H', 'P', 'S')}
-    remotes = [
-        FakeRemoteRunner('head-host', release=release['H'], entered=entered['H']),
-        FakeRemoteRunner('p-host', release=release['P'], entered=entered['P']),
-    ]
+    remotes = {
+        'H': FakeRemoteRunner('head-host', release=release['H'], entered=entered['H']),
+        'P': FakeRemoteRunner('p-host', release=release['P'], entered=entered['P']),
+    }
     verifier = verifier_type(scripts={'S': hangs_until(release['S'], entered=entered['S'])})
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(
         scene.git_ops, queue, verifier=verifier, speculation_depth=2,
-        remote_runners=remotes, event_store=scene.store,
+        remote_runners=list(remotes.values()), event_store=scene.store,
     )
     async with running_lane(lane):
         queue.put_nowait(reqs['H'])
@@ -267,7 +261,7 @@ async def _deep_round(
         for name in ('S', *_LINKS):
             queue.put_nowait(reqs[name])
         await wait_responsive(entered['S'].wait(), label="S's tip verify under way")
-        yield _Round(reqs, release)
+        yield _Round(reqs, release, remotes)
 
 
 async def _land_the_chain(scene: _Scene, rnd: _Round) -> dict[str, MergeOutcome]:
@@ -294,7 +288,7 @@ async def test_a_chain_under_a_tree_reporting_tip_runs_no_post_landing_check(
     ]
     tip_vouch = outcomes['F3'].vouched_by
     assert tip_vouch is not None and tip_vouch.request_id == rnd.reqs['S'].request_id
-    assert tip_vouch.merge_sha == await scene.git('rev-parse', 'main')
+    assert tip_vouch.merge_sha == await scene_git(scene.repo, 'rev-parse', 'main')
     assert [outcomes[name].vouched_by for name in _LINKS] == [tip_vouch] * 3
     assert outcomes['S'].vouched_by is None
 
@@ -325,7 +319,7 @@ async def test_a_head_adopted_on_a_containing_tip_is_vouched(tmp_path: Path) -> 
 
     assert head.vouched_by is not None
     assert head.vouched_by.request_id == rnd.reqs['S'].request_id
-    assert not rnd.release['P'].is_set(), "P's own verify never finished"
+    assert rnd.remotes['P'].cancels[:1] == [True], "P's own verify was not cancelled live"
     assert scene.decision('P') == 'skipped_vouched'
     assert scene.checks() == []
     assert all(outcome.landed_via_chain == 1 for outcome in outcomes.values())
@@ -347,20 +341,20 @@ async def test_a_landing_is_vouched_only_by_a_gated_commit_that_contains_it(
     tmp_path: Path, gated: str, expected: str,
 ) -> None:
     scene = _scene(tmp_path)
-    base = await scene.git('rev-parse', 'main')
+    base = await scene_git(scene.repo, 'rev-parse', 'main')
     landed_req = await _request(scene, 'landed', traced=True)
     sibling = (await _request(scene, 'sibling', traced=False)).branch
-    await scene.git('merge', '--no-ff', '-m', 'Merge task/landed', 'task/landed')
-    landed = await scene.git('rev-parse', 'main')
+    await scene_git(scene.repo, 'merge', '--no-ff', '-m', 'Merge task/landed', 'task/landed')
+    landed = await scene_git(scene.repo, 'rev-parse', 'main')
     descendant = (await _request(scene, 'descendant', traced=False)).branch
     commits = {
-        'sibling': await scene.git('rev-parse', sibling.full_name),
-        'descendant': await scene.git('rev-parse', descendant.full_name),
+        'sibling': await scene_git(scene.repo, 'rev-parse', sibling.full_name),
+        'descendant': await scene_git(scene.repo, 'rev-parse', descendant.full_name),
     }
     gate_commit = commits['sibling' if gated == 'sibling' else 'descendant']
-    tree_of = commits['sibling' if gated != 'descendant' else 'descendant']
+    tree_source = commits['sibling' if gated != 'descendant' else 'descendant']
     coverage = TypecheckCoverage(
-        gate_commit=gate_commit, gate_tree=await scene.git('rev-parse', f'{tree_of}^{{tree}}'),
+        gate_commit=gate_commit, gate_tree=await tree_objects.tree_of(scene.repo, tree_source),
     )
 
     outcome = await _finalize_advanced_merge(

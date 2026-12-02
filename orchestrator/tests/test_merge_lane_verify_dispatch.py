@@ -15,7 +15,6 @@ import contextlib
 import dataclasses
 import importlib
 import logging
-import subprocess
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -88,6 +87,7 @@ from orchestrator.merge_lane.verify_dispatch import VerifyDispatcher
 from orchestrator.merge_lane.verify_failure_outcome import DryRunInvestigationHandles
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
+from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
 _LANE_SECS_PER_READING = 3600.0
@@ -1433,10 +1433,7 @@ class TestAPlannedChainBuildsInTheVerifyTask:
 
         entry = await _launched(await dispatcher.dispatch(item))
 
-        tip_tree = subprocess.run(
-            ['git', 'rev-parse', f'{chain.tip}^{{tree}}'], cwd=scene.git_ops.project_root,
-            check=True, capture_output=True, text=True,
-        ).stdout.strip()
+        tip_tree = await tree_objects.tree_of(scene.git_ops.project_root, chain.tip)
         [adopt] = [call for call in scene.ports.calls if call[0] == 'adopt']
         assert adopt[3] == TypecheckCoverage(gate_commit=chain.tip, gate_tree=tip_tree)
         assert entry.verify_task is not None

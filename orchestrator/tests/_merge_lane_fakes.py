@@ -83,6 +83,7 @@ from orchestrator.merge_lane.types import (
 from orchestrator.merge_lane.verify_failure_outcome import MAIN_HEALTH_PROBE_PENDING_NOTE
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, SpeculativeMergeWorker
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_runner import RunnerUnavailable
 
@@ -453,18 +454,6 @@ class TreeReportingVerifier(FakeVerifier):
         return await PRODUCTION_VERIFIER.run_unscoped_typechecks(worktree, config, [], **options)
 
 
-async def _commit_tree_sha(repo: Path, rev: str) -> str:
-    """The sha of *rev*'s tree in *repo*."""
-    proc = await asyncio.create_subprocess_exec(
-        'git', 'rev-parse', f'{rev}^{{tree}}', cwd=repo,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    out, err = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError(f'git rev-parse {rev}^{{tree}} failed: {err.decode().strip()}')
-    return out.decode().strip()
-
-
 class FakeRemoteRunner:
     """A remote verify host, duck-typed to ``verify_runner.py::VerifyRunner``.
 
@@ -536,7 +525,7 @@ class FakeRemoteRunner:
                 await self.release.wait()
             gate_tree = (
                 None if self.gate_tree_repo is None
-                else await _commit_tree_sha(self.gate_tree_repo, merge_sha)
+                else await tree_objects.tree_of(self.gate_tree_repo, merge_sha)
             )
             return VerifyResult(
                 passed=True, test_output='', lint_output='', type_output='',
