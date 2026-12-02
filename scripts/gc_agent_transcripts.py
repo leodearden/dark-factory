@@ -124,8 +124,8 @@ DEFAULT_MAX_AGE_DAYS = 90
 DEFAULT_MAX_TASK_DIRS = 100000
 
 # The live archive's peak daily rate that DEFAULT_MAX_TASK_DIRS was derived
-# from: the raw-max statistic of observed_daily_rate, the same clock the live
-# guard reads. Measured 2026-11-25 by offline-lane pass 20261125T230534-1e3e47:
+# from: the raw-max statistic of observed_daily_rate, the same clock the
+# report's derived_bound block reads. Measured 2026-11-25 by offline-lane pass 20261125T230534-1e3e47:
 # 6,632 task dirs over 132 days (130 complete), mean 50.8/day. Upward-only:
 # day buckets shrink as dirs migrate to their newest-session day, so never
 # lower this to follow a smaller re-measurement. The tests derive their
@@ -142,12 +142,16 @@ MEASURED_PEAK_PER_DAY = 187
 # With required(peak) = ceil(DEFAULT_MAX_AGE_DAYS x peak x this factor)
 # (:func:`required_max_task_dirs`), DEFAULT_MAX_TASK_DIRS is chosen inside
 # [required(MEASURED_PEAK_PER_DAY), required(2 x MEASURED_PEAK_PER_DAY)): it
-# holds a full age window at the recorded peak, and a doubling of throughput
-# trips the live guard, so the cap re-derives rather than sits still. The
-# factor is low enough that ordinary burstiness cannot flap the guard, high
-# enough that it is a live tripwire rather than a formality. Must be >= 1:
-# below 1 the cap would be sized UNDER the plain max_age_days projection and
-# quietly re-admit the truncation.
+# holds a full age window at the recorded peak (187/day -> 50,490, a 1.98x
+# margin under 100,000), and a doubling of throughput breaches the nightly
+# report's derived_bound, so the cap re-derives rather than sits still. That
+# block breaches above 100,000 / (90 x 3) = 370.4 dirs/day; the 2026-12-02
+# re-measurement read a raw max of 170/day over 136 complete days, requiring
+# 45,900 (a 2.18x margin). The factor is low enough that ordinary burstiness
+# cannot flap the alarm, high enough that it is a live tripwire rather than a
+# formality. Must be >= 1: below 1 the cap would be sized UNDER the plain
+# max_age_days projection and quietly re-admit the truncation. Ruling:
+# plans/transcript-preservation-seam-prd.md D11.
 RETENTION_SAFETY_FACTOR = 3
 
 # Smallest number of COMPLETE interior day buckets :func:`observed_daily_rate`
