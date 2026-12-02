@@ -1,0 +1,495 @@
+prd: plans/rotating-merge-test-schedule-prd.md
+schema_version: 1
+signal_leaves:
+- C2
+tasks:
+- label: A1
+  task_id: null
+  title: The value model, the planner and the store
+  capabilities:
+  - name: schedule-inputs-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_plan.py::_is_collectable_test_file` `grep:shared/src/shared/whole_tree_guard_family.py::is_whole_tree_guard_module` `grep:orchestrator/src/orchestrator/merge_lane/tested_tree.py::TestedTree` `grep:orchestrator/src/orchestrator/flake_ledger.py::read_occurrences` the enumeration predicate, the guard predicate, the tree root and members and the flake ledger red rows the snapshot reads all exist on main'
+    verdict: PASS
+  - name: model-and-planner
+    binding: built here — orchestrator/src/orchestrator/merge_test_schedule/model.py (FileClass, value, fit_model) and orchestrator/src/orchestrator/merge_test_schedule/plan.py plan_selection, the pure model and planner of sections 6.1 and 6.2
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def plan_selection
+      paths:
+      - orchestrator/src/orchestrator/merge_test_schedule/plan.py
+      expect: present
+  - name: schedule-store
+    binding: built here — orchestrator/src/orchestrator/merge_test_schedule/state.py, the SQLite store merge_test_schedule.db with file_coverage and the other section 6.3 tables, written only through that module
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: file_coverage
+      paths:
+      - orchestrator/src/orchestrator/merge_test_schedule/state.py
+      expect: present
+  - name: config-block-mode-off-log
+    binding: built here — orchestrator/src/orchestrator/config.py OrchestratorConfig field merge_test_schedule with mode off or log (no on until C1) and the section 6.11 keys
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: 'merge_test_schedule[[:space:]]*:'
+      paths:
+      - orchestrator/src/orchestrator/config.py
+      expect: present
+  - name: plan-cli
+    binding: built here — the orchestrator merge-test-schedule plan --tip command, printing a selection from the live store
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: merge-test-schedule
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+- label: A2
+  task_id: null
+  title: 'Record at the gate: dispatch, remote report, coverage, moves, schedule block, would-leaks'
+  capabilities:
+  - name: planner-and-store-upstream
+    binding: producer:A1 upstream — plan_selection, ScheduleSnapshot, read_snapshot and the store tables that A2 reads and writes through
+    verdict: PASS
+  - name: dispatch-path-sites
+    binding: '`grep:orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::run_post_merge_verify` `grep:orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::_PostMergeVerify._local_runner` `grep:orchestrator/src/orchestrator/verify_runner.py::LocalRunner.run_merge_verify` one selection is computed per dispatch in the wrapper and handed to the local runner through the constructor that already builds it; the runner reads constructor inputs and live config, not the spec'
+    verdict: PASS
+  - name: wire-row-and-status-sites
+    binding: '`grep:orchestrator/src/orchestrator/verify_runner.py::MergeVerifySpec` `grep:orchestrator/src/orchestrator/verify_runner.py::run_merge_verify_on_worktree` `grep:orchestrator/src/orchestrator/verify_runner.py::VerifyRunnerPool.dispatch` `grep:orchestrator/src/orchestrator/harness.py::Harness.get_merge_halt_status` `grep:orchestrator/src/orchestrator/verify.py::VerifyResult.failing_test_ids_by_module` the spec a remote re-plans from, the remote entry that rebuilds the local runner, the dispatch that emits the merge_verify row, the status call, and the per-module failing ids that coverage credits from'
+    verdict: PASS
+  - name: record-verdict-and-move
+    binding: built here — orchestrator/src/orchestrator/merge_test_schedule/record.py record_verdict (coverage by the 6.3 table) and record_move (main_move row, bound check, breach), plus would-leak rows
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: test_selection
+      paths:
+      - orchestrator/src/orchestrator/verify_runner.py
+      expect: present
+  - name: wire-selection-and-remote-report
+    binding: 'built here — WireSelection with encode and decode, MergeVerifySpec.test_selection and VerifyResult.schedule_report: the remote decodes and reports, excluding nothing under log'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: class WireSelection
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: bound-breach-event
+    binding: built here — orchestrator/src/orchestrator/event_store.py EventType member merge_schedule_bound_breach, emitted by the bound check
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: merge_schedule_bound_breach
+      paths:
+      - orchestrator/src/orchestrator/event_store.py
+      expect: present
+- label: A3
+  task_id: null
+  title: The daily fit service
+  note: 'The check on the service is manual: A1 already defines fit_model and the model_fit table, so a mechanical grep would be vacuous.'
+  capabilities:
+  - name: fit-model-and-plan-cli-upstream
+    binding: producer:A1 upstream — fit_model, ModelFit and the plan CLI that A3 extends to show the fit; reached through A2
+    verdict: PASS
+  - name: per-file-run-seconds-and-executions
+    binding: 'producer:task-12332 upstream — per-test outcome store; A3 derives per-file seconds per run from the per-test-id summed seconds and executions over a date range (query 1 of task 12332), grouped by the test file stored beside each id; a 2026-12-02 pointer note on task 12332 records the need'
+    verdict: PASS
+  - name: fit-inputs-from-this-prds-rows
+    binding: producer:A2 upstream — would_leak rows, main_move rows and class exposure that the fit reads; the flake gate rows come from `grep:orchestrator/src/orchestrator/flake_ledger.py::read_occurrences` and `grep:orchestrator/src/orchestrator/flake_ledger.py::FlakeVerdict`
+    verdict: PASS
+  - name: background-service-seam
+    binding: '`grep:orchestrator/src/orchestrator/harness.py::Harness._build_lifecycle_registry` `grep:orchestrator/src/orchestrator/background_service.py::BackgroundService` the registry that registers each BackgroundService, where the fit service is added to run off the loop thread'
+    verdict: PASS
+  - name: daily-fit-service
+    binding: built here — a background service calling fit_model once a day and writing one model_fit row
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: the PRD fixes no module or service name, and a grep on fit_model or model_fit already matches A1 own model and store, so it would gate nothing. A reviewer confirms the service is registered in the lifecycle registry and that a model_fit row appears in production after the deploy.
+- label: A4
+  task_id: null
+  title: The plan kind, the --ignore rendering and the subset replay
+  note: The offline-lane registration of the replay command is A6, downstream. A4 signal must be observed by running the command directly (fixtures), not through the lane in production.
+  capabilities:
+  - name: selection-upstream
+    binding: producer:A2 upstream — MergeTestSelection computed per dispatch and handed to the planner (the type is A1, reached through A2)
+    verdict: PASS
+  - name: plan-and-pytest-command-substrate
+    binding: '`grep:orchestrator/src/orchestrator/verify_plan.py::derive_verify_plan` `grep:orchestrator/src/orchestrator/verify_plan.py::_derive_full_suite_runs` `grep:orchestrator/src/orchestrator/verify_plan.py::PlannedRun` `grep:orchestrator/src/orchestrator/verify_plan.py::ScopeKind` `grep:orchestrator/src/orchestrator/verify.py::_executed_module_configs_from_plan` `grep:orchestrator/src/orchestrator/verify_cmd.py::_PYTEST_VALUE_FLAGS` `grep:orchestrator/src/orchestrator/verify_cmd.py::_EMITTED_VALUE_FLAGS` `grep:orchestrator/src/orchestrator/verify_cmd.py::_append_value_flag` a full-breadth merge plan is one whole-suite run per module on the module own command; --ignore is parsed as a value flag and is not yet emitted'
+    verdict: PASS
+  - name: offline-lane-red-path
+    binding: '`grep:orchestrator/src/orchestrator/offline_lane_pass.py::run_pass` `grep:dark-factory-orchestrator.yaml` the lane pass that handles a red command (a test failing only in the replay reaches it) and the project yaml whose git.offline_lane_commands holds the verify-cache-audit command the replay imitates'
+    verdict: PASS
+  - name: scheduled-plan-kind
+    binding: built here — ScopeKind.SCHEDULED and PlannedRun.excluded_targets, and derive_verify_plan(selection=)
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: SCHEDULED
+      paths:
+      - orchestrator/src/orchestrator/verify_plan.py
+      expect: present
+  - name: ignore-rendering
+    binding: built here — orchestrator/src/orchestrator/verify_cmd.py with_ignored, appending one --ignore pair per excluded path
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def with_ignored
+      paths:
+      - orchestrator/src/orchestrator/verify_cmd.py
+      expect: present
+  - name: subset-replay-command
+    binding: built here — orchestrator/src/orchestrator/merge_test_schedule/replay.py and the merge-schedule-replay offline-lane command (runs only in log mode, writes no coverage)
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: merge-schedule-replay
+      paths:
+      - orchestrator/src/orchestrator/merge_test_schedule/replay.py
+      expect: present
+- label: A5
+  task_id: null
+  title: The readout script, including --live-check
+  capabilities:
+  - name: reads-a2-rows
+    binding: producer:A2 upstream — merge_verify schedule block, file_coverage, main_move and would_leak rows that the readout sections print
+    verdict: PASS
+  - name: reads-a3-fit
+    binding: producer:A3 upstream — the model_fit row, per-class hazards with their catch counts and the timed-file count
+    verdict: PASS
+  - name: reads-a4-replay-records
+    binding: producer:A4 upstream — replay records with test-leg wall time beside an audit pass
+    verdict: PASS
+  - name: open-debt-reader
+    binding: '`grep:orchestrator/src/orchestrator/flake_ledger.py::read_open_debt` D14 second list names each flaky file open de-flake task from the flake ledger, or no owner'
+    verdict: PASS
+  - name: readout-script
+    binding: built here — scripts/merge_test_schedule_readout.py, printing every section or the phrase no producer has written here
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: no producer has written here
+      paths:
+      - scripts/merge_test_schedule_readout.py
+      expect: present
+  - name: live-check-mode
+    binding: 'built here — the --live-check mode of the readout: exit 0 only when merge_verify rows carry the schedule block, file_coverage was written by real verdicts and a remote ScheduleReport shows a matching digest'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: live[-_]check
+      paths:
+      - scripts/merge_test_schedule_readout.py
+      expect: present
+- label: A6
+  task_id: null
+  title: Switch record-only on for dark_factory
+  note: 'The check on the block header cannot see the value log: a same-line grep cannot tie mode to its block, and merge_known_red.mode: log (B2) would satisfy a mode-only pattern.'
+  capabilities:
+  - name: mode-key-exists
+    binding: producer:A1 upstream — the merge_test_schedule.mode key (off or log) that the yaml sets to log
+    verdict: PASS
+  - name: replay-command-exists
+    binding: producer:A4 upstream — the merge-schedule-replay command that the yaml registers; it lives in `grep:dark-factory-orchestrator.yaml` under git.offline_lane_commands beside verify-cache-audit
+    verdict: PASS
+  - name: readout-exists
+    binding: producer:A5 upstream — the readout script that makes the first dated readout under plans/rotating-merge-test-schedule-prd.measurements/
+    verdict: PASS
+  - name: schedule-block-in-project-yaml
+    binding: 'built here — dark-factory-orchestrator.yaml top-level merge_test_schedule block with mode: log'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: '^merge_test_schedule:'
+      paths:
+      - dark-factory-orchestrator.yaml
+      expect: present
+  - name: replay-command-registered
+    binding: built here — dark-factory-orchestrator.yaml git.offline_lane_commands entry named merge-schedule-replay
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: 'name: merge-schedule-replay'
+      paths:
+      - dark-factory-orchestrator.yaml
+      expect: present
+- label: B1
+  task_id: null
+  title: The known-red book, the control run and mode log
+  note: 'Seven capabilities: B1 also delivers the predicate script that gate P runs. RedVerifyContext fields are split: B1 adds root_commit and book (its log-mode control needs the root), B3 adds stale_files and member_task_ids.'
+  capabilities:
+  - name: check-vocabulary
+    binding: producer:task-11049 upstream — Check, CheckKind and the verdict facts in shared/src/shared/merge_evidence.py; B1 adds only the test file path beside a Check (FileCheck)
+    verdict: PASS
+  - name: single-tree-run
+    binding: 'producer:task-11050 upstream — run_control is the single-tree run (TreeRun, CheckStatus) applied to one commit; a 2026-12-02 pointer note on task 11050 asks for it as a public function, and B1 adds the smallest public wrapper in merge_lane/culprit_scan.py if 11050 lands without one (stated in the B1 task text)'
+    verdict: PASS
+  - name: red-path-and-status-sites
+    binding: '`grep:orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py::red_verify_outcome` `grep:orchestrator/src/orchestrator/merge_lane/tested_tree.py::TestedTree` `grep:orchestrator/src/orchestrator/harness.py::Harness.get_merge_halt_status` `grep:orchestrator/src/orchestrator/event_store.py::EventType` the red-verify site where log mode starts a detached control (the root comes from TestedTree.root_commit), the status call that gains known_red, and the event vocabulary'
+    verdict: PASS
+  - name: known-red-book
+    binding: built here — orchestrator/src/orchestrator/merge_lane/known_red.py KnownRedBook with the main_known_red and main_known_red_release tables, the storm guard and the release count
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: class KnownRedBook
+      paths:
+      - orchestrator/src/orchestrator/merge_lane/known_red.py
+      expect: present
+  - name: control-run
+    binding: built here — orchestrator/src/orchestrator/merge_lane/root_control.py run_control and FileCheck, writing one control_run row per control
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def run_control
+      paths:
+      - orchestrator/src/orchestrator/merge_lane/root_control.py
+      expect: present
+  - name: operator-surface
+    binding: built here — the orchestrator known-red list and clear commands
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: group\([^)]*known-red
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: end-to-end-check-script
+    binding: 'built here — scripts/known_red_end_to_end_check.py, read-only on runs.db: exit 0 when a main_known_red event records a cleared transition with reason PASSED_AT_LANDING'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: PASSED_AT_LANDING
+      paths:
+      - scripts/known_red_end_to_end_check.py
+      expect: present
+- label: B2
+  task_id: null
+  title: Switch control recording on for dark_factory
+  note: 'The check on the block header cannot see the value log: see the A6 note.'
+  capabilities:
+  - name: mode-key-and-control-exist
+    binding: producer:B1 upstream — the merge_known_red.mode key (off, log or on), the detached control in log mode and the control_run rows it writes
+    verdict: PASS
+  - name: known-red-block-in-project-yaml
+    binding: 'built here — dark-factory-orchestrator.yaml top-level merge_known_red block with mode: log'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: '^merge_known_red:'
+      paths:
+      - dark-factory-orchestrator.yaml
+      expect: present
+- label: B3
+  task_id: null
+  title: The red path, the release, the cover and the pass over
+  capabilities:
+  - name: book-control-and-coverage-upstream
+    binding: producer:B1 upstream — KnownRedBook, FileCheck and run_control; producer:A2 upstream — file_coverage and last_green_main_commit (stale files at the root), effective_mode (A1 module state.py)
+    verdict: PASS
+  - name: lane-release-sites
+    binding: '`grep:orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py::red_verify_outcome` `grep:orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py::RedVerifyContext` `grep:orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun._take_verdict` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._finalize_inflight` `grep:orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._requeue_request` `grep:orchestrator/src/orchestrator/merge_lane/types.py::InflightStatus` the red-outcome arm, the verdict-to-result step, the finalize that requeues and the status enum that already has REQUEUED'
+    verdict: PASS
+  - name: runner-and-verdict-sites
+    binding: '`grep:orchestrator/src/orchestrator/verify_runner.py::LocalRunner.run_merge_verify` `grep:orchestrator/src/orchestrator/verify.py::apply_merge_flake_suppression` `grep:orchestrator/src/orchestrator/verify.py::VerifyResult.is_whole_tree_evidence` `grep:orchestrator/src/orchestrator/verify.py::_shows_xdist_worker_death` `grep:orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::_PostMergeVerify._withheld_partial_pass` `grep:orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::_PostMergeVerify._seed_main_baseline` subtraction goes before the flake gate in the local runner; worker-death recognition, the whole-tree-evidence test, the withholding rule and the baseline seeding are the existing sites the new breadth and pass-over rules edit'
+    verdict: PASS
+  - name: red-main-ruling
+    binding: 'producer:task-10577 upstream — decision task; this leaf is written to the L2 recommendation (re-scope: record, one fix task, no hold)'
+    verdict: PASS
+  - name: main-red-release-status
+    binding: built here — InflightStatus.MAIN_RED_RELEASE beside REQUEUED, and the MainRedRelease return of red_verify_outcome
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: MAIN_RED_RELEASE
+      paths:
+      - orchestrator/src/orchestrator/merge_lane/types.py
+      expect: present
+  - name: cover-subtraction
+    binding: built here — verify_known_red.py subtraction, VerifyResult.over_known_red and breadth, MergeVerifySpec.known_red
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: over_known_red
+      paths:
+      - orchestrator/src/orchestrator/verify.py
+      expect: present
+- label: B4
+  task_id: null
+  title: The causing landing, the leak rows and the audit hook
+  capabilities:
+  - name: book-control-and-state-upstream
+    binding: producer:B1 upstream — KnownRedBook and run_control for the searches; producer:B3 upstream — the arm and the red path in the same files; producer:A1 upstream — state.py left_out_at (reached through A2)
+    verdict: PASS
+  - name: offline-lane-and-fix-owner-sites
+    binding: '`grep:orchestrator/src/orchestrator/offline_lane_pass.py::lane_pass_outcome_hooks` `grep:orchestrator/src/orchestrator/offline_lane_filing.py::covering_lane_task` `grep:orchestrator/src/orchestrator/offline_lane_episode_state.py::Episode` `grep:orchestrator/src/orchestrator/main_health_fix_owner.py::MainFixTaskFiler` the hook seam the audit hook joins, the covering-task lookup that accepts an owner of a book entry, the per-test first-red and last-green heads, and the one fix-task owner path'
+    verdict: PASS
+  - name: red-main-ruling
+    binding: producer:task-10577 upstream — decision task; written to the L2 recommendation
+    verdict: PASS
+  - name: leak-classes
+    binding: built here — orchestrator/src/orchestrator/merge_test_schedule/leaks.py LeakClass, the single home of the leak classes and rows
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: class LeakClass
+      paths:
+      - orchestrator/src/orchestrator/merge_test_schedule/leaks.py
+      expect: present
+  - name: causing-landing-search
+    binding: built here — orchestrator/src/orchestrator/merge_lane/causing_landing.py find_causing_landing and the pure classify
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def find_causing_landing
+      paths:
+      - orchestrator/src/orchestrator/merge_lane/causing_landing.py
+      expect: present
+  - name: audit-hook
+    binding: built here — orchestrator/src/orchestrator/merge_lane/known_red_audit_hook.py, added to lane_pass_outcome_hooks in offline_lane_pass.py
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: known_red_audit_hook
+      paths:
+      - orchestrator/src/orchestrator/offline_lane_pass.py
+      expect: present
+- label: B5
+  task_id: null
+  title: 'Batching amendments: 6.12 rows 1 to 3'
+  capabilities:
+  - name: scan-verdict-and-probe-site
+    binding: 'producer:task-11052 upstream — the scan in the lane: ScanVerdict.main_failed acted on in InflightVerifyRun._take_verdict, and the deferred main-health probe it spawns when the root fails (the code B5 replaces with an arm)'
+    verdict: PASS
+  - name: released-twice-and-batch-state
+    binding: producer:task-11052 upstream — BatchState.apply_scan counts a release and sends the second one alone; producer:task-11051 upstream — BatchState and the alone red set
+    verdict: PASS
+  - name: lane-evidence-readout
+    binding: producer:task-11056 upstream — scripts/merge_evidence_readout.py, which row 3 extends to show passes over a known red, releases, leaks by class and landed requests later named as a cause
+    verdict: PASS
+  - name: book-and-red-path-upstream
+    binding: producer:B3 upstream — red_verify_outcome arm and the cover; producer:B1 upstream — KnownRedBook.arm and ArmSource
+    verdict: PASS
+  - name: scan-arms-the-book
+    binding: built here — a scanned red batch whose root fails arms the book with ArmSource.SCAN and spawns no probe
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: ArmSource\.SCAN
+      paths:
+      - orchestrator/src/orchestrator/merge_lane/
+      expect: present
+- label: B6
+  task_id: null
+  title: Switch the known-red path on for dark_factory
+  note: The A5 readout script is not upstream of B6; the readout of B2 control_run rows is computed from the control_run events directly.
+  capabilities:
+  - name: mode-on-and-red-path-upstream
+    binding: 'producer:B3 upstream — merge_known_red.mode on: the red path, the cover, the release and the re-read; producer:B1 upstream — the mode key and the book'
+    verdict: PASS
+  - name: search-and-audit-hook-upstream
+    binding: producer:B4 upstream — the causing-landing search, leak rows and the audit hook that the on path relies on
+    verdict: PASS
+  - name: control-rows-readable
+    binding: producer:B1 upstream — control_run events in runs.db carry the control seconds and whether it ended over budget, from which the median and the share over budget are computed; they exist only after B2 is live (producer:B2 upstream, through G_B2)
+    verdict: PASS
+  - name: red-main-ruling
+    binding: producer:task-10577 upstream — decision task; written to the L2 recommendation
+    verdict: PASS
+  - name: mode-on-in-project-yaml
+    binding: 'built here — dark-factory-orchestrator.yaml merge_known_red.mode: on'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: '^  mode: on'
+      paths:
+      - dark-factory-orchestrator.yaml
+      expect: present
+- label: C0
+  task_id: null
+  title: Leo's turn-on decision
+  capabilities:
+  - name: fresh-readout
+    binding: producer:A5 upstream — the readout script that C0 brings fresh and sets against the section 3.1 pass marks (through the lead-added gates R_A and G_A6, A6 and A5)
+    verdict: PASS
+  - name: phase-b-handled-a-real-red-main
+    binding: producer:B6 upstream — the known-red path on, and the predicate gate P that is done when runs.db holds a main_known_red cleared event with reason PASSED_AT_LANDING
+    verdict: PASS
+  - name: leo-rules-l1-l3-l4-l5-l6
+    binding: built here — the ruling on L1, L3, L4, L5 and L6 is Leo own, a recorded decision
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: 'A human decision, not a tree property: the ruling is recorded on the C0 decision task with the readout it ruled on, and the settings it chose (bound, leak price, accepted rate, guard rule) are the values C1 and the config leaves use.'
+- label: C1
+  task_id: null
+  title: 'Leave files out at the gate: on joins the enum, remote excludes, S9, must_run, stop rule'
+  capabilities:
+  - name: schedule-and-book-machinery-upstream
+    binding: producer:C0 upstream — the ruling; producer:A1 upstream — mode enum and config; producer:A2 upstream — wire selection, remote decode, coverage; producer:A4 upstream — SCHEDULED plan and with_ignored; producer:B1 upstream — the book; producer:B3 upstream — the cover and breadth; producer:B4 upstream — leak classes and rows; producer:B6 upstream — the known-red path on
+    verdict: PASS
+  - name: batching-prd-upstream
+    binding: producer:task-11049 upstream — FailingChecks.complete and VerdictFacts (breadth, over_known_red); producer:task-11051 upstream — BatchState alone with its red set (must_run, full_breadth); producer:task-11052 upstream — the cleared rule
+    verdict: PASS
+  - name: cache-decision-site
+    binding: '`grep:orchestrator/src/orchestrator/verify_cache/replay.py::_module_decisions` `grep:orchestrator/src/orchestrator/verify_cache/policy.py::decide` the site that passes never_cache into the decision; S9 makes a merge-role pytest unit a miss with reason scheduled while the effective mode is on'
+    verdict: PASS
+  - name: on-mode-and-load-time-condition
+    binding: built here — on joins the schedule mode enum; config load refuses on unless merge_known_red.mode is on and merge_known_red.search is true; the remote excludes only when the selection it is sent says on
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: The enum and the load-time condition live in files the PRD does not fix (A1 places the config), and a grep on an enum member would match merge_known_red own mode enum. Executable evidence is the C2 drill; a reviewer confirms the load-time refusal by a config test.
+  - name: stop-rule-wiring
+    binding: built here — the stop rule wired to mode_state, a merge_schedule_trip event and the self re-arm
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: merge_schedule_trip
+      paths:
+      - orchestrator/src/orchestrator/event_store.py
+      expect: present
+  - name: doc-deltas
+    binding: built here — dated deltas on docs/task-role-pytest-floor.md, plans/verify-result-cache-prd.md, the merge_verify_breadth comment in orchestrator/src/orchestrator/defaults.yaml and OPERATIONS.md, each citing this PRD
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: rotating-merge-test-schedule
+      paths:
+      - docs/task-role-pytest-floor.md
+      expect: present
+- label: C2
+  task_id: null
+  title: 'The integration gate: the boundary table end to end on a fixture repository'
+  capabilities:
+  - name: on-mode-stack-upstream
+    binding: producer:C1 upstream — on mode, remote exclusion, S9, must_run, stop rule; everything below C1 is in its closure (A1 to A6, B1 to B6, tasks 11049, 11051, 11052)
+    verdict: PASS
+  - name: drill-seams-on-main
+    binding: '`grep:orchestrator/src/orchestrator/merge_lane/post_merge_verify.py::run_post_merge_verify` `grep:orchestrator/src/orchestrator/verify_runner.py::run_merge_verify_on_worktree` `grep:orchestrator/src/orchestrator/harness.py::Harness.get_merge_halt_status` `grep:orchestrator/src/orchestrator/git_ops.py::GitOps.ephemeral_worktree` `grep:orchestrator/tests/_merge_lane_fakes.py::make_lane` the gate entry, the remote entry for the digest mismatch drill, the status surface, real worktrees for the fixture repository and the lane scene whose fakes answer by tree'
+    verdict: PASS
+  - name: planted-defect-drill
+    binding: 'built here — the boundary table as a regression and the planted-defect drill: left out, found by a later verify, attributed by the control, passed over, named by the search, cleared by the fix; the digest mismatch; a restart in the middle; the rate trip and re-arm'
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: The test file name and the drill helpers are not fixed by the PRD. A reviewer confirms the suite runs scenarios the on half of 11, 12, 15, 16, 38, 39 and 42 against a real git fixture repository, not against faked verdicts for the planted defect.
+- label: C3
+  task_id: null
+  title: Switch the schedule on for dark_factory
+  capabilities:
+  - name: on-mode-accepted-upstream
+    binding: producer:C1 upstream — on is a value of merge_test_schedule.mode and the load-time condition is enforced; producer:C2 upstream — the drill passed
+    verdict: PASS
+  - name: known-red-on-and-search-upstream
+    binding: producer:B6 upstream — merge_known_red.mode is on, and merge_known_red.search is true by default, so the load check passes
+    verdict: PASS
+  - name: mode-on-in-project-yaml
+    binding: 'built here — dark-factory-orchestrator.yaml merge_test_schedule.mode: on'
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: 'A same-line grep cannot tell merge_test_schedule.mode from merge_known_red.mode: the pattern for mode: on is already satisfied once B6 has landed, so a grep would gate nothing. A reviewer confirms the value in the yaml; the live signal is merge_verify rows with breadth SUBSET after the deploy.'
