@@ -32,6 +32,7 @@ from shared.locking import directory_locks
 from orchestrator.artifacts import ReviewAggregation, TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.scheduler import BlastRadiusResult, files_to_modules
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -1004,6 +1005,7 @@ def _make_replan_workflow(
     wf.git_ops.get_head_tree_hash = AsyncMock(return_value='TREE1')
     wf.git_ops.get_new_side_changed_line_ranges = AsyncMock(return_value={})
     wf.git_ops.has_uncommitted_work = AsyncMock(return_value=False)
+    wf._defer_review_suggestions = AsyncMock(return_value=SuggestionDisposition.DEFERRED)
     wf._route_review_suggestions_to_curator = AsyncMock()
     wf._write_suggestions_to_memory = AsyncMock()
     wf._amend = AsyncMock(return_value=True)

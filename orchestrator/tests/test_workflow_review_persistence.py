@@ -55,6 +55,7 @@ class TestVerdictCacheSkip:
         assert outcome == WorkflowOutcome.DONE
         # The skip path re-mints nothing: no reviewer, no re-routing, no amend.
         cast(AsyncMock, wf._review).assert_not_called()
+        cast(AsyncMock, wf._defer_review_suggestions).assert_not_called()
         cast(AsyncMock, wf._route_review_suggestions_to_curator).assert_not_called()
         cast(AsyncMock, wf._write_suggestions_to_memory).assert_not_called()
         cast(AsyncMock, wf._amend).assert_not_called()
@@ -164,8 +165,8 @@ class TestVerdictRecording:
 
     async def test_suggestions_only_verdict_recorded(self, tmp_path: Path):
         wf = review_loop_workflow(tmp_path)
-        # One OUT-OF-scope suggestion: no amend (nothing in-scope), routed to
-        # the curator, DONE.
+        # One OUT-OF-scope suggestion: no amend (nothing in-scope), deferred
+        # until the task merges, DONE.
         wf._review = AsyncMock(
             return_value=ReviewAggregation(
                 has_blocking_issues=False,
@@ -178,7 +179,8 @@ class TestVerdictRecording:
         outcome = await wf._execute_verify_review_loop()
 
         assert outcome == WorkflowOutcome.DONE
-        cast(AsyncMock, wf._route_review_suggestions_to_curator).assert_awaited_once()
+        cast(AsyncMock, wf._defer_review_suggestions).assert_awaited_once()
+        cast(AsyncMock, wf._route_review_suggestions_to_curator).assert_not_awaited()
         cast(AsyncMock, wf._amend).assert_not_called()
         assert wf.artifacts is not None
         rec = wf.artifacts.get_cached_verdict('TREE1')
@@ -291,7 +293,8 @@ class TestLifetimeCounters:
         assert outcome == WorkflowOutcome.DONE
         # Cap already exhausted for the task lifetime → no fresh amendment.
         cast(AsyncMock, wf._amend).assert_not_called()
-        cast(AsyncMock, wf._route_review_suggestions_to_curator).assert_awaited_once()
+        cast(AsyncMock, wf._defer_review_suggestions).assert_awaited_once()
+        cast(AsyncMock, wf._route_review_suggestions_to_curator).assert_not_awaited()
 
     async def test_review_cycle_cap_exhausted_across_lifetime(
         self, tmp_path: Path
@@ -383,15 +386,16 @@ class TestLifetimeCounters:
         queue = MagicMock()
         queue.make_id.return_value = 'esc-2749-1'
         wf.escalation_queue = queue
-        route = cast(AsyncMock, wf._route_review_suggestions_to_curator)
-        route.return_value = SuggestionDisposition.CURATOR
+        defer = cast(AsyncMock, wf._defer_review_suggestions)
+        defer.return_value = SuggestionDisposition.DEFERRED
 
         outcome = await wf._execute_verify_review_loop()
 
         assert outcome == WorkflowOutcome.ESCALATED
-        route.assert_awaited_once()
-        assert route.await_args is not None
-        assert route.await_args.args[0].suggestions == [fresh]
+        defer.assert_awaited_once()
+        assert defer.await_args is not None
+        assert defer.await_args.args[0].suggestions == [fresh]
+        cast(AsyncMock, wf._route_review_suggestions_to_curator).assert_not_awaited()
         esc = queue.submit.call_args[0][0]
         assert fresh['description'] in esc.detail
         assert reflag['description'] not in esc.detail
