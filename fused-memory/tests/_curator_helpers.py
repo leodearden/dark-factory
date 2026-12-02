@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NoReturn
@@ -145,6 +146,21 @@ def candidate_titles(prompt: str) -> list[str]:
     ]
 
 
+_POOL_ENTRY_HEADER = re.compile(r'^\[Task (?P<task_id>\S+)\] status=\S+ priority=\S+ source=(?P<stream>\S+) ')
+
+
+def pooled_task_ids(prompt: str) -> dict[str, str]:
+    """Each task id a curator *prompt* pools, mapped to the stream that pooled it.
+
+    Reads the header line ``curator_types.PoolEntry.render`` writes for each pool entry.
+    """
+    return {
+        found['task_id']: found['stream']
+        for found in map(_POOL_ENTRY_HEADER.match, prompt.splitlines())
+        if found is not None
+    }
+
+
 InvokeArm = AgentResult | BaseException | Callable[[dict[str, Any]], AgentResult]
 
 
@@ -194,12 +210,14 @@ def invoke_by_role(*, single: InvokeArm, batch: InvokeArm) -> AsyncMock:
 class CuratorLlm:
     """The curator's scripted LLM boundary: every curator stage before the call runs for real.
 
-    ``single`` holds single-call verdicts, consumed first in, first out; when it is empty a call
-    answers create. A batch call creates every candidate it carries. ``invoke`` is the
-    ``invoke_with_cap_retry`` stand-in to inject, and it records every call it answers.
+    ``single`` holds single-call verdicts and ``batch`` batch verdicts (``{'decisions': [...]}``),
+    each consumed first in, first out. An empty ``single`` answers create, and an empty ``batch``
+    creates every candidate the call carries. ``invoke`` is the ``invoke_with_cap_retry`` stand-in
+    to inject, and it records every call it answers.
     """
 
     single: list[dict[str, Any]] = field(default_factory=list)
+    batch: list[dict[str, Any]] = field(default_factory=list)
     invoke: AsyncMock = field(init=False)
 
     def __post_init__(self) -> None:
@@ -211,6 +229,8 @@ class CuratorLlm:
         return agent_result({'action': 'create', 'justification': 'CuratorLlm default: create'})
 
     def _batch_verdict(self, call: dict[str, Any]) -> AgentResult:
+        if self.batch:
+            return agent_result(self.batch.pop(0))
         return batch_create_result(candidates_in(call['prompt']))
 
     def prompts(self, role: str) -> list[str]:

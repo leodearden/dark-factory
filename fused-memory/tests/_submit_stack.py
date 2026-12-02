@@ -38,7 +38,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,7 +47,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from _curator_helpers import ExhaustibleEmbedder, in_memory_corpus_curator
+from _curator_helpers import ExhaustibleEmbedder, hold_first_prepare, in_memory_corpus_curator
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.followup_hold_records import FOLLOWUP_HOLDER_METADATA_KEY
@@ -137,6 +137,24 @@ class Stack:
         submitted = await self.call('submit_task', **args)
         assert 'ticket' in submitted, submitted
         return submitted['ticket'], await self.resolve(submitted['ticket'])
+
+    async def submit_as_one_batch(self, filings: Sequence[Mapping[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+        """File each of *filings* through submit_task as one curator worker batch.
+
+        Returns each ticket with its resolve_ticket answer, in filing order. The worker drains its
+        queue only once the first ticket's prepare step returns, and that step waits until every
+        filing is queued, so the first filing must carry a title.
+        """
+        release = hold_first_prepare(self.curator)
+        tickets: list[str] = []
+        try:
+            for filing in filings:
+                submitted = await self.call('submit_task', **filing)
+                assert 'ticket' in submitted, submitted
+                tickets.append(submitted['ticket'])
+        finally:
+            release.set()
+        return [(ticket, await self.resolve(ticket)) for ticket in tickets]
 
     async def resolve(self, ticket: str, *, wait_seconds: float | None = None) -> dict[str, Any]:
         """The first resolve_ticket answer that is not an expired wait.
