@@ -1,4 +1,4 @@
-"""Every test that spawns ``sys.executable`` to run a workspace package passes an explicit env.
+"""Every test that spawns ``sys.executable`` to run a workspace package, or code the guard cannot read in full, passes an explicit env.
 
 A fresh interpreter gets none of the conftest ``sys.path`` inserts. From a
 repo-root cwd it can bind a member directory as a namespace package, and on
@@ -34,7 +34,10 @@ _VENDORED_PARTS = frozenset({'graphiti', 'mem0', 'taskmaster-ai'})
 MIN_FIRST_PARTY_CHILDREN = 30
 _UNIT_PACKAGES = frozenset({'escalation', 'shared', 'orchestrator'})
 
-Bindings = Mapping[str, list[ast.expr]]
+_DYNAMIC_IMPORT = re.compile(r'\b(?:import_module|__import__|find_spec|run_module|run_path)\s*\(')
+
+Bindings = Mapping[str, list[ast.expr | None]]
+"""Each name's bound values in a module; ``None`` is a binding whose value is unread."""
 
 
 @dataclass(frozen=True)
@@ -42,10 +45,21 @@ class FirstPartyChild:
     relpath: str
     lineno: int
     kind: str
+    import_seen: bool
     passes_env: bool
 
     def __str__(self) -> str:
-        return f'{self.relpath}:{self.lineno} [{self.kind}]'
+        unread = '' if self.import_seen else '?'
+        return f'{self.relpath}:{self.lineno} [{self.kind}{unread}]'
+
+
+@dataclass(frozen=True)
+class Spelled:
+    text: str
+    complete: bool
+
+
+_UNREAD = Spelled('', complete=False)
 
 
 def _terminal_name(node: ast.expr) -> str | None:
@@ -56,47 +70,61 @@ def _terminal_name(node: ast.expr) -> str | None:
     return None
 
 
-def _name_bindings(tree: ast.Module) -> dict[str, list[ast.expr]]:
-    bindings: dict[str, list[ast.expr]] = {}
+def _name_bindings(tree: ast.Module) -> dict[str, list[ast.expr | None]]:
+    bindings: dict[str, list[ast.expr | None]] = {}
+    assigned_targets: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
             targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+        elif isinstance(node, ast.AnnAssign):
             targets, value = [node.target], node.value
         else:
             continue
         for target in targets:
             if isinstance(target, ast.Name):
-                bindings.setdefault(target.id, []).append(value)
+                assigned_targets.add(id(target))
+                if value is not None:
+                    bindings.setdefault(target.id, []).append(value)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.arg):
+            bindings.setdefault(node.arg, []).append(None)
+        elif (
+            isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            and id(node) not in assigned_targets
+        ):
+            bindings.setdefault(node.id, []).append(None)
     return bindings
 
 
-def _text(node: ast.expr, bindings: Bindings, resolving: frozenset[str] = frozenset()) -> str | None:
-    """The string *node* spells, as far as this module's literals and bindings show it."""
+def _spelled(node: ast.expr, bindings: Bindings, resolving: frozenset[str] = frozenset()) -> Spelled:
+    """The text *node* spells, as far as this module's literals and bindings show it."""
     match node:
         case ast.Constant(value=str() as value):
-            return value
+            return Spelled(value, complete=True)
         case ast.JoinedStr(values=parts):
-            return ''.join(
-                part.value for part in parts
-                if isinstance(part, ast.Constant) and isinstance(part.value, str)
+            return Spelled(
+                ''.join(
+                    part.value for part in parts
+                    if isinstance(part, ast.Constant) and isinstance(part.value, str)
+                ),
+                complete=not any(isinstance(part, ast.FormattedValue) for part in parts),
             )
         case ast.BinOp(left=left, op=ast.Add(), right=right):
-            known = [
-                text for side in (left, right)
-                if (text := _text(side, bindings, resolving)) is not None
-            ]
-            return ''.join(known) if known else None
+            sides = [_spelled(side, bindings, resolving) for side in (left, right)]
+            return Spelled(''.join(side.text for side in sides), all(side.complete for side in sides))
         case ast.Name(id=name) if name in bindings and name not in resolving:
-            known = [
-                text for value in bindings[name]
-                if (text := _text(value, bindings, resolving | {name})) is not None
+            values = [
+                _UNREAD if value is None else _spelled(value, bindings, resolving | {name})
+                for value in bindings[name]
             ]
-            return '\n'.join(known) if known else None
+            return Spelled(
+                '\n'.join(value.text for value in values if value.text),
+                all(value.complete for value in values),
+            )
         case ast.Call(func=func, args=[argument]) if _terminal_name(func) == 'dedent':
-            return _text(argument, bindings, resolving)
+            return _spelled(argument, bindings, resolving)
         case _:
-            return None
+            return _UNREAD
 
 
 def _argv(call: ast.Call) -> list[ast.expr] | None:
@@ -115,41 +143,59 @@ def _is_sys_executable(node: ast.expr) -> bool:
     )
 
 
+@cache
 def _import_pattern(packages: frozenset[str]) -> re.Pattern[str]:
     alternation = '|'.join(re.escape(package) for package in sorted(packages))
-    return re.compile(rf'(?:^|;)\s*(?:from|import)\s+(?:{alternation})\b', re.MULTILINE)
+    return re.compile(
+        rf'(?:^|;)\s*(?:from\s+(?:{alternation})\b'
+        rf'|import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*(?:{alternation})\b)',
+        re.MULTILINE,
+    )
 
 
-def _runs_workspace_package(option: str, operand: str, packages: frozenset[str]) -> bool:
+def _operand_kind(
+    option: str, operand: Spelled, packages: frozenset[str],
+) -> tuple[str, bool] | None:
     if option == '-m':
-        return operand.split('.')[0] in packages
-    return _import_pattern(packages).search(operand) is not None
+        if not operand.complete:
+            return '-m', False
+        return ('-m', True) if operand.text.split('.')[0] in packages else None
+    if _import_pattern(packages).search(operand.text):
+        return '-c', True
+    if not operand.complete or _DYNAMIC_IMPORT.search(operand.text):
+        return '-c', False
+    return None
 
 
 def _first_party_kind(
     argv: list[ast.expr], bindings: Bindings, packages: frozenset[str],
-) -> str | None:
-    """``'-m'`` or ``'-c'`` when *argv* runs a workspace package on an env-reading interpreter."""
+) -> tuple[str, bool] | None:
+    """``(option, import_seen)`` when *argv* may run a workspace package on an env-reading interpreter.
+
+    *option* is ``'-m'`` or ``'-c'``. *import_seen* is False when the operand
+    is counted only because it is not readable in full or imports dynamically.
+    """
     if not argv or not _is_sys_executable(argv[0]):
         return None
     arguments = iter(argv[1:])
     for argument in arguments:
-        option = _text(argument, bindings)
-        if option is not None and _ENV_BLIND_FLAG.fullmatch(option):
+        option = _spelled(argument, bindings)
+        if not option.complete:
+            continue
+        if _ENV_BLIND_FLAG.fullmatch(option.text):
             return None
-        if option in ('-m', '-c'):
+        if option.text in ('-m', '-c'):
             operand_node = next(arguments, None)
-            operand = None if operand_node is None else _text(operand_node, bindings)
-            if operand is not None and _runs_workspace_package(option, operand, packages):
-                return option
-            return None
+            if operand_node is None:
+                return None
+            return _operand_kind(option.text, _spelled(operand_node, bindings), packages)
     return None
 
 
 def first_party_children(
     source: str, relpath: str, packages: frozenset[str],
 ) -> list[FirstPartyChild]:
-    """The ``sys.executable -m/-c`` spawns in *source* that run one of *packages*."""
+    """The ``sys.executable -m/-c`` spawns in *source* that run one of *packages*, or may."""
     tree = ast.parse(source, filename=relpath)
     bindings = _name_bindings(tree)
     children = []
@@ -157,10 +203,11 @@ def first_party_children(
         if not isinstance(node, ast.Call):
             continue
         argv = _argv(node)
-        kind = None if argv is None else _first_party_kind(argv, bindings, packages)
-        if kind is not None:
+        found = None if argv is None else _first_party_kind(argv, bindings, packages)
+        if found is not None:
+            kind, import_seen = found
             passes_env = any(keyword.arg == 'env' for keyword in node.keywords)
-            children.append(FirstPartyChild(relpath, node.lineno, kind, passes_env))
+            children.append(FirstPartyChild(relpath, node.lineno, kind, import_seen, passes_env))
     return sorted(children, key=lambda child: child.lineno)
 
 
@@ -397,15 +444,20 @@ def test_every_first_party_child_passes_an_explicit_env() -> None:
     offenders = [child for child in _live_children() if not child.passes_env]
 
     assert not offenders, (
-        f'{len(offenders)} test child interpreter(s) run a workspace package without env=:\n'
+        f'{len(offenders)} test child interpreter(s) run a workspace package, or code this '
+        'guard cannot read in full, without env=:\n'
         + ''.join(f'  {child}\n' for child in offenders)
         + '\nA fresh interpreter gets none of the conftest sys.path inserts. From a '
         'repo-root cwd it can bind a member directory as a namespace package; on another '
         "checkout's venv it imports THAT checkout's code.\n"
+        'A `?` after the option means the operand was not readable in full (a parameter, a '
+        'formatted value, a re-bound name, a call) or imports dynamically, so the guard counts '
+        'the child as first-party rather than assume it is stdlib-only.\n'
         'Remedy: `from df_pytest_child_env import workspace_child_env` and pass '
         '`env=workspace_child_env()`, or `env=workspace_child_env(<base mapping>)` when the '
-        'child needs other env changes.\n'
+        'child needs other env changes. A child that must deliberately resolve through the '
+        "interpreter's own installs records that with an explicit `env=dict(os.environ)`.\n"
         'Limit: this guard reads literal argv at spawn calls only. It does not check '
-        'script-path children, argv built elsewhere, or whether a given env actually '
-        'carries the src dirs.'
+        'script-path children, argv built elsewhere (e.g. a starred or helper-built list), '
+        "or the env's actual contents."
     )
