@@ -37,7 +37,7 @@ from shared.storm_counter import StormCounter
 
 from orchestrator import plan_descope
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import _INDEX_LOCK_STALE_FLOOR_S, GitOps, _run
+from orchestrator.git_ops import _INDEX_LOCK_STALE_FLOOR_S, GitOps, WorktreeMissing, _run
 from orchestrator.index_lock_liveness import GitProcessScan, diagnose_index_lock
 from orchestrator.merge_lane.branch_range import (
     BranchRange,
@@ -131,15 +131,16 @@ async def _run_unscoped_typechecks(
 
     Returns:
         :class:`PostMergePyrightResult` with the classification of each
-        module's type-check outcome.
+        module's type-check outcome, and the tree it checked.
     """
+    checked_tree = await _tree_of('HEAD', worktree)
     covered = _type_covered_modules(executed, config)
     active = [
         mc for mc in module_configs
         if mc.type_check_command is not None and mc.prefix not in covered
     ]
     if not active:
-        return PostMergePyrightResult()
+        return PostMergePyrightResult(checked_tree=checked_tree)
 
     async def _run_one(mc: ModuleConfig) -> tuple[ModuleConfig, VerifyResult]:
         # Run only the type-check command verbatim (unscoped).
@@ -182,7 +183,19 @@ async def _run_unscoped_typechecks(
         failing_subprojects=failing_subprojects,
         timed_out_subprojects=timed_out_subprojects,
         detail=detail,
+        checked_tree=checked_tree,
     )
+
+
+async def _tree_of(commitish: str, cwd: Path) -> str | None:
+    """The tree *commitish* names in *cwd*, or None when git cannot answer."""
+    try:
+        rc, out, _ = await _run(['git', 'rev-parse', f'{commitish}^{{tree}}'], cwd=cwd)
+    except WorktreeMissing:
+        return None
+    if rc != 0:
+        return None
+    return out.strip() or None
 
 
 def _type_covered_modules(executed: VerifyResult | None, config: OrchestratorConfig) -> frozenset[str]:
@@ -742,11 +755,14 @@ class PostMergePyrightResult:
             (post-advance fail-open path).  Empty list means no timeouts.
         detail: Bounded human-readable detail from the first failing
             subproject's output, for inclusion in the escalation reason.
+        checked_tree: The tree of the worktree the check ran in, or None
+            when git could not name it.
     """
 
     failing_subprojects: list[str] = field(default_factory=list)
     timed_out_subprojects: list[str] = field(default_factory=list)
     detail: str = ''
+    checked_tree: str | None = None
 
     @property
     def broken(self) -> bool:
