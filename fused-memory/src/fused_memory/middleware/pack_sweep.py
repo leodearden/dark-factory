@@ -584,22 +584,21 @@ class PackSweep:
         )
         run = _Run(run_id=run_id, project_id=project_id, mode=mode)
         counts = _Counts()
-        stop: RunStop | None = None
+        stop: RunStop | None
         try:
             stop = await self._observe(run, root, settings, counts)
         except Exception:
             logger.exception('pack_sweep: project %s run %d failed a step', project_id, run_id)
             stop = SweepStop.STEP_FAILED
-        finally:
-            await asyncio.to_thread(
-                self._ledger.finish_run, run_id, counts.tally(stop, finished_at=self._clock()),
-            )
-            logger.info(
-                'pack_sweep: project=%s run=%d mode=%s held=%d candidates=%d reimaged=%d '
-                'judged=%d proposed=%d rejected=%d stopped=%s',
-                project_id, run_id, mode, counts.held, counts.candidates, counts.reimaged,
-                counts.judged, counts.proposed, counts.rejected, stop,
-            )
+        await asyncio.to_thread(
+            self._ledger.finish_run, run_id, counts.tally(stop, finished_at=self._clock()),
+        )
+        logger.info(
+            'pack_sweep: project=%s run=%d mode=%s held=%d candidates=%d reimaged=%d '
+            'judged=%d proposed=%d rejected=%d stopped=%s',
+            project_id, run_id, mode, counts.held, counts.candidates, counts.reimaged,
+            counts.judged, counts.proposed, counts.rejected, stop,
+        )
 
     async def _observe(
         self, run: _Run, root: str, settings: PackSweepConfig, counts: _Counts,
