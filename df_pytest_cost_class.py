@@ -224,8 +224,9 @@ _REMEDIES = MappingProxyType({
 
 
 def violation_message(label: str, declared: CostClass, call: CostfulCall) -> str:
+    detail = call.detail.encode('utf-8', 'backslashreplace').decode('utf-8')
     return (
-        f'{label} is {declared.label} but {call.kind.value} `{call.detail}` requires '
+        f'{label} is {declared.label} but {call.kind.value} `{detail}` requires '
         f'{call.required.label}: mark it {call.required.label} or {_REMEDIES[call.kind]}. '
         'See docs/test-cost-classes.md'
     )

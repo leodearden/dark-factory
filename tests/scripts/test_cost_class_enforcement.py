@@ -229,3 +229,12 @@ class TestModesAndRecording:
         thread.start()
         thread.join()
         assert results == [str(REPO_DIR), 'connected']
+
+
+def test_a_message_naming_undecodable_bytes_is_still_utf8() -> None:
+    root = os.fsencode(REPO_DIR) + b'/\xff'
+    with _raising(), pytest.raises(CostClassViolation) as raised:
+        os.walk(root)
+    message = str(raised.value)
+    assert message.encode('utf-8').decode('utf-8') == message
+    assert '\\xff' in message or '\\udcff' in message
