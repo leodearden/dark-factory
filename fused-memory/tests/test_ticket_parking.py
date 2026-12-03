@@ -750,16 +750,19 @@ class TestCuratorFailuresDecidedByThePipeline:
         assert taskmaster.add_task_calls == []
 
 
-async def _landed(interceptor: TaskInterceptor, store: TicketStore, ticket_id: str) -> tuple[str, int]:
-    """The status *ticket_id* resolved to, and the model_verdict its row stores."""
+async def _landed(
+    interceptor: TaskInterceptor, store: TicketStore, ticket_id: str,
+) -> tuple[str, int, str | None]:
+    """The status *ticket_id* resolved to, and the model_verdict and fail_open_mode its row stores."""
     answer = await _resolve(interceptor, ticket_id)
     row = await store.get(ticket_id)
     assert row is not None
-    return answer['status'], row['model_verdict']
+    return answer['status'], row['model_verdict'], row['fail_open_mode']
 
 
-class TestModelVerdictPersisted:
-    """A ticket's row says whether it landed where a model verdict put it."""
+class TestVerdictProvenancePersisted:
+    """A ticket's row says whether it landed where a model verdict put it, and, if it was
+    created with no curator verdict behind it, how."""
 
     @pytest.mark.asyncio
     async def test_a_real_curators_llm_create_lands_with_a_model_verdict(self, make_interceptor, store):
@@ -771,7 +774,7 @@ class TestModelVerdictPersisted:
 
         ticket_id = await _submit(interceptor, 'New work')
 
-        assert await _landed(interceptor, store, ticket_id) == ('created', 1)
+        assert await _landed(interceptor, store, ticket_id) == ('created', 1, None)
 
     @pytest.mark.asyncio
     async def test_a_real_curators_llm_drop_onto_a_pooled_task_lands_with_a_model_verdict(
@@ -790,23 +793,34 @@ class TestModelVerdictPersisted:
 
         ticket_id = await _submit(interceptor, 'Dup work')
 
-        assert await _landed(interceptor, store, ticket_id) == ('combined', 1)
+        assert await _landed(interceptor, store, ticket_id) == ('combined', 1, None)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ('decision', 'landed'),
         [
-            (CuratorDecision(action='create', justification='new'), ('created', 0)),
-            (CuratorDecision(action='create', justification='new', model_judged=True), ('created', 1)),
+            (CuratorDecision(action='create', justification='new'), ('created', 0, None)),
+            (CuratorDecision(action='create', justification='new', model_judged=True), ('created', 1, None)),
             (
                 CuratorDecision(action='drop', target_id='7', justification='same as 7', model_judged=True),
-                ('combined', 1),
+                ('combined', 1, None),
             ),
-            (CuratorDecision(action='drop', justification='no target', model_judged=True), ('created', 0)),
+            (CuratorDecision(action='drop', justification='no target', model_judged=True), ('created', 0, None)),
+            (
+                CuratorDecision(action='create', degraded=True, justification='parse-failed: x'),
+                ('created', 0, FailOpenMode.DEGRADED_DECISION),
+            ),
+            (
+                CuratorDecision(action='route_deterministic', justification='operational-ask-registry: x'),
+                ('created', 0, None),
+            ),
         ],
-        ids=['unjudged-create', 'judged-create', 'judged-drop', 'judged-drop-falling-through-to-create'],
+        ids=[
+            'unjudged-create', 'judged-create', 'judged-drop', 'judged-drop-falling-through-to-create',
+            'degraded-create', 'route-deterministic',
+        ],
     )
-    async def test_a_scripted_decision_lands_with_a_model_verdict_only_where_it_put_the_ticket(
+    async def test_a_scripted_decision_lands_with_the_verdict_behind_it(
         self, make_interceptor, store, decision, landed,
     ):
         interceptor = make_interceptor(_ScriptedCurator({'Work': [decision]}))
@@ -816,7 +830,7 @@ class TestModelVerdictPersisted:
         assert await _landed(interceptor, store, ticket_id) == landed
 
     @pytest.mark.asyncio
-    async def test_a_zero_output_hang_create_lands_without_a_model_verdict(self, make_interceptor, store):
+    async def test_a_zero_output_hang_create_lands_as_a_zero_output_hang(self, make_interceptor, store):
         no_orchestrator = CuratorFailureError('no orchestrator is running', zero_output_timeout=True)
         curator = _real_curator(
             invoke=invoke_by_role(
@@ -828,7 +842,7 @@ class TestModelVerdictPersisted:
 
         ticket_id = await _submit(interceptor, 'Work')
 
-        assert await _landed(interceptor, store, ticket_id) == ('created', 0)
+        assert await _landed(interceptor, store, ticket_id) == ('created', 0, FailOpenMode.ZERO_OUTPUT_HANG)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -850,62 +864,9 @@ class TestModelVerdictPersisted:
             {'title': 'B work', 'description': 'b'},
         ], project_root=PROJECT_ROOT)
 
-        assert await _landed(interceptor, store, first) == ('created', 1)
-        assert await _landed(interceptor, store, second) == ('combined', edge_verdict)
+        assert await _landed(interceptor, store, first) == ('created', 1, None)
+        assert await _landed(interceptor, store, second) == ('combined', edge_verdict, None)
         assert (await store.get(second))['task_id'] == (await store.get(first))['task_id']
-
-
-async def _landed_mode(interceptor: TaskInterceptor, store: TicketStore, ticket_id: str) -> tuple[str, str | None]:
-    """The status *ticket_id* resolved to, and the fail_open_mode its row stores."""
-    answer = await _resolve(interceptor, ticket_id)
-    row = await store.get(ticket_id)
-    assert row is not None
-    return answer['status'], row['fail_open_mode']
-
-
-class TestFailOpenModePersisted:
-    """A created ticket's row says how it came to exist with no curator verdict behind it."""
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize(
-        ('decision', 'landed'),
-        [
-            (
-                CuratorDecision(action='create', degraded=True, justification='parse-failed: x'),
-                ('created', FailOpenMode.DEGRADED_DECISION),
-            ),
-            (CuratorDecision(action='create', justification='new', model_judged=True), ('created', None)),
-            (CuratorDecision(action='drop', justification='no target', model_judged=True), ('created', None)),
-            (
-                CuratorDecision(action='route_deterministic', justification='operational-ask-registry: x'),
-                ('created', None),
-            ),
-        ],
-        ids=['degraded-create', 'judged-create', 'judged-drop-falling-through-to-create', 'route-deterministic'],
-    )
-    async def test_a_scripted_decision_lands_with_the_fail_open_mode_behind_it(
-        self, make_interceptor, store, decision, landed,
-    ):
-        interceptor = make_interceptor(_ScriptedCurator({'Work': [decision]}))
-
-        ticket_id = await _submit(interceptor, 'Work')
-
-        assert await _landed_mode(interceptor, store, ticket_id) == landed
-
-    @pytest.mark.asyncio
-    async def test_a_zero_output_hang_create_lands_as_a_zero_output_hang(self, make_interceptor, store):
-        no_orchestrator = CuratorFailureError('no orchestrator is running', zero_output_timeout=True)
-        curator = _real_curator(
-            invoke=invoke_by_role(
-                single=zot_agent_result(), batch=tripwire('one ticket is a batch of one'),
-            ),
-            escalator=_escalator_raising(no_orchestrator),
-        )
-        interceptor = make_interceptor(curator)
-
-        ticket_id = await _submit(interceptor, 'Work')
-
-        assert await _landed_mode(interceptor, store, ticket_id) == ('created', FailOpenMode.ZERO_OUTPUT_HANG)
 
     @pytest.mark.asyncio
     async def test_a_disabled_curator_create_is_not_fail_open(self, make_interceptor, store):
@@ -916,7 +877,7 @@ class TestFailOpenModePersisted:
 
         ticket_id = await _submit(interceptor, 'Work')
 
-        assert await _landed_mode(interceptor, store, ticket_id) == ('created', None)
+        assert await _landed(interceptor, store, ticket_id) == ('created', 0, None)
 
     @pytest.mark.asyncio
     async def test_a_curator_that_failed_to_construct_lands_as_curator_unavailable(
@@ -931,9 +892,9 @@ class TestFailOpenModePersisted:
             side_effect=RuntimeError('qdrant down'),
         ):
             ticket_id = await _submit(interceptor, 'Work')
-            landed = await _landed_mode(interceptor, store, ticket_id)
+            landed = await _landed(interceptor, store, ticket_id)
 
-        assert landed == ('created', FailOpenMode.CURATOR_UNAVAILABLE)
+        assert landed == ('created', 0, FailOpenMode.CURATOR_UNAVAILABLE)
 
     @pytest.mark.asyncio
     async def test_a_titleless_submission_a_live_curator_cannot_read_lands_as_no_curator_decision(
@@ -943,26 +904,9 @@ class TestFailOpenModePersisted:
 
         response = await interceptor.submit_task(PROJECT_ROOT, description='prompt-only work')
 
-        assert await _landed_mode(interceptor, store, response['ticket']) == (
-            'created', FailOpenMode.NO_CURATOR_DECISION,
+        assert await _landed(interceptor, store, response['ticket']) == (
+            'created', 0, FailOpenMode.NO_CURATOR_DECISION,
         )
-
-    @pytest.mark.asyncio
-    async def test_a_real_curators_llm_drop_onto_a_pooled_task_is_not_fail_open(self, make_interceptor, store):
-        curator = _real_curator(invoke=invoke_by_role(
-            single=agent_result({'action': 'drop', 'target_id': '7', 'justification': 'same as 7'}),
-            batch=tripwire('one ticket is a batch of one'),
-        ))
-
-        async def bundle_over_task_7(candidate: CandidateTask, *_args: Any) -> PreparedCandidate:
-            return prepared(candidate.title, candidate=candidate, pool=pool_with_ids(('7', 'pending')))
-
-        curator.prepare_candidate = AsyncMock(side_effect=bundle_over_task_7)
-        interceptor = make_interceptor(curator)
-
-        ticket_id = await _submit(interceptor, 'Dup work')
-
-        assert await _landed_mode(interceptor, store, ticket_id) == ('combined', None)
 
 
 def _marker_of(metadata: Any) -> dict[str, str] | None:
