@@ -6003,8 +6003,9 @@ class OrchestratorConfig(BaseSettings):
             'is not reproducible and a retune was deliberately declined — see '
             'the comment above the default. EWA starts at 0.0 on process start '
             '(unless restored from a persisted ewa_trip pause row, task 4559); '
-            'reaching 24.6 from a cold start requires sustained high ratios '
-            'across multiple digest steps. Task 1327.'
+            'from that cold start a single digest step trips the threshold when '
+            'alpha*ratio exceeds it (a ratio of about 82 at the default alpha '
+            'of 0.3), so no sustained series is required. Task 1327.'
         ),
     )
 
