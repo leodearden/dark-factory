@@ -3270,6 +3270,35 @@ class TestDeleteEpisode:
         service.graphiti.remove_episode.assert_called_once_with('ep-uuid-123', group_id='test')
         service.graphiti.remove_edge.assert_not_called()
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('cascade', [True, False])
+    async def test_the_response_says_no_cascade_was_applied(self, service, cascade):
+        """No cascade is performed for either value (task 4876, #4779): the
+        Episodic node goes, and every edge extracted from it survives citing it."""
+        result = await service.delete_episode(episode_id='ep-uuid-123', project_id='test', cascade=cascade)
+
+        assert result['cascade_requested'] is cascade
+        assert result['cascade_applied'] is False
+        assert 'cascade' not in result
+        service.graphiti.remove_episode.assert_awaited_once_with('ep-uuid-123', group_id='test')
+        for edge_mutator in ('remove_edge', 'update_edge', 'bulk_remove_edges'):
+            getattr(service.graphiti, edge_mutator).assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('cascade', [True, False])
+    async def test_the_journal_records_the_requested_cascade(self, service_with_journal, cascade):
+        journal = MagicMock()
+        journal.log_write_op = AsyncMock()
+        journal.log_backend_op = AsyncMock()
+        service = service_with_journal(journal)
+
+        await service.delete_episode(episode_id='ep-uuid-123', project_id='test', cascade=cascade)
+
+        journal.log_write_op.assert_awaited_once()
+        logged = journal.log_write_op.call_args.kwargs
+        assert logged['params'] == {'episode_id': 'ep-uuid-123', 'cascade': cascade}
+        assert logged['result_summary']['cascade_applied'] is False
+
 
 class TestClose:
     @pytest.mark.asyncio
