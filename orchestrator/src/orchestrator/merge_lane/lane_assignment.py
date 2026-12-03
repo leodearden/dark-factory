@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import Literal, get_args
 
 from orchestrator.merge_lane.types import MergeLaneName, MergeRequest, SubmitterLane
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
@@ -38,6 +39,14 @@ class LaneAssignment:
     def docs_lane_eligible(self) -> bool:
         """Whether the request may sit in the docs lane: docs only, and not already returned from it."""
         return self.docs_only and self.returned_from_docs is None
+
+
+LaneAssigner = Literal['queue', 'submitter']
+
+
+def lane_assigned_by(lane: MergeLaneName) -> LaneAssigner:
+    """Who chose *lane*: the submitter for a :data:`SubmitterLane`, the queue for any other."""
+    return 'submitter' if lane in get_args(SubmitterLane) else 'queue'
 
 
 async def assign_queue_lane(req: MergeRequest) -> LaneAssignment | None:

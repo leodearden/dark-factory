@@ -653,6 +653,18 @@ def _make_orch_config(tmp_path: Path):
     return OrchestratorConfig(project_root=tmp_path)
 
 
+async def _until_enqueued(mq: asyncio.Queue, *, timeout_secs: float = 10.0) -> None:
+    """Yield until *mq* holds a request, or *timeout_secs* pass.
+
+    Intake classifies a request's lane with git before it puts the request on
+    the queue, so a fixed number of event-loop turns no longer reaches the put.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_secs
+    while mq.empty() and loop.time() < deadline:
+        await asyncio.sleep(0.01)
+
+
 def _make_registry():
     from orchestrator.merge_lane.worker import (
         InFlightMergeRegistry,
@@ -993,9 +1005,11 @@ class TestMergeRequestFastPathFallThrough:
         return stub, resolve_calls, ancestor_calls
 
     async def _run_until_blocked(self, server, tmp_path: Path, branch: str = '591'):
-        """Start a merge_request call and yield control until it blocks on await future.
+        """Start a merge_request call and yield control until it returns (wait_secs=0).
 
-        Returns the asyncio.Task; caller must cancel it when done.
+        Bounded at 10 s, so a call that never returns fails the caller's
+        assertions rather than hanging.  Returns the asyncio.Task; caller must
+        cancel it when done.
         """
         task = asyncio.create_task(
             call_merge_request(
@@ -1006,10 +1020,9 @@ class TestMergeRequestFastPathFallThrough:
                 description='',
             )
         )
-        # All stub coroutines complete without yielding, so a few sleep(0) rounds
-        # are enough to advance the task to the blocking `await future`.
-        for _ in range(5):
-            await asyncio.sleep(0)
+        # Intake reads git to classify the request's lane before it enqueues,
+        # so wait for the call itself rather than a fixed number of loop turns.
+        await asyncio.wait({task}, timeout=10)
         return task
 
     async def test_tip_none_falls_through_to_enqueue(self, tmp_path: Path):
@@ -1695,6 +1708,7 @@ class TestMergeRequestDurableIntent:
         )
 
         # Advance the event loop until the task blocks on the shielded await.
+        await _until_enqueued(mq)
         for _ in range(5):
             await asyncio.sleep(0)
 
@@ -2725,6 +2739,7 @@ class TestBoundaryTableMcpSurface:
         )
 
         # Advance event loop until the task blocks on the shielded await
+        await _until_enqueued(mq)
         for _ in range(5):
             await asyncio.sleep(0)
 

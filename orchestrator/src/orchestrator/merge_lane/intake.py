@@ -19,7 +19,7 @@ from typing import Protocol, get_args
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane.lane_assignment import assign_queue_lane
+from orchestrator.merge_lane.lane_assignment import assign_queue_lane, lane_assigned_by
 from orchestrator.merge_lane.liveness import INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS
 from orchestrator.merge_lane.tip_relation import (
     C3SubmitAction,
@@ -106,7 +106,7 @@ def _emit_merge_queued(
     data: dict = {
         'branch': req.branch.bare_id,
         **queued_request_fields(req, priority, now=datetime.now(UTC)),
-        'lane_assigned_by': 'queue' if req.lane == 'docs' else 'submitter',
+        'lane_assigned_by': lane_assigned_by(req.lane),
         'submitted_lane': assignment.submitted if assignment is not None else req.lane,
     }
     if reason is not None:

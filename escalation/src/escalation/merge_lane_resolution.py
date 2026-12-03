@@ -158,6 +158,16 @@ def validate_relane_target(requested: Any) -> MergeLaneName:
     return cast(MergeLaneName, requested)
 
 
+def durable_relane_lane(lane: MergeLaneName) -> SubmitterLane:
+    """The ``metadata.merge_lane`` a relane into *lane* persists for a re-enqueue.
+
+    Task metadata names only submitter lanes, never a queue-assigned one: a
+    request relaned into ``'docs'`` durably reads ``'normal'``, and intake
+    classification places it in the docs lane again when it re-enqueues.
+    """
+    return lane if lane != 'docs' else 'normal'
+
+
 def resolve_merge_lane(
     *,
     requested: SubmitterLane | None,
