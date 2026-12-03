@@ -455,6 +455,9 @@ class EventType(StrEnum):
     # (docs/narrow-merge-gate.md). task_id-keyed; data carries {resolution, miss_reason,
     # miss_path, changed_paths, commands (None on the full gate), passed, base_sha, merge_sha}.
     merge_gate_resolution = 'merge_gate_resolution'
+    # Task 10996: a docs-lane request whose real merge was not docs-only, returned to the normal
+    # lane (docs/narrow-merge-gate.md). task_id-keyed; data carries {request_id, branch, reason, path}.
+    merge_docs_lane_returned = 'merge_docs_lane_returned'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
