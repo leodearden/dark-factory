@@ -1294,6 +1294,16 @@ async def _poll_for_escalation(root):
     )
 
 
+_LOST_EPISODE_CONTENT = 'the only surviving copy of this content'
+
+
+async def _dead_letter_one_episode(svc, root) -> None:
+    """Queue one add_episode of _LOST_EPISODE_CONTENT whose Graphiti write always fails; wait for its alarm."""
+    svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+    await svc.add_episode(content=_LOST_EPISODE_CONTENT, project_id='main')
+    await _poll_for_escalation(root)
+
+
 @pytest_asyncio.fixture
 async def escalating_service(mock_config, build_memory_service, tmp_path):
     """journaled_service with project 'main' registered at *tmp_path*, where its alarms file."""
@@ -1359,12 +1369,7 @@ class TestAddEpisodeDeadLetterIsObservable:
         and the lost content still there.
         """
         svc, journal = escalating_service
-        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
-
-        await svc.add_episode(
-            content='the only surviving copy of this content', project_id='main',
-        )
-        await _poll_for_escalation(tmp_path)
+        await _dead_letter_one_episode(svc, tmp_path)
 
         await svc.close()
         await journal.close()
@@ -1377,28 +1382,27 @@ class TestAddEpisodeDeadLetterIsObservable:
         assert "operation='add_episode'" in record['detail'], record['detail']
         assert "project_id='main'" in record['detail'], record['detail']
         assert 'attempts=' in record['detail'], record['detail']
-        assert 'the only surviving copy of this content' in record['detail'], (
+        assert _LOST_EPISODE_CONTENT in record['detail'], (
             'the content preview is the last trace of what was lost'
         )
 
     @pytest.mark.asyncio
-    async def test_the_sqlite_files_can_be_deleted_under_a_close_cut_at_its_budget(
+    async def test_a_listed_sqlite_file_removed_before_its_unlink_is_tolerated(
         self, escalating_service, tmp_path,
     ):
-        """Forces the interleaving behind this class's deletion flake: a listed -shm vanishes before its unlink."""
-        svc, journal = escalating_service
-        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+        """SQLite removes a -shm when its last connection shuts, which can land between listing and unlink.
 
-        await svc.add_episode(
-            content='the only surviving copy of this content', project_id='main',
-        )
-        await _poll_for_escalation(tmp_path)
+        In the offline-lane flake that connection was the shadow close
+        MemoryService.close cut at its budget. This test's reader usually
+        forces that cut too, but the reader alone keeps the -shm listed, so
+        the cut is not asserted here.
+        """
+        svc, journal = escalating_service
+        await _dead_letter_one_episode(svc, tmp_path)
 
         sidecar = Path(svc.config.queue.data_dir) / SIDECAR_FILENAME
         sidecar_shm = sidecar.with_name(f'{sidecar.name}-shm')
 
-        # A held read snapshot makes the shadow's close-time TRUNCATE
-        # checkpoint wait in its busy handler, past MemoryService.close's budget.
         with contextlib.closing(sqlite3.connect(sidecar, isolation_level=None)) as reader:
             reader.execute('BEGIN')
             reader.execute('SELECT count(*) FROM judged_episodes').fetchone()
@@ -1407,7 +1411,7 @@ class TestAddEpisodeDeadLetterIsObservable:
             listed = sorted(tmp_path.rglob('*.db*'))
 
         assert sidecar_shm in listed, (
-            f'the sidecar connection must still be open when the files are listed; got {listed}'
+            f'a -shm is listed while a connection still holds it; got {listed}'
         )
         await poll_until(
             lambda: not sidecar_shm.exists(),
@@ -1418,7 +1422,7 @@ class TestAddEpisodeDeadLetterIsObservable:
 
         assert list(tmp_path.rglob('*.db*')) == []
         record = _filed_escalations(tmp_path)[0]
-        assert 'the only surviving copy of this content' in record['detail'], record['detail']
+        assert _LOST_EPISODE_CONTENT in record['detail'], record['detail']
 
 
 class TestAddMemoryGraphitiLegDeadLetterIsObservable:
