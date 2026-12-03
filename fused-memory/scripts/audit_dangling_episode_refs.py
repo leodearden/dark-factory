@@ -255,7 +255,7 @@ def build_report(
     }
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--graph', action='append', default=None,
                         help=f'Graph to sweep; repeatable. Default: {DEFAULT_GRAPH}.')
@@ -291,7 +291,7 @@ async def _sweep_all(graphs: Sequence[str], reader_factory: ReaderFactory) -> li
             await reader.aclose()
 
 
-async def _run(args: argparse.Namespace, reader_factory: ReaderFactory) -> int:
+async def run(args: argparse.Namespace, reader_factory: ReaderFactory) -> int:
     graphs = args.graph or [DEFAULT_GRAPH]
     swept_at = datetime.now(UTC).isoformat()
     try:
@@ -320,8 +320,8 @@ async def _run(args: argparse.Namespace, reader_factory: ReaderFactory) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format='%(levelname)s %(name)s: %(message)s')
-    args = _build_parser().parse_args(argv)
-    return asyncio.run(_run(args, live_reader_factory(args)))
+    args = build_parser().parse_args(argv)
+    return asyncio.run(run(args, live_reader_factory(args)))
 
 
 if __name__ == '__main__':

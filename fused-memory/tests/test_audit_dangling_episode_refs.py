@@ -32,8 +32,8 @@ GraphTally = _mod.GraphTally
 EDGE_READ = _mod.EDGE_READ
 EPISODE_READ = _mod.EPISODE_READ
 EPISODE_LOOKUP_CYPHER = _mod.EPISODE_LOOKUP_CYPHER
-_build_parser = _mod._build_parser
-_run = _mod._run
+build_parser = _mod.build_parser
+run = _mod.run
 
 GRAPH = 'dark_factory'
 
@@ -201,14 +201,14 @@ class _FakeReader:
 
 
 def _args(**over: Any) -> Any:
-    args = _build_parser().parse_args([])
+    args = build_parser().parse_args([])
     for key, value in over.items():
         setattr(args, key, value)
     return args
 
 
 async def _run_json(capsys, readers: dict[str, _FakeReader], **over: Any) -> tuple[int, Any]:
-    code = await _run(_args(json=True, **over), lambda graph: readers[graph])
+    code = await run(_args(json=True, **over), lambda graph: readers[graph])
     out = capsys.readouterr().out
     return code, json.loads(out) if out.strip() else None
 
@@ -287,7 +287,7 @@ class TestReads:
 
 class TestRunAndReport:
     def test_graph_is_repeatable(self):
-        assert _build_parser().parse_args(['--graph', 'a', '--graph', 'b']).graph == ['a', 'b']
+        assert build_parser().parse_args(['--graph', 'a', '--graph', 'b']).graph == ['a', 'b']
 
     @pytest.mark.asyncio
     async def test_the_graph_defaults_to_dark_factory(self, capsys):
@@ -414,7 +414,7 @@ class TestReadOnlyByConstruction:
     def test_parser_exposes_no_mutation_option(self):
         offenders = [
             name
-            for action in _build_parser()._actions
+            for action in build_parser()._actions
             for name in [str(action.dest or ''), *map(str, action.option_strings)]
             if any(word in name.lower() for word in self.FORBIDDEN)
         ]
