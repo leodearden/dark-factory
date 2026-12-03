@@ -249,15 +249,20 @@ lanes in pick order, high, docs, normal.
     docs decision runs the docs command set, recorded on the
     `merge_gate_resolution` row with `decided_by='docs_lane'`;
   - it lands through its own CAS loop. When main moves under it, the docs gate
-    is decided again on the rebased tree against the new main.
+    is decided again on the rebased tree against the new main tip, as a fresh
+    docs-lane merge onto that tip would be, and a docs decision re-runs the docs
+    checks there.
 - **Overtaking.** A docs-lane request may therefore land ahead of code requests
   dispatched before it. To each of them the landing is one more move of main,
   which their re-verify gate meets as it meets any other. Where that gate
   would run the full gate, its docs-class arm below (task 6661) runs only the
   docs checks. Code requests still advance main in dispatch order among
   themselves.
-- **Failing closed.** Any decision other than docs, at the merge or on a rebased
-  tree, returns the request to the normal lane at its original age. One
+- **Failing closed.** A decision other than docs on the request's own change,
+  at the merge or on the rebased tree against the new main tip, returns the
+  request to the normal lane at its original age. A main moved by code does not
+  return it: the request is re-decided and re-verified with the docs checks on
+  the new tip. One
   `merge_docs_lane_returned` event names its `request_id`, `branch`, the miss
   `reason` and `path`. `merge_relane` will not move a returned request back
   into the docs lane.

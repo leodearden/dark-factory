@@ -4,8 +4,9 @@ A docs-lane request never joins the speculative chain (task 10996). It holds the
 next free verify host for the whole landing, merges onto the main tip, and runs
 the docs checks only when the narrow gate decides that real merge is docs-only;
 any other decision returns it to the normal lane. When main moves under it, the
-docs gate is decided again on the rebased tree, as the re-verify gate's docs arm
-does (task 6661), and any miss returns it. Rationale: docs/narrow-merge-gate.md.
+docs gate is decided again on the rebased tree against the new main tip, as a
+fresh docs-lane merge onto that tip would be. Only a miss in the request's own
+change returns it. Rationale: docs/narrow-merge-gate.md.
 """
 from __future__ import annotations
 
@@ -17,7 +18,7 @@ from typing import TYPE_CHECKING, Protocol, TypeVar
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.types import Decided, MergeOutcome, MergeRequest
 from orchestrator.narrow_gate_class import GateMiss, MergeGateResolution, MissReason, is_docs_path
-from orchestrator.verify import narrow_merge_gate_decision, rebase_docs_gate_decision
+from orchestrator.verify import narrow_merge_gate_decision
 
 if TYPE_CHECKING:
     from orchestrator.git_ops import AdvanceOutcome
@@ -43,7 +44,7 @@ class DocsLanded:
 
 @dataclass(frozen=True)
 class DocsReturned:
-    """The merge was not docs-only, by *miss*, so the request goes back to the normal lane."""
+    """The request's own change was not docs-only, by *miss*, so it goes back to the normal lane."""
 
     miss: GateMiss
 
@@ -157,16 +158,14 @@ async def _advance_until_settled(
 async def _reverified_rebase(
     ports: DocsLandingPorts, req: MergeRequest, lease: HostLease, verified: DocsMerge, advance: AdvanceOutcome,
 ) -> DocsMerge | DocsLanded | DocsReturned:
-    """The tree *advance* rebased onto a moved main, once its docs gate is decided again and passes."""
+    """The tree *advance* rebased onto a moved main, once its docs gate against the new tip passes."""
     if advance.advanced_sha is None or advance.rebased_onto is None:
         raise AssertionError(f'advance_main returned rebased_pending_reverify without SHA fields (task {req.task_id})')
     rebased = DocsMerge(verified.merge_wt, advance.advanced_sha, advance.rebased_onto)
-    gate = await rebase_docs_gate_decision(
-        rebased.merge_wt, req.config,
-        verified_merge_sha=verified.merge_sha, rebased_from=verified.base_sha,
-        rebased_onto=rebased.base_sha, merge_sha=rebased.merge_sha,
+    gate = await narrow_merge_gate_decision(
+        rebased.merge_wt, req.config, base_sha=rebased.base_sha, merge_sha=rebased.merge_sha,
     )
-    ending = await _docs_verify(ports, req, lease, rebased, gate, base_sha=verified.merge_sha)
+    ending = await _docs_verify(ports, req, lease, rebased, gate, base_sha=rebased.base_sha)
     if ending is not None:
         return await _discarded(ports, rebased, ending)
     return rebased
