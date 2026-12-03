@@ -19,6 +19,7 @@ from _merge_lane_fakes import (
     FakeVerifier,
     LaneRun,
     LaneStoppedBeforeBarrier,
+    LaneStoppedBeforeResolving,
     RequestResolvedBeforeBarrier,
     ScopedVerifyCall,
     VerifyScript,
@@ -523,3 +524,22 @@ class TestLaneRunReachesABarrier:
             with _leaves_no_task_pending():
                 with pytest.raises(RuntimeError, match='boom'):
                     await run.reaches(barrier, label='H under way')
+
+
+class TestLaneRunOutcome:
+    """``LaneRun.outcome`` watches the lane's ``run()`` while it waits for a request."""
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_returns_first_fails_naming_the_request(self):
+        async with _lane_run(_returns) as run:
+            with pytest.raises(LaneStoppedBeforeResolving) as raised:
+                await run.outcome(_request('H'))
+
+        assert raised.value.task_id == 'H'
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_raises_first_propagates_that_exception(self):
+        async with _lane_run(_raises_boom) as run:
+            with pytest.raises(RuntimeError, match='boom'):
+                await run.outcome(_request('H'))

@@ -892,7 +892,7 @@ def make_lane(
 
 
 class PendingRequest(Protocol):
-    """A submitted request as ``LaneRun.reaches`` watches it; ``MergeRequest`` is one."""
+    """A submitted request as ``LaneRun`` watches it; ``MergeRequest`` is one."""
 
     @property
     def task_id(self) -> str: ...
@@ -907,6 +907,14 @@ class LaneStoppedBeforeBarrier(AssertionError):
     def __init__(self, label: str) -> None:
         super().__init__(f'{label}: the lane stopped before reaching the barrier')
         self.label = label
+
+
+class LaneStoppedBeforeResolving(AssertionError):
+    """The lane's ``run()`` ended before it resolved request *task_id*."""
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f'the lane stopped before resolving request {task_id!r}')
+        self.task_id = task_id
 
 
 class RequestResolvedBeforeBarrier(AssertionError):
@@ -935,11 +943,13 @@ class LaneRun:
 
     task: asyncio.Task[None]
 
-    async def outcome(self, request: Any, *, timeout: float = 120.0) -> MergeOutcome:
+    async def outcome(
+        self, request: PendingRequest, *, timeout: float = 120.0,
+    ) -> MergeOutcome:
         """The outcome the lane resolves *request* with.
 
-        Watches the ``run()`` task while waiting, so a lane that crashes or
-        returns first raises that, instead of surfacing as a timeout.
+        Watches the ``run()`` task while waiting, so a lane that stops first
+        fails at once instead of surfacing as a timeout.
         """
         done, _ = await asyncio.wait(
             {self.task, request.result}, timeout=timeout,
@@ -947,9 +957,7 @@ class LaneRun:
         )
         if request.result in done:
             return request.result.result()
-        if self.task in done:
-            self.task.result()
-            raise AssertionError('the lane stopped before resolving the request')
+        self._raise_if_stopped(LaneStoppedBeforeResolving(request.task_id))
         raise TimeoutError(f'the lane did not resolve the request within {timeout}s')
 
     async def reaches(
@@ -974,9 +982,7 @@ class LaneRun:
             )
             if waiting.done() or barrier.is_set():
                 return
-            if self.task.done():
-                self.task.result()
-                raise LaneStoppedBeforeBarrier(label)
+            self._raise_if_stopped(LaneStoppedBeforeBarrier(label))
             resolved = next(request for request in watched if request.result.done())
             raise RequestResolvedBeforeBarrier(
                 label, resolved.task_id, _resolution(resolved.result),
@@ -984,6 +990,12 @@ class LaneRun:
         finally:
             waiting.cancel()
             await asyncio.wait({waiting})
+
+    def _raise_if_stopped(self, stopped: AssertionError) -> None:
+        """Once ``run()`` has ended, raise its own exception, or else *stopped*."""
+        if self.task.done():
+            self.task.result()
+            raise stopped
 
 
 @contextlib.asynccontextmanager
