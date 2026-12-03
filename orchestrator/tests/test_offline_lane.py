@@ -65,7 +65,7 @@ from orchestrator.offline_lane_records import (
     Phase,
     RunRecord,
 )
-from orchestrator.offline_lane_runs import ConfirmRunner
+from orchestrator.offline_lane_runs import ConfirmRunner, command_cwd
 from orchestrator.pytest_temp_root import PYTEST_TEMP_ROOT_ENV, private_roots_dir
 
 # ---------------------------------------------------------------------------
@@ -867,6 +867,40 @@ async def test_default_run_command_cwd_dot_is_worktree_root(tmp_path: Path):
     assert mock_exec.call_args.kwargs['cwd'] == str(wt_path), (
         "cwd='.' must resolve to the worktree root"
     )
+
+
+def test_command_cwd_refuses_a_cwd_resolving_outside_the_worktree(tmp_path: Path):
+    worktree, outside = tmp_path / 'wt', tmp_path / 'outside'
+    worktree.mkdir()
+    outside.mkdir()
+    (worktree / 'escape').symlink_to(outside)
+
+    with pytest.raises(ValueError) as excinfo:
+        command_cwd(worktree, LaneCommand(name='q', command='true', cwd='escape'))
+
+    message = str(excinfo.value)
+    assert 'q' in message
+    assert "'escape'" in message
+    assert str(outside.resolve()) in message
+    assert str(worktree.resolve()) in message
+
+
+def test_command_cwd_refuses_an_escaping_cwd_that_skipped_load_validation(tmp_path: Path):
+    worktree = tmp_path / 'wt'
+    worktree.mkdir()
+    unvalidated = LaneCommand(name='q', command='true').model_copy(update={'cwd': '..'})
+
+    with pytest.raises(ValueError):
+        command_cwd(worktree, unvalidated)
+
+
+def test_command_cwd_keeps_an_in_tree_cwd(tmp_path: Path):
+    worktree = tmp_path / 'wt'
+    (worktree / 'sub').mkdir(parents=True)
+    (worktree / 'link').symlink_to(worktree / 'sub')
+
+    assert command_cwd(worktree, LaneCommand(name='q', command='true', cwd='sub')) == worktree / 'sub'
+    assert command_cwd(worktree, LaneCommand(name='q', command='true', cwd='link')) == worktree / 'link'
 
 
 # ---------------------------------------------------------------------------

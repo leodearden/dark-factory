@@ -621,6 +621,19 @@ async def test_run_probe_reads_the_dependency_from_stdout_in_the_command_cwd(tmp
 
 
 @pytest.mark.asyncio
+async def test_run_probe_never_runs_a_probe_whose_cwd_escapes_the_worktree(tmp_path):
+    worktree, outside = tmp_path / 'wt', tmp_path / 'outside'
+    worktree.mkdir()
+    outside.mkdir()
+    (worktree / LANE_COMMAND.cwd).symlink_to(outside)
+
+    with pytest.raises(ValueError):
+        await run_probe(LANE_COMMAND.model_copy(update={'outage_probe': 'touch ran'}), worktree)
+
+    assert not (outside / 'ran').exists()
+
+
+@pytest.mark.asyncio
 async def test_run_probe_runs_with_the_lane_role_and_at_normal_priority(tmp_path):
     probe = f'test "$DF_VERIFY_ROLE" = offline && test "$(nice)" = "{os.nice(0)}"'
 
