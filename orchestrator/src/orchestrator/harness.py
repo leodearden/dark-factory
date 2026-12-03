@@ -211,7 +211,6 @@ from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
 from orchestrator.overrides import OverrideStore
 from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.pause_policy import (
-    STORED_EWA_PREDICATE_CLASSES,
     HaltNotPermittedError,
     PauseClass,
     policy_for,
@@ -8716,8 +8715,8 @@ class Harness:
     def _file_scheduler_pause_escalation(self, reason: str) -> None:
         """File an L1 escalation when scheduler dispatch is paused.
 
-        Covers every pause path — park-stop, cost-ceiling (1323), EWA digest
-        (1327), watcher-crashloop — because all route through
+        Covers every pause path — park-stop, cost-ceiling (1323),
+        watcher-crashloop — because all route through
         ``pause_scheduler``.  Deduped by ``has_open_l1`` so a restored pause
         re-filing (or a second sibling trip) does not stack duplicate L1s: the
         operator sees exactly one open scheduler-pause escalation at a time.
@@ -19222,11 +19221,8 @@ class Harness:
         2. If the class's policy persists, saves the hold via
            ``RunStore.save_scheduler_pause`` (best-effort) with its class and
            the live ``_ewa_value`` (task 4559).  The value is recorded for
-           EVERY class as operator evidence, never as a trip flag.  This write
-           is the trip-TIME snapshot; while an ewa_rate hold is HELD,
-           ``_maybe_write_digest`` step (13b) refreshes the same column so the
-           stored scalar tracks the decaying statistic.  For every other class
-           the snapshot written here is the forensic record and is never
+           EVERY class as operator evidence, never as a trip flag: the
+           snapshot written here is the forensic record and is never
            overwritten.
         3. Emits ``EventType.scheduler_paused`` with the reason and class
            (best-effort).
@@ -19237,13 +19233,13 @@ class Harness:
            after the runs.db row, so steps 1-5 run without yielding.
 
         ``file_escalation`` defaults True for every automatic trip (park-stop,
-        cost-ceiling, EWA, watcher) so an AFK operator is notified.  A *deliberate*
+        cost-ceiling, watcher) so an AFK operator is notified.  A *deliberate*
         operator halt (``force_halt_scheduler``) passes False: notifying the
         operator of their own action is noise, and worse — the auto-watcher /
         unblock-low-risk skill could resolve that L1 and silently undo the halt.
 
-        Called directly by sibling tasks (cost-ceiling 1323, EWA digest 1327)
-        and also wired as the callback for Scheduler's park-stop trip detector.
+        Called directly by sibling tasks (cost-ceiling 1323) and also wired as
+        the callback for Scheduler's park-stop trip detector.
 
         Race note: when this is invoked as the park-stop trip callback, the
         scheduler's synchronous latch has already set ``is_paused=True`` with
@@ -19282,7 +19278,7 @@ class Harness:
 
         # File an L1 so an AFK operator is actually notified (a WARNING log +
         # timeline event are invisible otherwise).  Covers park-stop and the
-        # sibling cost-ceiling / EWA / watcher halts — all route through here.
+        # sibling cost-ceiling / watcher halts — all route through here.
         # Deduped via has_open_l1.  Note: the park-stop latch (scheduler.py)
         # sets is_paused=True *before* this callback runs, so a was-paused
         # transition check would never fire — dedup must be queue-state based.
@@ -19299,26 +19295,13 @@ class Harness:
         1. Delegates to ``scheduler.resume()`` (idempotent).
         2. Clears persistence via ``RunStore.clear_scheduler_pause`` (best-effort).
         3. Emits ``EventType.scheduler_resumed`` (best-effort).
-        4. If the cleared hold's stored EWA was its predicate
-           (``STORED_EWA_PREDICATE_CLASSES``), resets
-           ``_ewa_value`` to 0.0 so the next digest step does not immediately
-           re-trigger a pause.  EWA decays naturally with alpha=0.3 (~N digests of
-           low ratio to fall back below threshold), but an operator-driven resume
-           signals that the situation is under control — a clean reset is less
-           surprising than watching the EWA trip instantly again.
-        5. Logs INFO.
-        6. Flushes scheduler_state.json (``_flush_scheduler_snapshot``) last,
-           after the runs.db clear, so steps 1-5 run without yielding.
+        4. Logs INFO.
+        5. Flushes scheduler_state.json (``_flush_scheduler_snapshot``) last,
+           after the runs.db clear, so steps 1-4 run without yielding.
         """
         # Snapshot the class BEFORE resume() clears it.
         prior_class = self.scheduler.pause_class
         self.scheduler.resume()
-        if prior_class in STORED_EWA_PREDICATE_CLASSES:
-            self._ewa_value = 0.0
-            logger.info(
-                'resume_scheduler: EWA value reset to 0.0 (prior pause class %s).',
-                prior_class,
-            )
         logger.info('Scheduler resumed.')
 
         if self._run_store:
@@ -19361,17 +19344,11 @@ class Harness:
         is alerted on startup.  Any failure is caught and logged but never
         blocks startup.
 
-        Restart-time predicate re-check (task 4559): the row's class policy
-        decides.  A class whose stored EWA is its predicate
-        (``PausePolicy.stored_ewa_is_predicate``) declines to RE-ASSERT a halt
-        whose stored EWA is below the current threshold (never an auto-resume
-        of a live pause), and only that class seeds its stored value into live
-        ``_ewa_value``; for every other class the value is forensic evidence,
-        reported on the event and WARNING but never seeded.  Every other class
-        re-asserts blind, as does a NULL stored value.  A NULL or unrecognised
-        stored class reads as operator and re-asserts (PRD open question 3).
-        A row whose class may no longer halt is declined the same way: the
-        scheduler refuses it, the row is cleared and the event says why.
+        Each class's policy decides through ``_reassert_restored_pause``: a
+        class that may no longer halt, such as a legacy ewa_rate row, is
+        declined and its row cleared, and a NULL or unrecognised stored class
+        reads as operator and re-asserts (PRD open question 3).  The stored
+        ``ewa_value`` is evidence only, reported on the event, never seeded.
         """
         if not self._run_store:
             return
@@ -19384,7 +19361,6 @@ class Harness:
                 pause_at = record.get('pause_at', '<unknown time>')
                 restored_from_run_id = record.get('set_by_run_id', '<unknown>')
                 pause_class = record['pause_class']
-                policy = policy_for(pause_class)
                 logger.warning(
                     'Scheduler pause persisted from prior run — restoring. '
                     'reason=%r  pause_class=%s  pause_at=%r  set_by_run_id=%r  '
@@ -19396,28 +19372,9 @@ class Harness:
                 )
                 ewa_value = record.get('ewa_value')
                 threshold = self.config.digest_ewa_threshold
-                # One policy test, two decisions — hoisted to a single local so
-                # the live-state restore and the halt re-assertion below can
-                # never drift apart (task 4559).
-                retests_stored_ewa = policy.stored_ewa_is_predicate
-
-                if retests_stored_ewa and ewa_value is not None:
-                    self._ewa_value = ewa_value
-
-                # A missing value is an unknowable predicate, so it re-asserts.
-                if retests_stored_ewa and ewa_value is not None and ewa_value < threshold:
-                    logger.warning(
-                        'Scheduler pause NOT re-asserted: persisted EWA %.4f is '
-                        'below the current threshold %.4f, so the stored trip '
-                        'predicate no longer holds. reason=%r  (task 4559)',
-                        ewa_value, threshold, reason,
-                    )
-                    reassert = False
-                    disposition = 'ewa below threshold — halt not re-asserted'
-                else:
-                    reassert, disposition = self._reassert_restored_pause(
-                        reason, pause_class,
-                    )
+                reassert, disposition = self._reassert_restored_pause(
+                    reason, pause_class,
+                )
 
                 if reassert:
                     # Stash the reason so run() can file the L1 escalation once
@@ -19524,10 +19481,6 @@ class Harness:
             live counter), so that concurrent callbacks firing inside this
             function do not silently skip counted events, and persist the
             window end to runs.db digest_window (fail-open; task 8560).
-        13b. If an ewa_rate hold is currently HELD, refresh the persisted
-            ``scheduler_state.ewa_value`` so the stored scalar tracks the
-            decaying live statistic instead of freezing at the trip-time
-            snapshot (fail-open; see the inline note).
         14. If tripped, file the ewa_rate_exceeded escalation (post-write);
             never pause.
 
@@ -19736,32 +19689,6 @@ class Harness:
                     logger.warning(
                         '_maybe_write_digest: failed to persist the digest window '
                         'end (fail-open)',
-                        exc_info=True,
-                    )
-
-            # (13b) While a hold whose stored EWA is its predicate is HELD
-            # (STORED_EWA_PREDICATE_CLASSES), keep the persisted scalar
-            # tracking the live statistic (task 4559 amendment), so the
-            # restart-time re-test in _load_persisted_scheduler_pause can
-            # observe the decay instead of the frozen trip-time value.
-            #
-            # The class check below is only a PRE-FILTER: memory is first-wins
-            # while the row is last-wins, so they can disagree.  The enforcement
-            # point is refresh_scheduler_pause_ewa's WHERE pause_class clause.
-            # Best-effort: a persistence hiccup must never break the digest.
-            if (
-                self._run_store
-                and self.scheduler.pause_class in STORED_EWA_PREDICATE_CLASSES
-            ):
-                try:
-                    self._run_store.refresh_scheduler_pause_ewa(
-                        self.config.fused_memory.project_id,
-                        new_ewa,
-                    )
-                except Exception:
-                    logger.warning(
-                        '_maybe_write_digest: failed to refresh persisted EWA '
-                        'on the held pause row (fail-open)',
                         exc_info=True,
                     )
 
