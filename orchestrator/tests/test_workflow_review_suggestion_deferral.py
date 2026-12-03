@@ -28,7 +28,7 @@ from orchestrator.review_suggestions.not_filed import (
     NotFiledReason,
     UnfiledSuggestion,
 )
-from orchestrator.workflow import TaskWorkflow
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 BRANCH = 'task/42'
 
@@ -330,3 +330,110 @@ class TestRouteDeferredReviewSuggestions:
 
         assert disposition is SuggestionDisposition.NONE
         flush_scene.route.assert_not_awaited()
+
+
+class _MergeScene:
+    """``_merge_and_finalise`` with every collaborator stubbed, recording the call order.
+
+    HEAD reads 'H' until the merge phase runs and 'REBASED' after, so a flush
+    called with 'H' proves the reviewed head was captured before the merge.
+    """
+
+    def __init__(self, tmp_path: Path, merge_result: WorkflowOutcome | None) -> None:
+        self.wf = _workflow(tmp_path, tmp_path)
+        self.calls: list[str] = []
+        self._merged = False
+
+        async def head() -> str:
+            return 'REBASED' if self._merged else 'H'
+
+        async def merge(branch_name: str) -> WorkflowOutcome | None:
+            self._merged = True
+            self.calls.append('merge')
+            return merge_result
+
+        async def flush(reviewed_head: str):
+            self.calls.append(f'flush:{reviewed_head}')
+            return SuggestionDisposition.CURATOR
+
+        async def finalise() -> WorkflowOutcome:
+            self.calls.append('finalise')
+            return WorkflowOutcome.DONE
+
+        self.flush = AsyncMock(side_effect=flush)
+        self.finalise = AsyncMock(side_effect=finalise)
+        wf = self.wf
+        wf._get_head_commit = AsyncMock(side_effect=head)
+        wf._run_merge_phase = AsyncMock(side_effect=merge)
+        wf._clear_merge_retry_pending = AsyncMock()
+        wf._clear_merge_phase_entered = AsyncMock()
+        wf._write_completion_to_memory = AsyncMock()
+        wf._await_steward_completion = AsyncMock()
+        wf._pending_steward_l0s = MagicMock(return_value=[])
+        wf._finalise_merged_done = self.finalise
+        wf._route_deferred_review_suggestions = self.flush
+
+    async def run(self) -> WorkflowOutcome:
+        return await self.wf._merge_and_finalise('task/42')
+
+
+@pytest.mark.asyncio
+class TestMergeAndFinaliseFlushesTheQueue:
+    async def test_a_merge_success_flushes_at_the_reviewed_head_before_finalising(self, tmp_path):
+        merge = _MergeScene(tmp_path, None)
+
+        outcome = await merge.run()
+
+        assert outcome is WorkflowOutcome.DONE
+        merge.flush.assert_awaited_once_with('H')
+        assert merge.calls == ['merge', 'flush:H', 'finalise']
+
+    async def test_an_eval_mode_finish_flushes_without_a_merge(self, tmp_path):
+        merge = _MergeScene(tmp_path, None)
+        merge.wf._worktree_external = True
+
+        outcome = await merge.run()
+
+        assert outcome is WorkflowOutcome.DONE
+        assert merge.calls == ['flush:H', 'finalise']
+
+    async def test_a_train_hand_off_flushes_and_returns_merge_deferred(self, tmp_path):
+        merge = _MergeScene(tmp_path, WorkflowOutcome.MERGE_DEFERRED)
+
+        outcome = await merge.run()
+
+        assert outcome is WorkflowOutcome.MERGE_DEFERRED
+        merge.flush.assert_awaited_once_with('H')
+        merge.finalise.assert_not_awaited()
+
+    async def test_a_train_tip_whose_group_merge_landed_flushes_without_finalising(
+        self, tmp_path,
+    ):
+        merge = _MergeScene(tmp_path, WorkflowOutcome.DONE)
+
+        outcome = await merge.run()
+
+        assert outcome is WorkflowOutcome.DONE
+        merge.flush.assert_awaited_once_with('H')
+        merge.finalise.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        'outcome',
+        [WorkflowOutcome.BLOCKED, WorkflowOutcome.REQUEUED, WorkflowOutcome.ESCALATED],
+    )
+    async def test_a_merge_that_did_not_finish_the_branch_does_not_flush(
+        self, tmp_path, outcome,
+    ):
+        merge = _MergeScene(tmp_path, outcome)
+
+        assert await merge.run() is outcome
+        merge.flush.assert_not_awaited()
+
+    async def test_a_failing_flush_never_blocks_the_done_tail(self, tmp_path):
+        merge = _MergeScene(tmp_path, None)
+        merge.flush.side_effect = RuntimeError('curator down')
+
+        outcome = await merge.run()
+
+        assert outcome is WorkflowOutcome.DONE
+        merge.finalise.assert_awaited_once()
