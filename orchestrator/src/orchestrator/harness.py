@@ -15757,8 +15757,11 @@ class Harness:
         the entire cost optimisation this precheck exists for.
 
         An L1 a rotation stamped with ``stamp_triage`` and left pending is
-        skipped by the next rotation's drain, so launching one for it only
-        feeds the ``watcher_misconfigured`` guard.  It is re-examined once
+        normally skipped by the next rotation's drain, so launching one for
+        it only feeds the ``watcher_misconfigured`` guard.  The drain's
+        path-guard carve-out records, which it would still handle however
+        fresh the stamp, are deferred here too, until the stamp goes stale.
+        A stamped L1 is re-examined once
         ``updated_at`` moves past ``triaged_at`` or the ack reaches
         ``escalation.triage_ack.TRIAGE_ACK_STALENESS``
         (``escalation/src/escalation/triage_ack.py::triage_ack_is_current``,
