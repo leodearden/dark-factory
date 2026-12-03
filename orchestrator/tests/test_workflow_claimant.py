@@ -11,6 +11,7 @@ Covers:
     bounded config cadence (claimant_run_id untouched — refresh, not
     restamp), and is stopped cleanly via _stop_claimant_heartbeat (the
     helper run()'s finally calls).
+  - task 4667: the loop also ends on its own once the workflow enters DONE.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import WorktreeInfo
 from orchestrator.scheduler import BlastRadiusResult
 from orchestrator.task_ground_truth import ClaimantSource
-from orchestrator.workflow import TaskWorkflow
+from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 
 
 @dataclasses.dataclass(frozen=True)
@@ -316,6 +317,125 @@ async def test_claimant_heartbeat_loop_exits_cleanly_on_nonnumeric_interval(tmp_
 
     # The guard returns before the first refresh, so the claimant is never touched.
     wf.scheduler.set_task_claimant.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# task 4667: the loop ends after a confirmed DONE, never before it
+# ---------------------------------------------------------------------------
+
+
+def _stage_merged_done_write(wf: TaskWorkflow, sha: str) -> None:
+    """Give *wf* what ``_finalise_merged_done`` reads before its done write."""
+    wf._merge_sha = sha
+    wf.git_ops.get_merge_commit_diff_files = AsyncMock(return_value=(['lib.py'], None))
+    wf.scheduler.get_task = AsyncMock(return_value={'id': wf.task_id, 'metadata': {}})
+
+
+async def _finish_through_merged_done(wf: TaskWorkflow, sha: str = 'b' * 40) -> int:
+    """Drive the real confirmed-terminal-write path to DONE.
+
+    Returns the heartbeat refresh count at the instant of the done write.
+    """
+    _stage_merged_done_write(wf, sha)
+    refreshes = cast(AsyncMock, wf.scheduler.set_task_claimant)
+    counts_at_done_write: list[int] = []
+
+    def _record_done_write(*_args, **_kwargs) -> None:
+        counts_at_done_write.append(refreshes.await_count)
+
+    wf.scheduler.mark_done = AsyncMock(side_effect=_record_done_write)
+
+    outcome = await wf._finalise_merged_done()
+
+    assert outcome is WorkflowOutcome.DONE
+    assert wf.state == WorkflowState.DONE
+    assert len(counts_at_done_write) == 1
+    return counts_at_done_write[0]
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_loop_ends_on_its_own_after_a_confirmed_done_write(tmp_path: Path):
+    wf = _make_workflow(project_root=tmp_path, claimant_heartbeat_interval_secs=0.01)
+    await _setup(wf)
+    await _await_heartbeat_refreshes(wf)
+    hb = wf._claimant_heartbeat_task
+    assert hb is not None
+
+    count_at_done = await _finish_through_merged_done(wf)
+    await wait_responsive(
+        hb,
+        timeout=_HEARTBEAT_REFRESH_BUDGET_SECS,
+        label=f'task {wf.task_id} heartbeat loop returning by itself after DONE',
+    )
+
+    assert hb.done() and not hb.cancelled()
+    assert cast(AsyncMock, wf.scheduler.set_task_claimant).await_count == count_at_done
+    await wf._stop_claimant_heartbeat()
+    assert wf._claimant_heartbeat_task is None
+
+
+@pytest.mark.asyncio
+async def test_a_tick_that_absorbs_the_stop_cancel_cannot_wedge_teardown_after_done(
+    tmp_path: Path,
+):
+    """The reify 4289/6151 shape: an in-flight tick swallows the stop's cancel."""
+    wf = _make_workflow(project_root=tmp_path, claimant_heartbeat_interval_secs=0.01)
+    await _setup(wf)
+    await _await_heartbeat_refreshes(wf)
+
+    refreshes = cast(AsyncMock, wf.scheduler.set_task_claimant)
+    in_flight, absorbed, never = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    armed = [True]
+
+    async def _tick_absorbing_cancel(*_args, **_kwargs) -> None:
+        if not armed[0]:
+            return
+        armed[0] = False
+        in_flight.set()
+        try:
+            await never.wait()
+        except asyncio.CancelledError:
+            absorbed.set()
+
+    refreshes.side_effect = _tick_absorbing_cancel
+    await wait_responsive(
+        in_flight.wait(),
+        timeout=_HEARTBEAT_REFRESH_BUDGET_SECS,
+        label=f'task {wf.task_id} heartbeat tick going in flight',
+    )
+    count_with_stuck_tick = refreshes.await_count
+
+    await _finish_through_merged_done(wf)
+    await wait_responsive(
+        wf._stop_claimant_heartbeat(),
+        timeout=_HEARTBEAT_REFRESH_BUDGET_SECS,
+        label=f'task {wf.task_id} teardown after a tick absorbed the stop cancel',
+    )
+
+    assert absorbed.is_set()
+    assert refreshes.await_count == count_with_stuck_tick
+    assert wf._claimant_heartbeat_task is None
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_loop_keeps_refreshing_when_the_done_write_fails(tmp_path: Path):
+    """Placement guard: the loop stops after a confirmed terminal write, never before it
+    (docs/prds/claimant-invariant-enforcement.md, Contract (B+H))."""
+    wf = _make_workflow(project_root=tmp_path, claimant_heartbeat_interval_secs=0.01)
+    await _setup(wf)
+    await _await_heartbeat_refreshes(wf)
+    _stage_merged_done_write(wf, 'b' * 40)
+    wf.scheduler.mark_done = AsyncMock(side_effect=RuntimeError('mcp transport down'))
+
+    with pytest.raises(RuntimeError):
+        await wf._finalise_merged_done()
+
+    assert wf.state is not WorkflowState.DONE
+    refreshes = cast(AsyncMock, wf.scheduler.set_task_claimant).await_count
+    await _await_heartbeat_refreshes(wf, count=refreshes + 2)
+    hb = wf._claimant_heartbeat_task
+    assert hb is not None and not hb.done()
+    await wf._stop_claimant_heartbeat()
 
 
 # ---------------------------------------------------------------------------
