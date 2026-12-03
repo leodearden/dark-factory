@@ -25,6 +25,7 @@ from _narrow_gate_fixtures import (
     scene_config_with_registry,
 )
 from _orch_helpers import wait_responsive
+from _poll_responsive import poll_responsive
 from _reverify_gate_fixtures import GIT_CONFIG, git, merge_request
 from test_merge_queue_concurrent_verify import _gated_runner, _inject_two_host_allocator
 from test_merge_speculation import _LateArrivalFakeEventStore
@@ -330,15 +331,6 @@ _SETTLE_SECS = 30.0
 _CODE_CHANGE = {'pkg/src/pkg/added.py': 'added = 1\n'}
 
 
-async def _until(predicate: Callable[[], bool], *, what: str) -> None:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _SETTLE_SECS
-    while not predicate():
-        if loop.time() > deadline:
-            raise AssertionError(f'timed out after {_SETTLE_SECS}s waiting for {what}')
-        await asyncio.sleep(0.05)
-
-
 @dataclasses.dataclass
 class _Lane:
     """A running lane on the scene's repo: local plus one remote host, every request submitted through the intake."""
@@ -412,7 +404,7 @@ class TestADocsLaneRequestLandsPastAVerifyingCodeRequest:
         a_release = asyncio.Event()
         async with _running_lane(scene, held={'dl-a': a_release}) as run:
             req_a = await run.submit('dl-a', _CODE_CHANGE)
-            await _until(lambda: run.state_of(req_a) == 'verifying', what='A to verify')
+            await poll_responsive(lambda: run.state_of(req_a) == 'verifying', timeout=_SETTLE_SECS, label='A to verify')
             req_d = await run.submit('dl-d', _DOCS_CHANGE)
             assert req_d.lane == 'docs'
 
@@ -465,8 +457,8 @@ class TestADocsLaneRequestIsNeverAChainLink:
             run.lane.halt_admission('buffer both requests')
             req_d = await run.submit('dl-d', _DOCS_CHANGE)
             req_b = await run.submit('dl-b', _CODE_CHANGE)
-            await _until(lambda: req_b.request_id in run.chained_ids(), what='B to be buffered')
-            await _until(lambda: run.state_of(req_d) is not None, what='D to be buffered')
+            await poll_responsive(lambda: req_b.request_id in run.chained_ids(), timeout=_SETTLE_SECS, label='B to be buffered')
+            await poll_responsive(lambda: run.state_of(req_d) is not None, timeout=_SETTLE_SECS, label='D to be buffered')
 
             chained = run.chained_ids()
             run.lane.resume_admission()

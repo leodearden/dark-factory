@@ -11,12 +11,13 @@ import contextlib
 import logging
 import time
 import typing
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 from _landing_git_scenarios import LandingRepo
 from _merge_lane_fakes import FakeVerifier, lane_scene_config
+from _poll_responsive import poll_responsive
 from test_merge_lane_intake import RecordingEvents
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -229,15 +230,6 @@ class TestTheTerminalRecordCarriesTheLane:
 _SETTLE_SECS = 30.0
 
 
-async def _until(predicate: Callable[[], bool], *, what: str) -> None:
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _SETTLE_SECS
-    while not predicate():
-        if loop.time() > deadline:
-            raise AssertionError(f'timed out after {_SETTLE_SECS}s waiting for {what}')
-        await asyncio.sleep(0.05)
-
-
 @contextlib.asynccontextmanager
 async def _running_lane(repo: LandingRepo, events: RecordingEvents) -> AsyncIterator[tuple[MergeLane, asyncio.Queue]]:
     queue: asyncio.Queue = asyncio.Queue()
@@ -276,7 +268,7 @@ class TestARunningLaneShowsAndHaltsTheDocsLane:
             ]
             for req in reqs:
                 await intake.enqueue_merge_request(queue, req, events)
-            await _until(lambda: _buffered(lane, *reqs), what='all three requests to be buffered')
+            await poll_responsive(lambda: _buffered(lane, *reqs), timeout=_SETTLE_SECS, label='all three requests to be buffered')
 
             mine = {req.request_id for req in reqs}
             listed = [(e['task_id'], e['lane']) for e in lane.snapshot()['entries'] if e['request_id'] in mine]
@@ -290,7 +282,7 @@ class TestARunningLaneShowsAndHaltsTheDocsLane:
             lane.halt_admission('hold the request in its lane buffer')
             req = _request(_config(repo), 'd', tip=tip)
             await intake.enqueue_merge_request(queue, req, events)
-            await _until(lambda: _buffered(lane, req), what='the docs request to be buffered')
+            await poll_responsive(lambda: _buffered(lane, req), timeout=_SETTLE_SECS, label='the docs request to be buffered')
 
             assert lane._maybe_log_queue_heartbeat(time.time())
 
@@ -300,19 +292,32 @@ class TestARunningLaneShowsAndHaltsTheDocsLane:
     async def test_the_operator_halt_holds_a_docs_request_until_unhalt(
         self, repo: LandingRepo, tmp_path: Path,
     ) -> None:
+        config = _config(repo)
         tip = _branch(repo, 'd', {'docs/a.md': 'reworded\n'})
+        probe_tip = _branch(repo, 'p', {'docs/b.md': 'added\n'})
         events = RecordingEvents(tmp_path)
         async with _running_lane(repo, events) as (lane, queue):
             lane.operator_halt('operator holds the queue')
-            req = _request(_config(repo), 'd', tip=tip)
+            req = _request(config, 'd', tip=tip)
             await intake.enqueue_merge_request(queue, req, events)
             assert req.lane == 'docs'
-            await _until(lambda: _buffered(lane, req), what='the docs request to be buffered')
-            await asyncio.sleep(0.2)
+            await poll_responsive(lambda: _buffered(lane, req), timeout=_SETTLE_SECS, label='the docs request to be buffered')
+            # The merger buffers a later arrival only after the pick that
+            # followed the docs request's buffering found nothing pickable.
+            probe = _request(config, 'p', tip=probe_tip)
+            await intake.enqueue_merge_request(queue, probe, events)
+            await poll_responsive(
+                lambda: _buffered(lane, req, probe), timeout=_SETTLE_SECS,
+                label='a later arrival to be buffered behind the held docs request',
+            )
             held = events.data_of(EventType.merge_dequeued)
 
             lane.unhalt_all_lanes('operator releases the queue')
-            await _until(lambda: bool(events.data_of(EventType.merge_dequeued)), what='the docs request to be picked')
+            await poll_responsive(
+                lambda: bool(events.data_of(EventType.merge_dequeued)), timeout=_SETTLE_SECS,
+                label='the docs request to be picked',
+            )
 
         assert held == []
-        assert [row['lane'] for row in events.data_of(EventType.merge_dequeued)] == ['docs']
+        first = events.data_of(EventType.merge_dequeued)[0]
+        assert (first['branch'], first['lane']) == ('d', 'docs')
