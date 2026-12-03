@@ -8772,9 +8772,10 @@ class Harness:
                 streak_threshold=self.config.digest_ewa_streak_threshold,
                 window_seconds=self.config.digest_ewa_streak_window_secs,
             )
-            if verdict.task_id is None:
+            task_id = verdict.task_id
+            if task_id is None:
                 return
-            esc_id = queue.submit(self._ewa_rate_escalation(queue, verdict, facts))
+            esc_id = queue.submit(self._ewa_rate_escalation(queue, verdict, task_id, facts))
             logger.warning(
                 'Filed EWA rate %s escalation %s; dispatch continues',
                 verdict.filing, esc_id,
@@ -8783,9 +8784,12 @@ class Harness:
             logger.warning('Failed to file the EWA rate escalation', exc_info=True)
 
     def _ewa_rate_escalation(
-        self, queue: EscalationQueue, verdict: TripVerdict, facts: EwaRateTripFacts,
+        self,
+        queue: EscalationQueue,
+        verdict: TripVerdict,
+        task_id: str,
+        facts: EwaRateTripFacts,
     ) -> Escalation:
-        assert verdict.task_id is not None
         streak = verdict.filing is TripFiling.STREAK
         summary = _ewa_rate_trip_summary(facts)
         share = facts['dominant_category']
@@ -8815,8 +8819,8 @@ class Harness:
             'dominant category via get_pending_escalations.',
         ]
         return Escalation(
-            id=queue.make_id(verdict.task_id),
-            task_id=verdict.task_id,
+            id=queue.make_id(task_id),
+            task_id=task_id,
             agent_role=digest_mod.EWA_RATE_TRIP_ROLE,
             severity='blocking',
             category=self._EWA_RATE_CATEGORY,

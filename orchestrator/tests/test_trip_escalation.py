@@ -119,6 +119,24 @@ def test_the_threshold_suppressed_trip_files_one_streak(
     assert fourth.task_id is None
 
 
+def test_suppressions_under_a_resolved_record_do_not_count_toward_the_next(
+    gate: TripEscalationGate, queue: EscalationQueue,
+) -> None:
+    first_record = _open_l1(queue, SENTINEL)
+    for _ in range(2):
+        _judge(gate, queue)
+    assert queue.resolve(first_record, 'triaged') is not None
+
+    trip = _judge(gate, queue)
+    _open_l1(queue, SENTINEL)
+    after = _judge(gate, queue)
+
+    assert trip.filing is TripFiling.TRIP
+    assert trip.suppressed_in_window == 0
+    assert after.filing is TripFiling.SUPPRESSED
+    assert after.suppressed_in_window == 1
+
+
 def test_an_open_streak_l1_stops_further_streaks(
     gate: TripEscalationGate, queue: EscalationQueue, clock: FakeClock,
 ) -> None:

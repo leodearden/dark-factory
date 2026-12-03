@@ -6,7 +6,9 @@ L1 of the same category is already open there (a category-scoped
 burst of them inside the window files one distinct record on the streak
 sentinel, so a detector that keeps tripping while its first record stays open
 is still heard (plans/scheduler-pause-halt-retirement-prd.md §6 invariant 5;
-INV-4). The gate only decides; the consumer builds and submits the Escalation.
+INV-4). A filed trip opens a new record, so it restarts that count: a streak
+only ever counts the trips one open record suppressed. The gate only decides;
+the consumer builds and submits the Escalation.
 """
 
 from __future__ import annotations
@@ -43,8 +45,19 @@ class TripEscalationSpec:
 @dataclass(frozen=True)
 class TripVerdict:
     filing: TripFiling
-    task_id: str | None  # the sentinel to file against; None iff SUPPRESSED
     suppressed_in_window: int
+    spec: TripEscalationSpec
+
+    @property
+    def task_id(self) -> str | None:
+        """The sentinel this verdict files against; None when the trip is suppressed."""
+        match self.filing:
+            case TripFiling.TRIP:
+                return self.spec.sentinel
+            case TripFiling.STREAK:
+                return self.spec.streak_sentinel
+            case TripFiling.SUPPRESSED:
+                return None
 
 
 class TripEscalationGate:
@@ -57,6 +70,7 @@ class TripEscalationGate:
         time_provider: Callable[[], float] = time.monotonic,
     ) -> None:
         self._spec = spec
+        self._now = time_provider
         self._suppressed = StormCounter(time_provider)
 
     @property
@@ -77,22 +91,15 @@ class TripEscalationGate:
             )
         spec = self._spec
         if not queue.has_open_l1(spec.sentinel, category=spec.category):
-            return TripVerdict(
-                filing=TripFiling.TRIP,
-                task_id=spec.sentinel,
-                suppressed_in_window=self._suppressed.prune(window_seconds),
-            )
+            self._suppressed = StormCounter(self._now)
+            return TripVerdict(TripFiling.TRIP, suppressed_in_window=0, spec=spec)
         summary = self._suppressed.record(
             threshold=streak_threshold, window_seconds=window_seconds,
         )
         if summary is None or queue.has_open_l1(spec.streak_sentinel, category=spec.category):
             return TripVerdict(
-                filing=TripFiling.SUPPRESSED,
-                task_id=None,
+                TripFiling.SUPPRESSED,
                 suppressed_in_window=self._suppressed.prune(window_seconds),
+                spec=spec,
             )
-        return TripVerdict(
-            filing=TripFiling.STREAK,
-            task_id=spec.streak_sentinel,
-            suppressed_in_window=summary['count'],
-        )
+        return TripVerdict(TripFiling.STREAK, suppressed_in_window=summary['count'], spec=spec)
