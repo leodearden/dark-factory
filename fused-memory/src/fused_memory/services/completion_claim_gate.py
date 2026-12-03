@@ -759,7 +759,7 @@ _NOT_ADVERBIAL_ONCE: str = (
     r'(?:(?!once\b)|(?<!\bis\s)(?<!\b(?:was|are|has|had)\s)(?<!\b(?:were|have|been)\s))'
 )
 
-_HYPHENATED_COMPOUND: str = r'[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+'
+_HYPHENATED_COMPOUND: str = r'[A-Za-z]+(?:-[A-Za-z]+)+'
 
 # A marker with no subject of its own binds forward only. After a determiner it is
 # attributive ('the shipped examples'), and after 'no' it is negated besides ('gets no

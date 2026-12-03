@@ -976,6 +976,14 @@ class TestAttributiveMarkersBindForwardOnly:
                 id='parenthetical-closed-before-the-marker',
             ),
             pytest.param(
+                'task 5422 (2026-11-30 merged)', ('applied_work', 'task', '5422'),
+                id='hyphenated-date-is-not-a-modifier',
+            ),
+            pytest.param(
+                'task 5422 (step-4 landed)', ('applied_work', 'task', '5422'),
+                id='hyphenated-step-number-is-not-a-modifier',
+            ),
+            pytest.param(
                 'task 4262 (follow-up filed as task 4263)',
                 ('filing_dispatch', 'task', '4263'),
                 id='still-binds-forward',
