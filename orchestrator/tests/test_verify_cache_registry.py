@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
@@ -370,3 +371,116 @@ class TestCorruptRows:
 
         with pytest.raises(registry.RegistryError, match=named):
             await store.view([key])
+
+
+def _recording(
+    module: str = 'alpha', name: str = 'test_a', *, reads: tuple[str, ...] = ('alpha/src/a.py',),
+    recorded_at: datetime = _NOW,
+) -> registry.TestRecording:
+    test_file = f'{module}/tests/test_{module}.py'
+    return registry.TestRecording(
+        module=module,
+        nodeid=f'{test_file}::{name}',
+        inputs=keys.RecordedInputs(
+            test_file=(test_file, 'f' * 40),
+            conftest_chain=(('conftest.py', 'c' * 40), (f'{module}/tests/conftest.py', 'd' * 40)),
+            reads=reads,
+        ),
+        interpreter='/usr/bin/python3.13',
+        uv_lock_blob='l' * 40,
+        sha='s' * 40,
+        recorded_at=recorded_at,
+    )
+
+
+class TestTestRecordings:
+    @pytest.mark.asyncio
+    async def test_a_replaced_module_set_round_trips(self, store):
+        first, second = _recording(name='test_a'), _recording(name='test_b', reads=())
+
+        written = await store.replace_module_recordings('alpha', [first, second])
+        read = await store.test_recordings('alpha')
+
+        assert written == 2
+        assert read == {first.nodeid: first, second.nodeid: second}
+
+    @pytest.mark.asyncio
+    async def test_a_second_replace_leaves_only_its_rows_and_other_modules_alone(self, store):
+        await store.replace_module_recordings('alpha', [_recording(name='test_a'), _recording(name='test_b')])
+        beta = _recording('beta')
+        await store.replace_module_recordings('beta', [beta])
+        refreshed = _recording(name='test_a', reads=('alpha/src/a.py', 'alpha/src/b.py'))
+
+        await store.replace_module_recordings('alpha', [refreshed])
+
+        assert await store.test_recordings('alpha') == {refreshed.nodeid: refreshed}
+        assert await store.test_recordings('beta') == {beta.nodeid: beta}
+
+    @pytest.mark.asyncio
+    async def test_recordings_can_be_read_for_named_nodeids_only(self, store):
+        first, second = _recording(name='test_a'), _recording(name='test_b')
+        await store.replace_module_recordings('alpha', [first, second])
+
+        read = await store.test_recordings('alpha', nodeids=[second.nodeid, 'alpha/tests/test_alpha.py::gone'])
+
+        assert read == {second.nodeid: second}
+
+    @pytest.mark.asyncio
+    async def test_a_replace_refuses_a_recording_of_another_module(self, store):
+        with pytest.raises(ValueError, match="'beta'"):
+            await store.replace_module_recordings('alpha', [_recording('beta')])
+
+    @pytest.mark.asyncio
+    async def test_a_summary_counts_recordings_per_module(self, store):
+        await store.replace_module_recordings('alpha', [_recording()])
+        await store.replace_module_recordings('beta', [_recording('beta')])
+
+        summary = await store.summary()
+
+        assert summary.recordings_by_module == {'alpha': 1, 'beta': 1}
+
+    @pytest.mark.asyncio
+    async def test_a_summary_of_a_missing_store_has_no_recordings_and_creates_nothing(self, db_path):
+        summary = await _registry(db_path).summary()
+
+        assert summary.recordings_by_module == {}
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_summary_of_a_store_older_than_the_table_has_no_recordings_and_adds_none(self, db_path):
+        _write_raw(db_path, 'CREATE TABLE entries (entry_id INTEGER PRIMARY KEY, tier TEXT)', ())
+
+        summary = await _registry(db_path).summary()
+
+        assert summary.recordings_by_module == {}
+        conn = sqlite3.connect(db_path)
+        try:
+            tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        finally:
+            conn.close()
+        assert 'recordings' not in tables
+
+    @pytest.mark.parametrize(('changed', 'named'), [
+        ({'recorded_at': datetime(2026, 11, 10, 12, 0)}, 'recorded_at'),
+        ({'module': ''}, 'module'),
+        ({'nodeid': 'alpha/tests/test_alpha.py'}, 'nodeid'),
+    ])
+    def test_a_recording_breaking_its_invariants_is_refused_naming_the_field(self, changed, named):
+        with pytest.raises(ValueError, match=named):
+            dataclasses.replace(_recording(), **changed)
+
+    def test_a_recording_is_the_test_unit_of_its_nodeid(self):
+        recording = _recording()
+
+        assert recording.unit_id == f'test:{recording.nodeid}'
+
+    @pytest.mark.asyncio
+    async def test_a_large_module_set_is_written_in_one_call_with_one_recorded_at(self, db_path):
+        store = _ticking_registry(db_path)
+        recordings = [_recording(name=f'test_{n:03d}') for n in range(200)]
+
+        await store.replace_module_recordings('alpha', recordings)
+        read = await store.test_recordings('alpha')
+
+        assert len(read) == 200
+        assert {recording.recorded_at for recording in read.values()} == {_NOW}
