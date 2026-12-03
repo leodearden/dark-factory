@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 from collections.abc import Iterator
 
@@ -24,6 +25,7 @@ from _mem0_stub_backend import (
     stub_ready_config,
 )
 from _stub_qdrant_server import POOLING_LOOPBACK_HOST, stub_qdrant_server
+from qdrant_client import QdrantClient
 
 from fused_memory.backends import mem0_client
 from fused_memory.config.schema import FusedMemoryConfig
@@ -47,6 +49,45 @@ def target(config) -> str:
 @pytest.fixture
 def default_read() -> float:
     return httpx_default_read_timeout()
+
+
+def _highest_open_fd() -> int:
+    with contextlib.suppress(FileNotFoundError):
+        return max(int(name) for name in os.listdir('/proc/self/fd'))
+    return max(fd for fd in range(os.sysconf('SC_OPEN_MAX')) if _is_open(fd))
+
+
+def _is_open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
+def _keep_every_vector_store_client_alive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A client the backend merely dropped would close its connections with its last reference, so only an explicit close() releases a kept one."""
+    kept: list[QdrantClient] = []
+    build = mem0_client.build_vector_store_client
+
+    def build_and_keep(*args, **kwargs) -> QdrantClient:
+        kept.append(build(*args, **kwargs))
+        return kept[-1]
+
+    monkeypatch.setattr(mem0_client, 'build_vector_store_client', build_and_keep)
+
+
+@contextlib.contextmanager
+def _every_freed_fd_reused(ceiling: int) -> Iterator[None]:
+    """A thread still waiting on an fd another thread closed then waits on one of these idle pipe ends, which never turn readable."""
+    fds: list[int] = []
+    try:
+        while not fds or fds[-1] < ceiling:
+            fds.extend(os.pipe())
+        yield
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 @pytest.mark.asyncio
@@ -106,11 +147,33 @@ async def test_a_close_while_mem0_builds_its_indexes_leaves_the_backend_serving(
             first_touch = asyncio.create_task(backend.get(MEMORY_ID, SCOPE))
             try:
                 await poll_until(lambda: stub.index_creates_in_flight(target) == 1)
+                ceiling = _highest_open_fd()
+                await backend.close()
+                with _every_freed_fd_reused(ceiling):
+                    stub.release_event.set()
+                    assert await first_touch is None
+            finally:
+                stub.release_event.set()
+            assert await backend.get(MEMORY_ID, SCOPE) is None
+
+
+@pytest.mark.asyncio
+async def test_a_close_while_mem0_builds_its_indexes_still_releases_every_connection(config, target, monkeypatch):
+    _keep_every_vector_store_client_alive(monkeypatch)
+    with stub_qdrant_server(host=POOLING_LOOPBACK_HOST, index_delay_s={target: 30.0}) as stub:
+        async with backend_against(stub.url, config) as backend:
+            first_touch = asyncio.create_task(backend.get(MEMORY_ID, SCOPE))
+            try:
+                await poll_until(lambda: stub.index_creates_in_flight(target) == 1)
                 await backend.close()
             finally:
                 stub.release_event.set()
             assert await first_touch is None
-            assert await backend.get(MEMORY_ID, SCOPE) is None
+            await backend.close()
+            await poll_until(
+                lambda: not stub.open_connections(),
+                message='the stub still holds a connection of the client a close() retired mid-build',
+            )
 
 
 @pytest.mark.asyncio
