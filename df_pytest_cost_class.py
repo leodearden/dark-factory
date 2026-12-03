@@ -158,19 +158,37 @@ def _is_assignment(word: str) -> bool:
 
 
 def _classify_program(argv: Sequence[str], *, path_env: str, repo_root: Path, temp_root: Path) -> CostClass:
-    """A fake (a file under *temp_root*) costs a spawn, never the tool it stands in for.
+    """What running *argv* costs, once it is settled which program runs.
 
-    An unresolvable toolchain stays large: another host may have it.
+    A program that cannot run costs a spawn, and so does a fake under *temp_root*. An
+    unresolved bare toolchain is large only while its PATH reaches beyond *temp_root*.
+    The full rule is in ``docs/test-cost-classes.md``.
     """
-    name = os.path.basename(argv[0])
     found = _which(argv[0], path=path_env)
-    resolved = None if found is None else Path(found).resolve()
-    faked = resolved is not None and _is_under(resolved, temp_root)
-    if name in LARGE_EXECUTABLES or _python_module(argv) in LARGE_PYTHON_MODULES:
-        return CostClass.MEDIUM if faked else CostClass.LARGE
-    if name in HOST_EXECUTABLES and resolved is not None and not (faked or _is_under(resolved, repo_root)):
+    if found is not None:
+        return _classify_resolved(argv, Path(found).resolve(), repo_root=repo_root, temp_root=temp_root)
+    if _names_a_path(argv[0]) or not _is_toolchain(argv):
+        return CostClass.MEDIUM
+    searched = (Path(entry).resolve() for entry in path_env.split(os.pathsep))
+    return CostClass.LARGE if any(not _is_under(d, temp_root) for d in searched) else CostClass.MEDIUM
+
+
+def _classify_resolved(argv: Sequence[str], program: Path, *, repo_root: Path, temp_root: Path) -> CostClass:
+    if _is_under(program, temp_root):
+        return CostClass.MEDIUM
+    if _is_toolchain(argv):
+        return CostClass.LARGE
+    if os.path.basename(argv[0]) in HOST_EXECUTABLES and not _is_under(program, repo_root):
         return CostClass.HOST
     return CostClass.MEDIUM
+
+
+def _names_a_path(program: str) -> bool:
+    return any(separator and separator in program for separator in (os.sep, os.altsep))
+
+
+def _is_toolchain(argv: Sequence[str]) -> bool:
+    return os.path.basename(argv[0]) in LARGE_EXECUTABLES or _python_module(argv) in LARGE_PYTHON_MODULES
 
 
 def _is_loopback(host: str) -> bool:
