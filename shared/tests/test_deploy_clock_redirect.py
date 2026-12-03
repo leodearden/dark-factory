@@ -34,7 +34,6 @@ falsification fails the run) -- that behaviour already has its own coverage in
 import json
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -45,6 +44,7 @@ from df_pytest_isolation import (
     deploy_clock_guard_roots,
 )
 
+from shared.testing_own_time import run_on_own_time
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -136,6 +136,9 @@ _NESTED_INI = '[pytest]\n'
 _DURING_NAME = 'env-during-session.json'
 _AFTER_NAME = 'env-after-session.json'
 
+# The child's own time (wall time less time queued for a CPU), not wall time.
+_NESTED_SESSION_BUDGET_S = 50.0
+
 _NESTED_CONFTEST = '''\
 import sys
 from pathlib import Path
@@ -215,9 +218,9 @@ def _nested_session_env(
         else:
             env[var] = value
 
-    result = subprocess.run(
+    result = run_on_own_time(
         [sys.executable, '_driver.py'],
-        cwd=root, env=env, capture_output=True, text=True, timeout=300,
+        budget=_NESTED_SESSION_BUDGET_S, cwd=root, env=env,
     )
 
     assert result.returncode == 0, (
