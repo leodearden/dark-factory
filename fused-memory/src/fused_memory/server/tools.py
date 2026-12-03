@@ -6377,6 +6377,9 @@ def create_mcp_server(
                 never appear in the canonical's `metadata.supersedes` —
                 they were not replaced, and saying they were would point
                 readers away from records that are still live and correct.
+                A peer already stamped with a different topic is refused
+                (`RetainedPeerInOtherTopic`, naming `current_topic`), not
+                re-stamped.
             run_id: The reconciliation run PERFORMING this consolidation.
                 Required whenever ``supersedes`` is non-empty: it is stamped
                 as each tombstone's ``deleting_run_id``. Deliberately
