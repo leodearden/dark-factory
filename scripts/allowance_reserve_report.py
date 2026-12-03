@@ -508,9 +508,14 @@ class StoreReading:
         return rows[-1] if rows else None
 
     def active_in(self, week: Week) -> bool:
-        """Whether the reserve the store's process had last reported by the end of *week* is active."""
-        reported = self.last_reported(week.end)
-        return reported is not None and reported.active
+        """Whether the store's process reported an active reserve at any point in *week*.
+
+        That is the report standing when the week began, or any report made during it.
+        """
+        reports = [row for row in self.configs if week.holds(row.created_at)]
+        if (standing := self.last_reported(week.start)) is not None:
+            reports.append(standing)
+        return any(row.active for row in reports)
 
     @property
     def slots(self) -> int | None:

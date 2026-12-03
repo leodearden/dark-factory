@@ -112,6 +112,78 @@ class TestWaitSweep:
         assert report.peak_waiting(waits) == 1
 
 
+WEEK = report.Week(T, T + timedelta(days=7), T + timedelta(days=5, hours=12), in_progress=False)
+NEXT_WEEK = report.Week(WEEK.end, WEEK.end + timedelta(days=7), WEEK.end + timedelta(days=5, hours=12), False)
+
+
+def _config(state: str, created_at: datetime) -> report.ConfigRow:
+    active = state == 'active'
+    return report.ConfigRow(
+        store='store',
+        run_id=f'run-{created_at:%m%d%H}',
+        created_at=created_at,
+        state=state,
+        account='max-h' if active else None,
+        next_reset=None,
+        release_at=None,
+        reason=None if active else "'max-z' names no listed account",
+    )
+
+
+def _reading(configs: Sequence[report.ConfigRow], waits: Sequence[report.WaitRow] = ()) -> report.StoreReading:
+    return report.StoreReading(
+        store=report.Store('store', Path('store.db')),
+        configs=tuple(configs),
+        caps=(),
+        drifts=(),
+        served=(),
+        invocations=(),
+        waits=tuple(waits),
+        wait_starts=(),
+        scheduler=None,
+    )
+
+
+def _report_of(reading: report.StoreReading) -> report.Report:
+    return report.Report(
+        now=NEXT_WEEK.end,
+        choice=report.CalendarChoice(report.DEFAULT_CALENDAR, 'test'),
+        weeks=(WEEK, NEXT_WEEK),
+        lower=WEEK.start - report.SQL_SLACK,
+        readings=(reading,),
+        proxy=None,
+        unreadable=(),
+    )
+
+
+class TestStoreActiveInWeek:
+    def test_a_restart_to_an_invalid_block_mid_week_leaves_that_week_active(self):
+        reading = _reading(
+            [_config('active', T - timedelta(days=1)), _config('invalid', T + timedelta(days=3))],
+            [_wait('t1', 10.0, T + timedelta(days=1))],
+        )
+
+        assert reading.active_in(WEEK)
+        assert report.render_store_waits(_report_of(reading), reading, WEEK).startswith('store: 1 wait;')
+        assert report.render_store_scheduler(reading, WEEK) == 'store: records no scheduler events'
+
+    def test_the_week_after_a_restart_to_an_invalid_block_is_not_active(self):
+        reading = _reading([_config('active', T - timedelta(days=1)), _config('invalid', T + timedelta(days=3))])
+
+        assert not reading.active_in(NEXT_WEEK)
+        assert report.render_store_waits(_report_of(reading), reading, NEXT_WEEK) == f'store: {report.NOT_ACTIVE}'
+
+    def test_a_switch_on_mid_week_makes_that_week_active(self):
+        reading = _reading([_config('invalid', T - timedelta(days=1)), _config('active', T + timedelta(days=3))])
+
+        assert reading.active_in(WEEK)
+
+    def test_a_week_with_no_active_report_in_or_before_it_is_not_active(self):
+        assert not _reading([]).active_in(WEEK)
+        assert not _reading([_config('invalid', T - timedelta(days=1))]).active_in(WEEK)
+        assert not _reading([_config('active', WEEK.end)]).active_in(WEEK)
+
+
 
 USAGE_ERROR = 2
 
