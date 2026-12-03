@@ -762,6 +762,9 @@ def read_corroboration_inputs(project_root: str | Path) -> CorroborationInputs:
     Blocking: callers on an event loop offload it. An absent file is a
     successful read; a read that raises is logged and leaves ``complete``
     False, so a negative verdict over these inputs is UNKNOWN, never absent.
+    Only the scheduler-state read can leave ``complete`` False today:
+    ``orchestrator_started_at`` reads an unreadable or unparseable lock as
+    absent and does not raise, until task 12550 adds a strict lock reader.
     """
     root = Path(project_root)
     complete = True

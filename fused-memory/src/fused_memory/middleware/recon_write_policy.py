@@ -467,15 +467,20 @@ async def check(
     cycles, run dbfa3df8-0d7d-40e6-bc4a-bc30cce38228, while the renderer no
     longer considered it live). Forwarding ``corroborated`` closes it.
 
-    Every error path fails safe TOWARD live: a non-``Mapping`` snapshot, an
-    absent one and a non-in-progress status are not gated, and an unreadable
-    ``scheduler_state.json``/``orchestrator.lock`` or a raising assembler is
+    Every error path but one fails safe TOWARD live: a non-``Mapping``
+    snapshot, an absent one and a non-in-progress status are not gated, and
+    an unreadable ``scheduler_state.json`` or a raising assembler is
     ``Corroboration.UNKNOWN``. All of them yield ``corroborated=None``, which
     leaves the detector's gate byte-for-byte inert (it fires only on
     ``corroborated is False``) and so the write is still rejected. ``None``
     and ``False`` are therefore NOT interchangeable here. Only an explicit
-    ``False`` — every input read, and no fresh per-task signal found —
-    changes this gate's verdict.
+    ``False`` — every input read that can report a failure succeeded, and no
+    fresh per-task signal found — changes this gate's verdict. The exception
+    is the lock: ``orchestrator_detector.py::orchestrator_started_at`` reads
+    an unreadable or unparseable ``orchestrator.lock`` as "no restart
+    boundary" and does not raise, so such a lock can still yield
+    ``corroborated=False`` and let the write through, until task 12550 adds
+    a strict lock reader.
 
     ``max_worktree_age_hours`` is forwarded to the detector's stale-worktree
     gate; ``task_interceptor`` passes the
