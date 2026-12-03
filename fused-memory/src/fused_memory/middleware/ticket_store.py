@@ -93,10 +93,17 @@ class ResolveReason(StrEnum):
 
 @dataclass(frozen=True)
 class DedupHealth:
-    """One project's curator verdicts over a window (see :meth:`TicketStore.dedup_health`)."""
+    """One project's curator verdicts over a window (see :meth:`TicketStore.dedup_health`).
+
+    ``fail_open`` counts the created tickets with no curator verdict behind
+    them, and ``fail_open_modes`` names their :class:`FailOpenMode` families.
+    """
 
     resolved: int
     combined: int
+    fail_open: int
+    fail_open_modes: frozenset[FailOpenMode]
+    last_model_combine_at: datetime | None
     median_resolve_seconds: float | None
     top_create_reasons: tuple[tuple[str, int], ...]
 
@@ -205,7 +212,7 @@ CREATE INDEX IF NOT EXISTS ix_tickets_status_next_attempt
 # janitor tick per project, so ``ix_tickets_project_status_resolved`` keeps
 # its cost bounded by the window rather than by the unpruned table.
 DEDUP_HEALTH_SQL = f"""
-SELECT status, reason, created_at, resolved_at FROM tickets
+SELECT status, reason, created_at, resolved_at, fail_open_mode, model_verdict FROM tickets
 WHERE project_id = ? AND status IN ({', '.join('?' * len(TASK_LANDED_STATUSES))})
   AND resolved_at IS NOT NULL AND resolved_at >= ?
 """
@@ -716,6 +723,12 @@ class TicketStore:
     async def dedup_health(self, project_id: str, *, since: datetime) -> DedupHealth:
         """Summarise ``created`` / ``combined`` verdicts resolved at or after *since*.
 
+        ``fail_open`` and ``fail_open_modes`` come from the rows'
+        ``fail_open_mode``; ``last_model_combine_at`` is the newest
+        ``resolved_at`` of a ``combined`` row a model verdict put there, so a
+        deterministic combine (an idempotency hit, say) counts in ``combined``
+        but never sets it.
+
         Latency is raw wall clock (``resolved_at - created_at``), so a verdict
         reached after parking counts its parked time. Pending and parked rows
         and ``failed`` / ``refused`` / ``cancelled`` rows are not curator dedup
@@ -726,6 +739,14 @@ class TicketStore:
             DEDUP_HEALTH_SQL,
             (project_id, *TASK_LANDED_STATUSES, since.isoformat()),
         )
+        fail_open_modes = [
+            FailOpenMode(row['fail_open_mode']) for row in rows if row['fail_open_mode'] is not None
+        ]
+        model_combine_times = [
+            datetime.fromisoformat(row['resolved_at'])
+            for row in rows
+            if row['status'] == TicketStatus.COMBINED and row['model_verdict'] == 1
+        ]
         latencies = [
             (
                 datetime.fromisoformat(row['resolved_at'])
@@ -739,6 +760,9 @@ class TicketStore:
         return DedupHealth(
             resolved=len(rows),
             combined=sum(1 for row in rows if row['status'] == TicketStatus.COMBINED),
+            fail_open=len(fail_open_modes),
+            fail_open_modes=frozenset(fail_open_modes),
+            last_model_combine_at=max(model_combine_times, default=None),
             median_resolve_seconds=statistics.median(latencies) if latencies else None,
             top_create_reasons=tuple(create_reasons.most_common(5)),
         )
