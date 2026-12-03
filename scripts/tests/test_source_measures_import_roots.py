@@ -14,8 +14,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from source_measures import PSEUDO_MEMBERS
+
+pytestmark = pytest.mark.medium
 
 _SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 _TESTS_DIR = _SCRIPTS_DIR / 'tests'
