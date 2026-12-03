@@ -598,3 +598,44 @@ class TestClaimsAreAgedAtTheTreeReadInstant:
             and 'reconciliation.stage1_task_tree_read_instant_missing' in record.getMessage()
         ]
         assert [record.__dict__['reason'] for record in warnings] == [reason]
+
+
+def _corrupt_scheduler_state(repo: Path) -> None:
+    """A scheduler_state.json that exists but is not JSON: an unreadable input, not an absent one."""
+    state = repo / 'data' / 'orchestrator' / 'scheduler_state.json'
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text('not json {\n')
+
+
+class TestAnUnknownCorroborationKeepsTheRow:
+    """LIVE keeps a row here, so a corroboration the renderer could not read resolves toward live."""
+
+    _DETECTOR_LOGGER = 'fused_memory.services.live_workflow_detector'
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_scheduler_state_keeps_the_in_progress_row(
+        self, repo: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _pending_with_worktree(repo, 2963)
+        _corrupt_scheduler_state(repo)
+
+        with caplog.at_level(logging.WARNING, logger=self._DETECTOR_LOGGER):
+            snapshot = await _snapshot(repo, _task(2963, status='in-progress'))
+
+        row = snapshot.row_for('2963')
+        assert row is not None, 'an unknown corroboration must not downgrade the task'
+        assert row.is_live is True
+        assert [
+            record for record in caplog.records
+            if record.name == self._DETECTOR_LOGGER and record.levelno == logging.WARNING
+        ], caplog.text
+
+    @pytest.mark.asyncio
+    async def test_readable_inputs_with_no_fresh_signal_drop_the_row(self, repo: Path) -> None:
+        _pending_with_worktree(repo, 2963)
+
+        snapshot = await _snapshot(repo, _task(2963, status='in-progress'))
+
+        assert snapshot.row_for('2963') is None, (
+            'every input read and none corroborates, so the 2963 gate downgrades the task'
+        )
