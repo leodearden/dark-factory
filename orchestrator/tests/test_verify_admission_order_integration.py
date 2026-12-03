@@ -131,6 +131,10 @@ def _holders(slots_dir: Path) -> list[str | None]:
     return [h.request.module for h in gate_for(slots_dir).snapshot().holders]
 
 
+def _waiters(slots_dir: Path) -> list[str | None]:
+    return [w.request.module for w in gate_for(slots_dir).snapshot().waiters]
+
+
 def _slot_free_now(slots_dir: Path) -> bool:
     with acquire_task_slot('task', slots_dir=slots_dir, n=1, wait=False) as held:
         return held
@@ -280,7 +284,7 @@ class TestRunVerificationAdmission:
             cancelled.cancel()
             await _expect_cancelled(cancelled)
             await _until(lambda: gate.snapshot().depth == 1)
-            assert [w.request.module for w in gate.snapshot().waiters] == ['B']
+            assert _waiters(slots_dir) == ['B']
         finally:
             blocker.release()
         async with asyncio.timeout(30):
@@ -532,25 +536,34 @@ class TestPlanEvent:
 
     async def test_a_plans_later_legs_keep_its_place_ahead_of_a_later_plan(self, tmp_path):
         config = _config(tmp_path, verify_admission_order='arrival', max_concurrent_module_verifies=4)
-        gate = gate_for(Path(config.verify_admission_slots_dir))
-        blocker = _Blocker(tmp_path, 'all')
-        p_modules = [_module(f'p{i}', blocker.cmd) for i in range(1, 7)]
+        slots_dir = Path(config.verify_admission_slots_dir)
+        p_names = [f'p{i}' for i in range(1, 7)]
+        blockers = {name: _Blocker(tmp_path, name) for name in [*p_names, 'q']}
+
+        def release_the_holder() -> None:
+            [holder] = _holders(slots_dir)
+            assert holder is not None
+            blockers[holder].release()
 
         p = asyncio.create_task(run_scoped_verification(
-            _worktree(tmp_path, 'wt-p'), config, p_modules, task_files=[], task_id='P', role='task',
+            _worktree(tmp_path, 'wt-p'), config, [_module(name, blockers[name].cmd) for name in p_names],
+            task_files=[], task_id='P', role='task',
         ))
         q: asyncio.Task | None = None
         try:
-            await _until(
-                lambda: (len(gate.snapshot().holders), gate.snapshot().depth) == (1, 3), watching=p,
-            )
+            await _until(lambda: (len(_holders(slots_dir)), len(_waiters(slots_dir))) == (1, 3), watching=p)
             q = asyncio.create_task(run_scoped_verification(
-                _worktree(tmp_path, 'wt-q'), config, [_module('q', blocker.cmd)],
+                _worktree(tmp_path, 'wt-q'), config, [_module('q', blockers['q'].cmd)],
                 task_files=[], task_id='Q', role='task',
             ))
-            await _until(lambda: gate.snapshot().depth == 4, watching=q)
+            await _until(lambda: 'q' in _waiters(slots_dir), watching=q)
+            release_the_holder()
+            await _until(lambda: 'p5' in _waiters(slots_dir), watching=p)
+            release_the_holder()
+            await _until(lambda: 'p6' in _waiters(slots_dir), watching=p)
         finally:
-            blocker.release()
+            for blocker in blockers.values():
+                blocker.release()
         assert q is not None
         async with asyncio.timeout(60):
             p_result, q_result = await asyncio.gather(p, q)
@@ -559,6 +572,8 @@ class TestPlanEvent:
         assert p_result.admission_legs is not None and q_result.admission_legs is not None
         assert len(p_result.admission_legs) == 6
         [q_leg] = q_result.admission_legs
+        p_leg_of = {leg.module: leg for leg in p_result.admission_legs}
+        assert _at(q_leg.arrived_at) < min(_at(p_leg_of['p5'].arrived_at), _at(p_leg_of['p6'].arrived_at))
         assert max(_at(leg.granted_at) for leg in p_result.admission_legs) < _at(q_leg.granted_at)
 
     async def test_a_file_scoped_leg_records_its_scope_kind(self, tmp_path):
