@@ -16,21 +16,19 @@ from typing import Any, TypeVar
 
 from shared.safe_io import atomic_write_text
 
+from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key
+from orchestrator.offline_lane_names import (
+    LEGACY_INFRA_COMMAND as LEGACY_INFRA_COMMAND,  # debt: ticket tkt_0RXPEG2QGT341K0N1XSF8ENC17
+)
+from orchestrator.offline_lane_names import (
+    LEGACY_NUMERIC_COMMAND as LEGACY_NUMERIC_COMMAND,  # debt: ticket tkt_0RXPEG2QGT341K0N1XSF8ENC17
+)
 from orchestrator.verify_classify import is_external_kill_rc
 
 logger = logging.getLogger(__name__)
 
 RECORD_RETENTION = timedelta(days=60)
 FIRST_LINE_MAX_CHARS = 300
-
-# Underscored because command_key's alphabet cannot produce '_', so no slug is a
-# legacy key; a generic pass named exactly a legacy name is refused by
-# RunRecordStore.allocate_pass. config.py::LaneCommand admits only a name that is
-# its own key, so no two configured commands share a directory; reads still filter
-# on the header command.
-LEGACY_NUMERIC_COMMAND = 'legacy_numeric'
-LEGACY_INFRA_COMMAND = 'legacy_infra'
-LEGACY_COMMANDS: frozenset[str] = frozenset({LEGACY_NUMERIC_COMMAND, LEGACY_INFRA_COMMAND})
 
 _FAILURE_KINDS = frozenset({'failed', 'error'})
 _PASS_ID_TIMESTAMP_FORMAT = '%Y%m%dT%H%M%S'
@@ -76,13 +74,6 @@ def classify_exit(returncode: int) -> EndedBy:
     if returncode in _SHELL_SIGNAL_RANGE and is_external_kill_rc(-(returncode - 128)):
         return EndedBy.SIGNAL
     return EndedBy.EXIT
-
-
-def command_key(name: str) -> str:
-    """The directory and sentinel-id slug of a command name; legacy names pass through."""
-    if name in LEGACY_COMMANDS:
-        return name
-    return re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-') or 'command'
 
 
 def records_root(project_root: str | Path | None) -> Path:
@@ -402,6 +393,7 @@ class RunRecordStore:
         return self._clock()
 
     def pass_directory(self, command: str, pass_id: str) -> Path:
+        """Under ``command_key(command)``, a key no two ``config.py::LaneCommand`` names share."""
         return self.root / command_key(command) / pass_id
 
     def allocate_pass(self, command: str, leg: Leg | str, head: str) -> LanePass:

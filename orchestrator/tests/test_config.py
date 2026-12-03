@@ -1,7 +1,10 @@
 """Tests for configuration loading."""
 
+import json
 import logging
 import os
+import subprocess
+import sys
 import warnings
 from pathlib import Path
 from typing import Any, cast
@@ -9,6 +12,7 @@ from typing import Any, cast
 import pytest
 import yaml
 from _packaged_defaults import load_packaged_defaults
+from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
 from shared.project_id import project_id_for_root
 
@@ -40,7 +44,7 @@ from orchestrator.config import (
     load_config,
     project_review_config,
 )
-from orchestrator.offline_lane_records import LEGACY_COMMANDS, command_key
+from orchestrator.offline_lane_names import LEGACY_COMMANDS
 
 # Shared diagnostic phrase used by both lock_depth boundary tests.
 # Hoisted to module scope so both the positive and negative tests reference one
@@ -3376,21 +3380,33 @@ class TestLaneCommandValidation:
     """``LaneCommand`` names key run records and escalations; its cwd stays in the worktree."""
 
     @pytest.mark.parametrize(
-        'name', ['Nightly Deep', 'qdrant_integration', 'Qdrant', 'a/b', '..', '', '-lead', 'double--hyphen'],
+        ('name', 'suggested'),
+        [
+            ('Nightly Deep', 'nightly-deep'),
+            ('qdrant_integration', 'qdrant-integration'),
+            ('Qdrant', 'qdrant'),
+            ('a/b', 'a-b'),
+            ('-lead', 'lead'),
+            ('double--hyphen', 'double-hyphen'),
+        ],
     )
-    def test_a_name_that_is_not_its_own_record_key_is_rejected(self, name):
-        with pytest.raises(ValidationError) as excinfo:
+    def test_a_name_that_is_not_its_own_record_key_is_rejected_with_its_key_suggested(self, name, suggested):
+        with pytest.raises(ValidationError, match='must be its own run-record key') as excinfo:
             LaneCommand(name=name, command='pytest')
 
-        assert repr(name) in str(excinfo.value)
-        assert command_key(name) in str(excinfo.value)
+        assert f'e.g. {suggested!r}' in str(excinfo.value)
+
+    @pytest.mark.parametrize('name', ['..', '', '--'])
+    def test_a_name_with_nothing_to_slug_is_rejected_with_no_suggestion(self, name):
+        with pytest.raises(ValidationError, match='must be its own run-record key') as excinfo:
+            LaneCommand(name=name, command='pytest')
+
+        assert 'e.g.' not in str(excinfo.value)
 
     @pytest.mark.parametrize('name', sorted(LEGACY_COMMANDS))
     def test_a_legacy_leg_name_is_rejected(self, name):
-        with pytest.raises(ValidationError) as excinfo:
+        with pytest.raises(ValidationError, match='is reserved for the legacy numeric/infra legs'):
             LaneCommand(name=name, command='pytest')
-
-        assert name in str(excinfo.value)
 
     @pytest.mark.parametrize('name', ['q', 'e2e', 'qdrant-integration', 'warm-lane-bash', 'verify-cache-audit'])
     def test_slug_names_are_accepted(self, name):
@@ -3407,15 +3423,17 @@ class TestLaneCommandValidation:
                 {'name': 'qdrant-integration', 'command': 'pytest -m slow', 'cwd': 'orchestrator'},
             )
 
-        assert 'qdrant-integration' in str(excinfo.value)
-        assert 'offline_lane_commands' in str(excinfo.value)
+        assert "names must be unique" in str(excinfo.value)
+        assert "duplicated: ['qdrant-integration']" in str(excinfo.value)
 
     def test_a_disabled_entry_still_counts_toward_uniqueness(self):
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError) as excinfo:
             self._load_lane_commands(
                 {'name': 'qdrant-integration', 'command': 'pytest -m integration'},
                 {'name': 'qdrant-integration', 'command': 'pytest -m slow', 'enabled': False},
             )
+
+        assert "duplicated: ['qdrant-integration']" in str(excinfo.value)
 
     def test_distinct_names_load(self):
         config = self._load_lane_commands(
@@ -3429,10 +3447,8 @@ class TestLaneCommandValidation:
         'cwd', ['/', '/home/leo/src/dark-factory', '..', '../sibling', 'fused-memory/../..', 'a/../b'],
     )
     def test_a_cwd_that_can_leave_the_worktree_is_rejected(self, cwd):
-        with pytest.raises(ValidationError) as excinfo:
+        with pytest.raises(ValidationError, match="must be relative to the offline-deep worktree root with no '..'"):
             LaneCommand(name='q', command='pytest', cwd=cwd)
-
-        assert repr(cwd) in str(excinfo.value)
 
     @pytest.mark.parametrize('cwd', ['.', 'fused-memory', 'orchestrator/tests'])
     def test_relative_cwds_inside_the_worktree_are_accepted(self, cwd):
@@ -3442,6 +3458,19 @@ class TestLaneCommandValidation:
         monkeypatch.setenv('ORCH_CONFIG_PATH', str(_DF_CONFIG_PATH))
 
         assert OrchestratorConfig().git.offline_lane_commands
+
+    def test_the_config_schema_loads_no_offline_lane_runtime_module(self):
+        probe = (
+            'import json, sys, orchestrator.config; '
+            'print(json.dumps(sorted(m for m in sys.modules if m.startswith("orchestrator.offline_lane"))))'
+        )
+
+        ran = subprocess.run(
+            [sys.executable, '-c', probe],
+            capture_output=True, text=True, check=True, env=workspace_child_env(),
+        )
+
+        assert json.loads(ran.stdout) == ['orchestrator.offline_lane_names']
 
 
 @pytest.mark.usefixtures("code_default_config")
