@@ -1943,6 +1943,7 @@
     "orchestrator/tests/test_invoke_role_config_resolution.py": {"patch_targets": [], "private_reads": 4},
     "orchestrator/tests/test_item_lifecycle.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_landed_outbox.py": {"patch_targets": [], "private_reads": 7},
+    "orchestrator/tests/test_landed_question.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_landed_sha_searches.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_landing_contract_vocabulary.py": {"patch_targets": [], "private_reads": 4},
     "orchestrator/tests/test_landing_evidence.py": {"patch_targets": [], "private_reads": 0},
