@@ -1,0 +1,518 @@
+# Machine-readable twin of start-on-queued-work-prd.capability-manifest.md
+# Anchors verified against main 05ed7b757d (2026-12-03). Cited by symbol.
+# Delivered-check patterns are names each task's description lists as required names.
+prd: plans/start-on-queued-work-prd.md
+schema_version: 1
+signal_leaves:
+- Gate1
+- Gate2
+tasks:
+- label: T1
+  task_id: null
+  title: Remove what has no caller
+  note: Intermediate; unlocks T2 (scheduler.py, config.py). No prerequisites. Leaves lock_table.py, dependency_verdict.py and branch_stack.py to T2 and T3.
+  capabilities:
+  - name: borrowed-slot-code
+    binding: '`grep:orchestrator/src/orchestrator/slot_lease.py::SlotLease.lend` `grep:orchestrator/src/orchestrator/harness.py::Harness._launch_borrowing_slot` the borrowed slot and its never-called launch, removed here (choice 2: ordinary slot)'
+    verdict: PASS
+  - name: task-picture-code
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.build_task_picture` `grep:orchestrator/src/orchestrator/task_picture.py::TaskPicture` the picture with no caller, removed here; the read and write split of the pass stays'
+    verdict: PASS
+  - name: selection-code
+    binding: '`grep:orchestrator/src/orchestrator/early_start_selection.py` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._select_and_claim_early_start` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.acquire_as_successor` the selection and its successor acquire, removed here'
+    verdict: PASS
+  - name: early-start-config-group
+    binding: '`grep:orchestrator/src/orchestrator/config.py::EarlyStartConfig` `grep:orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS` the group stays; four keys that served only the removed code go'
+    verdict: PASS
+  - name: successor-acquire-removed
+    binding: built here; no production reference to the successor acquire
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: acquire_as_successor
+      paths:
+      - orchestrator/src/orchestrator/scheduler.py
+      expect: absent
+  - name: borrowed-slot-removed
+    binding: built here; the borrowing launch and the lending error are gone
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: _launch_borrowing_slot
+      paths:
+      - orchestrator/src/orchestrator/harness.py
+      expect: absent
+  - name: lending-removed
+    binding: built here; slot_lease.py keeps the ordinary lease and its release signal, not the lending
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: SlotLendingError
+      paths:
+      - orchestrator/src/orchestrator/slot_lease.py
+      expect: absent
+  - name: task-picture-removed
+    binding: built here; the picture builder is gone from the scheduler
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: def build_task_picture
+      paths:
+      - orchestrator/src/orchestrator/scheduler.py
+      expect: absent
+  - name: dead-config-keys-removed
+    binding: built here; pass_interval_secs, picture_max_age_secs, stop_streak_pause and stop_hard_cancel_secs leave EarlyStartConfig
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: stop_streak_pause|stop_hard_cancel_secs|pass_interval_secs|picture_max_age_secs
+      paths:
+      - orchestrator/src/orchestrator/config.py
+      expect: absent
+  - name: ordinary-pass-unchanged
+    binding: built here; the ordinary pass decides as before on a recorded pass
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: A behavioural equality; the existing scheduler tests prove it.
+- label: T2
+  task_id: null
+  title: The attempt register and the writers-only count
+  note: Intermediate; unlocks T4. After T1 (scheduler.py).
+  capabilities:
+  - name: lock-table-relation-and-counter
+    binding: '`grep:orchestrator/src/orchestrator/lock_table.py::SuccessorRelation` `grep:orchestrator/src/orchestrator/lock_table.py::ModuleLockTable._check_declarable` `grep:orchestrator/src/orchestrator/lock_table.py::ModuleLockTable._holders_counted_against` `grep:orchestrator/src/orchestrator/lock_table.py::ModuleLockTable._iter_blocking_park_owners` `grep:orchestrator/src/orchestrator/lock_table.py::ModuleLockTable.blockers` the one-to-one relation and the counter the edges and the count helper replace, and the readers that must use the helper'
+    verdict: PASS
+  - name: merge-request-registry
+    binding: '`grep:orchestrator/src/orchestrator/merge_lane/types.py::InFlightMergeRegistry` the live-request registry whose entries make an attempt sealed (section 5.2)'
+    verdict: PASS
+  - name: scheduler-readers
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.restore_hold` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.release` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.get_state_snapshot` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._emit_lock_event` `grep:shared/src/shared/scheduler_state.py::SchedulerStateSnapshot` wired: the restore, release, snapshot and lock event that change with the count rule'
+    verdict: PASS
+  - name: dependency-answer
+    binding: '`grep:orchestrator/src/orchestrator/dependency_verdict.py::deps_verdict` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._deps_satisfied` the answer widened from one waiting predecessor to every unfinished dependency sealed'
+    verdict: PASS
+  - name: attempt-register
+    binding: built here; a module of its own answering the state of every attempt (section 5.2, contract)
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: resubmitted_since
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: edges-replace-the-relation
+    binding: built here; edges (attempt, built-on attempt, kind) replace the one-to-one relation
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: SuccessorRelation
+      paths:
+      - orchestrator/src/orchestrator/lock_table.py
+      expect: absent
+  - name: count-helper-knows-sealed
+    binding: built here; the one count helper of section 5.1, given the attempt state
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: '[Ss]ealed|SEALED'
+      paths:
+      - orchestrator/src/orchestrator/lock_table.py
+      expect: present
+  - name: built-on-in-snapshot-and-lock-event
+    binding: built here; the state snapshot and lock_acquired carry built_on
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: built_on
+      paths:
+      - orchestrator/src/orchestrator/scheduler.py
+      expect: present
+  - name: switch-off-is-today
+    binding: built here; with the switch off the helper reduces to today's count (invariant 12)
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: Behavioural (row 38); no name marks it.
+- label: T3
+  task_id: null
+  title: A base of several tips, and the ledger's edges
+  note: Intermediate; unlocks T5. No prerequisites; touches files nothing else in this plan touches.
+  capabilities:
+  - name: ledger-and-trial
+    binding: '`grep:orchestrator/src/orchestrator/branch_stack.py::StackBaseLedger` `grep:orchestrator/src/orchestrator/branch_stack.py::restack_trial` `grep:orchestrator/src/orchestrator/ref_ledger.py` the branch-to-base ledger and the object-store trial whose merge-tree use the base builder follows'
+    verdict: PASS
+  - name: base-builder
+    binding: built here; build_base(main, tips) returns a commit or a refusal naming the tips, object store only
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: build_base
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: edges-keyed-by-base
+    binding: built here; a base's edges (task, tip, kind) written once by the builder, read by base commit, pruned when no branch records the base
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: The ref namespace is the architect's; the T3 signal (read back by commit, pruned) proves it.
+- label: T4
+  task_id: null
+  title: The claim
+  note: Intermediate; unlocks T5. After T2 (scheduler.py).
+  capabilities:
+  - name: claim-path
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._phase_select_pins` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._phase_select_scored` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._confirm_claim` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._passes_dispatch_gates` wired: both phases claim through Scheduler._claim, and the re-check after the claim runs the dispatch gates'
+    verdict: PASS
+  - name: claim
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._claim` the one uninterrupted claim step this task extends'
+    verdict: PASS
+  - name: delivered-checks-at-a-ref
+    binding: '`grep:orchestrator/src/orchestrator/delivered_checks.py::run_delivered_check` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler._compute_delivered_check_cache` wired: a check evaluated at a given ref'
+    verdict: PASS
+  - name: widening
+    binding: '`grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.handle_blast_radius_expansion` `grep:orchestrator/src/orchestrator/workflow.py::TaskWorkflow._reconcile_scope_locks` wired: the plan-step widening that requeues on a refused key'
+    verdict: PASS
+  - name: register-and-count
+    binding: 'producer:T2 upstream: the attempt register, the edges and the count helper'
+    verdict: PASS
+  - name: storm-escape
+    binding: built here; requeue_streak_alert requeues in a row offer only ordinary starts, with one escalation (section 5.4)
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: \.requeue_streak_alert
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: refusals-with-reasons
+    binding: built here; each refusal of rows 9 to 12, 25, 33, 40, 43 records its reason
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: Reason names are the architect's; the rows prove them.
+- label: T5
+  task_id: null
+  title: The launch
+  note: Intermediate; unlocks T6. After T3 and T4.
+  capabilities:
+  - name: stacked-worktree-input
+    binding: '`grep:orchestrator/src/orchestrator/git_ops.py::GitOps.create_worktree` `grep:orchestrator/src/orchestrator/branch_stack.py::StackTarget` existing: create_worktree takes any commit as stack input and records the base; git_ops.py is not edited'
+    verdict: PASS
+  - name: slot-launch
+    binding: '`grep:orchestrator/src/orchestrator/harness.py::Harness.run` `grep:orchestrator/src/orchestrator/harness.py::Harness._launch_slot` `grep:orchestrator/src/orchestrator/harness.py::Harness._run_slot` wired: the slot is held before the pass, then the task is launched'
+    verdict: PASS
+  - name: event-vocabulary
+    binding: '`grep:orchestrator/src/orchestrator/event_store.py::EventType` new members join this enum'
+    verdict: PASS
+  - name: base-and-claim
+    binding: 'producer:T3 producer:T4 upstream: the base builder with its edges, and the claim'
+    verdict: PASS
+  - name: dispatched-emitted
+    binding: built here; early_start_dispatched with the edges, the base and main's tip
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: EventType\.early_start_dispatched
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: base-refused-emitted
+    binding: built here; early_start_base_refused with the reason and the tips
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: EventType\.early_start_base_refused
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: paused-emitted
+    binding: built here; early_start_paused and one escalation after refusal_streak_pause faulted starts
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: EventType\.early_start_paused
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: refusal-streak-read
+    binding: built here; the streak compared with early_start.refusal_streak_pause
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: \.refusal_streak_pause
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: abandon-path
+    binding: built here; pending written before the keys are released, no retry counted, content refusals remembered
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: Behavioural (rows 13, 14, 41).
+- label: T6
+  task_id: null
+  title: The settle
+  note: Intermediate; unlocks T7 and T8. After T5 and task 10474.
+  capabilities:
+  - name: merge-phase-order
+    binding: '`grep:orchestrator/src/orchestrator/workflow.py::TaskWorkflow._run_merge_phase` `grep:orchestrator/src/orchestrator/workflow.py::TaskWorkflow._stamp_first_merge_enqueue` `grep:orchestrator/src/orchestrator/workflow.py::TaskWorkflow._handle_merge_gate_escalations` `grep:orchestrator/src/orchestrator/workflow.py::TaskWorkflow._rebase_before_enqueue` `grep:orchestrator/src/orchestrator/workflow.py::TaskWorkflow._resolve_and_resubmit` wired: the merge phase the settle enters at its top and after its gating escalations'
+    verdict: PASS
+  - name: merge-conflict-agent
+    binding: '`grep:orchestrator/src/orchestrator/agents/briefing.py::BriefingAssembler.build_merger_prompt` the merge-conflict agent''s brief the paused replay gets a case of'
+    verdict: PASS
+  - name: queue-backstop
+    binding: '`grep:orchestrator/src/orchestrator/merge_lane/worker.py::_unstack_before_merge` `grep:orchestrator/src/orchestrator/branch_stack.py::STACKED_ON_UNLANDED_BASE_REASON_PREFIX` the queue''s un-stack whose blocked answer is routed to the settle''s replay'
+    verdict: PASS
+  - name: landed-question-and-pausing-replay
+    binding: 'producer:task-10474 upstream: the landed question asked per tip and the replay that pauses at a conflict'
+    verdict: PASS
+  - name: launch-and-register
+    binding: 'producer:T5 producer:T2 upstream: edges in the ledger, the register driven from the merge-request registry'
+    verdict: PASS
+  - name: settled-emitted
+    binding: built here; early_start_settled with the outcome per edge, restacks, waited_secs, conflict_resolved, verify_rerun
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: EventType\.early_start_settled
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: waiting-emitted
+    binding: built here; early_start_waiting names the attempts waited on
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: EventType\.early_start_waiting
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: returned-emitted
+    binding: built here; early_start_returned when a dependency the task was built on drops out
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: EventType\.early_start_returned
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: merge-entry-alert
+    binding: built here; one escalation after early_start.merge_entry_alert_secs, open while the wait lasts
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: \.merge_entry_alert_secs
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: unknown-streak-alert
+    binding: built here; one escalation after early_start.unknown_streak_alert unknown answers in a row
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: \.unknown_streak_alert
+      paths:
+      - orchestrator/src/orchestrator/
+      expect: present
+  - name: settle-field-on-request
+    binding: built here; the merge request says a settle submitted it (required name submitted_by_settle)
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: submitted_by_settle
+      paths:
+      - orchestrator/src/orchestrator/merge_lane/types.py
+      expect: present
+  - name: way-back-to-debug-loop
+    binding: built here; a red verify at the settle goes back to the verify-and-debug loop (section 5.6 step 5)
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: Behavioural (row 28).
+- label: T7
+  task_id: null
+  title: A later start, and restart
+  note: Intermediate; unlocks T9. After T6.
+  capabilities:
+  - name: recut
+    binding: '`grep:orchestrator/src/orchestrator/recut_ruling.py::issue_ruling` the re-cut the automatic issuer goes through'
+    verdict: PASS
+  - name: recovered-holds
+    binding: '`grep:orchestrator/src/orchestrator/recovered_merge_holds.py::RecoveredMergeHolds.restore` `grep:orchestrator/src/orchestrator/scheduler.py::Scheduler.restore_hold` wired: the restore of a recovered request''s hold'
+    verdict: PASS
+  - name: settle-and-ledger-edges
+    binding: 'producer:T6 producer:T3 upstream'
+    verdict: PASS
+  - name: recut-clears-place
+    binding: built here; a re-cut clears the stored first-enqueue time (row 47)
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: first_merge_enqueue|first_enqueue
+      paths:
+      - orchestrator/src/orchestrator/recut_ruling.py
+      expect: present
+  - name: automatic-issuer-named
+    binding: built here; recut_ruling.py names the automatic issuer (a dependency the task was built on will never land)
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: early.start|queued.work|[Bb]uilt.on
+      paths:
+      - orchestrator/src/orchestrator/recut_ruling.py
+      expect: present
+  - name: recovered-hold-is-an-attempt
+    binding: built here; each restored hold of a recovered request is a sealed attempt
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: attempt
+      paths:
+      - orchestrator/src/orchestrator/recovered_merge_holds.py
+      expect: present
+  - name: restart-dispositions-declared
+    binding: built here; the dispositions of section 5.8 declared as INV-15 requires
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: The declaration's form follows task 11063's register; rows 34 and 35 prove the restored state.
+- label: T8
+  task_id: null
+  title: A settled request joins the merge queue at its age
+  note: Intermediate; unlocks T10. After T6 and tasks 11049, 11051, 11052, 11053 and 9935 (same merge-lane files).
+  capabilities:
+  - name: buffer-insertion
+    binding: '`grep:orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.buffer_owned_request` `grep:orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake._rebucket_relaned_requests` `grep:orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.pop_next_pickable` the arrival that joins at the back today and the aged insertion the relane path already does'
+    verdict: PASS
+  - name: settle-field
+    binding: 'producer:T6 upstream: submitted_by_settle on the merge request'
+    verdict: PASS
+  - name: aged-insertion
+    binding: built here; a request with submitted_by_settle joins its buffer at its first-enqueue time
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: submitted_by_settle
+      paths:
+      - orchestrator/src/orchestrator/merge_lane/intake_buffers.py
+      expect: present
+  - name: others-at-the-back
+    binding: built here; every other arrival joins at the back (row 46)
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: Behavioural (row 46).
+- label: T9
+  task_id: null
+  title: Operator views and the wait report
+  note: Intermediate; unlocks T10. After T7.
+  capabilities:
+  - name: runtime-state
+    binding: '`grep:orchestrator/src/orchestrator/harness.py::Harness.task_runtime_snapshot` `grep:orchestrator/src/orchestrator/task_runtime.py::TaskRuntimeState` `grep:shared/src/shared/task_runtime_state.py::TaskRuntimeEntry` wired: the runtime state the escalation server serves'
+    verdict: PASS
+  - name: operations-doc
+    binding: '`grep:OPERATIONS.md` a section on starts on queued work'
+    verdict: PASS
+  - name: events-to-report
+    binding: 'producer:T5 producer:T6 upstream: the early_start_* events'
+    verdict: PASS
+  - name: runtime-names-edges
+    binding: built here; the runtime entry of a task built on other work names its edges
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: built_on
+      paths:
+      - orchestrator/src/orchestrator/task_runtime.py
+      - shared/src/shared/task_runtime_state.py
+      expect: present
+  - name: operations-section
+    binding: built here; OPERATIONS.md explains starts on queued work, sealed holders and the wait at merge entry
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: '[Qq]ueued work'
+      paths:
+      - OPERATIONS.md
+      expect: present
+  - name: wait-report-script
+    binding: built here; scripts/start_wait_report.py reports wait from ready to first start by priority and declared-file count
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: priority
+      paths:
+      - scripts/start_wait_report.py
+      expect: present
+- label: T10
+  task_id: null
+  title: The default turned on
+  note: Intermediate; unlocks T11 and Gate3. After T9 and T8.
+  capabilities:
+  - name: switch-home
+    binding: '`grep:orchestrator/src/orchestrator/config.py::EarlyStartConfig` the one home of early_start.enabled'
+    verdict: PASS
+  - name: enabled-by-default
+    binding: built here; early_start.enabled defaults to on; row 1 passes with no config override
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: A default value; a grep for its literal text is too brittle to gate the deployment on.
+- label: T11
+  task_id: null
+  title: Deploy
+  note: Intermediate; unlocks Gate1 and Gate2. Deterministic; after T10.
+  capabilities:
+  - name: fleet-restart
+    binding: '`grep:scripts/restart-all-orchestrators.sh` the fleet restart the deterministic runner runs'
+    verdict: PASS
+  - name: fleet-runs-the-code
+    binding: built here; every orchestrator unit reports a start time after T10's landing
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: A runtime fact checked by the runner's target unit, not a tree change.
+- label: Gate1
+  task_id: null
+  title: 'Gate: the first real cases'
+  note: Signal leaf. Pure gate, delayed two days after T11.
+  capabilities:
+  - name: events-to-read
+    binding: '`grep:orchestrator/src/orchestrator/event_store.py::EventType` producer:T2 producer:T5 producer:T6 upstream: lock_acquired with built_on, early_start_dispatched, early_start_waiting, early_start_settled, and the existing merge_queued and merge_finalized'
+    verdict: PASS
+  - name: end-to-end-sequence
+    binding: built here; the ordered sequence of section 9, gate 1, read from the event store for one real task
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: A reading of production events; nothing in the tree changes.
+- label: Gate2
+  task_id: null
+  title: 'Gate: fourteen days'
+  note: Signal leaf. Pure gate, delayed fourteen days after T11; carries gate 1's proof if gate 1 could not.
+  capabilities:
+  - name: report-and-events
+    binding: 'producer:T5 producer:T6 producer:T9 upstream: the events and the wait report'
+    verdict: PASS
+  - name: fourteen-day-report
+    binding: built here; the figures of section 9, gate 2, and Leo's ruling on keep or switch off, the valve and gate 3's priority
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: A report for the operator.
+- label: Gate3
+  task_id: null
+  title: 'Gate: author same-batch landing'
+  note: Decision gate; fires when tasks 11049 to 11057 are done and T10 has landed.
+  capabilities:
+  - name: batch-code-and-place
+    binding: 'producer:T10 upstream; the merge-queue batching tasks 11049 to 11057 of plans/merge-pool-batches-prd.md as built'
+    verdict: PASS
+  - name: same-batch-prd
+    binding: built here; a /prd session on letting a task built on queued work join the batch of that work
+    verdict: PASS
+    delivered_check:
+      kind: manual
+      reason: A design session; its output is a committed plan.

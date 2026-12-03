@@ -5,7 +5,8 @@ depends on it, and that the unbuilt half of this plan is replaced by `plans/star
 plan reuses what tasks 10472, 10473, 10476 and 10477 built and task 10474 as designed; it re-cuts tasks 10478 to
 10484, and it changes four rulings recorded below (the idle slot, the narrowed tier condition, one dependent per
 predecessor, stopping a running dependent). Read this document as the record of the 2026-11-16 design; read that
-one for what is to be built.
+one for what is to be built. At that plan's decompose (2026-12-03) tasks 10478 to 10484 were cancelled and their
+blocks removed from this plan's capability manifest; task 10474 now feeds that plan's settle (task 12590).
 
 **Status: committed 2026-11-16 (draft 9). All seven design choices are ruled by Leo (section 6).** Written in `/prd` author mode on Leo's rulings of
 2026-11-16 (section 4). Drafts 1 and 2 were each blocked by a critic; a third, gating pass on draft 3 said "commit
