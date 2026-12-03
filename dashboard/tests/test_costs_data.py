@@ -10,6 +10,7 @@ from unittest.mock import patch
 import aiosqlite
 import pytest
 from _curator_ledger import CuratorInvocation, write_curator_invocations
+from shared.account_reserve import ReserveEvent
 
 # ---------------------------------------------------------------------------
 # Schema — all four tables that coexist in runs.db
@@ -1263,6 +1264,41 @@ class TestAccountEvents:
 
         assert len(result) == 1
         assert result[0]['account_name'] == 'max-a'
+
+    @pytest.mark.asyncio
+    async def test_reserve_served_rows_do_not_push_cap_rows_off(self, tmp_path):
+        db_path = tmp_path / 'served_events.db'
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(COSTS_SCHEMA)
+        now = datetime.now(UTC)
+        served = ReserveEvent.SERVED.value
+        conn.executemany(
+            'INSERT INTO account_events '
+            '(account_name, event_type, project_id, run_id, details, created_at) '
+            'VALUES (?, ?, ?, ?, ?, ?)',
+            [
+                ('max-a', 'cap_hit', 'proj', 'r1', None,
+                 (now - timedelta(minutes=30)).isoformat()),
+                ('max-b', 'failover', 'proj', 'r1', None,
+                 (now - timedelta(minutes=20)).isoformat()),
+                *[
+                    ('max-h', served, 'proj', 'r1', None,
+                     (now - timedelta(minutes=10 - i)).isoformat())
+                    for i in range(5)
+                ],
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        async with aiosqlite.connect(str(db_path)) as aconn:
+            aconn.row_factory = aiosqlite.Row
+            result = await get_account_events(aconn, limit=3)
+
+        event_types = [e['event_type'] for e in result]
+        assert 'cap_hit' in event_types
+        assert 'failover' in event_types
+        assert served not in event_types
 
 
 # ---------------------------------------------------------------------------

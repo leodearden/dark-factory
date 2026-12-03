@@ -514,6 +514,9 @@ async def get_account_events(
                created_at}, ...] ordered by created_at DESC.
     *details* is returned as-is (string or None) — callers may parse JSON.
     *limit* caps the number of rows returned (default 200).
+    reserve_served rows are left out: one is written per protected-window
+    call, so they would push cap and failover rows off the list
+    (plans/allowance-reserve-by-account-prd.md §6.6).
     """
     since = _cutoff(days, now=now)
 
@@ -523,6 +526,7 @@ async def get_account_events(
             '       details, created_at '
             '  FROM account_events '
             ' WHERE created_at >= ? '
+            "   AND event_type != 'reserve_served' "
             ' ORDER BY created_at DESC'
             ' LIMIT ?',
             (since, limit),
