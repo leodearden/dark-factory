@@ -44,7 +44,12 @@ class BuiltOnStart:
 
 @dataclass(frozen=True)
 class RecordedLanding:
-    """One recorded landing of the task that owns the tip, with its commit when known."""
+    """One recorded landing of the task that owns the tip.
+
+    It came after the start when git says its commit is on main now and was
+    not on the start's main tip; one naming no commit, when ``at`` is later
+    than the start's.
+    """
 
     at: float
     commit: str | None = None
@@ -54,7 +59,7 @@ class RecordedLanding:
             raise ValueError(f'RecordedLanding.commit is not a 40-hex sha: {self.commit!r}')
 
 
-_ANSWERS_NEEDING_DETAIL = frozenset({LandedAnswer.UNKNOWN})
+_ANSWERS_NEEDING_DETAIL = frozenset({LandedAnswer.UNKNOWN, LandedAnswer.LANDED_CHANGED})
 
 
 @dataclass(frozen=True)
@@ -82,4 +87,44 @@ async def answer_landed_question(
         return LandedVerdict(
             LandedAnswer.UNKNOWN, f'git could not tell whether {tip} is contained in {main}',
         )
+    return await _count_landings(git_ops, landings, start, main)
+
+
+async def _count_landings(
+    git_ops: GitOps, landings: Sequence[RecordedLanding], start: BuiltOnStart, main: str,
+) -> LandedVerdict:
+    unplaced: list[RecordedLanding] = []
+    for landing in landings:
+        after = await _came_after_start(git_ops, landing, start, main)
+        if after:
+            return LandedVerdict(
+                LandedAnswer.LANDED_CHANGED, f'{_label(landing)} came after the start',
+            )
+        if after is None:
+            unplaced.append(landing)
+    if unplaced:
+        return LandedVerdict(
+            LandedAnswer.UNKNOWN,
+            f'git could not place {_label(unplaced[0])} against {main} '
+            f'and the start\'s main tip {start.main_tip}',
+        )
     return LandedVerdict(LandedAnswer.NOT_LANDED)
+
+
+async def _came_after_start(
+    git_ops: GitOps, landing: RecordedLanding, start: BuiltOnStart, main: str,
+) -> bool | None:
+    """None when git could not place the landing's commit."""
+    if landing.commit is None:
+        return landing.at > start.at
+    on_main = await git_ops.is_ancestor_checked(landing.commit, main)
+    if not on_main:
+        return on_main
+    on_start = await git_ops.is_ancestor_checked(landing.commit, start.main_tip)
+    return None if on_start is None else not on_start
+
+
+def _label(landing: RecordedLanding) -> str:
+    if landing.commit is None:
+        return f'the landing recorded at {landing.at} with no commit'
+    return f'the landing commit {landing.commit}'
