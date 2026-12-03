@@ -299,11 +299,13 @@ async def test_read_task_absence_logs_no_warning(
         '',
         '15.2',
         None,
+        'df_task_12',
+        'shadow_5383_01JCELL',
     ],
     ids=[
         'infra', 'task-path-guard', 'recovery-veto-streak', 'offline-lane',
         'verify-host-unreachable', 'landing-git-error-storm', 'empty', 'dotted',
-        'json-null',
+        'json-null', 'eval-corpus-fixture', 'eval-shadow-fixture',
     ],
 )
 async def test_non_task_id_is_answered_locally_without_dispatch(
