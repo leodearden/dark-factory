@@ -205,6 +205,7 @@ async def _record(
 
 
 class TestRecordModule:
+    @pytest.mark.asyncio
     async def test_a_recordable_test_pins_its_file_and_conftests_by_their_blob_oids(self, store, repo, tree):
         outcome = await _record(store, repo, tree, _observation())
 
@@ -215,12 +216,14 @@ class TestRecordModule:
             (path, _git(repo, 'rev-parse', f'{tree}:{path}')) for path in _CONFTESTS
         )
 
+    @pytest.mark.asyncio
     async def test_its_reads_are_the_covered_files_and_observed_reads_less_the_pinned_files(self, store, repo, tree):
         await _record(store, repo, tree, _observation(covered=(_CODE, _TEST_FILE, 'conftest.py')))
 
         recorded = (await store.test_recordings('alpha'))[f'{_TEST_FILE}::test_a']
         assert recorded.inputs.reads == (_CODE, _DATA)
 
+    @pytest.mark.asyncio
     async def test_it_carries_the_interpreter_and_uv_lock_it_ran_under(self, store, repo, tree):
         await _record(store, repo, tree, _observation())
 
@@ -229,6 +232,7 @@ class TestRecordModule:
             _TOOLCHAIN.interpreter, _TOOLCHAIN.uv_lock_blob, _SHA,
         )
 
+    @pytest.mark.asyncio
     async def test_an_observed_read_the_tree_does_not_hold_is_recorded_as_a_read(self, store, repo, tree):
         await _record(store, repo, tree, _observation(reads=('plans/absent.yaml',)))
 
@@ -244,6 +248,7 @@ class TestRecordModule:
         ({'conftests': ('alpha/tests/gone/conftest.py', 'conftest.py')}, recording.RefusalKind.ABSENT, 'alpha/tests/gone/conftest.py'),
         ({'covered': ('alpha/src/alpha/generated.py',)}, recording.RefusalKind.ABSENT, 'alpha/src/alpha/generated.py'),
     ])
+    @pytest.mark.asyncio
     async def test_an_unrecordable_test_is_refused_with_its_reason(self, store, repo, tree, changed, kind, named):
         observed = _observation(**changed)
 
@@ -255,6 +260,7 @@ class TestRecordModule:
         assert named in refused.reason
         assert await store.test_recordings('alpha') == {}
 
+    @pytest.mark.asyncio
     async def test_the_outcome_counts_refusals_by_reason_and_lists_the_unkeyable_tests(self, store, repo, tree):
         outcome = await _record(
             store, repo, tree,
@@ -270,6 +276,7 @@ class TestRecordModule:
             (f'{_TEST_FILE}::test_d', 'unkeyable input: connect 10.0.0.1:80'),
         ]
 
+    @pytest.mark.asyncio
     async def test_a_second_call_replaces_the_modules_earlier_recordings(self, store, repo, tree):
         await _record(store, repo, tree, _observation('test_a'), _observation('test_b'))
 
@@ -377,12 +384,14 @@ async def _keys_at(round_trip: _RoundTrip, store: registry.Registry, tree_name: 
 
 
 class TestRoundTrip:
+    @pytest.mark.asyncio
     async def test_the_green_unmarked_keyable_tests_key_at_their_recorded_tree(self, round_trip, store):
         keyed = await _keys_at(round_trip, store, 'base')
 
         assert set(keyed) == {f'{_T}1', f'{_T}2'}
         assert None not in keyed.values()
 
+    @pytest.mark.asyncio
     async def test_an_unkeyable_a_marked_and_a_skipped_test_have_no_recording(self, round_trip, store):
         await _keys_at(round_trip, store, 'base')
 
@@ -390,9 +399,11 @@ class TestRoundTrip:
 
         assert recorded == {}
 
+    @pytest.mark.asyncio
     async def test_a_branch_edit_to_the_test_file_ignores_the_recording(self, round_trip, store):
         assert (await _keys_at(round_trip, store, 'test'))[f'{_T}1'] is None
 
+    @pytest.mark.asyncio
     async def test_an_edit_to_code_one_test_ran_moves_only_that_tests_key(self, round_trip, store):
         before = await _keys_at(round_trip, store, 'base')
         after = await _keys_at(round_trip, store, 'code')
@@ -400,6 +411,7 @@ class TestRoundTrip:
         assert after[f'{_T}1'] != before[f'{_T}1']
         assert after[f'{_T}2'] == before[f'{_T}2']
 
+    @pytest.mark.asyncio
     async def test_an_edit_to_a_file_one_test_read_moves_its_key(self, round_trip, store):
         before = await _keys_at(round_trip, store, 'code')
         after = await _keys_at(round_trip, store, 'data')
