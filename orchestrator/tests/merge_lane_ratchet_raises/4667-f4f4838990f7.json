@@ -1,0 +1,18 @@
+{
+  "task_id": "4667",
+  "reason": "Net-additive tests for task 4667 (the claimant heartbeat loop now returns at its first tick after the workflow enters DONE). No source measure rises. test_workflow_claimant.py private_reads 29 -> 39 is the three new tests and their two helpers, which drive the same private heartbeat seam the file's existing tests already drive (the loop has no public surface). There is no public entry to the confirmed done write short of a full run(): _stage_merged_done_write +1 (wf._merge_sha, which _finalise_merged_done reads) and _finish_through_merged_done +1 (wf._finalise_merged_done). test_heartbeat_loop_ends_on_its_own_after_a_confirmed_done_write +3 (_claimant_heartbeat_task x2, _stop_claimant_heartbeat). test_a_tick_that_absorbs_the_stop_cancel_cannot_wedge_teardown_after_done +2 (_stop_claimant_heartbeat, _claimant_heartbeat_task). test_heartbeat_loop_keeps_refreshing_when_the_done_write_fails +3 (_finalise_merged_done, _claimant_heartbeat_task, _stop_claimant_heartbeat).",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_claimant.py",
+      "baseline": 29,
+      "current": 39
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6127,
+      "current": 6137
+    }
+  ]
+}
