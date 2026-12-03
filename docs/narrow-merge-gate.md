@@ -241,8 +241,13 @@ lanes in pick order, high, docs, normal.
   nothing is stacked on it, and it is stacked on nothing.
   `orchestrator/src/orchestrator/merge_lane/docs_landing.py::land_docs_request`
   does four things:
-  - it leases the next free verify host
-    (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire_next_free`);
+  - it leases the local verify host, waiting for it when a code verify holds it
+    (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire_local_when_free`).
+    A narrow gate always runs on the local host, so this is the slot its checks
+    occupy: it never runs beside a local code verify, and no remote is held idle
+    while the checks run locally. A remote that frees during the wait stays free
+    for code verifies. While it waits, `get_merge_queue` shows the request as
+    `awaiting_host`;
   - it merges onto the main tip;
   - it decides the gate on that real merge with
     `orchestrator/src/orchestrator/verify.py::narrow_merge_gate_decision`; a
@@ -252,6 +257,16 @@ lanes in pick order, high, docs, normal.
     is decided again on the rebased tree against the new main tip, as a fresh
     docs-lane merge onto that tip would be, and a docs decision re-runs the docs
     checks there.
+
+  A raise or a cancel after the merge still removes the merge worktree.
+- **The cost to the merger.** The whole landing runs on the merger coroutine,
+  as a train's does: the wait for the local host (up to one code verify), the
+  merge, the docs checks and the CAS. Until it ends the merger picks nothing
+  else, not even a high-lane request, and builds no code merge ahead, so a host
+  that frees meanwhile serves only merges already built. A run of docs requests
+  lands one at a time. This is accepted while docs requests are rare beside
+  code requests. Moving the host wait off the merger is follow-up work, for
+  when `merge_heartbeat` occupancy shows the idle slot time is material.
 - **Overtaking.** A docs-lane request may therefore land ahead of code requests
   dispatched before it. To each of them the landing is one more move of main,
   which their re-verify gate meets as it meets any other. Where that gate
@@ -273,7 +288,13 @@ lanes in pick order, high, docs, normal.
   docs landing at three points: once its host slot is granted, before each
   docs verify, and before each advance of main. A held request goes back to
   the docs lane and main does not move. A docs verify already running is not
-  killed: its result is discarded at the next point.
+  killed: its result is discarded at the next point. One window stays open.
+  In-process advances of main take turns
+  (`orchestrator/src/orchestrator/git_ops.py::GitOps.advance_main`), so the
+  last halt check can pass while the docs advance waits for a code request's
+  advance to finish. A halt that arrives in that wait does not stop the docs
+  advance, and neither does a WIP halt raised by the code request's advance.
+  The window is one advance of main long.
 - **Where the lane shows.** The lane is on `merge_queued`, `merge_finalized`,
   the `merge_heartbeat` head of line, `get_merge_queue` entries and
   `merge_status`'s live answer.

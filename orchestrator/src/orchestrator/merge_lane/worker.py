@@ -3589,11 +3589,13 @@ class _WorkerDocsLandingPorts:
         self._allocator = worker._ensure_host_allocator(req.config)
         self._branch_tip: str | None = None
 
-    async def lease_next_host(self) -> HostLease:
+    async def lease_local_host(self) -> HostLease:
         local = functools.partial(placeholder_local_runner, self._req.worktree, self._req, self._worker._verifier)
-        if self._allocator.free_host_count() == 0:
-            logger.info('Task %s: docs-lane landing waits for the next free verify host', self._req.task_id)
-        return await self._allocator.acquire_next_free(local, policy=self._req.config.verify_host_policy)
+        self._worker._docs_awaiting_host = self._req.request_id
+        try:
+            return await self._allocator.acquire_local_when_free(local)
+        finally:
+            self._worker._docs_awaiting_host = None
 
     async def release_host(self, lease: HostLease) -> None:
         await self._allocator.release(lease)
@@ -5290,6 +5292,8 @@ class SpeculativeMergeWorker:
         # None until first _ensure_host_allocator(config) call — lazily built
         # because config arrives per-MergeRequest, not at __init__ time.
         self._host_allocator: HostAllocator | None = None
+        # The docs-lane request whose landing waits for the local verify host, shown as awaiting_host.
+        self._docs_awaiting_host: str | None = None
         # Tests supply verify hosts here; production builds them from config.
         self._remote_runners: tuple[VerifyRunner, ...] | None = (
             None if remote_runners is None else tuple(remote_runners)
@@ -8930,6 +8934,8 @@ class SpeculativeMergeWorker:
             (plans/merge-pool-batches-prd.md §6.1).
         State values: queued, merging, awaiting_host, awaiting_verify,
           dispatching, verifying, passthrough, gate_reverify, finalizing.
+          awaiting_host also marks a docs-lane request whose landing waits
+          for the local verify host (task 10996).
           A request still waiting for the merger whose outcome is already
           decided (its future resolved or cancelled) is never listed.
           (task 2435 kappa-b: 'remerging' collapsed into 'merging' now that
@@ -9073,7 +9079,7 @@ class SpeculativeMergeWorker:
             _obj = self._live_items[_rid]
             if isinstance(_obj, MergeRequest):
                 entries.append(_entry(
-                    _obj, _REGISTRY_STATE_TO_WIRE[_state],
+                    _obj, self._request_wire_state(_rid, _state),
                     worktree_path=None, position=len(entries),
                 ))
             elif isinstance(_obj, InflightEntry):
@@ -10779,6 +10785,12 @@ class SpeculativeMergeWorker:
                 req.request_id, ItemLifecycleState.MERGING,
                 ItemLifecycleState.AWAITING_VERIFY, live_obj=decided,
             )
+
+    def _request_wire_state(self, request_id: str, state: ItemLifecycleState) -> str:
+        """The snapshot state of a request not yet merged: 'awaiting_host' while its docs landing waits for a host."""
+        if request_id == self._docs_awaiting_host:
+            return 'awaiting_host'
+        return _REGISTRY_STATE_TO_WIRE[state]
 
     def _docs_landing_halted(self) -> bool:
         """Whether a halt holds a docs landing: the operator halt or the restart drain's admission halt."""

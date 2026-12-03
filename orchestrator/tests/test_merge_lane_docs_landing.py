@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
-import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -30,7 +29,7 @@ from _poll_responsive import poll_responsive
 from _recording_event_store import _RecordingEventStore
 from _reverify_gate_fixtures import GIT_CONFIG, git, merge_request
 
-from orchestrator.config import MergeDeepConfig, OrchestratorConfig
+from orchestrator.config import MergeDeepConfig, OrchestratorConfig, VerifyHostPolicy
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps
 from orchestrator.merge_lane import MergeLane, MergeOutcome, intake
@@ -88,6 +87,7 @@ class _Ports:
     advances: list[Advance] = dataclasses.field(default_factory=list)
     decided: Decided | None = None
     abandon: bool = False
+    stall_verify: bool = False
     halt_after: str | None = None
     halt_after_nth: int = 1
     calls: list[tuple[Any, ...]] = dataclasses.field(default_factory=list)
@@ -96,8 +96,8 @@ class _Ports:
     def names(self) -> list[str]:
         return [call[0] for call in self.calls]
 
-    async def lease_next_host(self) -> HostLease:
-        self.calls.append(('lease_next_host',))
+    async def lease_local_host(self) -> HostLease:
+        self.calls.append(('lease_local_host',))
         return _LEASE
 
     async def release_host(self, lease: HostLease) -> None:
@@ -127,6 +127,8 @@ class _Ports:
         self, req: MergeRequest, merge: DocsMerge, lease: HostLease, gate: DecidedGate,
     ) -> MergeOutcome | None:
         self.calls.append(('verify', merge.merge_sha, gate, lease))
+        if self.stall_verify:
+            await asyncio.Event().wait()
         return self.verdicts.pop(0) if self.verdicts else None
 
     async def advance(self, req: MergeRequest, merge: DocsMerge, expected_main: str) -> AdvanceOutcome:
@@ -222,7 +224,7 @@ class TestADocsOnlyRequestLandsOnTheMainTip:
         [merge] = ports.merges
         assert result == DocsSettled(MergeOutcome('done', merge_sha=merge.merge_sha))
         assert ports.names() == [
-            'lease_next_host', 'main_sha', 'merge_onto', 'verify', 'advance', 'settle', 'release_host',
+            'lease_local_host', 'main_sha', 'merge_onto', 'verify', 'advance', 'settle', 'release_host',
         ]
         assert ports.calls[2] == ('merge_onto', main)
         [gate] = _verified_gates(ports)
@@ -237,7 +239,7 @@ class TestADocsOnlyRequestLandsOnTheMainTip:
         result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
 
         assert result == DocsSettled(MergeOutcome('already_merged'))
-        assert ports.names() == ['lease_next_host', 'main_sha', 'merge_onto', 'release_host']
+        assert ports.names() == ['lease_local_host', 'main_sha', 'merge_onto', 'release_host']
 
     async def test_a_red_docs_verify_settles_red_with_no_advance(self, scene: _Scene) -> None:
         red = MergeOutcome('blocked', reason='docs checks failed')
@@ -364,15 +366,44 @@ class TestItsOwnCasLoop:
         assert 'discard' in ports.names() and ports.names()[-1] == 'release_host'
 
 
+class TestALandingThatRaisesDiscardsItsMerge:
+
+    async def test_an_advance_that_raises_discards_the_merge_and_releases_the_host(self, scene: _Scene) -> None:
+        async def raises(_merge: DocsMerge, _expected_main: str) -> AdvanceOutcome:
+            raise RuntimeError('advance raised')
+        ports = scene.ports()
+        ports.advances = [ports.rebase_after_main_moves({'docs/n.md': 'n\n'}), raises]
+
+        with pytest.raises(RuntimeError, match='advance raised'):
+            await land_docs_request(ports, scene.request(), max_cas_retries=3)
+
+        [merge] = ports.merges
+        assert ports.names()[-2:] == ['discard', 'release_host']
+        assert not merge.merge_wt.exists()
+
+    async def test_a_landing_cancelled_during_its_verify_discards_the_merge(self, scene: _Scene) -> None:
+        ports = scene.ports(stall_verify=True)
+        landing = asyncio.ensure_future(land_docs_request(ports, scene.request(), max_cas_retries=3))
+        await poll_responsive(lambda: 'verify' in ports.names(), timeout=_SETTLE_SECS, label='the verify to start')
+
+        landing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await landing
+
+        [merge] = ports.merges
+        assert ports.names()[-2:] == ['discard', 'release_host']
+        assert not merge.merge_wt.exists()
+
+
 class TestAHaltHoldsTheLanding:
 
     async def test_a_halt_once_the_host_is_granted_holds_it_before_any_git_work(self, scene: _Scene) -> None:
-        ports = scene.ports(halt_after='lease_next_host')
+        ports = scene.ports(halt_after='lease_local_host')
 
         result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
 
         assert result == DocsHeld()
-        assert ports.names() == ['lease_next_host', 'release_host']
+        assert ports.names() == ['lease_local_host', 'release_host']
 
     async def test_a_halt_after_the_merge_holds_it_before_the_verify(self, scene: _Scene) -> None:
         ports = scene.ports(halt_after='merge_onto')
@@ -458,11 +489,8 @@ class _Lane:
     async def outcome(self, req: MergeRequest) -> MergeOutcome:
         return await wait_responsive(req.result, timeout=_SETTLE_SECS, label=f'{req.task_id} outcome')
 
-    async def docs_waiting_for_a_host(
-        self, caplog: pytest.LogCaptureFixture,
-    ) -> tuple[MergeRequest, MergeRequest, MergeRequest]:
-        """Code requests A and B verifying on both hosts, held, and docs-only D waiting for one of them."""
-        caplog.set_level(logging.INFO, logger='orchestrator.merge_lane')
+    async def docs_waiting_for_a_host(self) -> tuple[MergeRequest, MergeRequest, MergeRequest]:
+        """Code requests A (local) and B (remote) verifying, held, and docs-only D waiting for the local host."""
         req_a = await self.submit('dl-a', _CODE_CHANGE)
         await poll_responsive(lambda: self.state_of(req_a) == 'verifying', timeout=_SETTLE_SECS, label='A to verify')
         req_b = await self.submit('dl-b', {'pkg/src/pkg/second.py': 'second = 1\n'})
@@ -470,10 +498,8 @@ class _Lane:
         req_d = await self.submit('dl-d', _DOCS_CHANGE)
         assert req_d.lane == 'docs'
         await poll_responsive(
-            lambda: any(_waits_for_a_host(record, req_d) for record in caplog.records),
-            timeout=_SETTLE_SECS, label='D to wait for a host',
+            lambda: self.state_of(req_d) == 'awaiting_host', timeout=_SETTLE_SECS, label='D to wait for a host',
         )
-        assert self.state_of(req_d) == 'merging'
         return req_a, req_b, req_d
 
     async def held_back(self, req: MergeRequest) -> None:
@@ -487,16 +513,12 @@ class _Lane:
         return [row for row in self.rows(EventType.merge_gate_resolution, req) if row['decided_by'] == 'docs_lane']
 
 
-def _waits_for_a_host(record: logging.LogRecord, req: MergeRequest) -> bool:
-    message = record.getMessage()
-    return req.task_id in message and 'waits for the next free verify host' in message
-
-
 @contextlib.asynccontextmanager
 async def _running_lane(
-    scene: _Scene, *, enabled: bool = True, held: dict[str, asyncio.Event] | None = None, **lane_options: Any,
+    scene: _Scene, *, enabled: bool = True, held: dict[str, asyncio.Event] | None = None,
+    verify_host_policy: VerifyHostPolicy = 'prefer_local', **lane_options: Any,
 ) -> AsyncIterator[_Lane]:
-    """The lane running over *scene*'s repo; each task in *held* verifies only once its event is set.
+    """The lane running over *scene*'s repo; each task in *held* verifies locally only once its event is set.
 
     *lane_options* go to the ``MergeLane`` constructor.
     """
@@ -515,7 +537,7 @@ async def _running_lane(
     )
     config = scene.config(
         enabled=enabled, merge_deep=MergeDeepConfig(chain_cap=0), merge_verify_breadth='full',
-    )
+    ).model_copy(update={'verify_host_policy': verify_host_policy})
     running = asyncio.ensure_future(lane.run())
     try:
         yield _Lane(lane, queue, scene.repo, scene.git_ops, config, store, recorder, remote_release)
@@ -533,8 +555,7 @@ async def _running_lane(
 class TestADocsLaneRequestLandsPastAVerifyingCodeRequest:
 
     async def test_it_lands_first_and_the_code_request_clears_the_docs_delta_gate(self, scene: _Scene) -> None:
-        a_release = asyncio.Event()
-        async with _running_lane(scene, held={'dl-a': a_release}) as run:
+        async with _running_lane(scene, verify_host_policy='prefer_remote') as run:
             req_a = await run.submit('dl-a', _CODE_CHANGE)
             await poll_responsive(lambda: run.state_of(req_a) == 'verifying', timeout=_SETTLE_SECS, label='A to verify')
             req_d = await run.submit('dl-d', _DOCS_CHANGE)
@@ -548,7 +569,7 @@ class TestADocsLaneRequestLandsPastAVerifyingCodeRequest:
             [gate] = run.rows(EventType.merge_gate_resolution, req_d)
             assert (gate['resolution'], gate['decided'], gate['decided_by']) == ('docs_gate', 'docs_gate', 'docs_lane')
 
-            a_release.set()
+            run.remote_release.set()
             outcome_a = await run.outcome(req_a)
 
         assert outcome_a.status == 'done', outcome_a
@@ -627,13 +648,11 @@ _TWO_IN_FLIGHT = 2
 @pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
 class TestAHaltHoldsADocsLandingWaitingForAHost:
 
-    async def test_an_operator_halt_sends_it_back_to_the_docs_lane_with_main_unmoved(
-        self, scene: _Scene, caplog: pytest.LogCaptureFixture,
-    ) -> None:
+    async def test_an_operator_halt_sends_it_back_to_the_docs_lane_with_main_unmoved(self, scene: _Scene) -> None:
         held = {task_id: asyncio.Event() for task_id in _RELEASES}
         async with _running_lane(scene, held=held, speculation_depth=_TWO_IN_FLIGHT) as run:
             seed = git(run.repo, 'rev-parse', 'main')
-            _req_a, _req_b, req_d = await run.docs_waiting_for_a_host(caplog)
+            _req_a, _req_b, req_d = await run.docs_waiting_for_a_host()
 
             run.lane.operator_halt('main broke')
             await run.held_back(req_d)
@@ -650,12 +669,10 @@ class TestAHaltHoldsADocsLandingWaitingForAHost:
 
         assert outcome_d.status == 'done', outcome_d
 
-    async def test_an_admission_halt_sends_it_back_while_the_code_verify_lands(
-        self, scene: _Scene, caplog: pytest.LogCaptureFixture,
-    ) -> None:
+    async def test_an_admission_halt_sends_it_back_while_the_code_verify_lands(self, scene: _Scene) -> None:
         held = {task_id: asyncio.Event() for task_id in _RELEASES}
         async with _running_lane(scene, held=held, speculation_depth=_TWO_IN_FLIGHT) as run:
-            req_a, _req_b, req_d = await run.docs_waiting_for_a_host(caplog)
+            req_a, _req_b, req_d = await run.docs_waiting_for_a_host()
 
             run.lane.halt_admission('restart drain')
             held['dl-a'].set()

@@ -2393,37 +2393,40 @@ class TestAcquireStampsRunnerReason:
 
 
 # ---------------------------------------------------------------------------
-# 10996: acquire_next_free hands a released slot straight to a waiting claimant
+# 10996: acquire_local_when_free hands a released local slot straight to a waiting claimant
 # ---------------------------------------------------------------------------
 
 
-async def _parked(alloc, *, policy: str = 'prefer_local'):
-    """Start an acquire_next_free claimant and run the loop until it waits."""
+async def _parked(alloc):
+    """Start an acquire_local_when_free claimant and run the loop until it waits."""
     import asyncio
 
-    claimant = asyncio.create_task(alloc.acquire_next_free(_local_factory, policy=policy))
+    claimant = asyncio.create_task(alloc.acquire_local_when_free(_local_factory))
     for _ in range(3):
         await asyncio.sleep(0)
-    assert not claimant.done(), 'the claimant took a slot while every slot was busy'
+    assert not claimant.done(), 'the claimant took a slot while the local slot was held'
     return claimant
 
 
 @pytest.mark.asyncio
-class TestAcquireNextFree:
-    """A claimant waiting on ``acquire_next_free`` gets the next released slot first."""
+class TestAcquireLocalWhenFree:
+    """A claimant waiting on ``acquire_local_when_free`` gets the released local slot first, never a remote."""
 
-    async def test_a_free_slot_is_leased_at_once_by_the_policy(self):
+    async def test_a_free_local_slot_is_leased_at_once_as_a_local_only_caller(self):
         from orchestrator.merge_verify_facts import RunnerReason
         from orchestrator.verify_runner import HostAllocator
 
         alloc = HostAllocator([_FakeRemoteRunner('laptop')])
 
-        lease = await alloc.acquire_next_free(_local_factory, policy='prefer_remote')
+        lease = await alloc.acquire_local_when_free(_local_factory)
 
-        assert lease.name == 'laptop'
-        assert lease.reason is RunnerReason.PREFER_REMOTE_FREE
+        assert (lease.name, lease.is_local) == ('local', True)
+        assert lease.reason is RunnerReason.LOCAL_ONLY_RULE
+        assert not alloc.is_busy('laptop')
 
-    async def test_a_released_slot_goes_to_the_waiter_and_never_reads_free(self):
+    async def test_a_free_remote_is_never_leased_to_the_waiter(self):
+        import asyncio
+
         from orchestrator.verify_runner import HostAllocator
 
         alloc = HostAllocator([_FakeRemoteRunner('laptop')])
@@ -2433,12 +2436,28 @@ class TestAcquireNextFree:
         claimant = await _parked(alloc)
 
         await alloc.release(remote)
+        await asyncio.sleep(0)
+
+        assert not claimant.done()
+        assert alloc.free_host_count() == 1 and not alloc.is_busy('laptop')
+
+    async def test_a_released_local_slot_goes_to_the_waiter_and_never_reads_free(self):
+        from orchestrator.merge_verify_facts import RunnerReason
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([_FakeRemoteRunner('laptop')])
+        local = alloc.acquire_local(_local_factory)
+        remote = alloc.acquire_remote()
+        assert local is not None and remote is not None
+        claimant = await _parked(alloc)
+
+        await alloc.release(local)
 
         assert alloc.free_host_count() == 0
-        assert await alloc.acquire(_local_factory, policy='prefer_remote') is None
+        assert alloc.acquire_local(_local_factory) is None
         lease = await claimant
-        assert (lease.name, lease.is_local) == ('laptop', False)
-        assert alloc.is_busy('laptop')
+        assert (lease.name, lease.is_local, lease.reason) == ('local', True, RunnerReason.LOCAL_ONLY_RULE)
+        assert alloc.is_busy('local')
 
     async def test_a_released_local_slot_is_built_by_the_waiter_s_factory(self):
         from orchestrator.verify_runner import HostAllocator
@@ -2505,30 +2524,12 @@ class TestAcquireNextFree:
         assert (await second).is_local
         assert alloc.free_host_count() == 0
 
-    async def test_a_quarantined_remote_is_not_handed_to_the_waiter(self):
-        from orchestrator.verify_runner import HostAllocator
-
-        alloc = HostAllocator([_FakeRemoteRunner('laptop')], quarantine=set())
-        local = alloc.acquire_local(_local_factory)
-        remote = alloc.acquire_remote()
-        assert local is not None and remote is not None
-        claimant = await _parked(alloc)
-
-        await alloc.quarantine_and_release(remote)
-
-        assert not claimant.done()
-        assert alloc.is_quarantined('laptop') and not alloc.is_busy('laptop')
-        await alloc.release(local)
-        assert (await claimant).is_local
-
     async def test_a_repeated_release_of_the_previous_lease_leaves_the_claimant_s_slot_held(self):
         from orchestrator.verify_runner import HostAllocator
 
-        laptop = _FakeRemoteRunnerCancellable('laptop', cancel_rc=0)
-        alloc = HostAllocator([laptop])
-        local = alloc.acquire_local(_local_factory)
-        previous = alloc.acquire_remote()
-        assert local is not None and previous is not None
+        alloc = HostAllocator([])
+        previous = alloc.acquire_local(_local_factory)
+        assert previous is not None
         claimant = await _parked(alloc)
         await alloc.release(previous)
         handed = await claimant
@@ -2536,7 +2537,6 @@ class TestAcquireNextFree:
         await alloc.release(previous)
         assert await alloc.cancel_and_release(previous) is True
 
-        assert alloc.is_busy('laptop') and alloc.free_host_count() == 0
-        assert laptop.cancel_verify_called == 0, "a superseded lease cancelled the claimant's verify"
+        assert alloc.is_busy('local') and alloc.free_host_count() == 0
         await alloc.release(handed)
         assert alloc.free_host_count() == 1

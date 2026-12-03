@@ -1,16 +1,19 @@
 """How a docs-lane request lands: verified alone on the main tip, landed through its own CAS.
 
 A docs-lane request never joins the speculative chain (task 10996). It holds the
-next free verify host for the whole landing, merges onto the main tip, and runs
-the docs checks only when the narrow gate decides that real merge is docs-only;
-any other decision returns it to the normal lane. When main moves under it, the
+local verify host, where a narrow gate's checks run, for the whole landing,
+merges onto the main tip, and runs the docs checks only when the narrow gate
+decides that real merge is docs-only; any other decision returns it to the
+normal lane. When main moves under it, the
 docs gate is decided again on the rebased tree against the new main tip, as a
 fresh docs-lane merge onto that tip would be. Only a miss in the request's own
 change returns it. An operator or admission halt holds the landing before main
-advances. Rationale: docs/narrow-merge-gate.md.
+advances. A landing that raises or is cancelled after its merge still discards
+the merge worktree. Rationale: docs/narrow-merge-gate.md.
 """
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,8 +70,8 @@ _Ending = TypeVar('_Ending', bound=DocsLandingResult)
 class DocsLandingPorts(Protocol):
     """What a docs landing needs from the merge worker."""
 
-    async def lease_next_host(self) -> HostLease:
-        """The next free verify host: ``verify_runner.py::HostAllocator.acquire_next_free``."""
+    async def lease_local_host(self) -> HostLease:
+        """The local verify host, once free: ``verify_runner.py::HostAllocator.acquire_local_when_free``."""
         ...
 
     async def release_host(self, lease: HostLease) -> None:
@@ -113,14 +116,24 @@ class DocsLandingPorts(Protocol):
 async def land_docs_request(
     ports: DocsLandingPorts, req: MergeRequest, *, max_cas_retries: int,
 ) -> DocsLandingResult:
-    """Land *req* alone on the main tip, holding the next free verify host until the landing ends."""
-    lease = await ports.lease_next_host()
+    """Land *req* alone on the main tip, holding the local verify host until the landing ends."""
+    lease = await ports.lease_local_host()
     try:
         if ports.halted():
             return DocsHeld()
         merge = await ports.merge_onto(req, await ports.main_sha())
         if isinstance(merge, Decided):
             return DocsSettled(merge.outcome)
+        return await _land_merge(ports, req, lease, merge, max_cas_retries)
+    finally:
+        await ports.release_host(lease)
+
+
+async def _land_merge(
+    ports: DocsLandingPorts, req: MergeRequest, lease: HostLease, merge: DocsMerge, max_cas_retries: int,
+) -> DocsLandingResult:
+    """Verify and advance *merge*; a raise or cancel discards its worktree, which every rebased candidate shares."""
+    try:
         gate = await narrow_merge_gate_decision(
             merge.merge_wt, req.config, base_sha=merge.base_sha, merge_sha=merge.merge_sha,
         )
@@ -128,8 +141,10 @@ async def land_docs_request(
         if ending is not None:
             return await _discarded(ports, merge, ending)
         return await _advance_until_settled(ports, req, lease, merge, max_cas_retries)
-    finally:
-        await ports.release_host(lease)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            await ports.discard(merge)
+        raise
 
 
 async def _docs_verify(
@@ -158,7 +173,7 @@ async def _advance_until_settled(
         if advance.result not in ('cas_failed', 'rebased_pending_reverify'):
             return DocsSettled(await ports.settle(req, candidate, advance))
         if retries >= max_cas_retries:
-            return await _discarded(ports, candidate, _cas_exhausted(advance, retries))
+            return await _discarded(ports, candidate, _retries_exhausted(advance, retries))
         retries += 1
         if advance.result == 'cas_failed':
             expected_main = await ports.main_sha()
@@ -201,9 +216,9 @@ def _docs_miss(gate: NarrowGateDecision, docs_paths: Sequence[str]) -> GateMiss:
     return GateMiss(MissReason.NOT_ALLOWLISTED, path)
 
 
-def _cas_exhausted(advance: AdvanceOutcome, retries: int) -> DocsSettled:
+def _retries_exhausted(advance: AdvanceOutcome, retries: int) -> DocsSettled:
     return DocsSettled(MergeOutcome(
-        'blocked', reason=f'Docs-lane advance failed: cas_failed ({advance.result} after {retries} retries)',
+        'blocked', reason=f'Docs-lane advance did not settle after {retries} retries (last: {advance.result})',
     ))
 
 

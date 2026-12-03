@@ -4585,7 +4585,7 @@ def _with_reason(lease: HostLease | None, reason: RunnerReason) -> HostLease | N
 
 @dataclass(eq=False)
 class _SlotClaim:
-    """A claimant parked in :meth:`HostAllocator.acquire_next_free`."""
+    """A claimant parked in :meth:`HostAllocator.acquire_local_when_free`."""
 
     local_factory: Any
     lease: asyncio.Future[HostLease]
@@ -4733,17 +4733,17 @@ class HostAllocator:
             case _:
                 assert_never(policy)
 
-    async def acquire_next_free(
-        self, local_factory: Any, *, policy: VerifyHostPolicy,
-    ) -> HostLease:
-        """Acquire a slot by *policy*, or wait for the next slot that becomes acquirable.
+    async def acquire_local_when_free(self, local_factory: Any) -> HostLease:
+        """Acquire the local slot, waiting for it to be released when it is held.
 
-        A waiting claimant is handed that slot directly, longest-waiting first,
-        so the slot never reads free in between and no :meth:`acquire` can take
-        it first.  Cancelling the wait withdraws the claim, giving back a slot
-        already handed over.
+        For a local-only caller, whose work runs on this host whatever slot it
+        held: leasing a remote would idle that remote and still run beside the
+        local slot's holder.  A released local slot is handed to the
+        longest-waiting claimant directly, so it never reads free in between and
+        no :meth:`acquire` can take it first.  Cancelling the wait withdraws the
+        claim, giving back a slot already handed over.
         """
-        lease = await self.acquire(local_factory, policy=policy)
+        lease = _with_reason(self.acquire_local(local_factory), RunnerReason.LOCAL_ONLY_RULE)
         if lease is not None:
             return lease
         claim = _SlotClaim(local_factory, asyncio.get_running_loop().create_future())
@@ -4763,27 +4763,21 @@ class HostAllocator:
                 self._free(lease.name)
 
     def _offer(self, name: str) -> None:
-        """Hand slot *name*, while acquirable, to the longest-waiting live claimant."""
-        while self._claimants and self._is_acquirable(name):
+        """Hand slot *name*, when it is the free local slot, to the longest-waiting live claimant."""
+        while name == self._local_name and self._claimants and self._is_acquirable(name):
             claim = self._claimants.popleft()
             if claim.lease.done():
                 continue
             try:
-                lease = self._handover_lease(name, claim.local_factory)
+                lease = HostLease(
+                    name=name, runner=claim.local_factory(), is_local=True, reason=RunnerReason.LOCAL_ONLY_RULE,
+                )
             except Exception as exc:
                 claim.lease.set_exception(exc)
                 continue
             self._slots[name] = _SLOT_BUSY
             self._handed_over[name] = lease
             claim.lease.set_result(lease)
-
-    def _handover_lease(self, name: str, local_factory: Any) -> HostLease:
-        if name == self._local_name:
-            reason = self._local_fallback_reason()
-            return HostLease(name=name, runner=local_factory(), is_local=True, reason=reason)
-        return HostLease(
-            name=name, runner=self._remote_runners[name], is_local=False, reason=RunnerReason.LOCAL_BUSY,
-        )
 
     def _admits(self, lease: HostLease) -> bool:
         """False for a superseded lease on a slot since handed to a claimant.
@@ -4850,12 +4844,9 @@ class HostAllocator:
         host eligible for :meth:`acquire_remote` again — no restart required.
 
         Clearing a name that is not in the quarantine (including names that
-        were never quarantined) is a safe no-op.  A FREE slot it makes
-        eligible goes to a claimant waiting in :meth:`acquire_next_free`.
+        were never quarantined) is a safe no-op.
         """
         self._quarantine.discard(name)
-        if name in self._slots:
-            self._offer(name)
 
     def readmit(self, name: str, *, expect_epoch: int | None = None) -> bool:
         """Fully re-engage host *name* in the pool: un-quarantine AND un-PARK.
