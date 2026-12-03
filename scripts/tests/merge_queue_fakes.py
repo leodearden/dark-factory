@@ -244,6 +244,11 @@ class FakeMergeQueue:
             self.after_landing(self.repo, self.branch, self.worktree)
 
 
+def main_tip(repo):
+    """The commit *repo*'s main points at."""
+    return git(repo, "rev-parse", "main").strip()
+
+
 def _rev_parse(repo, rev):
     """*rev*'s sha in *repo*, or None when it does not resolve."""
     proc = subprocess.run(
