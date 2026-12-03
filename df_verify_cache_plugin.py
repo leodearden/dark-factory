@@ -4,13 +4,25 @@ enforced on the task role (plans/verify-result-cache-prd.md § Per-test tier).
 """
 from __future__ import annotations
 
+import builtins
+import functools
+import importlib.util
+import inspect
+import io
 import ipaddress
 import os
+import pathlib
 import socket
-from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+import subprocess
+import sys
+import sysconfig
+import tempfile
+from collections.abc import Callable, Collection, Generator, Mapping
+from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from pathlib import Path
+from types import FrameType
+from typing import Any
 
 import pytest
 
@@ -29,6 +41,15 @@ _MARKER_LINE = (
 )
 _KERNEL_ROOTS = (Path('/proc'), Path('/sys'), Path('/dev'))
 _SWITCH_VALUES = ('0', '1')
+_INFRASTRUCTURE_PACKAGES = (
+    '_pytest', 'pytest', 'pluggy', 'xdist', 'execnet', 'coverage', 'pytest_cov', 'pytest_timeout',
+)
+_INFRASTRUCTURE_ROOT_FILES = ('df_pytest_isolation.py', 'df_pytest_child_env.py', 'df_verify_cache_plugin.py')
+_ENFORCEMENT_ADVICE = (
+    'A test that reads outside the tracked tree, runs a subprocess in the repository or opens a network '
+    f'connection must declare it with @pytest.mark.{REPO_STATE_MARKER} '
+    '(plans/verify-result-cache-prd.md § Per-test tier).'
+)
 
 
 class ReadClass(StrEnum):
@@ -158,10 +179,301 @@ def modes_from_environ(environ: Mapping[str, str]) -> Modes:
 
 
 def arm_verify_cache_plugin(config: pytest.Config) -> None:
-    """Register the ``repo_state`` marker, from every test root's ``pytest_configure``."""
+    """Register the ``repo_state`` marker, and the observer when the environment
+    asks to record or enforce, from every test root's ``pytest_configure``."""
     if config.pluginmanager.has_plugin(PLUGIN_NAME) or _MARKER_LINE in config.getini('markers'):
         return
     config.addinivalue_line('markers', _MARKER_LINE)
+    modes = modes_from_environ(os.environ)
+    if not modes.inert:
+        config.pluginmanager.register(_VerifyCachePlugin(modes), PLUGIN_NAME)
+
+
+Classify = Callable[[ObservationScope], Access]
+
+
+@dataclass
+class _ItemObservation:
+    """One item's accesses, held unclassified until a phase ends with the scope known."""
+
+    pending: list[Classify] = field(default_factory=list)
+    classified: int = 0
+    accesses: dict[str, tuple[Access, ...]] = field(default_factory=dict)
+    outcomes: dict[str, str] = field(default_factory=dict)
+
+    def close_phase(self, when: str, scope: ObservationScope) -> tuple[Access, ...]:
+        new = self.pending[self.classified:]
+        self.classified += len(new)
+        self.accesses[when] = tuple(dict.fromkeys(classify(scope) for classify in new))
+        return self.accesses[when]
+
+
+class _VerifyCachePlugin:
+    """Observes each item's reads, spawns and connections, and fails a passing
+    phase with an unkeyable one when enforcing."""
+
+    def __init__(self, modes: Modes) -> None:
+        self._modes = modes
+        self._environment_roots = _environment_roots()
+        self._origins = _OriginIndex(self._environment_roots)
+        self._bound: set[int] = set()
+        self._scope: ObservationScope | None = None
+        self._observation: _ItemObservation | None = None
+
+    @pytest.fixture(scope='session', autouse=True)
+    def _df_verify_cache_scope(self, tmp_path_factory: pytest.TempPathFactory) -> ObservationScope:
+        self._scope = ObservationScope(
+            repo_root=REPO_ROOT,
+            test_tmp=tmp_path_factory.getbasetemp(),
+            system_tmp=Path(tempfile.gettempdir()),
+            environment_roots=self._environment_roots,
+            tracked=_tracked_paths(REPO_ROOT),
+        )
+        return self._scope
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_protocol(
+        self, item: pytest.Item, nextitem: pytest.Item | None,
+    ) -> Generator[None, object, object]:
+        self._observation = _ItemObservation()
+        saved = _install_patches(self)
+        try:
+            return (yield)
+        finally:
+            _restore_patches(saved)
+            self._observation = None
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_makereport(
+        self, item: pytest.Item, call: pytest.CallInfo[None],
+    ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+        report = yield
+        observation, scope = self._observation, self._scope
+        if observation is None or scope is None:
+            return report
+        unkeyable = [
+            access for access in observation.close_phase(call.when, scope)
+            if access.read_class is ReadClass.UNKEYABLE
+        ]
+        if self._enforced(item, report) and unkeyable:
+            report.outcome = 'failed'
+            report.longrepr = _enforcement_message(item.nodeid, unkeyable)
+        observation.outcomes[call.when] = report.outcome
+        return report
+
+    def note_read(self, frame: FrameType | None, path: Any, *, base: str | None = None) -> None:
+        if not self._watching(frame):
+            return
+        cwd = base or os.getcwd()
+        target = _absolute(os.fsdecode(path), cwd)
+        self._pend(functools.partial(classify_read, target, existed=os.path.exists(target), cwd=Path(cwd)))
+
+    def note_spawn(self, frame: FrameType | None, cwd: Any) -> None:
+        if self._watching(frame):
+            explicit = None if cwd is None else os.fsdecode(cwd)
+            self._pend(functools.partial(classify_subprocess, explicit, process_cwd=Path(os.getcwd())))
+
+    def note_connect(self, frame: FrameType | None, family: int, address: object) -> None:
+        if self._watching(frame):
+            self._pend(functools.partial(classify_connect, family, address, bound=self._bound))
+
+    def note_bind(self, sock: socket.socket) -> None:
+        if sock.family in (socket.AF_INET, socket.AF_INET6):
+            self._bound.add(sock.getsockname()[1])
+
+    def _watching(self, frame: FrameType | None) -> bool:
+        return self._observation is not None and self._origins.attributed(frame)
+
+    def _pend(self, classify: Classify) -> None:
+        observation = self._observation
+        if observation is not None:
+            observation.pending.append(classify)
+
+    def _enforced(self, item: pytest.Item, report: pytest.TestReport) -> bool:
+        return self._modes.enforce and report.passed and item.get_closest_marker(REPO_STATE_MARKER) is None
+
+
+class _Origin(Enum):
+    INFRASTRUCTURE = 'infrastructure'
+    LIBRARY = 'library'
+    TEST = 'test'
+
+
+class _OriginIndex:
+    """Whose code a frame runs: the test harness's, a library's, or the test's
+    own; one classification per file."""
+
+    def __init__(self, environment_roots: tuple[Path, ...]) -> None:
+        self._infrastructure = _infrastructure_roots()
+        self._libraries = tuple(os.fspath(root) for root in environment_roots)
+        self._origins: dict[str, _Origin] = {}
+
+    def attributed(self, frame: FrameType | None) -> bool:
+        """Whether the first non-library frame outward from *frame* is the test's own."""
+        while frame is not None:
+            origin = self._origin(frame.f_code.co_filename)
+            if origin is not _Origin.LIBRARY:
+                return origin is _Origin.TEST
+            frame = frame.f_back
+        return False
+
+    def _origin(self, filename: str) -> _Origin:
+        origin = self._origins.get(filename)
+        if origin is None:
+            origin = self._origins[filename] = self._classify(filename)
+        return origin
+
+    def _classify(self, filename: str) -> _Origin:
+        if any(_under_root(filename, root) for root in self._infrastructure):
+            return _Origin.INFRASTRUCTURE
+        if filename.startswith('<') or any(_under_root(filename, root) for root in self._libraries):
+            return _Origin.LIBRARY
+        return _Origin.TEST
+
+
+def _observed_open(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    @functools.wraps(original)
+    def observed_open(file: Any, mode: Any = 'r', *args: Any, **kwargs: Any) -> Any:
+        if _mode_reads(mode) and not isinstance(file, int):
+            plugin.note_read(sys._getframe(1), file)
+        return original(file, mode, *args, **kwargs)
+    return observed_open
+
+
+def _observed_path_open(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    @functools.wraps(original)
+    def observed_path_open(self: pathlib.Path, mode: Any = 'r', *args: Any, **kwargs: Any) -> Any:
+        if _mode_reads(mode):
+            plugin.note_read(sys._getframe(1), self)
+        return original(self, mode, *args, **kwargs)
+    return observed_path_open
+
+
+def _observed_os_open(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    @functools.wraps(original)
+    def observed_os_open(path: Any, flags: int, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> Any:
+        if _flags_read(flags) and not isinstance(path, int):
+            plugin.note_read(sys._getframe(1), path, base=_dir_fd_path(dir_fd))
+        return original(path, flags, *args, dir_fd=dir_fd, **kwargs)
+    return observed_os_open
+
+
+def _observed_popen_init(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    signature = inspect.signature(original)
+
+    @functools.wraps(original)
+    def observed_popen_init(self: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> None:
+        try:
+            cwd = signature.bind(self, *args, **kwargs).arguments.get('cwd')
+        except TypeError:
+            return original(self, *args, **kwargs)
+        plugin.note_spawn(sys._getframe(1), cwd)
+        return original(self, *args, **kwargs)
+    return observed_popen_init
+
+
+def _observed_connect(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    @functools.wraps(original)
+    def observed_connect(sock: socket.socket, address: Any) -> Any:
+        plugin.note_connect(sys._getframe(1), sock.family, address)
+        return original(sock, address)
+    return observed_connect
+
+
+def _observed_bind(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    @functools.wraps(original)
+    def observed_bind(sock: socket.socket, address: Any) -> None:
+        original(sock, address)
+        plugin.note_bind(sock)
+    return observed_bind
+
+
+#: Every patch the observer installs for one item: owner, attribute, wrapper factory.
+#: asyncio's Unix subprocess transport spawns through subprocess.Popen, so the
+#: Popen patch covers it; asyncio.create_subprocess_* stay unpatched because
+#: orchestrator/tests/_spawn_seam_guard.py fails a test whose seam identity moves.
+_PATCHES: tuple[tuple[object, str, Callable[[Any, _VerifyCachePlugin], Callable[..., Any]]], ...] = (
+    (builtins, 'open', _observed_open),
+    (io, 'open', _observed_open),
+    (pathlib.Path, 'open', _observed_path_open),
+    (os, 'open', _observed_os_open),
+    (subprocess.Popen, '__init__', _observed_popen_init),
+    (socket.socket, 'connect', _observed_connect),
+    (socket.socket, 'connect_ex', _observed_connect),
+    (socket.socket, 'bind', _observed_bind),
+)
+_MISSING = object()
+
+
+def _install_patches(plugin: _VerifyCachePlugin) -> tuple[tuple[object, str, object], ...]:
+    saved = tuple((owner, attribute, vars(owner).get(attribute, _MISSING)) for owner, attribute, _wrap in _PATCHES)
+    for owner, attribute, wrap in _PATCHES:
+        setattr(owner, attribute, wrap(getattr(owner, attribute), plugin))
+    return saved
+
+
+def _restore_patches(saved: tuple[tuple[object, str, object], ...]) -> None:
+    for owner, attribute, original in saved:
+        if original is _MISSING:
+            delattr(owner, attribute)
+        else:
+            setattr(owner, attribute, original)
+
+
+def _mode_reads(mode: object) -> bool:
+    return isinstance(mode, str) and ('r' in mode or '+' in mode)
+
+
+def _flags_read(flags: int) -> bool:
+    if flags & os.O_ACCMODE == os.O_WRONLY:
+        return False
+    return not flags & (os.O_TRUNC | getattr(os, 'O_DIRECTORY', 0))
+
+
+def _dir_fd_path(dir_fd: int | None) -> str | None:
+    if dir_fd is None:
+        return None
+    try:
+        return os.readlink(f'/proc/self/fd/{dir_fd}')
+    except OSError:
+        return None
+
+
+def _enforcement_message(nodeid: str, unkeyable: list[Access]) -> str:
+    listed = '; '.join(access.describe() for access in unkeyable)
+    return f'{nodeid}: unkeyable input — {listed}. {_ENFORCEMENT_ADVICE}'
+
+
+def _environment_roots() -> tuple[Path, ...]:
+    paths = sysconfig.get_paths()
+    candidates = (
+        sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix,
+        paths['purelib'], paths['platlib'], paths['stdlib'], paths['platstdlib'], '/usr',
+    )
+    return tuple(dict.fromkeys(Path(os.path.normpath(candidate)) for candidate in candidates))
+
+
+def _infrastructure_roots() -> tuple[str, ...]:
+    roots = [os.fspath(REPO_ROOT / name) for name in _INFRASTRUCTURE_ROOT_FILES]
+    roots.append(os.path.abspath(__file__))
+    for name in _INFRASTRUCTURE_PACKAGES:
+        spec = importlib.util.find_spec(name)
+        if spec is not None and spec.submodule_search_locations:
+            roots.extend(spec.submodule_search_locations)
+        elif spec is not None and spec.origin:
+            roots.append(spec.origin)
+    return tuple(dict.fromkeys(roots))
+
+
+def _tracked_paths(repo_root: Path) -> frozenset[str]:
+    """The paths git tracks in *repo_root*, read once per session with no GIT_* redirection."""
+    command = ['git', '-C', os.fspath(repo_root), 'ls-files', '-z']
+    env = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
+    done = subprocess.run(command, env=env, capture_output=True, check=False)
+    if done.returncode != 0:
+        stderr = done.stderr.decode(errors='replace').strip()
+        raise pytest.UsageError(f'{" ".join(command)} exited {done.returncode}: {stderr}')
+    return frozenset(path for path in os.fsdecode(done.stdout).split('\0') if path)
 
 
 def _place(target: str, scope: ObservationScope) -> _Place:
@@ -197,8 +509,11 @@ def _absolute(path: str | os.PathLike[str], cwd: str | os.PathLike[str]) -> str:
 
 
 def _under(target: str, root: Path) -> bool:
-    prefix = os.fspath(root)
-    return target == prefix or target.startswith(prefix.rstrip('/') + '/')
+    return _under_root(target, os.fspath(root))
+
+
+def _under_root(target: str, root: str) -> bool:
+    return target == root or target.startswith(root.rstrip('/') + '/')
 
 
 def _is_loopback(host: str) -> bool:
