@@ -8,6 +8,7 @@ repository, because what is held depends on where git places a named commit.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -15,11 +16,17 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _git_fixtures import seed_repo
+from _info_l0_router_fixtures import assignment
 from _orch_helpers import pydantic_spec
 from _review_fixtures import review_aggregation, review_issue
 from _review_loop_harness import review_loop_workflow
+from _workflow_helpers import PLAN, AgentStub, FakeBriefing, FakeMcp
+from _workflow_run import WorkflowRun
 from escalation.queue import EscalationQueue
+from shared.cli_invoke import AgentResult
+from shared.testing_mcp_stub import StubMcpServer
 
+from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, GitQueryFailed
@@ -508,6 +515,65 @@ class TestMergeAndFinaliseFlushesTheQueue:
         assert (filed.severity, filed.status) == ('info', 'pending')
         assert review_issue('alpha')['description'] in filed.detail
         assert _queue(merge.wf) == [queued]
+
+
+class _OneSuggestionReviewer(AgentStub):
+    """Every review finds nothing blocking and one *suggestion*."""
+
+    def __init__(self, suggestion: dict) -> None:
+        super().__init__()
+        self.suggestion = suggestion
+
+    def _reviewer(self, role: str, output_schema: dict | None) -> AgentResult:
+        review = {
+            'reviewer': role, 'verdict': 'ISSUES_FOUND',
+            'issues': [dict(self.suggestion)], 'summary': 'one suggestion',
+        }
+        return AgentResult(success=True, output=json.dumps(review), structured_output=review)
+
+
+class _McpAt(FakeMcp):
+    def __init__(self, url: str) -> None:
+        self._url = url
+
+    @property
+    def url(self) -> str:
+        return self._url
+
+
+def _main_holds_commit(repo: Path, subject: str) -> bool:
+    return subject in _git(repo, 'log', '--format=%s', 'main').splitlines()
+
+
+@pytest.mark.asyncio
+class TestAFullRunFilesSuggestionsOnceTheBranchLands:
+    async def test_a_review_suggestion_reaches_the_curator_once_after_the_merge(
+        self, tmp_path, monkeypatch,
+    ):
+        suggestion = {**review_issue('elsewhere'), 'kind': 'test_quality'}
+        repo = tmp_path / 'repo'
+        main_held_the_task_when_filed: list[bool] = []
+        task_commit = f'Complete {PLAN["steps"][-1]["id"]}'
+
+        def curator(name: str, arguments: dict) -> dict:
+            if name != 'submit_task':
+                return {'success': True}
+            main_held_the_task_when_filed.append(_main_holds_commit(repo, task_commit))
+            return {'ticket': 'tkt-1'}
+
+        with StubMcpServer(stateful=False, tools=curator) as server:
+            run = WorkflowRun(
+                tmp_path, monkeypatch, _OneSuggestionReviewer(suggestion), FakeBriefing(),
+                assignment(), briefing=ReviewBriefing.DIFF_ONLY, router_enabled=True,
+            )
+            run.workflow.mcp = _McpAt(server.url)
+
+            outcome = await run.run()
+
+        assert outcome is WorkflowOutcome.DONE
+        assert main_held_the_task_when_filed == [True]
+        [filed] = server.tool_call_arguments('submit_task')
+        assert suggestion['description'] in json.dumps(filed)
 
 
 def _locked_module_suggestion(**overrides: str) -> dict:
