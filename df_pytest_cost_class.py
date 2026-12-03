@@ -115,7 +115,47 @@ def _python_module(argv: Sequence[str]) -> str | None:
 def classify_spawn(
     argv: Sequence[str], *, path_env: str, repo_root: Path, temp_root: Path,
 ) -> CostClass:
-    """The class a spawn of *argv* requires; *path_env* resolves a bare executable name."""
+    """The class a spawn of *argv* requires; *path_env* resolves a bare executable name.
+
+    A ``<shell> -c SCRIPT`` spawn requires the most any simple command in SCRIPT does.
+    """
+    roots = {'path_env': path_env, 'repo_root': repo_root, 'temp_root': temp_root}
+    return max(
+        (_classify_program(command, **roots) for command in [argv, *_shell_commands(argv)]),
+        default=CostClass.MEDIUM,
+    )
+
+
+_SHELLS = frozenset({'sh', 'bash', 'dash', 'zsh'})
+_SHELL_OPERATORS = frozenset({'&&', '||', ';', '|', '&'})
+_COMMAND_PREFIXES = frozenset({'exec', 'env', 'command'})
+
+
+def _shell_commands(argv: Sequence[str]) -> list[list[str]]:
+    """The simple commands a ``<shell> -c SCRIPT`` argv runs, best effort; none for any other argv."""
+    if os.path.basename(argv[0]) not in _SHELLS or len(argv) < 3 or argv[1] != '-c':
+        return []
+    lexer = shlex.shlex(argv[2], posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:
+        return []
+    commands: list[list[str]] = [[]]
+    for word in words:
+        if word in _SHELL_OPERATORS:
+            commands.append([])
+        elif commands[-1] or not (word in _COMMAND_PREFIXES or _is_assignment(word)):
+            commands[-1].append(word)
+    return [command for command in commands if command]
+
+
+def _is_assignment(word: str) -> bool:
+    name, equals, _ = word.partition('=')
+    return bool(equals) and name.isidentifier()
+
+
+def _classify_program(argv: Sequence[str], *, path_env: str, repo_root: Path, temp_root: Path) -> CostClass:
     name = os.path.basename(argv[0])
     if name in LARGE_EXECUTABLES or _python_module(argv) in LARGE_PYTHON_MODULES:
         return CostClass.LARGE

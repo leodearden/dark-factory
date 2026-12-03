@@ -144,6 +144,29 @@ class TestClassifySpawn:
         assert _spawn(argv, roots) is CostClass.MEDIUM
 
 
+    @pytest.mark.parametrize('argv', [
+        ['/bin/sh', '-c', 'pytest -p no:xdist -q tests/'],
+        ['bash', '-c', 'cd orchestrator && uv run pytest'],
+        ['sh', '-c', 'FOO=1 exec npx pyright'],
+        ['sh', '-c', 'echo ok; python -m pytest'],
+    ])
+    def test_a_shell_script_running_a_toolchain_is_large(self, argv: list[str], roots: dict[str, Path]) -> None:
+        assert _spawn(argv, roots) is CostClass.LARGE
+
+    def test_a_shell_script_running_a_host_executable_is_host(self, roots: dict[str, Path]) -> None:
+        _executable(roots['host_bin'], 'systemctl')
+        argv = ['/bin/sh', '-c', 'systemctl --user status x | cat']
+        assert _spawn(argv, roots, path_env=str(roots['host_bin'])) is CostClass.HOST
+
+    @pytest.mark.parametrize('argv', [
+        ['/bin/sh', '-c', 'echo hi && git status'],
+        ['sh', '-c', "echo 'unterminated"],
+        ['sh', '-c'],
+    ])
+    def test_any_other_shell_script_is_medium(self, argv: list[str], roots: dict[str, Path]) -> None:
+        assert _spawn(argv, roots) is CostClass.MEDIUM
+
+
 class TestClassifyConnect:
     def test_a_unix_socket_is_medium(self) -> None:
         assert classify_connect(socket.AF_UNIX, '/run/user/1000/bus') is CostClass.MEDIUM
