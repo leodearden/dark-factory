@@ -256,7 +256,9 @@ from orchestrator.review_suggestions.curator_intake import (
 )
 from orchestrator.review_suggestions.deferral import (
     DeferredSuggestion,
+    ReviewedTip,
     latest_raises,
+    lines_rewritten_since_raised,
     partition_rewritten,
 )
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
@@ -4240,14 +4242,15 @@ class TaskWorkflow:
         to PLAN). Eval mode (``self._worktree_external``) skips the merge into
         main but still runs the finalise tail, exactly as the inline tail did.
         Once the branch is final the deferred review suggestions are flushed,
-        judged against the head the final review passed (task 8031).
+        judged against the head the final review passed and its fork point from
+        main (task 8031).
         """
-        reviewed_head = await self._reviewed_head_or_unknown()
+        reviewed = await self._reviewed_tip()
         # MERGE (skip for eval mode — no merge into main)
         if not self._worktree_external:
             _merge_result = await self._run_merge_phase(branch_name)
             if _merge_result in _BRANCH_FINAL_MERGE_OUTCOMES:
-                await self._flush_deferred_suggestions(reviewed_head)
+                await self._flush_deferred_suggestions(reviewed)
             if _merge_result is not None:
                 return _merge_result
 
@@ -4273,29 +4276,41 @@ class TaskWorkflow:
                 f'Task {self.task_id}: completion memory write failed '
                 f'(non-fatal): {e}'
             )
-        await self._flush_deferred_suggestions(reviewed_head)
+        await self._flush_deferred_suggestions(reviewed)
         # Info leftovers are the exit finalizer's (_disposition_info_l0s), not a steward's.
         if self._pending_steward_l0s():
             await self._ensure_steward_started()
         await self._await_steward_completion(escalation_id=None, skip_if_idle=True)
         return await self._finalise_merged_done()
 
-    async def _reviewed_head_or_unknown(self) -> str:
-        """The HEAD the final review passed, or ``''`` (unknown, so the flush files) when git cannot even start."""
+    async def _reviewed_tip(self) -> ReviewedTip:
+        """The head the final review passed and its fork point, read before the merge: once the branch lands, main contains the head."""
         try:
-            return await self._get_head_commit()
+            head = await self._get_head_commit()
         except OSError as exc:
             logger.warning(
                 'Task %s: could not read the reviewed HEAD before the merge; '
                 'deferred review suggestions will be judged without it: %s',
                 self.task_id, exc,
             )
-            return ''
+            return ReviewedTip('', '')
+        if not head:
+            return ReviewedTip('', '')
+        try:
+            fork_point = await self.git_ops.merge_base_with_main(head) or ''
+        except Exception as exc:
+            logger.warning(
+                'Task %s: could not read where %s left main before the merge; '
+                'deferred review suggestions will be filed unjudged: %s',
+                self.task_id, head, exc,
+            )
+            fork_point = ''
+        return ReviewedTip(head, fork_point)
 
-    async def _flush_deferred_suggestions(self, reviewed_head: str) -> None:
+    async def _flush_deferred_suggestions(self, reviewed: ReviewedTip) -> None:
         """Route the deferred review suggestions, never blocking the DONE tail or the train hand-off."""
         try:
-            await self._route_deferred_review_suggestions(reviewed_head)
+            await self._route_deferred_review_suggestions(reviewed)
         except Exception:
             logger.warning(
                 'Task %s: flushing the deferred review suggestions failed; the '
@@ -19407,7 +19422,7 @@ class TaskWorkflow:
         return SuggestionDisposition.DEFERRED
 
     async def _route_deferred_review_suggestions(
-        self, reviewed_head: str,
+        self, reviewed: ReviewedTip,
     ) -> SuggestionDisposition:
         """File the deferred queue now the branch is final, then clear it (task 8031).
 
@@ -19423,14 +19438,18 @@ class TaskWorkflow:
             return SuggestionDisposition.NONE
         kept = {
             id(s) for s in await self._hold_unfileable_suggestions(
-                [e.suggestion for e in latest], branch_tip=reviewed_head,
+                [e.suggestion for e in latest], branch_tip=reviewed.head,
             )
         }
         kept_entries = [e for e in latest if id(e.suggestion) in kept]
+        assert self.worktree is not None
+        rewritten_lines = await lines_rewritten_since_raised(
+            self.git_ops, self.worktree, reviewed, (e.raised_at for e in kept_entries),
+        )
         fileable, rewritten = partition_rewritten(
             kept_entries,
-            reviewed_head=reviewed_head,
-            rewritten_lines=await self._lines_rewritten_since_raised(reviewed_head, kept_entries),
+            reviewed_head=reviewed.head,
+            rewritten_lines=rewritten_lines,
             context_lines=_AMENDMENT_DELTA_CONTEXT_LINES,
         )
         if rewritten:
@@ -19448,7 +19467,7 @@ class TaskWorkflow:
         logger.info(
             'Task %s: flushed %d deferred review suggestion(s) at %s: %d filed, '
             '%d rewritten since raised (%s)',
-            self.task_id, len(latest), reviewed_head or '<unknown HEAD>',
+            self.task_id, len(latest), reviewed.head or '<unknown HEAD>',
             len(fileable), len(rewritten), disposition,
         )
         return disposition
@@ -19466,30 +19485,6 @@ class TaskWorkflow:
             else:
                 entries.append(entry)
         return entries
-
-    async def _lines_rewritten_since_raised(
-        self, reviewed_head: str, entries: Sequence[DeferredSuggestion],
-    ) -> dict[str, dict[str, list[tuple[int, int]]]]:
-        """{raised_at: {file: ranges}} of each raise's lines the later commits rewrote; a raise git cannot diff is left out."""
-        assert self.worktree is not None
-        if not reviewed_head:
-            return {}
-        rewritten: dict[str, dict[str, list[tuple[int, int]]]] = {}
-        for raised_at in dict.fromkeys(e.raised_at for e in entries):
-            if not raised_at or raised_at == reviewed_head:
-                continue
-            try:
-                # The new side of reviewed_head..raised_at is exactly the raised-at
-                # tree's lines the task's later commits changed or removed.
-                rewritten[raised_at] = await self.git_ops.get_new_side_changed_line_ranges(
-                    self.worktree, reviewed_head, raised_at,
-                )
-            except Exception as exc:
-                logger.warning(
-                    'Task %s: could not diff %s..%s for deferred suggestions; filing them: %s',
-                    self.task_id, reviewed_head, raised_at, exc,
-                )
-        return rewritten
 
     async def _route_review_suggestions_to_curator(
         self, reviews: ReviewAggregation,

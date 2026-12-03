@@ -2145,6 +2145,7 @@
     "orchestrator/tests/test_restart_recut_e2e.py": {"patch_targets": [], "private_reads": 4},
     "orchestrator/tests/test_resumed_run_not_discarded.py": {"patch_targets": [], "private_reads": 3},
     "orchestrator/tests/test_review_requeue_cause.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_review_suggestions_deferral.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_review_suggestions_target.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_roles_branch_history_guidance.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_routing_integration_gate.py": {"patch_targets": [], "private_reads": 20},
