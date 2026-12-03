@@ -8,6 +8,7 @@ state B2: every account but the reserve capped, the clock protected.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
-from _run_loop_board import Board, build_board_harness, fleet_dir_env, plain, run_driven
+from _run_loop_board import Board, build_board_harness, fleet_dir_env, plain, run_driven, until
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
+from shared.account_reserve import WorkClass, WorkKind
 from shared.testing_reserve import (
     DEFAULT_RESERVE_BLOCK,
     PROTECTED,
@@ -269,5 +273,79 @@ class TestTheRunLoop:
             board.gates['H'].set()
             loop.release()
             await board.until(lambda: board.started('L'), 'L starts once the reserve releases')
+
+        await loop.drive_then_release(drive)
+
+
+def _low_call(task_id: str) -> WorkClass:
+    return WorkClass(kind=WorkKind.TASK, tier='low', task_id=task_id, role='implementer')
+
+
+class TestTheSlotWait:
+    """Row C6: a run slot held while its task's calls wait on the reserve is recorded, and escalated once."""
+
+    async def test_c6_a_long_wait_is_recorded_per_wait_and_escalated_once_per_window(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        loop = _loop(tmp_path, monkeypatch, plain('L', 'low'))
+        board, gate, h = loop.board, loop.gate, loop.h
+        h.slot_wait_clock = loop.clock
+        queue = EscalationQueue(tmp_path / 'escalations')
+        h._escalation_queue = queue
+        project = h.config.fused_memory.project_id
+        waiters: list[asyncio.Task] = []
+
+        async def add_waiter(count: int) -> None:
+            waiters.append(asyncio.create_task(gate.before_invoke(work_class=_low_call(str(count)))))
+            await until(lambda: gate.reserve_waiters == count, f'{count} call(s) wait on the reserve')
+
+        def pending_l2s() -> list[Escalation]:
+            return [
+                esc for esc in queue.get_pending()
+                if esc.level == 2 and esc.agent_role == 'orchestrator-reserve-slot-wait'
+            ]
+
+        def slot_waits() -> list[dict]:
+            assert h.event_store is not None
+            return [event['data'] | {'task_id': event['task_id']}
+                    for event in h.event_store.fetch_events_by_type(EventType.reserve_slot_wait)]
+
+        async def drive() -> None:
+            try:
+                await board.until(lambda: board.started('L'), 'L starts while every account is open')
+                cap_all_but_reserve(gate)
+                await add_waiter(1)
+                board.file(plain('H', 'high'))
+                await board.settle()
+                loop.clock.advance(timedelta(hours=2, minutes=1))
+                await board.settle()
+
+                [escalation] = pending_l2s()
+                assert project in escalation.root_cause
+                assert RELEASE_AT.isoformat() in escalation.root_cause
+                assert slot_waits() == []
+
+                board.gates['L'].set()
+                await board.until(lambda: board.started('H'), 'H starts once L ends')
+                [first] = slot_waits()
+                assert first['waited_secs'] >= 7260
+                assert (first['reserve_waiters'], first['slots']) == (1, 1)
+                assert (first['task_id'], first['tier'], first['outcome']) == ('H', 'high', 'started')
+
+                await add_waiter(2)
+                board.file(plain('H2', 'high'))
+                await board.settle()
+                loop.clock.advance(timedelta(hours=2, minutes=1))
+                await board.settle()
+                assert [esc.id for esc in pending_l2s()] == [escalation.id]
+
+                board.gates['H'].set()
+                await board.until(lambda: board.started('H2'), 'H2 starts once H ends')
+                second = slot_waits()[1]
+                assert (second['task_id'], second['reserve_waiters'], second['outcome']) == ('H2', 2, 'started')
+            finally:
+                for waiter in waiters:
+                    waiter.cancel()
+                await asyncio.gather(*waiters, return_exceptions=True)
 
         await loop.drive_then_release(drive)
