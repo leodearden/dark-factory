@@ -1624,6 +1624,7 @@ class Scheduler:
         branch_work_reader: Callable[[], Mapping[str, BranchWork]] | None = None,
         eligibility_clock_store: EligibilityClockStore | None = None,
         pause_policy_lookup: Callable[[PauseClass], PausePolicy] | None = None,
+        is_task_id: Callable[[str], bool] | None = None,
     ):
         self.config = config
         # Constructor-injected Harness callback bundle (task 2235).  Omitting
@@ -1650,6 +1651,10 @@ class Scheduler:
         # invariant 1) without patching the module table.
         self._pause_policy_lookup: Callable[[PauseClass], PausePolicy] = (
             pause_policy_lookup if pause_policy_lookup is not None else policy_for
+        )
+        # The ids the backing task store can name; any other id is answered locally.
+        self._is_task_id: Callable[[str], bool] = (
+            is_task_id if is_task_id is not None else looks_like_task_id
         )
         # Monotonic clock source for the park-stop rolling-window transition
         # recorder.  time.monotonic avoids false-trip / stale-entry artefacts
@@ -2944,7 +2949,7 @@ class Scheduler:
         (post-steward terminal check). A non-task id is answered locally
         with ``None``, without a round trip.
         """
-        if not looks_like_task_id(task_id):
+        if not self._is_task_id(task_id):
             logger.debug('get_status(%r): not a task id, not dispatched', task_id)
             return None
         try:
@@ -2980,7 +2985,7 @@ class Scheduler:
         The outcome taxonomy lives in ``shared/src/shared/task_read.py``. A
         non-task id is a failed read answered locally, never dispatched.
         """
-        if not looks_like_task_id(task_id):
+        if not self._is_task_id(task_id):
             logger.debug('get_task(%r): not a task id, not dispatched', task_id)
             return TaskReadFailed(f'not a task id: {task_id!r}')
         try:
