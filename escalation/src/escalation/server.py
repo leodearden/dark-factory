@@ -5650,7 +5650,7 @@ def create_server(
         """
         if raw == 'queued':
             return MergeState.queued
-        if raw in ('merging', 'awaiting_verify', 'verifying'):
+        if raw in ('merging', 'awaiting_host', 'awaiting_verify', 'verifying'):
             return MergeState.verifying
         if raw == 'gate_reverify':
             return MergeState.gate
