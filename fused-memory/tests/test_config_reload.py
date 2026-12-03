@@ -37,6 +37,7 @@ from fused_memory.config.schema import (
     PackSweepConfig,
     ReconciliationConfig,
 )
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.pack_bounds import PACK_MAX_ITEMS
 from fused_memory.server.entity_mint_authz import resolve_entity_mint_authorization
 from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorization
@@ -45,7 +46,6 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_near_dup_threshold,
 )
 from fused_memory.server.tools import create_mcp_server
-from fused_memory.services import live_workflow_detector
 
 
 def _edit_yaml(path: Path, dotted_leaf: str, value: Any) -> None:
@@ -1107,10 +1107,10 @@ class TestLiveWorkflowWorktreeAgeLeafIsGreenTier:
     def test_leaf_is_allowlisted(self):
         assert self.PATH in RELOADABLE_FIELDS, f'{self.PATH} must be allowlisted for hot-reload'
 
-    def test_unconfigured_server_keeps_the_detector_default(self):
+    def test_unconfigured_server_keeps_the_threshold_default(self):
         assert (
             FusedMemoryConfig().reconciliation.live_workflow_max_worktree_age_hours
-            == live_workflow_detector.DEFAULT_MAX_WORKTREE_AGE_HOURS
+            == DEFAULT_MAX_WORKTREE_AGE_HOURS
         )
 
     @pytest.mark.parametrize('new_value', [24.0, None], ids=['changed', 'disabled'])
