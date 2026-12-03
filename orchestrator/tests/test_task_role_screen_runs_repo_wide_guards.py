@@ -1,4 +1,4 @@
-"""On the shipped config, every task-role plan runs the repo-wide guards that six merges between 11-29 and 12-01 missed (task 12420).
+"""On the shipped config, every task-role plan runs the repo-wide guards that six merges between 11-29 and 12-01 (task 12420) and task 10921's merge (task 11478) missed.
 
 The scope mechanism is decision 2 of plans/merge-pre-verify-screen-prd.md: each merge screen id joins its module's one pytest slot.
 """
@@ -28,6 +28,7 @@ GUARDS = (
         'tests/scripts',
         'tests/scripts/test_atomic_write_regrowth.py::TestNoRegrownAtomicWriters::test_no_unapproved_renamers_in_source_trees',
     ),
+    ('orchestrator', 'orchestrator/tests/test_killpg_frozen_pgid_guard.py::test_no_killpg_over_getpgid_in_repo'),
 )
 
 
@@ -68,6 +69,9 @@ def _covers(plan: VerifyPlan, module: str, node_id: str) -> bool:
         'tests/scripts/test_task_role_floor_narrows_every_leg.py', 'tests/scripts', id='tests-scripts-test-only',
     ),
     pytest.param('scripts/inline_suppressions.py', 'scripts', id='scripts-production'),
+    pytest.param(
+        'tests/scripts/test_project_checks_merge_gate_parity.py', 'tests/scripts', id='tests-scripts-killpg-escape-10921',
+    ),
 ])
 def test_every_task_role_plan_runs_the_repo_wide_guards(
     monkeypatch: pytest.MonkeyPatch, touched: str, owner: str,
