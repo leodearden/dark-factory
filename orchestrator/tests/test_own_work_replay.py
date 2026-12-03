@@ -58,11 +58,6 @@ async def _replay(scene: RestackScene) -> OwnWorkReplay:
     )
 
 
-async def _is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
-    rc, _, _ = await _run(['git', 'merge-base', '--is-ancestor', ancestor, descendant], cwd=cwd)
-    return rc == 0
-
-
 async def _d_tip(scene: RestackScene) -> str:
     return await rev_parse(scene.root, _D_BRANCH)
 
@@ -86,8 +81,8 @@ class TestCleanReplay:
         new_tip = await rev_parse(scene.d_worktree, 'HEAD')
         assert result.outcome is ReplayOutcome.COMPLETED
         assert result.new_tip == new_tip
-        assert await _is_ancestor(scene.root, scene.main_tip, new_tip)
-        assert not await _is_ancestor(scene.root, scene.p_old, new_tip)
+        assert await scene.git_ops.is_ancestor_checked(scene.main_tip, new_tip) is True
+        assert await scene.git_ops.is_ancestor_checked(scene.p_old, new_tip) is False
         own_paths = await git(scene.d_worktree, 'diff', '--name-only', 'main', 'HEAD')
         assert own_paths.split() == [D_FILE]
         assert (await scene.ledger.read(_D_BRANCH)).state is StackRecordState.ABSENT
@@ -152,7 +147,7 @@ class TestRecordKeptWhenItCannotBeDropped:
         assert result.outcome is ReplayOutcome.CHECK_FAILED
         assert scene.ledger.ref_for(_D_BRANCH) in result.detail
         assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
-        assert await _is_ancestor(scene.root, scene.main_tip, await _d_tip(scene))
+        assert await scene.git_ops.is_ancestor_checked(scene.main_tip, await _d_tip(scene)) is True
 
 
 @pytest.mark.asyncio
@@ -175,8 +170,8 @@ class TestConflictPausesTheReplay:
         new_tip = await rev_parse(scene.d_worktree, 'HEAD')
         assert done.outcome is ReplayOutcome.COMPLETED
         assert done.new_tip == new_tip
-        assert await _is_ancestor(scene.root, await rev_parse(scene.root, 'main'), new_tip)
-        assert not await _is_ancestor(scene.root, scene.p_old, new_tip)
+        assert await scene.git_ops.is_ancestor_checked(await rev_parse(scene.root, 'main'), new_tip) is True
+        assert await scene.git_ops.is_ancestor_checked(scene.p_old, new_tip) is False
         assert not operation_still_in_progress(scene.d_worktree)
         assert (await scene.ledger.read(_D_BRANCH)).state is StackRecordState.ABSENT
 
