@@ -5,7 +5,7 @@ import json
 import logging
 import types
 from datetime import UTC, datetime, timedelta, timezone
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import httpx
 import pytest
@@ -3275,14 +3275,14 @@ class TestDeleteEpisode:
     async def test_the_response_says_no_cascade_was_applied(self, service, cascade):
         """No cascade is performed for either value (task 4876, #4779): the
         Episodic node goes, and every edge extracted from it survives citing it."""
+        service.graphiti.remove_episode.return_value = None
         result = await service.delete_episode(episode_id='ep-uuid-123', project_id='test', cascade=cascade)
 
         assert result['cascade_requested'] is cascade
         assert result['cascade_applied'] is False
         assert 'cascade' not in result
-        service.graphiti.remove_episode.assert_awaited_once_with('ep-uuid-123', group_id='test')
-        for edge_mutator in ('remove_edge', 'update_edge', 'bulk_remove_edges'):
-            getattr(service.graphiti, edge_mutator).assert_not_called()
+        assert service.graphiti.mock_calls == [call.remove_episode('ep-uuid-123', group_id='test')]
+        service.graphiti.remove_episode.assert_awaited_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('cascade', [True, False])
