@@ -625,6 +625,7 @@ async def _finalize_dropped_landing(
             snapshot_tip=record.snapshot_tip,
             generation=record.generation,
             outcome=outcome,
+            lane=record.lane,
         )
         event_store.emit(
             EventType.merge_finalized,

@@ -5687,6 +5687,7 @@ def create_server(
                 'position': entry.get('position'),
                 'enqueued_at': entry.get('enqueued_at'),
                 'eta_seconds': eta,
+                'lane': entry.get('lane'),
             },
         )
 

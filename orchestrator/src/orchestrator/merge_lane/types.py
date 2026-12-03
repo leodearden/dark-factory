@@ -241,6 +241,8 @@ class TerminalOutcomeRecord:
     field on one tier and not the other would break that equivalence."""
     vouched_by: VouchingVerdict | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.vouched_by`, for the same two-tier reason."""
+    lane: str | None = field(default=None, kw_only=True)
+    """The :data:`MergeLaneName` the request held when it settled (task 10996)."""
 
     @classmethod
     def of_outcome(
@@ -252,6 +254,7 @@ class TerminalOutcomeRecord:
         snapshot_tip: str | None,
         generation: int,
         outcome: MergeOutcome,
+        lane: str | None,
     ) -> TerminalOutcomeRecord:
         """The record of a request that resolved with *outcome*."""
         return cls(
@@ -266,6 +269,7 @@ class TerminalOutcomeRecord:
             reason=outcome.reason or None,
             landed_via_chain=outcome.landed_via_chain,
             vouched_by=outcome.vouched_by,
+            lane=lane,
         )
 
     def merge_finalized_data(
@@ -282,6 +286,7 @@ class TerminalOutcomeRecord:
             'generation': self.generation,
             'reason': self.reason,
             'landed_via_chain': self.landed_via_chain,
+            'lane': self.lane,
             'absorbed_request_ids': absorbed_request_ids,
             'queue_to_land_secs': queue_to_land_secs,
             **finalized_fields(self.vouched_by),
