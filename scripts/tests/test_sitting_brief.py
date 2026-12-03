@@ -12,6 +12,7 @@ from sitting.inventory import Glossary, OpenItem, decision_key, escalation_key
 from sitting.ownership import PROBES, OwnershipFinding, ProbeResult
 from sitting.payloads import (
     Finding,
+    ResolveIntent,
     Ruling,
     resolve_issue_payload,
     route_finding_to_owner,
@@ -294,6 +295,44 @@ class TestNumberedEntry:
         text = _render([mod.BriefEntry(1, item, None, OwnershipFinding(item.key, ()))])
 
         assert re.search(r'^### 1\. decision df-esc-2683-1', text, flags=re.MULTILINE)
+
+
+def _option_sub_lines(text: str, label: str) -> list[str]:
+    """The indented sub-lines rendered under option *label*'s bullet."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith(f'- **{label}**'))
+    block = []
+    for line in lines[start + 1:]:
+        if not line.startswith('  - '):
+            break
+        block.append(line)
+    return block
+
+
+def _with_option_a(resolve: ResolveIntent) -> mod.BriefEntry:
+    return _entry(1, options=(
+        Option('A', 'restart with re-plan', 'task 3881 re-plans fresh from main', resolve=resolve),
+        Option('B', 'hold for a re-ruling', 'task 3881 stays blocked until Leo rules again'),
+    ))
+
+
+class TestOptionResolveIntent:
+    def test_a_recorded_restart_with_recut_is_shown_under_its_option(self):
+        sub_lines = _option_sub_lines(_render([_with_option_a(ResolveIntent('restart', recut=True))]), 'A')
+
+        assert any('restart' in line and 'recut' in line for line in sub_lines), sub_lines
+
+    def test_a_recorded_action_without_recut_names_no_recut(self):
+        sub_lines = _option_sub_lines(_render([_with_option_a(ResolveIntent('close_only'))]), 'A')
+
+        assert any('close_only' in line for line in sub_lines), sub_lines
+        assert not any('recut' in line for line in sub_lines), sub_lines
+
+    def test_an_option_recording_no_intent_renders_only_its_ramification(self):
+        text = _render([_with_option_a(ResolveIntent('restart', recut=True))])
+
+        (only,) = _option_sub_lines(text, 'B')
+        assert only.startswith('  - _ramification:_')
 
 
 class TestGlossing:
