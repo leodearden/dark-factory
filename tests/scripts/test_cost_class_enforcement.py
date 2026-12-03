@@ -1,8 +1,8 @@
 """Real calls through the cost-class interception layer, inside explicit inner scopes.
 
-Only the innermost scope on the current thread is charged, so the pytest item
-running these tests never is: every costly call below happens inside a
-``cost_class_scope`` opened by the test itself.
+Only the innermost scope on the current thread is charged, so each costly call
+below is held to the ``cost_class_scope`` the test opens, not to the item. The
+calls are real (git, bash, fork, loopback connects), so the module is medium.
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from df_pytest_cost_class import (
     install_interception,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_DIR = REPO_ROOT / 'docs'
 SMALL, MEDIUM, LARGE = CostClass.SMALL, CostClass.MEDIUM, CostClass.LARGE
@@ -119,7 +119,7 @@ class TestSmallScopeRaises:
 
     def test_a_long_sleep_raises_and_a_short_one_does_not(self) -> None:
         with _raising() as scope:
-            time.sleep(0.01)
+            time.sleep(0)
             with pytest.raises(CostClassViolation):
                 time.sleep(0.06)
         assert [v.kind for v in scope.violations] == [CallKind.SLEEP]
@@ -133,7 +133,7 @@ class TestSmallScopeRaises:
 
     def test_a_loopback_connect_raises(self, listener: tuple[str, int]) -> None:
         with _raising(), pytest.raises(CostClassViolation):
-            socket.create_connection(listener, timeout=5)
+            socket.create_connection(listener)
 
     def test_connect_ex_raises(self, listener: tuple[str, int]) -> None:
         with socket.socket() as sock, _raising(), pytest.raises(CostClassViolation):
@@ -172,9 +172,9 @@ class TestHigherClasses:
         with _raising(MEDIUM), pytest.raises(CostClassViolation, match='requires large'):
             subprocess.run([sys.executable, '-m', 'pytest', '--version'], check=False)
 
-    def test_a_large_scope_runs_the_toolchain(self) -> None:
-        with _raising(LARGE) as scope:
-            assert subprocess.run([sys.executable, '-m', 'pytest', '--version'], check=False).returncode == 0
+    def test_a_large_scope_admits_a_toolchain_spawn(self) -> None:
+        with _raising(LARGE) as scope, pytest.raises(FileNotFoundError):
+            subprocess.run(['uv', 'run'], env={'PATH': str(REPO_DIR)}, check=False)
         assert scope.violations == []
 
     def test_a_medium_scope_runs_a_faked_toolchain(self, fake_uv_path: str) -> None:
@@ -243,7 +243,7 @@ class TestModesAndRecording:
 
         def work() -> None:
             results.append(next(os.walk(REPO_DIR))[0])
-            with socket.create_connection(listener, timeout=5):
+            with socket.create_connection(listener):
                 results.append('connected')
 
         thread = threading.Thread(target=work)

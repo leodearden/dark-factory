@@ -1,8 +1,9 @@
 """The cost-class pytest wiring end to end, through in-process inner sessions.
 
 Each inner session arms ``df_pytest_cost_class`` from its own conftest, exactly
-as a test root does. In-process sessions spawn nothing, so this file stays a
-gate test; the one xdist case is a real nested pytest and is marked large.
+as a test root does. The inner tests really spawn ``true``, so the module is
+medium and stays on the gate; the one xdist case is a real nested pytest and is
+marked large.
 """
 
 from __future__ import annotations
@@ -14,6 +15,8 @@ import pytest
 from nested_pytest_session import run_nested_pytest
 
 from df_pytest_cost_class import CENSUS_ENV, MODE_ENV, VERIFY_ROLE_ENV
+
+pytestmark = pytest.mark.medium
 
 _ARMING_CONFTEST = (
     'import df_pytest_cost_class\n'
