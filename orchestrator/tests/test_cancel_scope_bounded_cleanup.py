@@ -19,6 +19,8 @@ from _orch_helpers import wait_responsive
 
 from orchestrator.workflow_types import CancellationScope, WorkflowCancelled
 
+pytestmark = pytest.mark.medium
+
 _GRACE = 0.1
 _BARRIER = 5.0
 

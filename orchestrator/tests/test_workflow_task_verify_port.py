@@ -32,6 +32,8 @@ from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState, build_workflow
 
+pytestmark = pytest.mark.medium
+
 _TASK = '6670'
 _TIP = 'a' * 40
 _BASE = 'b' * 40

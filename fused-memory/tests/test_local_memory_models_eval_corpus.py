@@ -54,6 +54,8 @@ from fused_memory.backends.paged_read import (
 )
 from fused_memory.config.falkordb_endpoints import FalkorEndpoint
 
+pytestmark = pytest.mark.medium
+
 SCRIPT_PATH = (
     Path(__file__).parent.parent / 'scripts' / 'local_memory_models_eval' / 'build_corpus.py'
 )

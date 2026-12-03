@@ -30,6 +30,8 @@ from fused_memory.reconciliation.recon_ledger import ReconLedgerRecord, ReconLed
 from fused_memory.reconciliation.recon_pool_map import CYCLE_SUMMARY_TTL_DAYS
 from fused_memory.reconciliation.summary_pool import write_cycle_summary
 
+pytestmark = pytest.mark.medium
+
 _PROJECT_ID = 'dark_factory'
 _STAGE = 'task_knowledge_sync'
 

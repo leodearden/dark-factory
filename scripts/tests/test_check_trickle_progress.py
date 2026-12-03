@@ -27,6 +27,8 @@ from pathlib import Path
 import pytest
 from legibility import trickle_state
 
+pytestmark = pytest.mark.medium
+
 _BUDGET_REMEDY = trickle_state.BARREN_REMEDIES[trickle_state.BarrenDoor.BUDGET]
 _SAMPLING_CUT_REMEDY = trickle_state.BARREN_REMEDIES[
     trickle_state.BarrenDoor.SAMPLING_CUT

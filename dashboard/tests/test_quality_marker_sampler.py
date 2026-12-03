@@ -51,6 +51,8 @@ from dashboard.data.quality_snapshots import BASELINE_HOME, RootScan, SnapshotCa
 from dashboard.data.quality_store import read_marker_state, write_snapshot_scan
 from dashboard.loops import _quality_loop, _QualityStore
 
+pytestmark = pytest.mark.medium
+
 T0 = datetime(2026, 10, 27, 13, 0, tzinfo=UTC)
 NOW = T0 + timedelta(days=12)
 ROLES = 'orchestrator/src/orchestrator/agents/roles.py'

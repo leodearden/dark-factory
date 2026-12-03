@@ -19,7 +19,7 @@ import pytest
 import raw_envelope_literal_guard
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 if TYPE_CHECKING:
     from collections.abc import Callable

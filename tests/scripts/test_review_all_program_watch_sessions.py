@@ -29,6 +29,8 @@ from review_all_program_fixture import (
 )
 from shared.process_identity import ProcessIdentity, capture
 
+pytestmark = pytest.mark.medium
+
 SCRIPT = 'watch_sessions.py'
 SPAWNED_AFTER = '2026-10-19T09:00:00Z'
 S3_TITLE = 'prd:fixture S3'

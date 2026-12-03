@@ -40,6 +40,8 @@ import pytest
 # as test_usage_gate.py's `from test_config_dir import ...`.
 from test_pure_stdlib_leaves import run_python_child
 
+pytestmark = pytest.mark.medium
+
 #: The submodules the pre-lazy eager block bound as package attributes. A frozen
 #: HISTORICAL constant — do not extend it when a new exporting submodule is
 #: added. Before task 3896 `import shared; shared.usage_gate` worked (as a side

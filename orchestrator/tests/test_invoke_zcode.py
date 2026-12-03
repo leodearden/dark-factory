@@ -32,6 +32,8 @@ from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.zcode_backend import ZCodeEndpointMissing
 
+pytestmark = pytest.mark.medium
+
 SECRET = 'k-secret'
 ENDPOINT_OVERRIDES = {'ANTHROPIC_BASE_URL': BASE_URL, 'ANTHROPIC_AUTH_TOKEN': SECRET}
 PRICES = {'glm-5.3': {'input_per_1m': 1.0, 'output_per_1m': 2.0}}

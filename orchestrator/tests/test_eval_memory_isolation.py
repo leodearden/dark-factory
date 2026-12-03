@@ -39,6 +39,8 @@ from orchestrator.evals.runner import (
 )
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 # The non-routable null sentinel the eval profile pins fused_memory.url to:
 # 127.0.0.1:1 gives an immediate ECONNREFUSED (fast-fail, no slow DNS/timeout)
 # and can never be the production dark_factory memory store.

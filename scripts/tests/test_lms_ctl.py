@@ -26,7 +26,7 @@ import lms_vram
 import pytest
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 LMS_DIR = SCRIPTS_DIR / 'local-model-serving'
@@ -816,6 +816,7 @@ def _models_payload(*names):
     return {'object': 'list', 'data': [{'id': n, 'object': 'model'} for n in names]}
 
 
+@pytest.mark.host
 def test_wait_ready_is_true_when_health_is_200_and_models_lists_the_arm(
     install_fake_httpx,
 ):
@@ -838,6 +839,7 @@ def test_wait_ready_is_true_when_health_is_200_and_models_lists_the_arm(
     assert not any('localhost' in url for url in seen)
 
 
+@pytest.mark.host
 def test_wait_ready_is_false_when_models_lists_a_different_model(install_fake_httpx):
     """The 2026-04-08 404 bug (scripts/run_vllm_eval.py:541-553): a /health 200
     on a colliding port made a DIFFERENT model look healthy and mis-attributed
@@ -852,6 +854,7 @@ def test_wait_ready_is_false_when_models_lists_a_different_model(install_fake_ht
     assert lms_ctl.wait_ready(_arm(), timeout_s=0.0, interval_s=0.0) is False
 
 
+@pytest.mark.host
 def test_wait_ready_returns_false_on_a_transport_error_rather_than_raising(
     install_fake_httpx,
 ):
@@ -863,6 +866,7 @@ def test_wait_ready_returns_false_on_a_transport_error_rather_than_raising(
     assert lms_ctl.wait_ready(_arm(), timeout_s=0.0, interval_s=0.0) is False
 
 
+@pytest.mark.host
 def test_wait_ready_returns_false_when_health_never_goes_green(install_fake_httpx):
     def fake_get(url, **kwargs):
         return _Resp(503)

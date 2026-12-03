@@ -339,6 +339,7 @@ class TestFinishStartupCalledBeforeFirstAcquireNext:
     """(e) ``scheduler.finish_startup()`` is invoked after the startup
     reconcile sweeps and strictly before the first ``acquire_next()`` call."""
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_finish_startup_precedes_first_acquire_next(
         self, tmp_path: Path, mock_orch_config,

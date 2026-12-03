@@ -18,6 +18,8 @@ from orchestrator.mcp.branch_probes import (
     sha_exists_on_branch,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _git(repo: Path, *args: str) -> str:
     out = subprocess.run(

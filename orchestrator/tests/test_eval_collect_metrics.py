@@ -28,6 +28,8 @@ from orchestrator.routing import DispatchedRoute, RoutingDecision
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import FailedInvocation
 
+pytestmark = pytest.mark.medium
+
 _RUNNER_LOGGER = 'orchestrator.evals.runner'
 
 

@@ -48,7 +48,7 @@ from fused_memory.maintenance.reindex import run_reindex
 # and fails loudly with a connection error rather than reaching a real host.
 UNROUTABLE_SENTINEL = 'http://127.0.0.1:1/v1'
 
-pytestmark = pytest.mark.timeout(60)
+pytestmark = [pytest.mark.timeout(60), pytest.mark.medium]
 
 
 class _Inner(BaseModel):

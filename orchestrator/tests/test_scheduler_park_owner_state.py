@@ -28,6 +28,8 @@ from _park_test_helpers import (
 from orchestrator.delivered_checks import DeliveredCheckResult
 from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 
+pytestmark = pytest.mark.medium
+
 EXTERNAL_DEP = 'other_project:99'
 
 

@@ -21,6 +21,8 @@ import gc_agent_transcripts as gct
 import pytest
 from gc_agent_transcripts import select_prunable
 
+pytestmark = pytest.mark.medium
+
 LOG_PREFIX = "gc_agent_transcripts:"
 
 DAY = 86_400

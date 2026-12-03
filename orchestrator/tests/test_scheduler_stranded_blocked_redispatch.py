@@ -35,6 +35,8 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
 from orchestrator.scheduler import _CONTINUE, Scheduler, TickContext
 
+pytestmark = pytest.mark.medium
+
 FIXED_DT = datetime(2026, 7, 10, 12, 0, 0, tzinfo=UTC)
 
 

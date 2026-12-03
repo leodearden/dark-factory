@@ -38,6 +38,8 @@ from orchestrator.verify_runner import (
     build_merge_verify_spec,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:

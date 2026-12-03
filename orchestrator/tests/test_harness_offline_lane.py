@@ -28,6 +28,8 @@ from orchestrator.harness import Harness
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_episode_state import EpisodeStore
 
+pytestmark = pytest.mark.medium
+
 _COMMAND = 'lane-q'
 _FAILING_ONE_TEST = "printf 'FAILED tests/test_q.py::test_a - AssertionError: boom\\n'; exit 1"
 _WAIT_SECS = 60.0

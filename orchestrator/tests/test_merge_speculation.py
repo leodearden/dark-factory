@@ -106,6 +106,8 @@ from orchestrator.merge_lane.worker import MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool  # noqa: F401
 
+pytestmark = pytest.mark.medium
+
 # Late-arrival integration helpers (task 1862): reuse the scene helpers from
 # test_merge_queue_concurrent_verify and the worker-drive helpers from
 # _merge_worker_drive.

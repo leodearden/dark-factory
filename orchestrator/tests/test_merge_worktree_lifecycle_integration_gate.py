@@ -342,6 +342,8 @@ from orchestrator.verify_cancel import (
     write_lock_holder_pgid,
 )
 
+pytestmark = pytest.mark.medium
+
 #: A pgid guaranteed to be dead: os.killpg on this must raise
 #: ProcessLookupError (Linux pid_max is nowhere near 2**31-1). Mirrors
 #: test_merge_verify_lease_guard.py's _DEAD_PGID (per-file duplication

@@ -19,6 +19,8 @@ from _utf8_codec import names_the_utf8_codec
 
 from orchestrator import fleet_files
 
+pytestmark = pytest.mark.medium
+
 #: The directory that plays the role of ``orchestrator/src``, resolved from
 #: THIS FILE so the encoding child below is CWD-independent.
 _PKG_ROOT = Path(__file__).resolve().parents[1] / 'src'

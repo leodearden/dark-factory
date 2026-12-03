@@ -13,6 +13,8 @@ from _orch_helpers import git_env_with_ceiling
 
 from orchestrator.verify_cache import toolchain
 
+pytestmark = pytest.mark.medium
+
 _PYVENV_CFG = 'home = /x\nimplementation = CPython\nversion_info = 3.13.9\n'
 
 _UV_LOCK = """\

@@ -22,6 +22,8 @@ from orchestrator.agents.harness_guidance import (
     GREP_PCRE_FALLBACK_COMMAND_TEMPLATE,
 )
 
+pytestmark = pytest.mark.medium
+
 _LOOKAHEAD_PATTERN = r'config\.(?!git)[a-z_]+'
 
 _SEARCH_SEED = RepoSeed(

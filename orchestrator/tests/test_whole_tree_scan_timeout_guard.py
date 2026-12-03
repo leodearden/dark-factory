@@ -109,6 +109,7 @@ from orchestrator.pytest_markers import module_level_marker_names
 pytestmark = [
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group(TREE_PASS_XDIST_GROUP),
+    pytest.mark.medium,
 ]
 
 # Anti-vacuity FLOORS, not equalities -- 535 files and 12 scanners measured at

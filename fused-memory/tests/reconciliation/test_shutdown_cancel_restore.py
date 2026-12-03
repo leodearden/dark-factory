@@ -26,6 +26,8 @@ from fused_memory.reconciliation.harness import BacklogIterator
 from reconciliation.blocked_calls import block_first_call, wait_until_entered
 from reconciliation.harness_fixtures import make_harness_config, open_harness
 
+pytestmark = pytest.mark.medium
+
 PROJECT_ID = 'test-project'
 RUN_ID = 'run-cancelled-before-its-stages'
 

@@ -47,9 +47,9 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, build_workflow
 
-pytestmark = pytest.mark.usefixtures(
+pytestmark = [pytest.mark.usefixtures(
     'code_default_config', _derive_meta_root_like_production.__name__,
-)
+), pytest.mark.medium]
 
 TASK_ID = 'df_nu'
 TASK_MAX_EXECUTE_ITERATIONS = 4

@@ -93,6 +93,8 @@ from orchestrator.workflow_types import (
     outcome_allows_status,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

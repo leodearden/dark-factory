@@ -55,6 +55,8 @@ from orchestrator.verify import (
 )
 from orchestrator.verify_cmd import parse_config_command
 
+pytestmark = pytest.mark.medium
+
 #: Modules whose governing config carries a marker filter or an import mode,
 #: so a resolver silently answering ``()`` cannot pass the checks vacuously.
 _MODULES_WITH_NON_XDIST_ADDOPTS = ('shared', 'orchestrator', 'fused-memory', 'cockpit', 'scripts')

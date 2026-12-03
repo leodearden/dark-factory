@@ -29,6 +29,8 @@ from orchestrator.harness import Harness
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import branch_tip_landed
 
+pytestmark = pytest.mark.medium
+
 
 class _Repo:
     """A synthetic repository whose every git call carries both isolation guards."""

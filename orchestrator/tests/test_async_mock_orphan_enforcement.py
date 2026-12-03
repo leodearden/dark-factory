@@ -12,6 +12,8 @@ from pathlib import Path
 import pytest
 from _probe_session import run_probe_session
 
+pytestmark = pytest.mark.large
+
 _PROBE = Path(__file__).with_name('_async_mock_orphan_probe.py')
 _KILL_SECS = 120
 

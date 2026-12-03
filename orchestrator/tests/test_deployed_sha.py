@@ -18,6 +18,8 @@ from orchestrator.deployed_sha import (
     wire_path_is_dirty,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(

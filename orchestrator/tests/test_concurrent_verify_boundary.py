@@ -55,6 +55,8 @@ from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.verify_runner import RunnerUnavailable
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Local helpers
 # ---------------------------------------------------------------------------

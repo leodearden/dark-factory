@@ -28,6 +28,8 @@ from fused_memory.services.unlanded_branch_paths import (
     probe_unlanded_paths,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

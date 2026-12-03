@@ -21,7 +21,7 @@ from linked_worktree_copy import checkout_copy, probe_env
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

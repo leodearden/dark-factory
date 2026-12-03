@@ -61,6 +61,8 @@ from orchestrator.mcp import (
     verdict_tools,
 )
 
+pytestmark = pytest.mark.medium
+
 PLAN_TASK_ID = 'test-1'
 CALLER_ROLE = 'architect'
 

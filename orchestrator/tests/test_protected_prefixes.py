@@ -33,6 +33,8 @@ from orchestrator.git_ops import (
     _run,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Repo fixture + helpers (mirrors test_interactive_worktree_reaper.py)
 # ---------------------------------------------------------------------------

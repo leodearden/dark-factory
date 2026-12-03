@@ -34,6 +34,8 @@ from fused_memory.middleware.ticket_janitor import TicketJanitor
 from fused_memory.middleware.ticket_store import TicketStore
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
+pytestmark = pytest.mark.medium
+
 
 def _stub_prepare_candidate(mock_curator) -> None:
     """Wire ``prepare_candidate`` on a curator MagicMock to a thin bundle.

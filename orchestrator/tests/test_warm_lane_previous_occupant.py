@@ -25,6 +25,8 @@ from shared.transcript_archive import durable_archive_path
 from orchestrator.config import TranscriptArchiveConfig
 from orchestrator.git_ops import GitOps, WorktreeInfo, _run
 
+pytestmark = pytest.mark.medium
+
 _ARCHIVE_ROOT = 'data/agent-transcripts'
 
 

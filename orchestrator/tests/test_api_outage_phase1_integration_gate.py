@@ -27,6 +27,8 @@ from shared.cli_invoke import AgentFailureKind, classify_agent_failure, is_zero_
 from orchestrator.scheduler import is_transient_api_requeue
 from orchestrator.workflow import ZERO_OUTPUT_HANG_REASON, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 _API_ERROR_MARKER = 'agent API error: HTTP 529'
 
 

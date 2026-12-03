@@ -28,6 +28,8 @@ from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_fallback_floor import NO_TESTS_RAN_CATEGORY
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers / constants
 # ---------------------------------------------------------------------------

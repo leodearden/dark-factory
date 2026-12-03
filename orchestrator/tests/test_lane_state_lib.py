@@ -46,6 +46,8 @@ from test_warm_lane_scripts_shipped import (
     _sanitized_env,
 )
 
+pytestmark = pytest.mark.medium
+
 LIB = WARM_LANE_SCRIPT_DIR / 'lib_lane_state.sh'
 
 #: Resolved ONCE, absolutely, so a case may replace ``PATH`` wholesale to hide

@@ -26,6 +26,8 @@ from orchestrator.review_working_tree import (
 )
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 
 def _git(cwd: Path, *args: str) -> None:
     env = git_env_with_ceiling(cwd)

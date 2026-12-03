@@ -41,6 +41,8 @@ from fused_memory.config.schema import (
     OpenAIProviderConfig,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _attributing_client() -> SimpleNamespace:
     return SimpleNamespace(token_tracker=AttributingTokenUsageTracker())

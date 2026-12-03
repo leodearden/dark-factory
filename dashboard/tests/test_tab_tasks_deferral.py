@@ -138,6 +138,7 @@ async def render_payload(tmp_path, dummy_client, monkeypatch) -> dict[str, Any]:
     }
 
 
+@pytest.mark.large
 def test_collected_holds_render_in_the_tasks_tab_with_the_shared_count(render_payload, tmp_path):
     counts = render_payload['expected_needs_human']
     assert len(set(counts.values())) == 2 and 0 not in counts.values(), (

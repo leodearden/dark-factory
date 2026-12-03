@@ -38,6 +38,8 @@ from orchestrator.evals.task_sampler import (
     stratification_counts,
 )
 
+pytestmark = pytest.mark.medium
+
 TASKS_DIR = Path(runner.__file__).parent / 'tasks'
 
 

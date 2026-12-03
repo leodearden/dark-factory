@@ -15,7 +15,7 @@ from config_reload_script_fakes import (
 )
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 COMMITTED_AS = "abc1234"
 CONFIG_PATH = "/x/dark-factory-orchestrator.yaml"

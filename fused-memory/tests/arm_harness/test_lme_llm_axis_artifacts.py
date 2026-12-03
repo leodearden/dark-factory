@@ -33,7 +33,7 @@ from fused_memory.arm_harness.screening import (
     load_screening_verdict,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 LLM_AXIS_RELATIVE = 'plans/local-memory-models-eval-llm'
 LLM_AXIS = REPO_ROOT / LLM_AXIS_RELATIVE

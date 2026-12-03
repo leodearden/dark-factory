@@ -37,6 +37,8 @@ from _merge_lane_ratchet_fixtures import (
     synthetic_report,
 )
 
+pytestmark = pytest.mark.medium
+
 _REPO_ROOT = Path(__file__).parents[2]
 
 _TASK_BRANCH = 'task/5722'

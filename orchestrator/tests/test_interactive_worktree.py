@@ -32,6 +32,8 @@ from orchestrator.git_ops import (
 )
 from orchestrator.warm_lane_pool import LaneState
 
+pytestmark = pytest.mark.medium
+
 
 def _stamp_path(worktree: Path) -> Path:
     """Resolve the interactive.json stamp at its new .task-meta location

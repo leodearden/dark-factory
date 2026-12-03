@@ -25,6 +25,8 @@ from orchestrator.delivered_check_owner import (
     verify_check_owner,
 )
 
+pytestmark = pytest.mark.medium
+
 _PRD_PATH = 'docs/prds/v0_6/eradicate-silent-undef.md'
 _SIDECAR_PATH = 'docs/prds/v0_6/eradicate-silent-undef.capability-manifest.yaml'
 _CHECK_NAME = 'pattern-module-substrate'

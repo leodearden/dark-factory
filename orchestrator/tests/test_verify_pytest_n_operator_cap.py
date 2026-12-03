@@ -47,6 +47,8 @@ from _orch_helpers import admission_leg_for_cmd, admission_module_config
 from orchestrator.config import OrchestratorConfig
 from orchestrator.verify import run_verification
 
+pytestmark = pytest.mark.medium
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DF_CONFIG_PATH = REPO_ROOT / 'dark-factory-orchestrator.yaml'
 

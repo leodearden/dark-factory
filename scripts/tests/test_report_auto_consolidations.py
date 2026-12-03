@@ -41,7 +41,7 @@ from fused_memory_test_helpers import load_fused_memory_test_helper
 from shared.project_layout import reconciliation_ledger_db
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 fakes = load_fused_memory_test_helper('_auto_consolidation_fakes')
 doubles = load_fused_memory_test_helper('_adjudicator_doubles')

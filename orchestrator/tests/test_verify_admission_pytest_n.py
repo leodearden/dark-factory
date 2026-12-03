@@ -47,6 +47,8 @@ from orchestrator.verify_cmd import (
     serial_pytest,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.mark.usefixtures("code_default_config")
 class TestVerifyAdmissionPytestNConfigDefault:

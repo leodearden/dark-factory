@@ -5,6 +5,8 @@ import pytest
 import suite_census_rust as rust
 from suite_census_fixtures import git_tree
 
+pytestmark = pytest.mark.medium
+
 
 def _names(source: str) -> list[str]:
     return [fn.name for fn in rust.rust_test_fns(source)]

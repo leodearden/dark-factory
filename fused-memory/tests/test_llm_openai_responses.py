@@ -23,6 +23,8 @@ from fused_memory.llm.openai_responses import (
     read_token_usage,
 )
 
+pytestmark = pytest.mark.medium
+
 _FORMAT = {'type': 'json_object'}
 
 

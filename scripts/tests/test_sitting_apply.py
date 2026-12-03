@@ -43,7 +43,7 @@ from sitting_escalation_servers import RecordingToolCaller, ServedQueue, serve_p
 
 from escalation import policy_state
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 STEP_NAMES = ['stamp_triage', 'resolve_issue', 'update_task', 'close_decision', 'add_memory', 'add_memory']
 

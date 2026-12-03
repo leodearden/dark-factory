@@ -15,7 +15,7 @@ from shared.testing_timeout_markers import TimeoutSite
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_log_junits import CaseOutcome, JunitCase
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _UNMARKED_MODULE = '''
     import pytest

@@ -26,6 +26,8 @@ from test_halt_owner import _make_wip_esc
 from orchestrator.harness import Harness
 from orchestrator.merge_halt_rehydration import HALT_NOT_REHYDRATED
 
+pytestmark = pytest.mark.medium
+
 
 def _factory(tmp_path: Path) -> Callable[[], Harness]:
     return merge_lane_harness_factory(tmp_path, real_steps=frozenset({'1c0'}))

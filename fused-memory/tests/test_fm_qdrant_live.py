@@ -5,6 +5,8 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Tests for shared Qdrant test scaffolding (task 2277)
 # ---------------------------------------------------------------------------

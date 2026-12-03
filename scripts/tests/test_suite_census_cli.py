@@ -14,7 +14,7 @@ import suite_census_rust as rust
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from suite_census_fixtures import nextest_project, pytest_project
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def _argv(ecosystem: str, project: Path, out: Path, *extra: str) -> list[str]:

@@ -36,6 +36,8 @@ import orchestrator.git_ops as git_ops_mod
 from orchestrator.config import GitConfig, OrchestratorConfig, apply_reload
 from orchestrator.git_ops import GitOps
 
+pytestmark = pytest.mark.medium
+
 GIT_OPS_LOGGER = 'orchestrator.git_ops'
 
 #: Env seam for the dark-factory fallback root.  Test hermeticity only —

@@ -37,7 +37,7 @@ from merge_queue_fakes import FakeMergeQueue, assert_target_checkout_clean
 from retained_deploy_fakes import branch_exists, retained_deploy
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 TEMPLATES_DIR = Path(__file__).parent.parent
 WRAPPER = TEMPLATES_DIR / 'memory-metadata-coverage-census.sh'

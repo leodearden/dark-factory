@@ -40,11 +40,14 @@ import asyncio
 from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
 from _ladder_git import commit, git, git_rc, new_repo
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.landing_evidence import patch_content_contained
+
+pytestmark = pytest.mark.medium
 
 TID = 'T'
 BRANCH = f'task/{TID}'

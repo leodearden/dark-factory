@@ -31,7 +31,7 @@ from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',

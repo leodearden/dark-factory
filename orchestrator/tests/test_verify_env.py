@@ -16,6 +16,8 @@ import pytest
 from orchestrator import verify
 from orchestrator.verify import _target_subprocess_env
 
+pytestmark = pytest.mark.medium
+
 ORCH_VENV = "/home/leo/src/dark-factory/.venv"
 
 

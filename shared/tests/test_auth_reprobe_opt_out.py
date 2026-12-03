@@ -23,6 +23,8 @@ from _usage_gate_test_helpers import make_gate
 
 from shared.invocation_outcome import AuthFailed
 
+pytestmark = pytest.mark.medium
+
 _REPROBE_INTERVAL_SECS = 1
 _RECOVERY_DEADLINE_SECS = 5.0
 

@@ -53,6 +53,8 @@ from fused_memory.backends.falkor_indices import (
     vector_drop_statement,
 )
 
+pytestmark = pytest.mark.medium
+
 # --- The measured row shapes -----------------------------------------------
 #
 # LIVE_HEADER order (measured 2026-08-06):

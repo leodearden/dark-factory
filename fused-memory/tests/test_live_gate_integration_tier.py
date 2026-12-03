@@ -22,7 +22,7 @@ import pytest
 from shared.pytest_mark_grammar import marker_name, pytestmark_elements
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 TESTS_DIR = Path(__file__).parent
 

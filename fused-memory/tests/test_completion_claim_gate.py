@@ -31,7 +31,7 @@ from fused_memory.services.completion_claim_gate import (
     verify_claims,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _KNOWN = frozenset({'reify', 'dark_factory'})
 _GATE_LOGGER = 'fused_memory.services.completion_claim_gate'

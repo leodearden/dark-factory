@@ -47,6 +47,8 @@ from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.flake_ledger import FlakeVerdict
 from orchestrator.verify import VerifyResult, confirm_isolated_rerun_verdict
 
+pytestmark = pytest.mark.large
+
 #: The one probe test the isolated re-run is pointed at. It PASSES, so the
 #: only way the gate can answer anything but ``passes_in_isolation`` is if the
 #: command it built never ran it.

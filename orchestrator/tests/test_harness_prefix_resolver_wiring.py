@@ -18,6 +18,8 @@ from shared.uuid_prefix_guard import ResolverUnavailable
 
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
 
+pytestmark = pytest.mark.medium
+
 CONFIGURED_BUT_DOWN_URL = 'http://localhost:1'
 
 

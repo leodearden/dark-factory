@@ -129,6 +129,7 @@ def namespaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FabricatedNa
 class TestScanThroughARealMountNamespace:
     """Boundary row 19 against the real /proc: one test, because each real walk costs seconds."""
 
+    @pytest.mark.large
     def test_holders_through_a_bind_are_found_and_the_unreadable_namespace_is_spared(
         self, tmp_path: Path
     ) -> None:

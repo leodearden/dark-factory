@@ -24,6 +24,8 @@ from orchestrator.verify_cache.recorder import CacheRecord, LegRun
 from orchestrator.verify_evidence import Leg
 from orchestrator.verify_runner import result_from_dict, result_to_dict
 
+pytestmark = pytest.mark.medium
+
 _PROGRESS_COLUMN = 73
 
 

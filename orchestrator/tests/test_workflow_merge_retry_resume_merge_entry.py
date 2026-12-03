@@ -22,6 +22,8 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 PLAN_FILES = ['pkg/src/pkg/mod.py']
 MERGE_SHA = 'c' * 40
 

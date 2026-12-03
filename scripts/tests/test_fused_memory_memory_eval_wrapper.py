@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 WRAPPER = Path(__file__).parent.parent / 'fused-memory-memory-eval.sh'
 RUNNER_TAIL = ('fused-memory', 'scripts', 'memory_eval_runner.py')
 

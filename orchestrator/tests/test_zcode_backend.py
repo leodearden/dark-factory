@@ -35,6 +35,8 @@ from orchestrator.agents.zcode_backend import (
     zcode_spawn_env,
 )
 
+pytestmark = pytest.mark.medium
+
 TOKEN = 'k-secret-value'
 ENDPOINT = ZCodeEndpoint(base_url=BASE_URL, api_key=TOKEN)
 ALWAYS_DISALLOWED = 'AskUserQuestion EnterPlanMode ExitPlanMode'

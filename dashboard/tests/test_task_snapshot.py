@@ -28,6 +28,8 @@ from shared.task_deferral import (
     record_to_json,
 )
 
+pytestmark = pytest.mark.medium
+
 NOW = datetime(2026, 9, 20, 12, 0, 0, tzinfo=UTC)
 """The one injected instant every test stamps against.
 

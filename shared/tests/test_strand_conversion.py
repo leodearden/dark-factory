@@ -14,6 +14,8 @@ from pydantic import ValidationError
 from shared.strand_conversion import StrandConverted
 from shared.task_metadata import parse_metadata
 
+pytestmark = pytest.mark.medium
+
 _AT = datetime(2026, 10, 13, 12, 0, tzinfo=UTC)
 _SHAPE = 'in-progress|false|on_main|true|-'
 _IDS = ('esc-7-1', 'esc-7-3')

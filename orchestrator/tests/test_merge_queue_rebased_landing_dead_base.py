@@ -83,6 +83,8 @@ from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.verify_runner import HostAllocator, HostLease
 
+pytestmark = pytest.mark.medium
+
 _STOP_TIMEOUT = 30.0
 _SETTLE_TIMEOUT = 30.0
 

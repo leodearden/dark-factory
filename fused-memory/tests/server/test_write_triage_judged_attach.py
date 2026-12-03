@@ -49,7 +49,7 @@ from fused_memory.server.write_triage import (
 from fused_memory.server.write_triage_judge import CANDIDATE_ID_KEY, VERDICT_KEY
 from fused_memory.services.memory_service import RRF_K, SearchResults
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _T_HIGH = 0.90
 _T_LOW = 0.70

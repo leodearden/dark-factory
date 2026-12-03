@@ -322,6 +322,7 @@ class TestSlotOnALease:
 _GENERAL_SLOTS = 2
 
 
+@pytest.mark.host
 @pytest.mark.asyncio
 @pytest.mark.parametrize('first_to_end', ['lender', 'borrower'])
 async def test_a_borrower_in_the_run_loop_takes_no_permit_and_the_waiting_task_starts_only_on_a_returned_one(

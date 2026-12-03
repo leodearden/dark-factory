@@ -2311,6 +2311,7 @@ class TestDeterministicReconQueueAbsentNoticeReArms:
             'deterministic_recon_sweep', 'deterministic_recon_sweep',
         ]
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_a_second_deploy_outage_is_announced_again(
         self, tmp_path: Path,

@@ -14,6 +14,8 @@ from shared.testing_landing_history import LandingRepo, record_merge_done, recor
 
 import orchestrator.digest as digest
 
+pytestmark = pytest.mark.medium
+
 WINDOW_START = '2026-09-25T05:30:00+00:00'
 WINDOW_END = '2026-09-26T05:30:00+00:00'
 IN_WINDOW = '2026-09-25T18:00:00+00:00'

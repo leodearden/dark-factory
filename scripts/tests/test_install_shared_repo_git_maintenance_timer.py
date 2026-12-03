@@ -19,7 +19,7 @@ from committed_git_repo import committed_repo
 from git_repo_probe import loose_count
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / 'install-shared-repo-git-maintenance-timer.sh'
 TEMPLATES_DIR = Path(__file__).parent.parent

@@ -22,6 +22,8 @@ from orchestrator.verify_artifact_consumers import (
 )
 from orchestrator.verify_plan import FileKind, classify_file
 
+pytestmark = pytest.mark.medium
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 REGISTRY_PREFIXES = ['orchestrator', 'scripts', 'tests/scripts']

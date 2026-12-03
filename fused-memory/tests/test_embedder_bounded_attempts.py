@@ -39,6 +39,7 @@ pytestmark = [
     pytest.mark.timing(
         reason='the per-attempt embedder deadline and the backend write budget are the behaviour under test',
     ),
+    pytest.mark.medium,
 ]
 
 #: How much longer than on an idle host any one step here may take on a busy xdist worker.

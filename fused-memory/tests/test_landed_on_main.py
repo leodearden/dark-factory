@@ -30,7 +30,7 @@ from fused_memory.services.landed_on_main import (
     probe_landing,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 #: A fixed, whole-second instant every dated commit is placed around.
 T0 = datetime(2026, 9, 1, 12, 0, 0, tzinfo=UTC)

@@ -13,6 +13,8 @@ import pytest
 
 from shared.testing_sqlite_spill import SPILL_PAD, SPILL_ROWS, require_sort_to_spill
 
+pytestmark = pytest.mark.medium
+
 _BOUND_SORT = "SELECT pad FROM t WHERE k NOT IN (?, ?) ORDER BY k"
 _BOUND_PARAMS = ("k0", "k1")
 

@@ -48,6 +48,8 @@ from fused_memory.services.unlanded_branch_paths import (
     UnlandedPathsProbe,
 )
 
+pytestmark = pytest.mark.medium
+
 OTHER = 'src/pkg/helper.py'
 MERGE_SHA = 'abcdef0123' + '4' * 30
 ADD_SHA = '1111111111' + 'a' * 30

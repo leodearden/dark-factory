@@ -31,6 +31,8 @@ import yaml
 
 from orchestrator.config import SandboxConfig
 
+pytestmark = pytest.mark.medium
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 FACTORY_TARGETS: tuple[str, ...] = ('dark-factory-orchestrator.yaml', 'dashboard/orchestrator.yaml')

@@ -31,6 +31,8 @@ from _fm_helpers import load_script_module
 
 from fused_memory.services.write_journal import WriteJournal
 
+pytestmark = pytest.mark.medium
+
 _SCRIPTS_DIR = Path(__file__).parent.parent / 'scripts'
 _CORPUS_FIXTURE_ARCHIVE = Path(__file__).parent / 'fixtures' / 'transcript_corpus'
 _STAMP = '20260101T000000Z'

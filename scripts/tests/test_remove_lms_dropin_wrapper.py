@@ -49,7 +49,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 # directory.
 from df_pytest_isolation import run_in_new_session
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SELFTEST_SH = Path(__file__).parent / "test_remove_lms_dropin.sh"
 
@@ -1425,6 +1425,7 @@ def test_selftest_template_seam_propagates(tmp_path: Path) -> None:
     assert blocker.is_file(), f"expected the planted blocker to survive.{detail}"
 
 
+@pytest.mark.host
 def test_shell_selftest_passes() -> None:
     """THE assertion this task exists to create.  Expected GREEN on arrival.
 

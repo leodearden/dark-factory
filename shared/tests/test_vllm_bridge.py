@@ -22,6 +22,8 @@ from shared.vllm_bridge import (
 )
 from shared.vllm_bridge_route import BridgeSettings
 
+pytestmark = pytest.mark.medium
+
 
 def _site_port(site: web.TCPSite) -> int:
     """Return the bound port of a TCPSite whose `_server.sockets` holds a listener.

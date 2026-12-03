@@ -49,6 +49,8 @@ from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
 from orchestrator.verify_plan import derive_verify_plan
 
+pytestmark = pytest.mark.medium
+
 GIT_CONFIG = GitConfig(
     main_branch='main',
     branch_prefix='task/',

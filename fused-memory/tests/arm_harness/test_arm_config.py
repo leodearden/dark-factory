@@ -18,6 +18,8 @@ from fused_memory.backends.llm_clients import (
 )
 from fused_memory.config.schema import EmbedderConfig, LLMConfig
 
+pytestmark = pytest.mark.medium
+
 
 def _header(request: dict, name: str) -> str | None:
     lowered = {key.lower(): value for key, value in request['headers'].items()}

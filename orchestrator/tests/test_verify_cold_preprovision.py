@@ -39,6 +39,8 @@ from orchestrator.verify_runner import (
     run_merge_verify_on_worktree,
 )
 
+pytestmark = pytest.mark.medium
+
 # Distinct tokens so the spy can attribute each _run_cmd invocation to a leg.
 # Mirror the ACTUAL deployed command (dark-factory-orchestrator.yaml) so the test
 # doubles as living documentation; ``_is_provision`` matches the 'uv sync'

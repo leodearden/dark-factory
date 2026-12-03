@@ -40,6 +40,8 @@ from orchestrator.mcp.plan_tools import (
     _update_plan_metadata,
 )
 
+pytestmark = pytest.mark.medium
+
 _SEED = RepoSeed(files=(('.gitignore', '.task/\n'), ('m.py', 'x = 1\n')), message='Initial')
 _REJECTIONS = plan_markup_stamp.PLAN_MARKUP_REJECTIONS_KEY
 _UNBLOCKED_WRITER_BOUND_SECS = 10.0

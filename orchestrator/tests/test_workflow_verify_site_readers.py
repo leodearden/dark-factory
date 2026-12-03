@@ -23,6 +23,8 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.verify_evidence import TipUnresolved, VerifySite, workflow_verify_event_data
 
+pytestmark = pytest.mark.medium
+
 _TASK_ID = '5651'
 _T1 = 'a' * 40
 _T2 = 'b' * 40

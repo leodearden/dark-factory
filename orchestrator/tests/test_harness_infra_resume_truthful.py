@@ -54,6 +54,8 @@ from orchestrator.scheduler import (
 from orchestrator.task_status import TERMINAL_STATUSES
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Harness fixture — mirrors test_harness_infra_hold_repend.py:35-64
 # ---------------------------------------------------------------------------

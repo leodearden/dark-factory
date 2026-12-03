@@ -9,6 +9,8 @@ from _git_fixtures import seed_repo
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import CitationPatternInvalid, GitOps, GitQueryFailed
 
+pytestmark = pytest.mark.medium
+
 
 def _git_ops(repo: Path, main_branch: str = 'main') -> GitOps:
     return GitOps(GitConfig(push_after_advance=False, main_branch=main_branch), repo)

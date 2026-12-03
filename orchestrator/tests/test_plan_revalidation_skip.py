@@ -41,6 +41,8 @@ from orchestrator.review_lineage import retire_quarantined_lineages
 from orchestrator.scheduler import BlastRadiusResult, files_to_modules
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 
 @dataclass
 class _Fixture:

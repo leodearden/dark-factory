@@ -15,6 +15,8 @@ from orchestrator import session_records
 
 from cockpit.app import CockpitApp
 
+pytestmark = pytest.mark.medium
+
 
 class _BlockingScanner:
     """Fake SessionScanner for TestNonBlockingPoll: pins the exact moment a

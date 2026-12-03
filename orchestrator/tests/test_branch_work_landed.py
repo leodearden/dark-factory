@@ -65,6 +65,8 @@ from orchestrator.merge_lane.landing_evidence import (
     format_unattributed_landing_detail,
 )
 
+pytestmark = pytest.mark.medium
+
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
 

@@ -14,7 +14,7 @@ import pytest
 from _merged_in_branch import branch_with_main_merged_in, git
 from _workflow_helpers import _make, _make_git_ops
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 async def test_main_merged_in_lists_only_the_branch_s_own_commits(tmp_path: Path) -> None:

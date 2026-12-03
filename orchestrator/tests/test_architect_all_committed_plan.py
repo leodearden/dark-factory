@@ -52,6 +52,8 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared real-git scaffolding (pre-1)
 # ---------------------------------------------------------------------------

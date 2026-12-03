@@ -43,6 +43,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 
 class TestBackoffPolicy:
     """step-1: BackoffPolicy constant-delay contract."""

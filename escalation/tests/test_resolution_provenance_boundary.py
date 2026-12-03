@@ -23,7 +23,7 @@ from escalation.classify import resolver_tier
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _TASK = '8562'
 # The auto-watcher's wire identity, spelled as the client sends it

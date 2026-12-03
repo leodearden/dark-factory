@@ -51,6 +51,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 LANE_NAME = '_lane-0'
 
 

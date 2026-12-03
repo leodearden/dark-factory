@@ -229,6 +229,7 @@ def _run_probe(probe: pathlib.Path) -> subprocess.CompletedProcess[str]:
         )
 
 
+@pytest.mark.large
 @pytest.mark.timeout(300)
 def test_root_bound_run_resolves_a_per_test_timeout(root_bound_probe: pathlib.Path) -> None:
     """RUN pytest from the repo root and ask the session what cap it resolved.
@@ -294,6 +295,7 @@ def test_records_the_inherited_temproot(tmp_path):
     )
 '''
 
+@pytest.mark.large
 @pytest.mark.timeout(300)
 def test_the_root_bound_probe_leaves_the_hosts_default_temp_root_untouched(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,

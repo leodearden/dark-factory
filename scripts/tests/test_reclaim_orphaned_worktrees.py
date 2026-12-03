@@ -30,7 +30,7 @@ import reclaim_orphaned_worktrees as row
 from reclaim_orphaned_worktrees import parse_parking_dir_name
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 LOG_PREFIX = "reclaim_orphaned_worktrees:"
 SCRIPT = Path(__file__).parent.parent / "reclaim_orphaned_worktrees.py"

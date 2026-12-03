@@ -29,6 +29,8 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, WorktreeInfo
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 
 def _make_workflow(
     *,

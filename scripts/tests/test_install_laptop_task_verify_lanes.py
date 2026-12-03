@@ -25,7 +25,7 @@ from fake_verify_host_ssh import write_fake_ssh
 from orchestrator.verify_host_roster_file import load_roster
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 INSTALLER = DEPLOY / "install_laptop_task_verify_lanes.sh"

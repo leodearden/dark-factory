@@ -26,6 +26,8 @@ from orchestrator.delivered_checks import DeliveredCheckResult, DeliveredChecksB
 from orchestrator.scheduler import SetTaskStatusRejected
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 
+pytestmark = pytest.mark.medium
+
 _AD_COMMIT = 'abcdef1234' + '0' * 30
 _UNLANDED_COMMIT = 'feedfacecafebeef' + '0' * 24
 

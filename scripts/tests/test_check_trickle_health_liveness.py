@@ -17,7 +17,7 @@ from legibility import check_trickle_health
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from systemd_show_fakes import run_unit_probe, systemd_timestamp
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = (
     Path(__file__).parent.parent / 'legibility' / 'check_trickle_health_liveness.sh'

@@ -35,7 +35,7 @@ from orchestrator.task_picture import TaskPicture
 from orchestrator.task_priority import PINNED as PINNED_TIER
 from orchestrator.task_priority import TaskPriority
 
-pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio]
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
 
 async def _picture(scenario) -> TaskPicture:

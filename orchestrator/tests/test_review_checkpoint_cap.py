@@ -23,6 +23,8 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 
 def _make_checkpoint(
     *, clock: Callable[[], float] = time.monotonic

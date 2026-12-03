@@ -61,7 +61,7 @@ from dashboard.data.task_snapshot import SnapshotHealth, TaskSnapshot, classify
 # reuse root names across ``tmp_path`` directories, so a test's first
 # acquisition could otherwise be answered from an earlier test's cache, or
 # served an earlier test's rows as ``stale``.
-pytestmark = pytest.mark.usefixtures('fresh_task_snapshot_state')
+pytestmark = [pytest.mark.usefixtures('fresh_task_snapshot_state'), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # helpers used inside the aggregator

@@ -17,6 +17,10 @@ import sys
 import threading
 import time
 
+import pytest
+
+pytestmark = pytest.mark.medium
+
 
 class TestNicePrefix:
     def test_merge_role(self):

@@ -73,6 +73,8 @@ from orchestrator.merge_lane.worker import (
 from orchestrator.suffix_graph import SuffixConflictGraph, SuffixConflictTracker
 from orchestrator.workflow import evaluate_merge_thrash
 
+pytestmark = pytest.mark.medium
+
 _STOP_TIMEOUT = 30.0
 
 #: How long to wait for the first request to reach the frozen prefix. Generous

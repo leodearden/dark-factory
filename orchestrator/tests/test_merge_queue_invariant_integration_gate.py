@@ -134,6 +134,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify_runner import RunnerUnavailable
 
+pytestmark = pytest.mark.medium
+
 _STOP_TIMEOUT = 30.0
 
 #: Poll ceiling for a state the lane reaches on its own (a verify entering, a

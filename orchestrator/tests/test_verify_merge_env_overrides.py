@@ -34,6 +34,8 @@ from _verify_merge_cli_fixtures import _setup_verify_repo
 from orchestrator.verify_cancel import merge_verify_lock_path, write_lock_holder_pgid
 from orchestrator.verify_runner import FLOCK_CONTENTION_CATEGORY, result_from_json
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Task 3369 -- in-child stopwatch for the flock GATE, replacing task 2921/2941's
 # outer wall-clock subtraction in test_flock_wait_env_override_speeds_up_

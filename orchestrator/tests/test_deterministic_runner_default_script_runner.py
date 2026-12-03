@@ -18,6 +18,8 @@ from orchestrator.deterministic_runner import DeterministicRunner
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 
 def _install_script(directory: Path, body: str) -> Path:
     script = directory / 'deploy.sh'

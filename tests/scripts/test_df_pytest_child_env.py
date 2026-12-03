@@ -25,7 +25,7 @@ from df_pytest_child_env import (
     workspace_src_dirs,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MEMBERS_KEY = '[tool.uv.workspace].members'

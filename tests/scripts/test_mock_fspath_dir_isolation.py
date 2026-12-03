@@ -32,7 +32,7 @@ from df_pytest_isolation import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # Reached through the module, never imported: importing a fixture into a test
 # module registers it there and would shadow the wiring under test.
@@ -251,6 +251,7 @@ def _guard_message_for(tree: Path) -> str:
 class TestTheGuardFailsTheRun:
     """What the guard does to a real nested session whose test leaks a tree."""
 
+    @pytest.mark.large
     @pytest.mark.parametrize('mock_class', ['AsyncMock', 'MagicMock'])
     def test_a_leaked_tree_fails_the_run_and_is_removed(
         self, tmp_path: Path, mock_class: str,
@@ -278,6 +279,7 @@ class TestTheGuardFailsTheRun:
             f'stdout={result.stdout!r} stderr={result.stderr!r}'
         )
 
+    @pytest.mark.large
     def test_a_clean_test_exits_zero(self, tmp_path: Path) -> None:
         """Non-vacuity control: the identical harness, minus the leak."""
         result = _nested_run(tmp_path / 'clean', '    pass')
@@ -287,6 +289,7 @@ class TestTheGuardFailsTheRun:
             f'stdout={result.stdout!r} stderr={result.stderr!r}'
         )
 
+    @pytest.mark.large
     def test_unrelated_dirs_survive_and_pass(self, tmp_path: Path) -> None:
         """The guard is narrow: it destroys nothing it does not own."""
         root = tmp_path / 'unrelated'
@@ -307,6 +310,7 @@ class TestTheGuardFailsTheRun:
             f'the guard deleted data/. stdout={result.stdout!r} stderr={result.stderr!r}'
         )
 
+    @pytest.mark.large
     def test_a_tree_present_before_the_test_is_not_blamed(self, tmp_path: Path) -> None:
         """A stale tree is not this test's leak, and is not the guard's to delete."""
         root = tmp_path / 'stale'
@@ -321,6 +325,7 @@ class TestTheGuardFailsTheRun:
             f'stdout={result.stdout!r} stderr={result.stderr!r}'
         )
 
+    @pytest.mark.large
     def test_only_the_tree_that_appeared_is_blamed(self, tmp_path: Path) -> None:
         root = tmp_path / 'stale-and-new'
         result = _nested_run(

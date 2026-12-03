@@ -34,7 +34,7 @@ from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.mimo_backend import SESSION_READ_TIMEOUT_SECS
 from orchestrator.agents.sandbox_git_config import sandbox_git_config_env
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 MIMO_BASE_URL = 'https://token-plan-ams.xiaomimimo.com/anthropic'
 FAKE_STDERR = 'fake-stderr'

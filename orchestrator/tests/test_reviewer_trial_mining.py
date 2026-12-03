@@ -53,6 +53,8 @@ from orchestrator.evals.reviewer_trial.mining import (
     save_corpus,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class TestMineFnCandidates:
     """FN heuristic: review PASSed (review_cycles>=1) but a downstream bug

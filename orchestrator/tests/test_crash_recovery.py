@@ -36,6 +36,8 @@ from orchestrator.verify_cancel import (
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 from orchestrator.worktree_identity import read_worktree_title
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def harness(tmp_path: Path, mock_orch_config):

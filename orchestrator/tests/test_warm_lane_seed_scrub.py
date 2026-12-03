@@ -31,6 +31,8 @@ from _git_fixtures import seed_repo
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
 
+pytestmark = pytest.mark.medium
+
 
 def _git_config(**overrides) -> GitConfig:
     return GitConfig(

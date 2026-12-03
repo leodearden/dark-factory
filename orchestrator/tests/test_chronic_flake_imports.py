@@ -11,6 +11,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.medium
+
 _THIS_FILE = Path(__file__).resolve()
 _LOCAL_SRC_DIRS = (
     _THIS_FILE.parents[1] / 'src',

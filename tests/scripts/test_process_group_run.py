@@ -17,6 +17,8 @@ from process_group_run import UNREADABLE, ProcessGroupOverrun, run_process_group
 
 from df_pytest_isolation import wait_pid_gone, wait_pids_exited
 
+pytestmark = pytest.mark.medium
+
 
 def test_the_run_returns_the_leaders_exit_status_and_each_stream_separately(
     tmp_path: Path,

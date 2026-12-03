@@ -80,7 +80,7 @@ from fused_memory.config.schema import EmbedderConfig, FusedMemoryConfig
 from fused_memory.eval import topic_registry
 from fused_memory.eval.retrieval_probe import content_key
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 LME_DIR = Path(__file__).parents[2] / 'scripts' / 'local_memory_models_eval'
 STAMP = '20261009T120000Z'

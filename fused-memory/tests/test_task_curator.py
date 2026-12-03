@@ -88,7 +88,7 @@ from fused_memory.middleware.task_curator import (
 )
 from fused_memory.utils.safe_yaml import YamlListFileError
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 async def _prepare_and_curate(
@@ -936,6 +936,7 @@ class TestCuratorOutputSchema:
 
 
 class TestCurateIdempotency:
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_same_payload_reuses_cached_decision(self):
         config = _make_config()
@@ -2471,6 +2472,7 @@ class TestModelJudged:
         assert unmarked.model_judged is False
         assert unmarked == decision
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_an_llm_create_is_model_judged(self):
         curator = self._curator(self._answering_single({'action': 'create', 'justification': 'new'}))
@@ -2491,6 +2493,7 @@ class TestModelJudged:
 
         assert (decision.action, decision.target_id, decision.model_judged) == ('drop', '7', True)
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_a_cache_replay_is_not_model_judged(self):
         invoke = self._answering_single({'action': 'create', 'justification': 'new'})
@@ -2504,6 +2507,7 @@ class TestModelJudged:
         assert first.model_judged is True
         assert (replayed.action, replayed.model_judged) == (first.action, False)
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_a_pre_llm_exact_match_is_not_model_judged(self):
         curator = self._curator(must_not_invoke())
@@ -6612,6 +6616,7 @@ class TestCuratorBlocklistShortCircuit:
         invoke.assert_not_awaited()
         mock_exact.assert_not_awaited()
 
+    @pytest.mark.host
     async def test_blocklist_decision_stored_in_cache(self, tmp_path):
         """(e) The decision is stored in _decision_cache under payload_hash."""
         blocklist = _make_blocklist_yaml(
@@ -7657,6 +7662,7 @@ class TestCuratorPremiseRefutedDrop:
         invoke.assert_not_awaited()
         mock_exact.assert_not_awaited()
 
+    @pytest.mark.host
     async def test_premise_refuted_drop_not_stored_in_cache(self, tmp_path):
         """The recon-premise-refuted refusal is deliberately NOT stored in
         _decision_cache — unlike the blocklist's unconditional forever-refusal,

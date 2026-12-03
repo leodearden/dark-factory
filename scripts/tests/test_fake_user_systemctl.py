@@ -35,6 +35,7 @@ pytestmark = [
         os.uname().machine not in SYS_EXIT,
         reason=f"no SYS_exit number known for {os.uname().machine}",
     ),
+    pytest.mark.medium,
 ]
 
 HERE = Path(__file__).resolve().parent

@@ -54,6 +54,8 @@ from legibility import (
 )
 from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 
+pytestmark = pytest.mark.medium
+
 # WHY `with alarm.own_endpoint():` AROUND EVERY REAL POST BELOW.
 #
 # alarm refuses every MCP post made from inside a pytest process, because a

@@ -36,6 +36,7 @@ from orchestrator.verify import (
 pytestmark = [
     pytest.mark.xdist_group('task_role_screen_boundary'),
     pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT),
+    pytest.mark.large,
 ]
 
 MARKER = '# fixture-suppression: unowned'

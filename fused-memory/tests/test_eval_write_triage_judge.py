@@ -56,6 +56,8 @@ from fused_memory.server.write_triage import (
 )
 from fused_memory.server.write_triage_judge import JudgePromptElisions, judge_prompt_elisions
 
+pytestmark = pytest.mark.medium
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'eval_write_triage_judge.py'
 
 

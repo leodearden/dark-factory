@@ -24,6 +24,8 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.stale_gate_citation_guard import find_gate_citation_ids
 from fused_memory.server.tools import create_mcp_server
 
+pytestmark = pytest.mark.medium
+
 # --------------------------------------------------------------------------- #
 # Live relay excerpts (task 3708, tag=master, re-confirmed 2026-09-11)
 # --------------------------------------------------------------------------- #

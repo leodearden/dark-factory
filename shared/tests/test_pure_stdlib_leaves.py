@@ -52,6 +52,8 @@ from typing import Any
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 # Same src-root expression as shared/tests/conftest.py and
 # test_public_api.py:255 — read the LOCAL tree, never an installed copy.
 _SRC = Path(__file__).resolve().parent.parent / 'src'

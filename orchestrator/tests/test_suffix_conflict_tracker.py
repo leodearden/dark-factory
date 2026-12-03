@@ -47,6 +47,8 @@ from orchestrator.suffix_graph import (
     SuffixConflictTracker,
 )
 
+pytestmark = pytest.mark.medium
+
 # ── fixtures (mirrors test_merge_queue_conflict_graph.py) ──────────────────────
 
 

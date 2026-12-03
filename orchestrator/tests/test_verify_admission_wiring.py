@@ -37,6 +37,8 @@ from orchestrator.defect_tests_config import DefectTestsConfig, DefectTestsMode
 from orchestrator.verify import run_verification
 from orchestrator.verify_cmd import parse_config_command, render, with_defect_plugin
 
+pytestmark = pytest.mark.medium
+
 #: The configured test command as the test leg runs it: the default defect
 #: mode (shadow) adds ``-p _df_defect_plugin``.
 INJECTED_TEST_CMD = render(with_defect_plugin(parse_config_command(ADMISSION_TEST_CMD)))

@@ -43,7 +43,7 @@ from laptop_battery_guard_fixtures import write_shims
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from socket_activation import socket_activated
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 PRUNER = DEPLOY / "build_cache_store_prune.py"
@@ -547,6 +547,7 @@ def addr_values(command: list[str]) -> list[str]:
 
 @needs_rclone
 class TestStoreInstall:
+    @pytest.mark.host
     def test_apply_lays_out_store_credentials_and_pruner(self, installed: StoreWorld) -> None:
         dirs = {path.relative_to(installed.store) for path in installed.store.rglob("*") if path.is_dir()}
         assert len(dirs) == 16 + 256 + 4096

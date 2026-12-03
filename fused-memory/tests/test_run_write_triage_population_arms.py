@@ -33,6 +33,8 @@ from fused_memory.server.write_triage_judge import (
 )
 from fused_memory.utils.clip_disclosure import elision_marker
 
+pytestmark = pytest.mark.medium
+
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 
 #: A candidate line of the rendered user prompt, capturing its id.

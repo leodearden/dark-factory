@@ -109,6 +109,8 @@ from orchestrator.verify_runner import (
 )
 from orchestrator.verify_spec_shared import VerifyCommand
 
+pytestmark = pytest.mark.medium
+
 _NOW = datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
 _ALPHA, _BETA = 'module:alpha:test', 'module:beta:test'
 _BOTH_ON = VerifyCacheConfig(

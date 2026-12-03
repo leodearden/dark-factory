@@ -50,6 +50,8 @@ from fused_memory.backends.llm_token_usage import LlmTokenUsage
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.services.write_journal import WriteJournal
 
+pytestmark = pytest.mark.medium
+
 REFERENCE_TIME = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 SETTINGS = ReplaySettings(
     concurrency=1,

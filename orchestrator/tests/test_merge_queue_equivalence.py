@@ -33,6 +33,8 @@ from orchestrator.merge_lane.worker import (
     _run_unscoped_typechecks,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures — shared real-git setup (mirrors TestCheckPostMergeEquivalence)
 # ---------------------------------------------------------------------------

@@ -60,6 +60,8 @@ from shared.testing_stdin import (
 )
 from shared.vllm_bridge_route import VLLM_BRIDGE_ENV, BridgeSettings, bridge_off_env
 
+pytestmark = pytest.mark.medium
+
 
 class TestToTokenCount:
 

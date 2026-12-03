@@ -34,6 +34,8 @@ from client_feed.policy import Policy
 from client_feed.publisher import PassReport, run_pass
 from client_feed.validate import validate_out_dir
 
+pytestmark = pytest.mark.medium
+
 PROJECT: Final = 'acme'
 T: Final = datetime(2026, 10, 21, 12, 0, tzinfo=UTC)
 UPDATED: Final = '2026-10-21T11:00:00.000Z'

@@ -68,7 +68,7 @@ from orchestrator.offline_lane_escalations import (
 from orchestrator.offline_lane_ledger import NUMERIC_UNNAMED_CLEAR
 from orchestrator.offline_lane_records import PassRecord, ProbeKind, ProbeResult
 
-pytestmark = [pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 GREEN_A = Run(passed=(A,))
 CLEARS_A = (RED_A, GREEN_A)

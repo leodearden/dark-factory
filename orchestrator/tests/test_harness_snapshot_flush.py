@@ -174,6 +174,7 @@ class TestRestoreFlush:
 
 
 class TestRunFlushOrder:
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_run_flushes_after_the_restore_and_at_shutdown(
         self, tmp_path: Path, mock_orch_config: MagicMock, monkeypatch: pytest.MonkeyPatch,

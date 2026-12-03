@@ -24,6 +24,8 @@ from orchestrator.session_ownership_probes import (
     ProcessTree,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # The default (live) ProcessTree readers
 # ---------------------------------------------------------------------------

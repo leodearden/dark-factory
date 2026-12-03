@@ -13,6 +13,8 @@ from client_feed.policy import Policy
 from client_feed.sources.git import EntryKind, TreeEntry
 from client_feed.sources.tree import visible_tree
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'acme'
 T0 = datetime(2026, 10, 22, 9, 0, tzinfo=UTC)
 

@@ -20,6 +20,8 @@ from orchestrator.agents.agent_run_home import (
     write_owner_only_json,
 )
 
+pytestmark = pytest.mark.medium
+
 OPERATOR_HOME = Path('/home/operator')
 
 

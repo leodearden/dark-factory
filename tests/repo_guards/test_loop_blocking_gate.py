@@ -73,7 +73,7 @@ from silent_fallthrough_scan import (
     reconcile_against_allowlist,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def _src(text: str) -> str:

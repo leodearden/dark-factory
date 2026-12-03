@@ -33,7 +33,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.types import MergeReadyPredicate, TrainCallbacks
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',

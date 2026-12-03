@@ -46,6 +46,8 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import run_verification
 from orchestrator.verify_cmd import split_and_chain_segments
 
+pytestmark = pytest.mark.medium
+
 _REAL_RUN_CMD = verify._run_cmd
 
 

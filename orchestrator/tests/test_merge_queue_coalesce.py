@@ -40,6 +40,8 @@ from _orch_helpers import make_placeholder_future, wait_responsive
 from orchestrator.merge_lane.landing_evidence import LandingEvidenceVerdict
 from orchestrator.merge_lane.types import QueuedBranch
 
+pytestmark = pytest.mark.medium
+
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 

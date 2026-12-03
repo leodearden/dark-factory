@@ -33,6 +33,8 @@ from shared.uuid_prefix_guard import (
 from escalation import prefix_resolver_client
 from escalation.prefix_resolver_client import PrefixResolverClient
 
+pytestmark = pytest.mark.medium
+
 _BASE_URL = 'http://fused-memory.test'
 _URL = f'{_BASE_URL}/resolve-prefix'
 _PROJECT = 'reify'

@@ -31,6 +31,8 @@ from orchestrator.config import (
 )
 from orchestrator.verify import run_verification
 
+pytestmark = pytest.mark.medium
+
 _TEST_CMD = 'true test-leg'
 _LINT_CMD = 'true lint-leg'
 _TYPE_CMD = 'true type-leg'
@@ -183,6 +185,7 @@ class TestRealScopeMemoryLimits:
     prefix drop-in can match the scope and override its limits.
     """
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_task_scope_reads_back_configured_limits(
         self, worktree, real_project_slice: RealProjectSlice,

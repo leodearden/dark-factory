@@ -17,6 +17,8 @@ from fused_memory.config.request_attempts import (
 )
 from fused_memory.config.schema import EmbedderConfig, FusedMemoryConfig, QueueConfig
 
+pytestmark = pytest.mark.medium
+
 SHIPPED_CONFIG_PATH = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
 
 

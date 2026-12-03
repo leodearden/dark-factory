@@ -42,6 +42,8 @@ from orchestrator.merge_lane.landing_evidence import (
 )
 from orchestrator.merge_lane.types import MergeContent, QueuedBranch
 
+pytestmark = pytest.mark.medium
+
 SEED = RepoSeed(
     files=(('README.md', '# content relation fixtures\n'),),
     message='chore: initial commit',

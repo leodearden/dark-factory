@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 from git_listing import git, listed_files, run_git, tracked_files
 
+pytestmark = pytest.mark.medium
+
 _FIXTURE_GIT_IDENTITY = (
     '-c', 'user.email=git-listing-guard@example.invalid',
     '-c', 'user.name=git listing guard',

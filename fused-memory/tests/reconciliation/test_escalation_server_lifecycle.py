@@ -20,6 +20,8 @@ import fused_memory.server.main as main_module
 from reconciliation.escalation_server_capture import serving_escalation_server
 from reconciliation.harness_fixtures import make_harness_config, open_harness
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def uvicorn_loggers_as_main_py_leaves_them() -> Iterator[None]:

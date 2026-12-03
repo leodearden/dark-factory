@@ -47,6 +47,8 @@ from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
+pytestmark = pytest.mark.medium
+
 
 async def _fresh_stack(tmp_path, *, enforce: bool = False):
     """Open a brand-new ``(interceptor, backend, project_root, event_buffer)``

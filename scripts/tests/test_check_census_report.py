@@ -22,6 +22,8 @@ import yaml
 from cli_subprocess_timeout import cli_timeout_from_env
 from legibility import check_census_report
 
+pytestmark = pytest.mark.medium
+
 SCRIPT = Path(__file__).parent.parent / "legibility" / "check_census_report.py"
 CLI_TIMEOUT = cli_timeout_from_env("CHECK_CENSUS_REPORT_TEST_TIMEOUT")
 

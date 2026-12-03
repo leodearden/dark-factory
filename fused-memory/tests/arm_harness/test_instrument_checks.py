@@ -33,6 +33,8 @@ from fused_memory.arm_harness.run_manifest import (
     serialize_run_manifest,
 )
 
+pytestmark = pytest.mark.medium
+
 MEASURED_AT = datetime(2026, 10, 5, 12, 0, tzinfo=UTC)
 
 

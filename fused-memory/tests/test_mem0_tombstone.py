@@ -42,6 +42,8 @@ from fused_memory.reconciliation.mem0_tombstone import (
     victim_from_record,
 )
 
+pytestmark = pytest.mark.medium
+
 _LOGGER = 'fused_memory.reconciliation.mem0_tombstone'
 
 

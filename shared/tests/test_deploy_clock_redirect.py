@@ -47,7 +47,7 @@ from df_pytest_isolation import (
 from shared.testing_own_time import run_on_own_time
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

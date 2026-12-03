@@ -40,6 +40,8 @@ from orchestrator.lane_lifecycle import (
 )
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Repo fixture (mirrors test_warm_lane_abort_teardown.py)
 # ---------------------------------------------------------------------------

@@ -36,6 +36,8 @@ from fused_memory.mcp_tools.scheduler_state import (
 )
 from fused_memory.server.tools import create_mcp_server
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures (mirror test_scheduler_overrides_tools.py pattern)
 # ---------------------------------------------------------------------------

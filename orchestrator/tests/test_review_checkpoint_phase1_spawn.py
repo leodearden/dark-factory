@@ -28,7 +28,7 @@ from shared.cli_invoke import AgentResult
 from orchestrator.config import OrchestratorConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _UV_RUN = ['run', '--locked', '--extra', 'dev', '--extra', 'web']
 _TEST_COMMAND = (

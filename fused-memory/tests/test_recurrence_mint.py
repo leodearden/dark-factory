@@ -39,6 +39,8 @@ from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
+pytestmark = pytest.mark.medium
+
 KEY = 'nightly-check'
 INTERVAL_SECS = 86400
 BEFORE_DONE = {'kind': 'predicate', 'script': 'scripts/check.sh', 'timeout_secs': 60}

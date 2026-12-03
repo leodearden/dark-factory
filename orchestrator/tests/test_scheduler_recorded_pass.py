@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from _scheduler_pass_scenario import build_scenario, record_passes
 
-pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio]
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
 
 GOLDEN = Path(__file__).parent / 'fixtures' / 'scheduler_recorded_pass' / 'ordinary_pass_decisions.json'
 RECORD_SWITCH = 'RECORD_SCHEDULER_PASS'

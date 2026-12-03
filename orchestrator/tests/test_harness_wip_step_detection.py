@@ -30,6 +30,8 @@ from orchestrator.git_ops import WIP_SAFETY_COMMIT_PREFIXES, GitOps, _run, is_wi
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-1 RED: is_wip_safety_commit predicate + WIP_SAFETY_COMMIT_PREFIXES
 # ---------------------------------------------------------------------------

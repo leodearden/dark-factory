@@ -28,6 +28,8 @@ from orchestrator.offline_lane_runs import OutputFormat, launch
 from orchestrator.verify import FailureKind, PytestFailure, parse_pytest_failures
 from orchestrator.verify_cache import audit_run
 
+pytestmark = pytest.mark.medium
+
 _FAKE_SESSION = '''\
 import json, os, pathlib, signal, subprocess, sys, time
 module = pathlib.Path(sys.argv[1])

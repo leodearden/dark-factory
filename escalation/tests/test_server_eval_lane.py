@@ -24,6 +24,8 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
+pytestmark = pytest.mark.medium
+
 ADV_FIXTURE_ID = 'df_task_2430_adv_plan'
 SHADOW_FIXTURE_ID = 'shadow_5383_01JCELL'
 EVAL_WORKTREE = '/home/leo/src/dark-factory-eval-worktrees/df_task_2339/run-ac3ab562'

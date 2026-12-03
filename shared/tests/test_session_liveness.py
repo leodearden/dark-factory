@@ -18,6 +18,8 @@ from _child_processes import spawned_children
 from shared.process_identity import Liveness, ProcessIdentity, capture
 from shared.session_liveness import capture_for_record, judge
 
+pytestmark = pytest.mark.medium
+
 _FORGED_BOOT_ID = '00000000-0000-0000-0000-000000000000'
 _OTHER_HOST = 'other-host.invalid'
 

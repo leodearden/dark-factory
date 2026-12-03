@@ -30,7 +30,7 @@ from shared.project_layout import runs_db
 from shared.verify_scope_tag import scope_tag_for
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 APP ='/user.slice/user-1000.slice/user@1000.service/app.slice'
 DF_UNIT = f'{APP}/orchestrator-dark-factory.service'

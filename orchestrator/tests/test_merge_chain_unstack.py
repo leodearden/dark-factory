@@ -26,6 +26,8 @@ from orchestrator.merge_lane.liveness import release_chain_build_lane
 from orchestrator.merge_lane.types import ChainResult, GroupMergeRequest, QueuedBranch
 from orchestrator.merge_lane.worker import MergeRequest, build_chain
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures (copied from test_merge_unstack_admission.py, per-file convention)
 # ---------------------------------------------------------------------------

@@ -44,7 +44,7 @@ from orchestrator.merge_lane.unmeasured_delivery import (
 from orchestrator.recut_ruling import RecutSupersession
 from orchestrator.unblock_types import BlockClass, classify_block_reason
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _VANISHED_COMMIT = 'deadbeef' * 5
 

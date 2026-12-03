@@ -41,6 +41,8 @@ from fused_memory.server.main import _install_tool_dispatch_guards
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
 from fused_memory.server.tools import create_mcp_server
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = '7165'
 #: Localhost-like on purpose: FastMCP's transport security answers any other
 #: Host header with a 421.

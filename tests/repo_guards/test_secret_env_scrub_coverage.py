@@ -20,7 +20,7 @@ from orchestrator.config import _discover_module_configs
 from orchestrator.verify_cmd import ToolKind, parse_config_command
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

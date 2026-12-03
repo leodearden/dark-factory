@@ -30,7 +30,7 @@ from sampler.metrics import SampleKey, Samples
 from sampler.store import LoadSampleStore
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / 'install-load-sampler.sh'
 REPO_ROOT = Path(__file__).parent.parent.parent

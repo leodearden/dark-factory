@@ -28,6 +28,8 @@ from fused_memory.backends.mem0_client import Mem0Backend, is_missing_collection
 from fused_memory.config.schema import Mem0BackendConfig
 from fused_memory.models.scope import Scope
 
+pytestmark = pytest.mark.medium
+
 # Sentinel distinguishing "caller passed vector=None" (model a Qdrant point
 # that genuinely has no vector) from "caller passed nothing" (leave the
 # MagicMock attribute unset, so it auto-creates a truthy child mock).  A

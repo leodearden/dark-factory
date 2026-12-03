@@ -37,6 +37,8 @@ from reconciliation.stubbed_stage_cli import (
     run_stage_answered_by,
 )
 
+pytestmark = pytest.mark.medium
+
 _RESOLVE_SANDBOX = 'fused_memory.reconciliation.cli_stage_runner.resolve_recon_sandbox_wrap'
 
 

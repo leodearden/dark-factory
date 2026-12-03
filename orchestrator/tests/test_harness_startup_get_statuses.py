@@ -22,6 +22,8 @@ import pytest
 
 from orchestrator.harness import Harness, HarnessReport
 
+pytestmark = pytest.mark.host
+
 # ---------------------------------------------------------------------------
 # Shared fixture
 # ---------------------------------------------------------------------------

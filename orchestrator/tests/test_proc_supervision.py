@@ -26,6 +26,8 @@ from _proc_supervision_doubles import (
 from _proc_supervision_doubles import tmp_queue_dir as tmp_queue_dir
 from escalation.queue import EscalationQueue
 
+pytestmark = pytest.mark.medium
+
 
 def _build_cross_unit_verify_plan(*, on_failure_escalation):
     """Build the shared cross-unit ``RestartPlan`` shape used across

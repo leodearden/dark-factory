@@ -60,6 +60,8 @@ from orchestrator.merge_lane.gates import (
     _ls_tree_object_type,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures — the standard real-git fixture triple, copied verbatim from
 # test_merge_queue.py:88-122.  Per-file duplication (rather than promotion

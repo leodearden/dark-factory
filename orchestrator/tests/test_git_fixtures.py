@@ -23,6 +23,8 @@ from _git_fixtures import (
 from _orch_helpers import git_env_with_ceiling
 from _workflow_helpers import _init_git_repo, _init_repo, _init_transcript_repo
 
+pytestmark = pytest.mark.medium
+
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(

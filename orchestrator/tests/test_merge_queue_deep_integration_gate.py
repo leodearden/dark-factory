@@ -344,6 +344,8 @@ from orchestrator.merge_lane.types import (
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis
 
+pytestmark = pytest.mark.medium
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from collections.abc import Sequence
 

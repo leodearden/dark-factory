@@ -51,6 +51,8 @@ from orchestrator.verify_cmd import (
     with_junitxml,
 )
 
+pytestmark = pytest.mark.medium
+
 _PLUGIN_PAIR = ('-p', DEFECT_PLUGIN_MODULE)
 
 
@@ -379,6 +381,7 @@ def _carries_plugin(cmd: str) -> bool:
 @pytest.mark.xdist_group('defect_plugin_real_pytest')
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 class TestVerifyLegInjectionEndToEnd:
+    @pytest.mark.large
     @pytest.mark.parametrize('test_command', [
         pytest.param('pytest', id='serial'),
         pytest.param('pytest -n 2', id='xdist'),
@@ -397,6 +400,7 @@ class TestVerifyLegInjectionEndToEnd:
         assert all(kw.get('defect_plugin') is True for _, kw in legs)
         assert json.loads(collection_map_path(report).read_text()) == _EXPECTED_FIXTURE_MAP
 
+    @pytest.mark.large
     def test_an_xdist_leg_resolves_its_pytest_basetemp_inside_the_fixture_project(
         self, tmp_path, monkeypatch,
     ):
@@ -444,6 +448,7 @@ class TestVerifyLegInjectionEndToEnd:
             f'fixture project:     {worktree.resolve()}'
         )
 
+    @pytest.mark.large
     def test_task_cost_archive_carries_the_map(self, tmp_path, monkeypatch):
         monkeypatch.delenv('PYTHONPATH', raising=False)
         worktree = _make_fixture_project(tmp_path / 'worktree')
@@ -458,6 +463,7 @@ class TestVerifyLegInjectionEndToEnd:
         assert len(archived) == 1, list((archive / 't1').iterdir())
         assert json.loads(collection_map_path(archived[0]).read_text()) == _EXPECTED_FIXTURE_MAP
 
+    @pytest.mark.large
     def test_mode_off_injects_nothing(self, tmp_path, monkeypatch):
         monkeypatch.delenv('PYTHONPATH', raising=False)
         worktree = _make_fixture_project(tmp_path / 'worktree', registers_defect_marker=True)
@@ -469,6 +475,7 @@ class TestVerifyLegInjectionEndToEnd:
         assert all('defect_plugin' not in kw for _, kw in legs)
         assert not collection_map_path(report).exists()
 
+    @pytest.mark.large
     def test_raw_retained_chain_runs_byte_identical_and_says_so(self, tmp_path, monkeypatch, caplog):
         monkeypatch.delenv('PYTHONPATH', raising=False)
         worktree = _make_fixture_project(tmp_path / 'worktree', registers_defect_marker=True)

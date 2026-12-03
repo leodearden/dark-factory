@@ -39,7 +39,7 @@ from fused_memory.arm_harness.preregistration import (
 from fused_memory.arm_harness.run import OUTCOMES_FILENAME, RUN_MANIFEST_FILENAME, load_outcomes
 from fused_memory.arm_harness.run_manifest import RunManifest, load_run_manifest
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 CONTROLS_RELATIVE = 'plans/local-memory-models-eval-controls'
 CONTROLS = REPO_ROOT / CONTROLS_RELATIVE

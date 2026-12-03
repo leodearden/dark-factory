@@ -13,6 +13,8 @@ import pytest
 from legibility import codebook, disposition, task_store, verdict
 from legibility_task_store_fake import FakeTaskStore
 
+pytestmark = pytest.mark.medium
+
 _ROOT = "/abs/observed"
 _RUN = "census-dark_factory-20261017"
 _KEY_A = "fk-00000000000a"

@@ -28,6 +28,8 @@ from pathlib import Path
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 
+pytestmark = pytest.mark.medium
+
 SHUTDOWN_SCRIPT = textwrap.dedent('''
     """Minimal orchestrator shutdown shape for SIGTERM regression test."""
     import asyncio

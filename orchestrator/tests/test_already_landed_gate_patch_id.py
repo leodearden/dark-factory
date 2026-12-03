@@ -60,7 +60,7 @@ from orchestrator.config import DeliveredChecksConfig, RecoveryEmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 #: The main-history predicates that decay under later commits on main.  A
 #: live-branch arm deciding by patch-id never awaits any of them.

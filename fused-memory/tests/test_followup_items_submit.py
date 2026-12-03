@@ -33,6 +33,8 @@ from shared.followup_items import (
 from fused_memory.middleware.curator_types import CandidateTask, PreparedCandidate
 from fused_memory.middleware.task_curator import TaskCurator
 
+pytestmark = pytest.mark.medium
+
 _HEX16 = re.compile(r'[0-9a-f]{16}')
 
 

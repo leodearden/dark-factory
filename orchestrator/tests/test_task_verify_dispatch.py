@@ -96,6 +96,8 @@ from orchestrator.verify_runner import (
 )
 from orchestrator.verify_spec_shared import VerifyCommand
 
+pytestmark = pytest.mark.medium
+
 _SIDECAR_KEYS = {
     'decision', 'runner', 'reason', 'tip_sha', 'base_sha',
     'remote_wall_secs', 'lease_held_secs', 'cross_check', 'red_confirmed_locally',

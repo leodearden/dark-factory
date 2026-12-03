@@ -33,6 +33,8 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeOutcome, MergeRequest, QueuedBranch
 
+pytestmark = pytest.mark.medium
+
 
 def _git(repo: Path, *args: str) -> str:
     """Run ``git *args`` in *repo*; return its stripped stdout."""

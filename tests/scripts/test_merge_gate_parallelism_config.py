@@ -53,7 +53,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from orchestrator import verify_cmd
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -947,6 +947,7 @@ def test_pyright_long_pole_modules_pass_threads_eight(
     )
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(PYRIGHT_PROBE_GROUP)
 @pytest.mark.timeout(300)
 def test_the_configured_pyright_actually_accepts_threads_eight(
@@ -985,6 +986,7 @@ def test_the_configured_pyright_actually_accepts_threads_eight(
     )
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(PYRIGHT_PROBE_GROUP)
 @pytest.mark.timeout(300)
 def test_pyright_refuses_threads_together_with_stats(

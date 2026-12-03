@@ -39,7 +39,7 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
 from fused_memory.server.tools import create_mcp_server
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 WAIT_SECONDS = 30.0
 

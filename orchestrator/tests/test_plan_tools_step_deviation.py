@@ -28,6 +28,8 @@ from orchestrator.mcp.plan_tools import (
     _record_step_deviation,
 )
 
+pytestmark = pytest.mark.medium
+
 #: pytest finds a fixture by its name in the requesting module's namespace.
 isolate_the_refusal_memo = _plan_markup_fixtures.isolate_the_refusal_memo
 

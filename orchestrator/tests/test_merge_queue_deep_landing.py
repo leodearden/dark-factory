@@ -148,6 +148,8 @@ from orchestrator.merge_lane.types import (
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 
+pytestmark = pytest.mark.medium
+
 # ── spawn budget (task 5582) ─────────────────────────────────────────────────
 
 

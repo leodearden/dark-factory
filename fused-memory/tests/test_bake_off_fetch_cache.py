@@ -115,6 +115,8 @@ import hashlib  # noqa: E402
 
 import pytest  # noqa: E402
 
+pytestmark = pytest.mark.medium
+
 # Lease-dir isolation (task 4775), autouse for every test in this module:
 # see _fm_helpers.py::lease_dir_fixture.
 from _fm_helpers import lease_dir_fixture  # noqa: E402,F401

@@ -24,6 +24,8 @@ from _seed_script_stubs import (
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.warm_lane_pool import LaneState
 
+pytestmark = pytest.mark.medium
+
 FAILING_SEED_SCRIPT = '#!/usr/bin/env bash\nexit 1\n'
 
 

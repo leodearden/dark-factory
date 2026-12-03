@@ -25,6 +25,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, WarmLaneUnavailable, WorktreeInfo, _run
 from orchestrator.lane_attach import REFUSED_CHANGES_FILENAME
 
+pytestmark = pytest.mark.medium
+
 
 def _warm_git_ops(repo: Path) -> GitOps:
     config = GitConfig(

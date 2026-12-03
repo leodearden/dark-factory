@@ -28,7 +28,7 @@ import pytest
 from legibility import trickle_state
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = (Path(__file__).parent.parent
           / 'legibility' / 'install-trickle-health-timer.sh')

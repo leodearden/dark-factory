@@ -26,6 +26,8 @@ from orchestrator.git_ops import (
 )
 from orchestrator.warm_lane_pool import LaneState
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Repo fixture (mirrors test_warm_lane_disk_guard.py / test_git_ops.py)
 # ---------------------------------------------------------------------------

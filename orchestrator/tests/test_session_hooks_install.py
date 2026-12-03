@@ -12,6 +12,8 @@ from _git_fixtures import RepoSeed, seed_repo
 
 from orchestrator import session_hooks as sh
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Step-11: merge_hook_settings (MERGE-not-clobber)
 # ---------------------------------------------------------------------------

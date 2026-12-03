@@ -42,6 +42,8 @@ from orchestrator.pin_reservation import PinOrder
 from orchestrator.recovered_merge_holds import LockRestoreReason
 from orchestrator.scheduler import Scheduler
 
+pytestmark = pytest.mark.medium
+
 _TID = '40'
 # Not .md: this scene's config gives root-level markdown unlimited holders.
 _FILES = ['a.py', 'b.py']

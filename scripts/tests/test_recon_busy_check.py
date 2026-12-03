@@ -14,8 +14,11 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from recon_busy_check import classify
+
+pytestmark = pytest.mark.medium
 
 SCRIPT = Path(__file__).parent.parent / "recon_busy_check.py"
 

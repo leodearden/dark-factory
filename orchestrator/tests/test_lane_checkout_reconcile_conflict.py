@@ -40,6 +40,8 @@ from orchestrator.harness import Harness
 from orchestrator.lane_detach_refusal import lane_detach_refused_sentinel
 from orchestrator.startup_steps import EntryFailures
 
+pytestmark = pytest.mark.medium
+
 _BARE_ID = '3965'
 _TASK_BRANCH = f'task/{_BARE_ID}'
 _HOOK_REJECTION = 'test pre-commit hook: snapshot rejected'

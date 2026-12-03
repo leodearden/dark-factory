@@ -50,6 +50,8 @@ from dashboard.data import escalation_corpus, served_read, task_lineage
 from dashboard.data.census import build_census
 from dashboard.data.prd_view import Segment
 
+pytestmark = pytest.mark.medium
+
 ROOT = 'dark-factory'
 SLOW = 'slow'
 BROKEN = 'broken'

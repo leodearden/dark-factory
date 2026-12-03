@@ -45,7 +45,7 @@ from orchestrator.deterministic_runner import DeterministicRunner
 from orchestrator.event_store import EventType
 from orchestrator.workflow import WorkflowOutcome
 
-pytestmark = pytest.mark.usefixtures('code_default_config')
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 RUN = 'review-lambda-20261112-1'
 # An open finding is held by another lane, so this rig's scheduler never dispatches it.

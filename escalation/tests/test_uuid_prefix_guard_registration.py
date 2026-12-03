@@ -42,6 +42,8 @@ from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from escalation.store_identity import StoreIdentity
 
+pytestmark = pytest.mark.medium
+
 PREFIX = 'bff81530'
 FULL = 'bff81530-70e5-4ab6-939e-507299d1bcd2'
 SIBLING = 'bff81530-0000-4000-8000-000000000002'

@@ -82,6 +82,8 @@ from orchestrator.verify_cmd import (
     with_pytest_timeout,
 )
 
+pytestmark = pytest.mark.medium
+
 #: Resolved once, absolutely — bash is a hard dependency of the code under
 #: test (verify.py execs ``/bin/bash -c`` at :3517,:3530), so a missing bash
 #: must fail loudly rather than silently skip the regression coverage below.
@@ -1024,6 +1026,7 @@ class TestSerialPytest:
     # test_timeout_marker_inversion_guard.py ratchets. The subprocess timeout
     # stays the operative bound, so a hung probe surfaces as a `TimeoutExpired`
     # carrying both streams rather than as an `os._exit()`d xdist worker.
+    @pytest.mark.large
     @pytest.mark.xdist_group('verify_cmd_real_pytest')
     @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
     def test_recovered_live_scripts_leg_is_accepted_by_a_real_pytest(self, tmp_path):

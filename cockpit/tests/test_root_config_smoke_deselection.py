@@ -239,6 +239,7 @@ def _addopts_without_marker_filter() -> str:
     return shlex.join(kept)
 
 
+@pytest.mark.large
 def test_repo_root_pytest_config_deselects_smoke_and_registers_marker() -> None:
     result = _collect_only()
     problems = _deselection_problems(result)
@@ -343,6 +344,7 @@ def test_positive_control_guard_rejects_a_run_that_collected_nothing() -> None:
     )
 
 
+@pytest.mark.large
 def test_smoke_tests_are_collectible_when_root_addopts_is_overridden() -> None:
     """POSITIVE CONTROL for the deselection guard above.
 

@@ -36,6 +36,8 @@ from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.scheduler import BlastRadiusResult, files_to_modules
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # The depth these tests pin on their MagicMock config, in ONE place.
 #
 # The constant alone only deduplicates a literal — it CANNOT by itself stop

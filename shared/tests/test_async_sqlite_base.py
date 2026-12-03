@@ -23,6 +23,8 @@ from shared.async_sqlite_base import (
     connect_daemon,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Step-1: apply_wal_pragmas
 # ---------------------------------------------------------------------------

@@ -38,6 +38,8 @@ from dashboard.app import lifespan
 from dashboard.config import DashboardConfig
 from dashboard.loops import _burndown_loop, _BurndownStore, _MetricsStore
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Step-1: burndown store pragma triad
 # ---------------------------------------------------------------------------

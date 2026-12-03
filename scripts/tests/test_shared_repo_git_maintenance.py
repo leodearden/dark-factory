@@ -30,7 +30,7 @@ from git_repo_probe import git as _git
 from git_repo_probe import loose_count as _loose_count
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 NICED_GIT = ["-n", "19", "ionice", "-c3", "git"]
 

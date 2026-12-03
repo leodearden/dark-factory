@@ -21,6 +21,8 @@ from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.registry import registry_db_path
 from orchestrator.verify_evidence import UnitOutcome
 
+pytestmark = pytest.mark.medium
+
 
 class TestPrepareTaskVerifyWorktree:
     def test_creates_an_empty_task_dir(self, tmp_path: Path) -> None:

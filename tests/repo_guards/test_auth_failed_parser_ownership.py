@@ -18,7 +18,7 @@ from silent_fallthrough_scan import ParsedFile
 
 from shared import invocation_outcome
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 #: tests/repo_guards/test_auth_failed_parser_ownership.py -> parents[0]=tests/repo_guards,
 #: parents[1]=tests, parents[2]=repo root. Mirrors capability_manifest_corpus.REPO_ROOT;

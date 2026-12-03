@@ -32,6 +32,8 @@ from orchestrator.merge_lane.outcome_facts import (
 )
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:

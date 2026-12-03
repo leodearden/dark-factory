@@ -13,6 +13,10 @@ import logging
 import sys
 import threading
 
+import pytest
+
+pytestmark = pytest.mark.medium
+
 _ENVIRONMENT_ID = '4e5dd3a5-0b1c-4f7e-9d2a-6c8b7e1f3a90'
 
 #: An opener that exits 0 only once its gate file (argv[1]) exists, and 3 if that never happens.

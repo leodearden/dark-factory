@@ -10,11 +10,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from _orch_helpers import sanitized_probe_env
 from click.testing import CliRunner
 
 import orchestrator.evals
 from orchestrator.cli import main
+
+pytestmark = pytest.mark.medium
 
 EVAL_HELP_LINE = 'Run multi-provider implementor evaluations.'
 MARKER = 'ROOT_CLI_LOADED='

@@ -24,6 +24,8 @@ from typing import Any
 import pytest
 from _fm_helpers import load_script_module
 
+pytestmark = pytest.mark.medium
+
 SCRIPTS = Path(__file__).parent.parent / 'scripts'
 
 

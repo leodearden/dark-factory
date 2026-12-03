@@ -14,6 +14,8 @@ import pytest
 
 from orchestrator.tree_removal import TreeRemovalError, remove_tree
 
+pytestmark = pytest.mark.medium
+
 _LOGGER_NAME = 'orchestrator.tree_removal'
 
 

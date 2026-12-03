@@ -18,6 +18,8 @@ from test_workflow_terminal_report import _run_stubbed_slot
 
 from orchestrator.workflow_types import TerminalReport, WorkflowOutcome, WorkflowState
 
+pytestmark = pytest.mark.medium
+
 
 def test_block_category_round_trips_and_defaults_to_empty():
     report = TerminalReport(

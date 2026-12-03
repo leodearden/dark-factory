@@ -46,6 +46,8 @@ from verify_host_trial_stores import (
     read_project,
 )
 
+pytestmark = pytest.mark.medium
+
 SINCE = datetime(2026, 11, 11, tzinfo=UTC)
 UNTIL = datetime(2026, 11, 25, tzinfo=UTC)
 HOST = 'laptop'

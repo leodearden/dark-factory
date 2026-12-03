@@ -19,6 +19,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.warm_base_promote import PromoteReason, pin_built_commit
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Scaffolding helpers (module-local, mirrors test_warm_lane_pool.py patterns)
 # ---------------------------------------------------------------------------

@@ -69,7 +69,7 @@ from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.plan_route import PlanRoute, PlanRouteSite
 from fused_memory.services.provider_billing import BillingSource, classify_billing_exhaustion
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _CHAT = '/chat/completions'
 _USAGE_LIMIT = {'error': {

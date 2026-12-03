@@ -21,7 +21,7 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, GitQueryFailed
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def git(cwd: Path, *args: str) -> str:

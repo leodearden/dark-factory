@@ -64,6 +64,8 @@ from orchestrator.merge_lane.worker import (
     item_merge_wt,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures (copied from test_merge_queue.py:62-101 — per-file duplication
 # convention, no shared conftest git_ops fixture)

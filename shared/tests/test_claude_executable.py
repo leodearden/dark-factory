@@ -16,6 +16,8 @@ from shared.claude_executable import (
     claude_executable,
 )
 
+pytestmark = pytest.mark.medium
+
 # The module under test, run by path exactly as skills/spawn/spawn-claude.sh runs it.
 _MODULE_PATH = Path(claude_executable_module.__file__).resolve()
 

@@ -43,6 +43,8 @@ from client_feed.sources.git import (
     tree_entries,
 )
 
+pytestmark = pytest.mark.medium
+
 T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 T1 = datetime(2026, 1, 2, 12, 0, tzinfo=UTC)
 T2 = datetime(2026, 1, 3, 12, 0, tzinfo=UTC)

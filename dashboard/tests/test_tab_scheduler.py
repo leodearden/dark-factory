@@ -581,6 +581,7 @@ class TestHeatmapCellClassesAreStyled:
     renders as a bare cell, and a taken lock would read like a free one.
     """
 
+    @pytest.mark.large
     def test_every_cell_class_has_a_rule(self, styles_css_body):
         classes = chip_classes_over_the_matrix() | {'not-in-set'}
         unstyled = sorted(c for c in classes if not _extract_css_rule_block(styles_css_body, f'.sched-cell.{c}'))

@@ -424,6 +424,7 @@ def test_the_promotion_is_in_effect_for_this_run(pytestconfig):
 # Verify's own budget; why a marker below it inverts rather than loosens: the
 # VERIFY_CLI_PER_TEST_TIMEOUT block in _orch_helpers.py, enforced by
 # test_timeout_marker_inversion_guard.py.
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 def test_a_thread_exception_actually_fails_a_test_under_this_projects_inifile(
     tmp_path, pytestconfig

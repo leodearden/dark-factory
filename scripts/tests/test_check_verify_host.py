@@ -14,7 +14,7 @@ from fake_verify_host_ssh import write_fake_ssh
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_host_roster_waived import with_waived
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 DEPLOY = Path(__file__).resolve().parents[1] / 'deploy'
 CHECKER = DEPLOY / 'check_verify_host.py'

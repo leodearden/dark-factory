@@ -47,6 +47,8 @@ from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ChainSegment, ToolKind
 
+pytestmark = pytest.mark.medium
+
 # Byte-identical to data/verify-logs/7217/attempt-1.cockpit.{test,lint,type}-20261020T090729_536074Z.log (rc=1, ~0.19s).
 _SCOPE_START_REFUSED = 'Failed to start transient scope unit: Transport endpoint is not connected\n'
 # Measured 2026-10-22, systemd 255.4-1ubuntu8.18, `systemd-run --user --scope --quiet --collect` with an unreachable user bus; rc=1, entire output.
@@ -324,6 +326,7 @@ def _systemd_user_available() -> bool:
 @pytest.mark.usefixtures('code_default_config')
 class TestRealLauncher:
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_started_scope_keeps_its_own_verdict(
         self, worktree, real_project_slice: RealProjectSlice,
@@ -334,6 +337,7 @@ class TestRealLauncher:
         assert result.passed is False
         assert result.category != FailureCategory.ENV_TRANSIENT, result.summary
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_launch_refused_for_want_of_a_bus_is_env_transient(
         self, worktree, monkeypatch,

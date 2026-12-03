@@ -27,7 +27,7 @@ from shared.testing_mcp_stub import StubAnswer, StubMcpServer
 from shared.testing_sockets import refused_port
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 NOW = datetime(2026, 7, 14, 12, 0, 0, tzinfo=UTC)
 

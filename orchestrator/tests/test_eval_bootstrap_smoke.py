@@ -38,10 +38,10 @@ def _repo_python_is_313() -> bool:
     return (out.stdout + out.stderr).startswith('Python 3.13.')
 
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.skipif(
     shutil.which('bash') is None or not _repo_python_is_313(),
     reason='needs bash + repo .venv python 3.13 (the script Phase-0 fail-fast tie)',
-)
+), pytest.mark.medium]
 
 
 def _write_result(results_dir: Path, name: str, payload: dict) -> None:

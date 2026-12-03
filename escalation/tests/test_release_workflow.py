@@ -27,6 +27,8 @@ from shared.task_statuses import TaskStatus
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
+pytestmark = pytest.mark.medium
+
 
 class _FakeScheduler:
     """Minimal stand-in for ``Harness.scheduler`` (the park-to-blocked path)."""

@@ -50,6 +50,8 @@ from orchestrator.merge_lane.landing_evidence import (
     validate_reported_landing,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _git_ops(
     *,

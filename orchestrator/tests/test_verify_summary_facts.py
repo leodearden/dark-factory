@@ -22,6 +22,8 @@ import pytest
 from _command_capture_files import write_capture_directory
 from shared.testing_virtual_clock import virtual_clock_test
 
+pytestmark = pytest.mark.medium
+
 _TEST_CMD = 'uv run pytest tests/ -q'
 _LINT_CMD = 'uv run ruff check src/'
 

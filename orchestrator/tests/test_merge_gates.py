@@ -22,6 +22,8 @@ import pytest
 
 from orchestrator.index_lock_liveness import GitProcess, GitProcessScan
 
+pytestmark = pytest.mark.medium
+
 
 def test_merge_gates_exports_moved_public_symbols() -> None:
     from orchestrator.merge_lane.gates import (

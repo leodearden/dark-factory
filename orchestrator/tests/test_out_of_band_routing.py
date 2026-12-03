@@ -39,6 +39,8 @@ from orchestrator.routing import RoleDefaults, RoutingDecision
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 
 def _routing_entries(rec: _RecordingEventStore) -> list[dict]:
     return [entry for (etype, entry) in rec.events if etype == EventType.routing_decision]

@@ -23,6 +23,8 @@ from orchestrator.scheduler import RequeueLane, is_transient_api_requeue
 from orchestrator.server_error_failure import is_server_error_failure
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 _API_ERROR_MARKER = 'agent API error: HTTP 529'
 
 

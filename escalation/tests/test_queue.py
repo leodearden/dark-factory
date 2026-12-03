@@ -49,6 +49,8 @@ from escalation.queue import (
     iter_all_escalation_paths,
 )
 
+pytestmark = pytest.mark.medium
+
 #: "argument not supplied", distinct from an explicitly-passed ``None``.
 #: Needed wherever a helper's default must not collide with a MEANINGFUL
 #: ``None`` value — e.g. seeding a record whose ``citation_sha`` is genuinely

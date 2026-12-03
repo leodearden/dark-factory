@@ -10,6 +10,8 @@ from _fm_git_repos import (
     init_merge_history_repo,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Tests for the shared real-git repo builders (task 4847)
 # ---------------------------------------------------------------------------

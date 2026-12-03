@@ -23,6 +23,8 @@ from orchestrator import verify
 from orchestrator.config import OrchestratorConfig
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 
+pytestmark = pytest.mark.medium
+
 _TEST_FAILURE_OUTPUT = (
     'FAILED tests/test_x.py::test_y - assert 1 == 2\n'
     '1 failed, 3 passed in 0.50s\n'

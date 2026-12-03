@@ -37,6 +37,8 @@ from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = 'docs-6661'
 _DOCS_LINES = 20
 _SEED = RepoSeed(

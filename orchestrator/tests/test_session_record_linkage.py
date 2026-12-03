@@ -23,6 +23,8 @@ from orchestrator import session_hooks as sh
 from orchestrator import session_identity, session_leases, session_reaper, session_records
 from orchestrator import session_registry as sr
 
+pytestmark = pytest.mark.medium
+
 # A pid virtually guaranteed dead on any host (the suite-wide idiom; see
 # test_session_registry.py's own _DEAD_PID -- deliberately not imported).
 _DEAD_PID = 2**31 - 1

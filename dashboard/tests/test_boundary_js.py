@@ -71,6 +71,8 @@ from dashboard.data.census import SERIES_KEYS
 from dashboard.data.label_spans import labels_from_spans
 from dashboard.data.prd_view import LANE_DISPLAY_ORDER, Lane
 
+pytestmark = pytest.mark.medium
+
 _JS_DIR = Path(__file__).parent / 'js'
 
 _SKETCH_ROWS = frozenset(range(1, 14))
@@ -96,6 +98,7 @@ def served_bodies(substrates: Path) -> dict[str, Any]:
     return _boundary_payloads.build_all(substrates)
 
 
+@pytest.mark.large
 def test_the_boundary_suite_covers_every_sketch_row(served_bodies, tmp_path):
     for scenario, body in served_bodies.items():
         (tmp_path / f'{scenario}.json').write_text(json.dumps(body))
@@ -395,6 +398,7 @@ def test_sketch_12_an_offline_scheduler_is_named_while_its_tasks_are_still_serve
     assert sum(row['status'] == 'in-progress' for row in rows['value']) >= 2
 
 
+@pytest.mark.large
 def test_sketch_12_a_served_parked_and_held_lock_is_one_class_in_the_cell_and_the_chip(served_bodies):
     scheduler = served_bodies['scheduler_offline']['SCHEDULER']
     (module,) = (m for m in scheduler['modules'] if (m['project'], m['path']) == (HELD, LOCKED_MODULE))

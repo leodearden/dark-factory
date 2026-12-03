@@ -12,6 +12,8 @@ from _import_closure import SRC, modules_loaded_by_importing
 
 from fused_memory.backends import graphiti_client, paged_read
 
+pytestmark = pytest.mark.medium
+
 
 def test_the_paged_read_module_loads_no_graphiti_and_no_falkordb():
     probe = modules_loaded_by_importing(

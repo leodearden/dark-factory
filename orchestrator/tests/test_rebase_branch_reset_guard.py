@@ -40,6 +40,8 @@ from orchestrator.git_ops import BranchResetError, GitOps, WorktreeInfo, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures — copied from test_git_ops.py's git_repo/git_config/git_ops trio
 # (test_git_ops.py:35/114/126) so this file builds real temp git repos

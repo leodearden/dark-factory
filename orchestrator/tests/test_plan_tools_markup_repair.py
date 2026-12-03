@@ -69,6 +69,8 @@ from orchestrator.artifacts import (
 )
 from orchestrator.mcp import plan_markup_repair, plan_tools
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # The four REAL specimen shapes, measured on the 28 corrupted live plans.
 # ---------------------------------------------------------------------------

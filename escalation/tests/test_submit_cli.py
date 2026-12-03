@@ -13,6 +13,8 @@ from _external_submit_producers import EXTERNAL_SUBMIT_PRODUCERS, ExternalSubmit
 from escalation import submit
 from escalation.queue import EscalationQueue
 
+pytestmark = pytest.mark.medium
+
 
 class TestSubmitCli:
     """In-process tests for submit.main() and subprocess `python -m escalation submit`."""

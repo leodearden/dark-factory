@@ -24,7 +24,7 @@ from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_admission_gate import AdmissionPlan
 
-pytestmark = pytest.mark.usefixtures('code_default_config')
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _TIERS = {
     '7': TaskPriority(tier='high', pinned=False, base_tier='high'),

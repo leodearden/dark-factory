@@ -13,6 +13,8 @@ from _merged_in_branch import MergedInBranch, branch_with_main_merged_in, git
 
 from orchestrator.branch_base import own_work_base
 
+pytestmark = pytest.mark.medium
+
 
 def _files_since(checkout: Path, base: str) -> list[str]:
     return git(checkout, 'diff', '--name-only', f'{base}...HEAD').splitlines()

@@ -36,6 +36,8 @@ from orchestrator import decision_registry as dr
 from orchestrator import session_leases, session_reaper, session_records
 from orchestrator import session_registry as sr
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------

@@ -23,6 +23,7 @@ from df_pytest_isolation import run_in_new_session
 pytestmark = [
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.timing(reason='must-not-hang containment of the walk process group'),
+    pytest.mark.medium,
 ]
 
 WALK = REPO_ROOT / 'scripts' / 'check_review_all_program_fixture.py'

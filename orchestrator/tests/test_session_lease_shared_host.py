@@ -21,7 +21,7 @@ from _shared_host_fixtures import REQUIRES_PROC, running_shared_host, write_lega
 from orchestrator import session_identity, session_leases, session_records
 from orchestrator import session_registry as sr
 
-pytestmark = REQUIRES_PROC
+pytestmark = [REQUIRES_PROC, pytest.mark.medium]
 
 _NAME = 'recon-watcher-df'
 _PAST_TTL_SECS = session_leases.LEASE_HEARTBEAT_TTL.total_seconds() + 60

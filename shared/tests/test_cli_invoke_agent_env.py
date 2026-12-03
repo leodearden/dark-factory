@@ -23,6 +23,8 @@ from shared.claude_endpoint import ClaudeEndpoint
 from shared.cli_invoke import invoke_claude_agent, resolve_claude_binary
 from shared.secret_env import is_secret_env_name
 
+pytestmark = pytest.mark.medium
+
 _SUCCESS_JSON = json.dumps({
     'result': 'ok',
     'is_error': False,

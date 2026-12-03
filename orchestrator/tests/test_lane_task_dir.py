@@ -15,6 +15,8 @@ from orchestrator.lane_task_dir import (
     evict_previous_occupant,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _plant_transcript(config_dir: Path, session_id: str) -> Path:
     transcript = config_dir / 'projects' / '-enc' / f'{session_id}.jsonl'

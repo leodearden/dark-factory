@@ -35,6 +35,8 @@ import pytest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers / constants
 # ---------------------------------------------------------------------------

@@ -34,6 +34,8 @@ from fused_memory.middleware.followup_hold import (
 from fused_memory.models.reconciliation import EventType
 from fused_memory.server import main as server_main
 
+pytestmark = pytest.mark.medium
+
 _FOLLOWUP = {'source': 'agent-followup', 'spawn_context': 'agent_followup', 'spawned_from': '101'}
 _SET_MEMBER = {
     'source': 'review-all', 'x_finding_key': ['fk-1'], 'finding_set_hold': {'ruling': 'Leo 2026-11-12 on fk-1'},

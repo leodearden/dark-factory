@@ -17,6 +17,8 @@ from df_pytest_child_env import workspace_child_env
 
 from orchestrator.file_mutex import FileMutexTimeout, exclusive, held
 
+pytestmark = pytest.mark.medium
+
 _BOUND_SECS = 10.0
 _SHORT_SECS = 0.05
 

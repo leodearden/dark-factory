@@ -44,6 +44,8 @@ from shared.testing_virtual_clock import virtual_clock_test
 from fused_memory.config.schema import ServerConfig
 from fused_memory.server import main as server_main
 
+pytestmark = pytest.mark.medium
+
 
 def _lag_records(caplog) -> list[logging.LogRecord]:
     """Every record this heartbeat emitted, in order."""

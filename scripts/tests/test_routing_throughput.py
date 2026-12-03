@@ -42,6 +42,8 @@ from throughput_cohort_fixtures import (
     seed_tasks,
 )
 
+pytestmark = pytest.mark.medium
+
 SALT = 'effort-exp-test'
 PREFIX = 'effort-impl-high'
 SINCE = datetime(2026, 11, 2, tzinfo=UTC)

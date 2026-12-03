@@ -20,6 +20,8 @@ from df_pytest_child_env import workspace_child_env
 from orchestrator.event_store import EventStore
 from orchestrator.hold_history import HoldHistory, HoldSpan, iter_hold_spans, modules_of
 
+pytestmark = pytest.mark.medium
+
 
 def _offset(posix_seconds: float) -> float:
     """Seconds since ``BASE_TS`` — the scale every timestamp assertion uses.

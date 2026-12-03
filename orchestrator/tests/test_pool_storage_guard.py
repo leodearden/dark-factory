@@ -47,6 +47,8 @@ from orchestrator.git_ops import (
 from orchestrator.harness import Harness
 from orchestrator.warm_lane_pool import WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def git_config() -> GitConfig:

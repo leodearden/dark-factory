@@ -110,7 +110,7 @@ from fused_memory.server.write_triage_judge import (
 from fused_memory.services.memory_service import RRF_K, SearchResults
 from fused_memory.utils.clip_disclosure import TruncationFact, elision_marker
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def _payload(word: object, candidate_id: object = None) -> str:

@@ -32,7 +32,7 @@ from shared.mcp_markup_middleware import MARKUP_UNREPAIRABLE_ERROR_TYPE
 from shared.toolcall_markup import CANONICAL_OPENER_PREFIX, closer_for
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 PROJECT = 'demo-client'
 CLIENT_FEED_FIXTURES = Path(__file__).resolve().parents[2] / 'client-feed' / 'tests' / 'fixtures'

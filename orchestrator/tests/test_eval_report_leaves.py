@@ -5,6 +5,8 @@ import sys
 import pytest
 from df_pytest_child_env import workspace_child_env
 
+pytestmark = pytest.mark.medium
+
 _REPORT_LEAVES = ('stats', 'table_render', 'prices', 'cell_admission', 'elo_report')
 _REPORT_SURFACES = ('plan_quality_report', 'composite_report')
 _EVERY_REPORT_SURFACE = frozenset(

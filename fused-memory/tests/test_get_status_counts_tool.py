@@ -24,7 +24,7 @@ from shared.task_store_schema import TASK_STORE_DDL
 from shared.task_tags import DEFAULT_TAG
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def _tally(statuses_reply: dict[str, Any]) -> dict[str, int]:

@@ -50,6 +50,8 @@ from test_warm_lane_scripts_shipped import (
     _sanitized_env,
 )
 
+pytestmark = pytest.mark.medium
+
 LIB = WARM_LANE_SCRIPT_DIR / 'lib_live_refs.sh'
 
 _BASH = shutil.which('bash') or '/bin/bash'
@@ -261,6 +263,7 @@ class TestReferenceDetection:
 class TestMountNamespaceTranslation:
     """References through a bind-mount point in another mount namespace count."""
 
+    @pytest.mark.large
     @pytest.mark.parametrize('hold', [Hold.CWD, Hold.OPEN_FILE, Hold.MAPPING])
     def test_a_hold_through_the_mount_point_is_live(self, tmp_path: Path, hold: Hold) -> None:
         root = tmp_path.resolve()
@@ -268,6 +271,7 @@ class TestMountNamespaceTranslation:
         with namespaced_holder(lane, root / 'canon ws', hold):
             assert _live_ref_present(lane) == 0
 
+    @pytest.mark.large
     def test_the_batch_names_only_the_bound_lane_beside_an_unreadable_namespace(
         self, tmp_path: Path,
     ) -> None:

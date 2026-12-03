@@ -25,6 +25,8 @@ from orchestrator.mcp.plan_tools import (
     _replace_plan_step,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def wt(tmp_path: Path) -> Path:

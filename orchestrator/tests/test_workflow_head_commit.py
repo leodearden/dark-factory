@@ -15,6 +15,8 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:

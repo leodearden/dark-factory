@@ -58,9 +58,12 @@ import time
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from _transcript_fixtures import assistant_record, confirmed_bash_launch
 
 from shared.cli_invoke import TranscriptWatch, run_cli_subprocess
+
+pytestmark = pytest.mark.medium
 
 # ── Fake process builders ───────────────────────────────────────────────────
 # Copied in spirit from TestRunSubprocessWatchdog._make_hanging_proc

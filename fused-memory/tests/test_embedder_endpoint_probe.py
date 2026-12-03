@@ -26,6 +26,8 @@ from fused_memory.embedder.endpoint_probe import (
     probe_embedder_endpoint,
 )
 
+pytestmark = pytest.mark.medium
+
 MODEL = 'granite-x'
 DIMS = 768
 TIMEOUT = 2.0

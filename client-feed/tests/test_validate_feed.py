@@ -43,6 +43,8 @@ from client_feed.fold import fold
 from client_feed.validate import Problem, ProblemKind, ValidationReport, validate_out_dir
 from client_feed.value_events import prd_events
 
+pytestmark = pytest.mark.medium
+
 FIXTURES = Path(__file__).parent / 'fixtures'
 FEED_V1 = FIXTURES / 'feed-v1'
 FEED_V1_1 = FIXTURES / 'feed-v1.1'

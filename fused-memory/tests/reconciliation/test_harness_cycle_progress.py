@@ -39,6 +39,8 @@ from reconciliation.remediation_pass_fixtures import (
     prepare_remediation_pass,
 )
 
+pytestmark = pytest.mark.medium
+
 PARENT_RUN_ID = 'parent-run-id'
 RUN_ID = '0123abcd-4567-89ef-0123-456789abcdef'
 STARTED_AT = '2026-11-24T06:00:00+00:00'

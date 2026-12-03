@@ -54,6 +54,8 @@ import startup_completion_probe as probe
 
 from shared.config_dir import _PID_SUFFIX_RE, CONFIG_DIR_PREFIX, reset_sweep_once_state
 
+pytestmark = pytest.mark.medium
+
 #: A long base64url run: 70 chars, no ``/`` neighbours, so it trips
 #: ``GENERIC_CREDENTIAL_PATTERNS`` exactly as a raw pasted token would.
 _LONG_RUN = 'A' * 70

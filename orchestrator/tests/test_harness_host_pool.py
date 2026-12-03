@@ -35,7 +35,7 @@ from orchestrator.slot_lease import SlotLease
 from orchestrator.task_verify_dispatch import TaskVerifyDispatcher
 from orchestrator.verify_admission_gate import AdmissionPlan
 
-pytestmark = pytest.mark.usefixtures('code_default_config')
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', remote='origin',

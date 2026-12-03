@@ -26,7 +26,7 @@ from orchestrator.task_verify_dispatch import (
 from orchestrator.task_verify_lane import LaneNote
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = (
     Path(__file__).resolve().parents[1] / "deploy" / "check_task_verify_lanes_in_service.py"

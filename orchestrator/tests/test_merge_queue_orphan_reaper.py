@@ -41,6 +41,8 @@ from _worktree_registrations import lane_admin_dir, registered_worktree_paths
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
 # test_merge_queue_resource_audit.py)

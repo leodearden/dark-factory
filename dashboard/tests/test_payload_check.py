@@ -40,6 +40,8 @@ from dashboard.payload_check import (
     parse_args,
 )
 
+pytestmark = pytest.mark.medium
+
 BASE_URL = 'http://dashboard.invalid:8080'
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = REPO_ROOT / 'scripts' / 'check_dashboard_payload_budgets.sh'

@@ -93,6 +93,8 @@ from orchestrator.merge_lane.types import (
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis, ChainDepthReason
 
+pytestmark = pytest.mark.medium
+
 # ── worker helpers ───────────────────────────────────────────────────────────
 
 

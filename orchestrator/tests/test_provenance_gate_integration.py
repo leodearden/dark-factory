@@ -55,7 +55,7 @@ from orchestrator.merge_lane.landing_evidence import (
     validate_landing_evidence,
 )
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 # ---------------------------------------------------------------------------

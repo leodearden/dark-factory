@@ -34,7 +34,7 @@ from fused_memory.reconciliation.stage_stats import derive_stage_stats
 from fused_memory.services.queued_writes import QueueOperation
 from fused_memory.services.write_journal import WriteJournal
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 @pytest_asyncio.fixture

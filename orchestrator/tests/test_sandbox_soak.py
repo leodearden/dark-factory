@@ -32,6 +32,8 @@ from orchestrator import event_store as _event_store
 from orchestrator import sandbox_soak
 from orchestrator.event_store import EventType
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

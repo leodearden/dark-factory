@@ -39,6 +39,8 @@ from orchestrator.verify import VerifyResult
 from orchestrator.workflow import WorkflowOutcome
 from orchestrator.workflow_types import TerminalReport
 
+pytestmark = pytest.mark.medium
+
 EVENT = 'dispatch_base_conflict'
 
 

@@ -25,6 +25,8 @@ from fused_memory.backends.llm_token_usage import (
     measure_llm_tokens,
 )
 
+pytestmark = pytest.mark.medium
+
 _MODEL = 'gpt-6.1-sol'
 _MAX_TOKENS = 4096
 

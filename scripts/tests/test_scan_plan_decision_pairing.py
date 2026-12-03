@@ -78,7 +78,7 @@ from scan_plan_decision_pairing import (
 from shared.toolcall_markup import detect
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Specimens, paraphrased from live victim plans (task ids named per specimen).

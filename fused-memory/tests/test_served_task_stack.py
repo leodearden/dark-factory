@@ -12,6 +12,8 @@ from _served_task_stack import ServedTaskStackDidNotStart, served_task_stack, se
 from shared.mcp_session import SyncMcpSession
 from starlette.applications import Starlette
 
+pytestmark = pytest.mark.medium
+
 
 class LifespanRefused(RuntimeError):
     """The app's lifespan refusing to start, as a store that fails to open would."""

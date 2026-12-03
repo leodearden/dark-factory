@@ -15,7 +15,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from fused_memory.middleware.task_text_write_guard import text_fp_of
 from fused_memory.server.tools import create_mcp_server
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _TOOLS_LOGGER = 'fused_memory.server.tools'
 

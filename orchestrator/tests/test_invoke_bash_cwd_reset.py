@@ -30,6 +30,8 @@ from shared.cli_invoke import resolve_claude_binary
 
 from orchestrator.agents.invoke import invoke_agent
 
+pytestmark = pytest.mark.medium
+
 #: Spelled as a literal, never imported: the name is the Claude CLI's external
 #: contract, and importing the production constant would let a typo pass.
 _RESET_VAR = 'CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR'

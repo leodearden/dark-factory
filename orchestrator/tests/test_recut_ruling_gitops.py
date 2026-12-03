@@ -37,6 +37,8 @@ from orchestrator.recut_ruling import (
 )
 from orchestrator.warm_lane_pool import LaneState
 
+pytestmark = pytest.mark.medium
+
 PRE_RULING_DATE = '2026-07-22T12:00:00Z'
 PARKED_NAME = re.compile(r'^task/(?P<id>[^/]+)-\d{8}T\d{6}Z$')
 RULING = RecutRuling('esc-2896-3/D11-A', datetime(2026, 8, 30, tzinfo=UTC))

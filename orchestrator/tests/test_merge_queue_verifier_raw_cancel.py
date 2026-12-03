@@ -56,6 +56,8 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
 )
 
+pytestmark = pytest.mark.medium
+
 # The acceptance criterion for the raw-cancel path is "completes within a SHORT
 # bound", and a hang must surface as a readable diagnostic well inside the 60s
 # per-test cap -- pyproject.toml sets `timeout_method = "thread"`, which

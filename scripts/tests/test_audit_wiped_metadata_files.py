@@ -27,6 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from audit_wiped_metadata_files import (
     _LOCK_LEVEL_CAVEAT,
     _SOURCE_PRECEDENCE,
@@ -64,6 +65,8 @@ from shared.testing_sqlite_spill import (
 )
 
 from shared import project_layout
+
+pytestmark = pytest.mark.medium
 
 # Both temp-DB builders live in scripts/tests/conftest.py: tasks.db behind
 # `make_tasks_db` (task 3336) and runs.db behind `make_runs_db` (task 5989).

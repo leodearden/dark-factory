@@ -41,10 +41,13 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
+import pytest
 from _ladder_git import commit, git, git_rc, new_repo
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
+
+pytestmark = pytest.mark.medium
 
 TASK_ID = 'T'
 

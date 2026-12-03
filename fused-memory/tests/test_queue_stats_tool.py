@@ -20,6 +20,8 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.durable_queue import DurableWriteQueue
 
+pytestmark = pytest.mark.medium
+
 # ── helpers ────────────────────────────────────────────────────────────────
 
 

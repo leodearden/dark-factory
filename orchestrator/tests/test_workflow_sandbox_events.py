@@ -36,6 +36,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import IMPLEMENTER, SIMPLE_TASK, TaskWorkflow
 from orchestrator.workflow_types import WorkflowState, WorkflowStateMachine
 
+pytestmark = pytest.mark.medium
+
 
 def _make_bare_workflow(
     *, task_id: str = '2909', event_store: EventStore | None = None,

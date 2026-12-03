@@ -27,6 +27,8 @@ from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import OrchestratorConfig
 
+pytestmark = pytest.mark.medium
+
 # Real-subprocess tests run _run_cmd, whose TimeoutError path escalates
 # terminate_process_group(grace_secs=_TERMINATE_GRACE_SECS) as SIGTERM-wait then
 # SIGKILL-wait.  _UNREACHED_RUN_CMD_TIMEOUT_SECS is the largest timeout these

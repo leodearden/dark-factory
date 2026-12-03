@@ -81,7 +81,7 @@ from verify_command_invariants import PYRIGHT, anchor_split
 
 from orchestrator import verify_cmd
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def _npx_fronted_segments(cmd: str) -> list[str]:

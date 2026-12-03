@@ -56,6 +56,8 @@ from _usage_gate_test_helpers import SCOPE, make_gate
 from shared import usage_gate as usage_gate_mod
 from shared.invocation_outcome import AuthFailed, CapHit
 
+pytestmark = pytest.mark.medium
+
 LOGGER_NAME = 'shared.usage_gate'
 
 PARK_EVENT = 'all_capped_park'

@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 from _fm_helpers import load_script_module
 
+pytestmark = pytest.mark.medium
+
 # Load the checker script via importlib to avoid sys.path pollution.
 # fused-memory/scripts/ is not on PYTHONPATH per pyproject.toml (pythonpath=['src']).
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'check_asyncmock_assertion_style.py'

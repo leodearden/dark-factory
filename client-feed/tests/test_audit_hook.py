@@ -26,6 +26,8 @@ from _audit_hook import (
     runtime_roots,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def test_an_open_records_its_path_and_whether_it_writes(tmp_path: Path) -> None:
     target = tmp_path / 'a'

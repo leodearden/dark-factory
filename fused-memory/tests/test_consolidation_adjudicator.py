@@ -73,6 +73,8 @@ from fused_memory.reconciliation.consolidation_auto import (
     ReasonCodeClass,
 )
 
+pytestmark = pytest.mark.medium
+
 BANNER = AutoReasonCode.member_carries_correction_banner
 
 

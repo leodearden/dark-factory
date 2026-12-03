@@ -57,7 +57,7 @@ from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import HostAllocator, RunnerUnavailable, result_to_json
 from orchestrator.workflow_types import CancellationScope, WorkflowCancelled
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _REAL = pytest.mark.real_verify_admission
 _DISPATCH_LOGGER = 'orchestrator.task_verify_dispatch'

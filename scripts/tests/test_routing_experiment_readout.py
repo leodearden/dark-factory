@@ -21,6 +21,8 @@ import routing_experiment_readout as readout
 from shared.routing_split import split_bucket
 from shared.testing_own_time import run_on_own_time
 
+pytestmark = pytest.mark.medium
+
 UNTIL = '2026-11-20T00:00:00+00:00'
 IN_WINDOW = '2026-11-10T12:00:00+00:00'
 BEFORE_WINDOW = '2026-10-01T00:00:00+00:00'

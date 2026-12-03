@@ -56,6 +56,8 @@ import pytest
 
 from orchestrator.evals import runner, snapshots, task_sampler
 
+pytestmark = pytest.mark.medium
+
 TASKS_DIR = Path(runner.__file__).parent / 'tasks'
 
 # The three fixtures named by PRD §σ / the capability manifest — the ones this

@@ -27,6 +27,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from scan_provenance_note_log_leaks import (
     NoteLeakMatch,
     detect_log_leak,
@@ -35,6 +36,8 @@ from scan_provenance_note_log_leaks import (
     scan_db,
 )
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
+
+pytestmark = pytest.mark.medium
 
 # The tasks-table schema and the fake-db builder live in scripts/tests/
 # conftest.py, behind the `make_tasks_db` fixture (task

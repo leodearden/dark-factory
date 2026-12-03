@@ -30,6 +30,8 @@ from orchestrator.git_ops import ReapedInteractiveWorktree, _run
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Test factory (mirrors test_harness_warm_lane_gc._make_harness)
 # ---------------------------------------------------------------------------
@@ -269,6 +271,7 @@ class TestInteractiveReaperStartupSweep:
             until_idle=True,
         )
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_startup_sweep_runs_once_when_gc_enabled(
         self, tmp_path: Path, monkeypatch,
@@ -286,6 +289,7 @@ class TestInteractiveReaperStartupSweep:
 
         mock_pass.assert_awaited_once()
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_startup_sweep_runs_even_when_gc_disabled(
         self, tmp_path: Path, monkeypatch,

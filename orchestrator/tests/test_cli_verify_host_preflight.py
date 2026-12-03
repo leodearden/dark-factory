@@ -16,6 +16,8 @@ from orchestrator import verify_host_preflight as preflight
 from orchestrator.cli import main
 from orchestrator.config import VerifyRunnerConfig
 
+pytestmark = pytest.mark.medium
+
 COMMAND = 'verify-host-preflight'
 BOX = {
     'name': 'box', 'ssh_host': 'box', 'git_remote': 'box',

@@ -48,6 +48,8 @@ from orchestrator.evals.task_sampler import (
     stratify,
 )
 
+pytestmark = pytest.mark.medium
+
 _SAMPLER_LOGGER = 'orchestrator.evals.task_sampler'
 
 

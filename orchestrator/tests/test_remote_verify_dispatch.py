@@ -64,6 +64,8 @@ from orchestrator.verify_runner import (
 )
 from orchestrator.verify_spec_shared import VerifyCommand
 
+pytestmark = pytest.mark.medium
+
 
 async def _executed_result(worktree: Path, test_command: str) -> VerifyResult:
     config = OrchestratorConfig(

@@ -437,6 +437,7 @@ def test_stacked_area_chart_does_not_pre_round_the_tick_before_format_y(charts_j
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.large
 def test_workflow_panel_percent_axis_reads_0_25_50_75_100(charts_jsx_body: str, tab_analytics_jsx_body: str) -> None:
     """The 100%-normalized Workflow axis renders every intermediate tick correctly.
 
@@ -470,6 +471,7 @@ def test_workflow_panel_percent_axis_reads_0_25_50_75_100(charts_jsx_body: str, 
     )
 
 
+@pytest.mark.large
 def test_default_format_y_callers_keep_integer_count_axes(charts_jsx_body: str) -> None:
     """The three no-formatY callers still render whole-number axes.
 
@@ -504,6 +506,7 @@ def test_default_format_y_callers_keep_integer_count_axes(charts_jsx_body: str) 
     )
 
 
+@pytest.mark.large
 def test_line_chart_hands_format_y_the_raw_tick(charts_jsx_body: str) -> None:
     """LineChart already handed formatY the raw tick — pin that, change nothing else.
 
@@ -645,6 +648,7 @@ function StackedAreaChart({ stacks, labels, height = 220, formatY = v => String(
 """
 
 
+@pytest.mark.large
 def test_probes_and_extractors_actually_fire_on_pre_fix_source(tab_analytics_jsx_body: str) -> None:
     """Every probe and extractor above still detects the real pre-fix code.
 
@@ -721,6 +725,7 @@ def test_probes_and_extractors_actually_fire_on_pre_fix_source(tab_analytics_jsx
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.large
 def test_esc_per_done_ratio_axis_keeps_its_exact_fractions(
     charts_jsx_body: str, tab_analytics_jsx_body: str
 ) -> None:
@@ -799,6 +804,7 @@ _PRE_6370_COUNT_CALL_SITE = (
 )
 
 
+@pytest.mark.large
 def test_rounding_default_control_shows_the_ratio_guard_actually_fires() -> None:
     """The rejected option (a) really does wreck the ratio axis, measured.
 

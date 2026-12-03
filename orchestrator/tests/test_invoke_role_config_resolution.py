@@ -71,6 +71,8 @@ from orchestrator.run_store import RunStore
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import _RESETTLED_ADJUDICATOR, TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures -- mirrors test_agent_capability_wiring.py's git_repo/git_ops/
 # task_assignment fixtures. git_ops is deliberately built from its own fixed

@@ -99,6 +99,8 @@ from orchestrator.verify_cancel import (
     write_lock_holder_pgid,
 )
 
+pytestmark = pytest.mark.medium
+
 __all__ = [
     '_get_merge_commit',
     '_git_config',

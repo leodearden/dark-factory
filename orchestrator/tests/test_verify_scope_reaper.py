@@ -29,6 +29,8 @@ from shared.verify_scope_tag import parse_verify_scope_unit, scope_tag_for
 
 from orchestrator import verify
 
+pytestmark = pytest.mark.medium
+
 UNREACHED_COMMAND_TIMEOUT_SECS = 120
 
 

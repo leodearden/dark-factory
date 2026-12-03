@@ -26,6 +26,8 @@ from review_all_program_cli import (
 )
 from review_all_program_fixture import FIXTURE_DIR, FakeStore, load_state, running_fake_store
 
+pytestmark = pytest.mark.medium
+
 state = load_state()
 
 S1_PRD = 'plans/review-all-fixture-s1-prd.md'

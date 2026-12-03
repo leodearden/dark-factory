@@ -47,6 +47,8 @@ from fused_memory.config.schema import FusedMemoryConfig, PlanRouteConfig
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.services.memory_service import MemoryService
 
+pytestmark = pytest.mark.medium
+
 _DECISIONS = MemoryCategory.decisions_and_rationale
 
 

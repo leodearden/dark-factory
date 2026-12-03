@@ -49,6 +49,7 @@ pytestmark = [
         reason='the ZCode CLI is not installed; plans/zcode-harness-probe-2026-11.md §Distribution',
     ),
     pytest.mark.skipif(skip_without_landlock(), reason=LANDLOCK_SKIP_REASON),
+    pytest.mark.medium,
 ]
 
 

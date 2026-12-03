@@ -18,6 +18,8 @@ from _orch_helpers import build_usage_gate
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.usage_gate import SessionBudgetExhausted, UsageGate
 
+pytestmark = pytest.mark.medium
+
 # --- Helpers ---
 
 

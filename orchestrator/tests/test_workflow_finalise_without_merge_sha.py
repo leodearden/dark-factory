@@ -28,6 +28,8 @@ from escalation.queue import EscalationQueue
 from orchestrator.delivered_checks import DeliveredChecksBlock
 from orchestrator.workflow import WorkflowOutcome, WorkflowState
 
+pytestmark = pytest.mark.medium
+
 _GATE_TARGET = 'orchestrator.workflow.gate_mark_done_on_delivered_checks'
 
 

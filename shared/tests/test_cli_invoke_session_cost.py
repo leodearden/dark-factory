@@ -24,6 +24,8 @@ from shared.testing import make_gate_mock
 from shared.testing_fake_claude import FakeClaudeCli, install_fake_claude_cli
 from shared.testing_resume_rejection import measured_resume_rejection
 
+pytestmark = pytest.mark.medium
+
 _SESSIONS = json.loads(
     (Path(__file__).parent / 'fixtures' / 'cumulative_cost' / 'sessions.json').read_text()
 )

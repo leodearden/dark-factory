@@ -32,6 +32,8 @@ from orchestrator.merge_lane.types import (
     QueuedBranch,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git fixtures + helpers (per-file duplication convention — adapted from
 # test_merge_queue_duplicate_submission.py:68-90 and

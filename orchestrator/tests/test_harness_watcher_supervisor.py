@@ -2439,6 +2439,7 @@ class TestWatcherSupervisorRunWiring:
     un-wiring.
     """
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_start_watcher_supervisor_called_once(self, tmp_path: Path) -> None:
         """_start_watcher_supervisor is called exactly once during run()."""
@@ -2447,6 +2448,7 @@ class TestWatcherSupervisorRunWiring:
             await h.run(prd_path=None)
         h._start_watcher_supervisor.assert_called_once()
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_start_watcher_supervisor_before_dismiss_stale(self, tmp_path: Path) -> None:
         """Startup block: _start_watcher_supervisor appears BEFORE _dismiss_stale_escalations
@@ -2485,6 +2487,7 @@ class TestWatcherSupervisorRunWiring:
             f'_dismiss_stale_escalations (idx={dismiss_idx}); calls: {call_strs}'
         )
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_stop_watcher_supervisor_awaited_before_mcp_stop(
         self, tmp_path: Path

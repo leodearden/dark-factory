@@ -43,10 +43,12 @@ def _secret_names_recorded_by_probe(tmp_path: Path, *extra: str) -> list[str]:
     return json.loads(recorded.read_text())
 
 
+@pytest.mark.large
 def test_collecting_under_the_suites_conftest_loads_no_secret_name(tmp_path: Path) -> None:
     assert _secret_names_recorded_by_probe(tmp_path) == []
 
 
+@pytest.mark.large
 def test_without_the_conftest_the_probes_load_takes_effect(tmp_path: Path) -> None:
     recorded = _secret_names_recorded_by_probe(tmp_path, '--noconftest')
 

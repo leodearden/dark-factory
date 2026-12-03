@@ -36,6 +36,8 @@ from orchestrator.workflow_types import (
     StewardTerminalDecision,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class TestStewardOutcomeExports:
     """Every variant + the StewardOutcome alias is public and shim-reexported."""

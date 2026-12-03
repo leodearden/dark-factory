@@ -58,7 +58,7 @@ from df_pytest_isolation import (
     wait_proof_grace_secs,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / "restart-all-orchestrators.sh"
 # SYNTHETIC, not the real `orchestrator-reify.service` this used to be (task

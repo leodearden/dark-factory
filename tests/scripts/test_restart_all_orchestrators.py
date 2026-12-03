@@ -41,7 +41,7 @@ from df_pytest_isolation import (
 )
 
 REPO_ROOT = Path(__file__).parents[2]
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = REPO_ROOT / "scripts" / "restart-all-orchestrators.sh"
 # The ORIGINAL synthetic literal, and the precedent task 3799's allowlist prefix

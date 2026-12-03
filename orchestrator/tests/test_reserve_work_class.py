@@ -45,6 +45,8 @@ from orchestrator.task_priority import PINNED, TaskPriority, TaskPriorityLookup
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'p'
 
 
@@ -381,6 +383,7 @@ class TestEssentialWorkIsServedByTheReserve:
 
 class TestHarnessStartUp:
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_starting_the_harness_records_the_reserve_once(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

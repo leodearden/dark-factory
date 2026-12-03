@@ -21,6 +21,8 @@ import pytest
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, WorktreeInfo, _run
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers: repo setup
 # ---------------------------------------------------------------------------

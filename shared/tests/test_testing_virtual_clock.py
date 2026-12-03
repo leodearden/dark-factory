@@ -15,6 +15,8 @@ import pytest
 
 from shared.testing_virtual_clock import run_on_virtual_clock, virtual_clock_test
 
+pytestmark = pytest.mark.medium
+
 
 def test_an_idle_loop_jumps_straight_to_its_next_timer():
     async def scenario() -> float:

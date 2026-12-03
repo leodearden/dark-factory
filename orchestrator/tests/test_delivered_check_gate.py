@@ -55,6 +55,8 @@ from orchestrator.scheduler import (
     _delivered_checks_descriptor_digest,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _gate_on_config(max_per_module: int) -> OrchestratorConfig:
     """A config with the delivered-checks gate pinned ON.

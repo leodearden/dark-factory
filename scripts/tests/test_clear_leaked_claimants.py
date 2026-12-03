@@ -43,6 +43,8 @@ from clear_leaked_claimants import (
 from cli_subprocess_timeout import cli_timeout_from_env
 from shared.project_layout import scheduler_state_json
 
+pytestmark = pytest.mark.medium
+
 NOW = datetime(2026, 10, 11, 12, tzinfo=UTC)
 STALE = NOW - timedelta(hours=2)
 FRESH = NOW - timedelta(minutes=1)

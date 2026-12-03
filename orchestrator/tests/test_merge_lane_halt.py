@@ -33,6 +33,8 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.halt import HaltState
 
+pytestmark = pytest.mark.medium
+
 LANES = ('high', 'normal')
 
 

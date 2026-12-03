@@ -37,6 +37,8 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.medium
+
 _TID = '40'
 
 

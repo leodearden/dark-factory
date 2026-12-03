@@ -25,6 +25,8 @@ from dashboard.data.prd_attribution import (
 from dashboard.data.task_lineage import acquire_lineage, clear_lineage_state
 from dashboard.data.tasks import ProjectedTask, TaskReadOffline, fetch_metadata_projection
 
+pytestmark = pytest.mark.medium
+
 ROOT = '/proj/lineage'
 
 # ---------------------------------------------------------------------------

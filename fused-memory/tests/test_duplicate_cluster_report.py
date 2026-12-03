@@ -21,6 +21,8 @@ import pytest
 import yaml
 from _fm_helpers import load_script_module
 
+pytestmark = pytest.mark.medium
+
 _FM_ROOT = Path(__file__).resolve().parent.parent
 REPORT_SCRIPT = _FM_ROOT / 'scripts' / 'duplicate_cluster_report.py'
 DETECTOR_SCRIPT = _FM_ROOT / 'scripts' / 'audit_duplicate_memories.py'

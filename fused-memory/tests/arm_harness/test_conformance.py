@@ -26,6 +26,8 @@ from fused_memory.backends.llm_clients import (
 )
 from fused_memory.backends.llm_token_usage import measure_llm_tokens
 
+pytestmark = pytest.mark.medium
+
 
 class _Entity(BaseModel):
     name: str

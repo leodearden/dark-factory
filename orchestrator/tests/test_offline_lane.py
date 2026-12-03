@@ -67,6 +67,8 @@ from orchestrator.offline_lane_records import (
 from orchestrator.offline_lane_runs import ConfirmRunner
 from orchestrator.pytest_temp_root import PYTEST_TEMP_ROOT_ENV, private_roots_dir
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared test helpers
 # ---------------------------------------------------------------------------

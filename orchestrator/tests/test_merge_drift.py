@@ -58,6 +58,8 @@ from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator
 
+pytestmark = pytest.mark.medium
+
 # Lever C explicitly OFF for the drift tests that are not about it (task 4537).
 #
 # conftest.py::_isolate_orch_config is AUTOUSE and pins ORCH_CONFIG_PATH at this

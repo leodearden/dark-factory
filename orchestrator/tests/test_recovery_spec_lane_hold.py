@@ -27,6 +27,8 @@ from _seed_script_stubs import (
 
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.medium
+
 
 async def _run_startup_recovery(harness: Harness, caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level(logging.INFO, logger='orchestrator.harness'):

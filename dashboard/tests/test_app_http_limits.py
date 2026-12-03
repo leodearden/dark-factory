@@ -45,8 +45,11 @@ import asyncio
 from pathlib import Path
 
 import httpx
+import pytest
 
 from dashboard.config import DashboardConfig
+
+pytestmark = pytest.mark.medium
 
 # merge_halt.py's module docstring names a "3s polling loop". keepalive_expiry
 # must sit strictly ABOVE this or a connection never survives one poll cycle

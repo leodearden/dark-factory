@@ -29,6 +29,8 @@ from typing import Any
 import pytest
 from _serial_recovery_helpers import xdist_offenders
 
+pytestmark = pytest.mark.medium
+
 
 def _sample(**overrides):
     """A healthy host sample; overrides degrade exactly the component under test."""

@@ -36,6 +36,8 @@ from fused_memory.middleware.task_curator import (
     TaskCurator,
 )
 
+pytestmark = pytest.mark.medium
+
 if TYPE_CHECKING:
     from fused_memory.middleware.task_interceptor import TaskInterceptor
 

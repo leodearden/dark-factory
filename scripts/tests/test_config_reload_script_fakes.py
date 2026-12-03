@@ -7,6 +7,8 @@ import socket
 import pytest
 from config_reload_script_fakes import ClosedPort
 
+pytestmark = pytest.mark.medium
+
 
 def _ipv4_rival() -> socket.socket:
     return socket.socket(socket.AF_INET)

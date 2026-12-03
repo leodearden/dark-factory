@@ -23,7 +23,7 @@ from _task_verify_fixtures import VERIFY_MODULE, seed_task_branch_repo
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.verify import VerifyResult, run_full_verification, run_scoped_verification
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _MODULES = (VERIFY_MODULE, 'mod2')
 _STUBBORN = f'lint-{VERIFY_MODULE}'

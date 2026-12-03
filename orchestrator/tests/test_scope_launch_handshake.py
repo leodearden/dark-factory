@@ -10,6 +10,8 @@ import pytest
 
 from orchestrator.scope_launch_handshake import ScopeLaunchHandshake
 
+pytestmark = pytest.mark.medium
+
 _NEVER_EXECS = ('/bin/sh', '-c', 'echo refused >&2; exit 1', 'sh')
 
 

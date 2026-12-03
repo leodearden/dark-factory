@@ -60,6 +60,8 @@ from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere, BranchHol
 from orchestrator.merge_lane.gates import _map_advance_failure
 from orchestrator.quarantine_provenance import NOT_RELOCATED
 
+pytestmark = pytest.mark.medium
+
 
 # No warm base here: persistent-merge-worktree tests assert ``_merge-verify``
 # is absent until lazily created, so warm-lane tests seed it themselves.

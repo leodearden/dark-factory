@@ -46,6 +46,8 @@ from orchestrator.review_lineage import RetiredReview
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 RULING_TEXT = 'KEEP the solver wrap — operator ruling'
 CONFIRMED_AFTER_THE_RULING = '2099-01-01T00:00:00+00:00'
 CONFIRMED_BEFORE_THE_RULING = '2026-01-01T00:00:00+00:00'

@@ -31,6 +31,8 @@ from orchestrator.pin_reservation import (
     park_rank,
 )
 
+pytestmark = pytest.mark.medium
+
 #: Fixed park-install instant for the park-age tests (task 3823 / PRD task η).
 PARK_T0 = datetime(2026, 8, 1, 0, 0, 0, tzinfo=UTC)
 

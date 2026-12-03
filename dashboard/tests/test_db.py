@@ -15,6 +15,8 @@ from _dashboard_helpers import live_aiosqlite_worker_threads
 
 from dashboard.data.db import DbPool, with_db
 
+pytestmark = pytest.mark.medium
+
 
 async def _wait_until(predicate: Callable[[], bool], *, timeout: float = 2.0) -> None:
     """Poll *predicate* until it is true, or fail the enclosing wait_for.

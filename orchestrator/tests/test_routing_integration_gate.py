@@ -142,6 +142,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures — file-local, mirroring test_workflow_e2e.py:153-203 /
 # test_verdict_servers_integration_gate.py:100-146. A REAL OrchestratorConfig
@@ -761,6 +763,7 @@ class TestTierStableWithinOneDispatch:
     # above) unmodified -- see that fixture's docstring for why it is shared
     # rather than redefined per class.
 
+    @pytest.mark.large
     async def test_routing_tier_stable_across_verify_debug_iterations(
         self, stock_config, git_ops, task_assignment, monkeypatch,
     ):

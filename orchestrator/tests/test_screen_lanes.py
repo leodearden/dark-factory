@@ -24,6 +24,8 @@ from orchestrator.git_ops import (
     render_protect_glob,
 )
 
+pytestmark = pytest.mark.medium
+
 _SEED = RepoSeed(files=(('pkg/mod.py', 'VALUE = 1\n'),), message='Initial')
 
 

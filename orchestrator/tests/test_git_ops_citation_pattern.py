@@ -25,6 +25,8 @@ from orchestrator.git_ops import (
     render_citation_pattern,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _cites(subject: str, tid: str) -> bool:
     """Apply the template to one SUBJECT the way ``find_task_citation_commit`` does."""

@@ -51,6 +51,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 MAIN_SHA = 'cafecafe1234567890deadbeef'
 
 COMPILE_ERROR_RESULT = VerifyResult(

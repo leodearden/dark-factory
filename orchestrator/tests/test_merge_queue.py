@@ -113,6 +113,8 @@ from orchestrator.merge_lane.worker import (
 from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 
+pytestmark = pytest.mark.medium
+
 # Per-test ceiling for classes whose stacked wait_responsive merge waits outgrow
 # HEAVY_BARRIER_TEST_TIMEOUT; test_wait_budget_coverage_guard.py recomputes every
 # bill it must clear.

@@ -25,6 +25,8 @@ from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.mimo_backend import MimoEndpointMissing
 
+pytestmark = pytest.mark.medium
+
 SECRET = 'tp-secret'
 BASE_URL = 'https://token-plan-ams.xiaomimimo.com/anthropic'
 ENDPOINT_OVERRIDES = {'ANTHROPIC_BASE_URL': BASE_URL, 'ANTHROPIC_AUTH_TOKEN': SECRET}

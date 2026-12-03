@@ -44,6 +44,8 @@ from orchestrator.merge_lane.types import (
     TerminalOutcomeRetention,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class RecordingEvents(EventStore):
     """An event store that keeps every emission in memory instead of on disk."""

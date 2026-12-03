@@ -233,6 +233,7 @@ def _run_guarded_session(tmp_path: Path, probe_source: str) -> _GuardedSession:
 
 
 class TestTheHookPairInAPytestSession:
+    @pytest.mark.large
     def test_a_leaker_errors_at_its_own_teardown_and_the_next_test_sees_the_real_seam(
         self, tmp_path,
     ):
@@ -247,6 +248,7 @@ class TestTheHookPairInAPytestSession:
         assert 'orchestrator.verify._run_cmd' in leaker.message
         assert session.verdicts['test_victim'] == _Verdict('passed', '')
 
+    @pytest.mark.large
     @pytest.mark.parametrize(
         'interrupt',
         ['raise KeyboardInterrupt', "pytest.exit('stop the session')"],

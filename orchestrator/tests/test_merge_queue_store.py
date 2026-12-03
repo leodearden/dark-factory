@@ -52,6 +52,8 @@ from orchestrator.merge_lane.types import (
 from orchestrator.merge_lane.vouching_verdict import LandingAttribution, VouchingVerdict
 from orchestrator.merge_lane.worker import GroupMergeRequest, MergeRequest, patch_content_contained
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------

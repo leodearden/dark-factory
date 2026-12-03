@@ -14,6 +14,8 @@ import pytest
 from legibility import alarm, config
 from shared.testing_mcp_stub import StubMcpServer
 
+pytestmark = pytest.mark.medium
+
 _ALARM_LOGGER = "legibility.alarm"
 
 

@@ -48,6 +48,8 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.medium
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Import-resolution smoke test (prerequisite pre-1)
 # ─────────────────────────────────────────────────────────────────────────────

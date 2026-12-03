@@ -53,6 +53,8 @@ from dashboard.payload_budgets import (
     slack_violation,
 )
 
+pytestmark = pytest.mark.medium
+
 PAYLOAD_BUDGET_EXEMPTIONS = governed_exceptions(
     'dashboard.payload_budgets.exempt',
     'A templated GET route under /api/v2/dashboard/ whose response is bounded by one record, '

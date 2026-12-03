@@ -34,6 +34,8 @@ from _escalation_http import capability_headers, escalation_http_call
 
 from escalation.models import Escalation
 
+pytestmark = pytest.mark.medium
+
 # The capability headers whose construction must live in exactly one module.
 _CAPABILITY_HEADER_NAMES = frozenset({'X-Escalation-Levels', 'X-Escalation-Identity'})
 

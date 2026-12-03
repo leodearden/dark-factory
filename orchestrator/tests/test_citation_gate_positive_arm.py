@@ -83,10 +83,13 @@ import asyncio
 import re
 from pathlib import Path
 
+import pytest
 from _ladder_git import commit, git, git_rc, new_repo
 
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import DEFAULT_COMMIT_CITATION_PATTERN, GitOps, render_citation_pattern
+
+pytestmark = pytest.mark.medium
 
 TASK_ID = '4924'
 

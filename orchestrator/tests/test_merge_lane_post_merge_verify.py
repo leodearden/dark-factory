@@ -54,6 +54,8 @@ from orchestrator.verify_runner import (
     make_flock_contention_result,
 )
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = 'pmv-1'
 
 

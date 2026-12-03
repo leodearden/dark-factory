@@ -78,6 +78,8 @@ from escalation.models import BORN_AT_L2_SEVERITIES, Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # The committed corpus.
 # ---------------------------------------------------------------------------

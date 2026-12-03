@@ -36,6 +36,8 @@ from client_feed.fold import ProjectMismatch, fold
 from client_feed.policy import OutDirRefused, PolicyError, PolicyProblem, load_policy
 from client_feed.validate import validate_out_dir
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'acme'
 EPOCH = datetime(2026, 10, 21, 12, 0, tzinfo=UTC)
 WRITTEN = ('cursor.json', 'feed.jsonl', 'state.json')

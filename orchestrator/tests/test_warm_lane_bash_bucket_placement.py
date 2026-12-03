@@ -232,6 +232,7 @@ def test_bucket_coverage_is_relocated_never_dropped(monkeypatch: pytest.MonkeyPa
     )
 
 
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 def test_the_configured_lane_command_actually_collects_the_bucket(
     monkeypatch: pytest.MonkeyPatch,

@@ -22,6 +22,8 @@ from _mint_driver_loader import load_mint_driver
 from shared.project_layout import runs_db, tasks_db
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 
+pytestmark = pytest.mark.medium
+
 # Matches the parents[2] convention used by conftest.py and the sibling
 # evals tests (test_eval_bootstrap_smoke.py). Defined locally rather than
 # imported: the bare `conftest` module name collides across subprojects in

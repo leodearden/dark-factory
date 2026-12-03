@@ -26,6 +26,8 @@ from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.reconciliation.agent_loop import ToolDefinition
 from fused_memory.reconciliation.verify import CodebaseVerifier
 
+pytestmark = pytest.mark.medium
+
 _MANY_COUNT = 51
 
 

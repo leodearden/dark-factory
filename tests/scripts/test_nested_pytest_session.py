@@ -70,6 +70,7 @@ def _output(result: subprocess.CompletedProcess[str]) -> str:
     return result.stdout + result.stderr
 
 
+@pytest.mark.large
 def test_an_armed_session_runs_against_its_own_copy_in_its_own_tree(tmp_path: Path) -> None:
     result = run_nested_pytest(
         tmp_path / 'armed',
@@ -83,6 +84,7 @@ def test_an_armed_session_runs_against_its_own_copy_in_its_own_tree(tmp_path: Pa
     assert '4 passed' in _output(result), _output(result)
 
 
+@pytest.mark.large
 def test_explicit_targets_replace_the_default_whole_tree_target(tmp_path: Path) -> None:
     result = run_nested_pytest(
         tmp_path / 'targeted',
@@ -116,6 +118,7 @@ def test_a_source_may_not_replace_the_harness_own_files(
     assert not root.exists()
 
 
+@pytest.mark.large
 def test_a_nested_session_leaves_the_hosts_default_temp_root_untouched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

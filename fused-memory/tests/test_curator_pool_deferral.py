@@ -35,6 +35,8 @@ from fused_memory.middleware.curator_types import (
 )
 from fused_memory.middleware.task_curator import TaskCurator
 
+pytestmark = pytest.mark.medium
+
 DEADLINE_SECS = 30.0
 
 

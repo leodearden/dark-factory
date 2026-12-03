@@ -42,6 +42,8 @@ from orchestrator.merge_lane.worker import (
 from orchestrator.provenance_conflict import ProvenanceConflictSink
 from orchestrator.scheduler import StaleEvidenceRejection
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared helpers
 # ---------------------------------------------------------------------------

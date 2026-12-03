@@ -52,6 +52,8 @@ from dashboard.data.quality_snapshots import (
 from dashboard.data.quality_store import QualitySample, write_snapshot_scan
 from dashboard.loops import _QualityStore
 
+pytestmark = pytest.mark.medium
+
 LANDINGS: dict[str, int | None] = {'100': 100, '300': 300, 'all': None}
 """A landing vocabulary for the parser alone; the route's own is driven through the route."""
 

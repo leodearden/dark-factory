@@ -60,6 +60,8 @@ from orchestrator.git_ops import _run
 from orchestrator.harness import Harness
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Repo fixture helpers — copied/adapted per codebase convention (NOT
 # cross-imported from sibling test files; see test_interactive_worktree.py,

@@ -34,6 +34,8 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum
 from dashboard.data.escalation_corpus import (
@@ -43,6 +45,8 @@ from dashboard.data.escalation_corpus import (
     measure_corpus,
     reconciliation_queue,
 )
+
+pytestmark = pytest.mark.medium
 
 # The real committed exemplar tree (3207), consumed read-only by the
 # consumer-side boundary test.  dashboard/tests/ -> dashboard/ -> <repo root>.

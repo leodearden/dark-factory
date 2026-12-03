@@ -43,7 +43,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.suffix_graph import EMPTY_SUFFIX_CONFLICT_GRAPH
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 LANES = ('high', 'normal')
 _GIT = GitConfig(

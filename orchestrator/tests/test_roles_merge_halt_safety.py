@@ -101,6 +101,8 @@ from orchestrator.agents.roles import (
 )
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.medium
+
 # The authoritative gate.  ``Harness._rehydrate_merge_halt`` is cited by name;
 # the set literal is read out of its source rather than restated here, because
 # a hand-written expected set in this file would drift exactly the way the

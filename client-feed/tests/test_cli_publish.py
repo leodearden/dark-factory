@@ -30,6 +30,8 @@ from client_feed.feed_io import read_feed_lines
 from client_feed.fold import fold
 from client_feed.publisher import PassReport
 
+pytestmark = pytest.mark.medium
+
 SCRIPT = Path(sys.executable).with_name('client-feed')
 WAIT_SECS = 30
 BASE = datetime(2026, 10, 21, 10, 0, tzinfo=UTC)

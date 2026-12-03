@@ -68,6 +68,8 @@ from shared.cancel_dispositions import (
 from shared.task_metadata import parse_metadata
 from shared.task_statuses import TaskStatus
 
+pytestmark = pytest.mark.medium
+
 PARENT = 5869
 PROJECT = 'dark_factory'
 

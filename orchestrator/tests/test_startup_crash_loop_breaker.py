@@ -30,6 +30,8 @@ from orchestrator.merge_lane.liveness import MergeLivenessConfigError
 from orchestrator.run_store import RunStore
 from orchestrator.startup_steps import CRASH_LOOP_THRESHOLD, StartupFailureStreak
 
+pytestmark = pytest.mark.medium
+
 SENTINEL = 'orchestrator-startup-crash-loop'
 
 

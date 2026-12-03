@@ -19,6 +19,8 @@ import pytest
 from legibility import state_docs
 from legibility.state_docs import Malformed, Missing, Ok
 
+pytestmark = pytest.mark.medium
+
 _LEGIBILITY_DIR = Path(state_docs.__file__).resolve().parent
 
 

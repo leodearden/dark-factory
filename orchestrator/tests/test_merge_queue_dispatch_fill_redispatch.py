@@ -86,6 +86,8 @@ from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator, HostLease, RunnerUnavailable
 
+pytestmark = pytest.mark.medium
+
 #: The item whose verify fails, triggering the head-failure cascade.
 HEAD = 'rd-head'
 #: The in-flight follower the cascade re-merges and parks for re-dispatch.

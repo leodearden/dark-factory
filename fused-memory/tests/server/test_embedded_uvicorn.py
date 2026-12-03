@@ -25,7 +25,7 @@ from starlette.applications import Starlette
 import fused_memory
 from fused_memory.server.embedded_uvicorn import embedded_uvicorn_config
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 @pytest.fixture

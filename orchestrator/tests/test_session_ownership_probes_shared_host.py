@@ -15,6 +15,8 @@ from _shared_host_fixtures import REQUIRES_PROC, running_shared_host
 
 from orchestrator.session_ownership_probes import EventProbes
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def shared_host_pid(tmp_path_factory: pytest.TempPathFactory) -> Iterator[int]:

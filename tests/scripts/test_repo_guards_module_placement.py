@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 
     from orchestrator.config import ModuleConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODULE_PREFIX = 'tests/repo_guards'
@@ -218,6 +218,7 @@ def test_the_module_is_registered_and_never_cached(
     )
 
 
+@pytest.mark.large
 def test_every_moved_guard_is_collected_from_the_module() -> None:
     collected = _collected_node_ids()
     missing = [

@@ -43,6 +43,8 @@ from orchestrator.verify_cache.replay import CacheAccess, ReplayPlan, plan_repla
 from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit
 from orchestrator.verify_plan import VerifyPlan
 
+pytestmark = pytest.mark.medium
+
 
 def _no_env(_mc: ModuleConfig | None) -> Mapping[str, str]:
     return {}

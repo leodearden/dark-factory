@@ -35,6 +35,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT, is_whol
 pytestmark = [
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group('test_task_role_floor_narrows_every_leg'),
+    pytest.mark.medium,
 ]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]

@@ -23,6 +23,8 @@ from client_feed.policy import Policy
 from client_feed.publisher import PassReport, run_pass
 from client_feed.validate import validate_out_dir
 
+pytestmark = pytest.mark.medium
+
 IN_V1 = Path(__file__).parent / 'fixtures' / 'in-v1'
 PROJECT = 'demo-client'
 T0 = datetime(2026, 10, 21, 9, 0, tzinfo=UTC)

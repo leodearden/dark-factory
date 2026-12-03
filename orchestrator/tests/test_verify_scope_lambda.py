@@ -70,6 +70,8 @@ from orchestrator.verify_runner import (
     run_merge_verify_on_worktree,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-7: role x merge_verify_breadth end-to-end execution goldens (RED)
 # ---------------------------------------------------------------------------

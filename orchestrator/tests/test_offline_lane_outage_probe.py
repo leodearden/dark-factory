@@ -60,6 +60,8 @@ from orchestrator.offline_lane_records import (
 )
 from orchestrator.offline_lane_runs import ConfirmRunner, ProbeSeam, probe_result, run_probe
 
+pytestmark = pytest.mark.medium
+
 PROBED = LANE_COMMAND.model_copy(update={'outage_probe': 'python probe.py'})
 OUTAGE_LINE = 'qdrant: get collections: ConnectError'
 SENTINEL = sentinel_task_id(COMMAND)

@@ -51,6 +51,8 @@ from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class TestRenderEndStateBrief:
     """Defect 1's payload: the end-state shape a filed gate must carry.

@@ -29,6 +29,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 PROVISIONED = '.provisioned'
 # Stands in for the deployed `uv sync --all-packages && npm ci`, and records
 # the verify role it was provisioned under.

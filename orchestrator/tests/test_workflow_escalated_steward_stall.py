@@ -70,6 +70,8 @@ from orchestrator.workflow_types import (
     StewardReescalatedL1,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures (local — mirrors test_workflow_status_on_resume.py)
 # ---------------------------------------------------------------------------

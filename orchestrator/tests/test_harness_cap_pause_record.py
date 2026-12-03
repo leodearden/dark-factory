@@ -17,6 +17,8 @@ from shared.project_layout import runs_db
 
 from orchestrator.harness import HarnessReport
 
+pytestmark = pytest.mark.host
+
 
 async def _run_with_gate_paused_for(
     total_pause_secs: float,

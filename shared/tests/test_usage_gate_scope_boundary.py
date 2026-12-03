@@ -62,6 +62,7 @@ import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from _usage_gate_test_helpers import (
     SCOPE,
     cap_result,
@@ -74,6 +75,8 @@ from _usage_gate_test_helpers import (
 
 from shared.cli_invoke import AgentResult, invoke_with_cap_retry
 from shared.usage_gate import AccountPhase
+
+pytestmark = pytest.mark.medium
 
 # NOTE: this scaffold (prerequisite P1) imports only what the harness below
 # uses today; each Bn step below adds the specific additional imports its

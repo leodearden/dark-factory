@@ -42,6 +42,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify_runner import HostLease
 
+pytestmark = pytest.mark.medium
+
 # ── fixtures ─────────────────────────────────────────────────────────────────
 
 

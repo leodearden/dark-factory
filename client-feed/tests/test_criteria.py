@@ -47,6 +47,8 @@ from client_feed.envelope import Stamp
 from client_feed.feed_io import FeedIoError, FeedIoProblem
 from client_feed.fold import fold
 
+pytestmark = pytest.mark.medium
+
 EXEMPLAR = Path(__file__).parent / 'fixtures' / 'acceptance' / 'criteria.yaml'
 NAME = 'acceptance/criteria.yaml'
 

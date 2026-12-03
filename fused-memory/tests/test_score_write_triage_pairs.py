@@ -43,6 +43,8 @@ from typing import Any
 import pytest
 from _fm_helpers import load_script_module
 
+pytestmark = pytest.mark.medium
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'score_write_triage_pairs.py'
 FIXTURES = Path(__file__).parent / 'fixtures'
 

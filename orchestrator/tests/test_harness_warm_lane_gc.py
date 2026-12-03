@@ -26,6 +26,8 @@ from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Test factories
 # ---------------------------------------------------------------------------

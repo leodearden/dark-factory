@@ -12,6 +12,8 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 # Minimal YAML that load_config accepts and carries a main_gate_mark_command.
 _MINIMAL_CONFIG_YAML = """\
 git:

@@ -52,6 +52,8 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # In-process (header-less) drive harness — B5, B3-server, D1.
 # ---------------------------------------------------------------------------

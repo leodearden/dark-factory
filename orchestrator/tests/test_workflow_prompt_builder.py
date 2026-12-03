@@ -34,6 +34,8 @@ from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 _TASK_ID = '5730'
 _WIP_SHA = 'abc123def4567890abc123def4567890abc12345'
 

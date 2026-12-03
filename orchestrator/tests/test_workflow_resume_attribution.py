@@ -42,6 +42,8 @@ from orchestrator.workflow import (
     _StewardReescalated,
 )
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = '42'
 
 

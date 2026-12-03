@@ -57,7 +57,7 @@ from orchestrator.verify import run_scoped_verification
 # so opt this whole integration module into the 300s ceiling via the
 # pyproject-sanctioned "slow tests opt out with @pytest.mark.timeout(N)"
 # mechanism — mirroring the merge-path per-test 300s timeout (task 2769).
-pytestmark = pytest.mark.timeout(300)
+pytestmark = [pytest.mark.timeout(300), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Fixture constants
@@ -268,6 +268,7 @@ class TestTrainIntegrationB1B7:
     former; persistent RED = integration regression → escalate.
     """
 
+    @pytest.mark.large
     async def test_two_member_train_lands_via_one_union_verify(
         self,
         cargo_or_skip,
@@ -413,6 +414,7 @@ class TestTrainIntegrationB2:
     a regression in the former's post-merge verify→block path.
     """
 
+    @pytest.mark.large
     @pytest.mark.exercise_merge_verify
     async def test_lower_member_break_blocks_train(
         self,

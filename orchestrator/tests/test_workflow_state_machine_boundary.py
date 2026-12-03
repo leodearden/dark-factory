@@ -120,6 +120,8 @@ from orchestrator.workflow_types import (
     classify_failure,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _reset_merge_provenance():

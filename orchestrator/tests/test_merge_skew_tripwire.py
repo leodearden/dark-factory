@@ -25,6 +25,8 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
+pytestmark = pytest.mark.medium
+
 
 class TestLoadBearingOracle:
     """Unit tests for _run_load_bearing_oracle(project_root, oracle_cmd, changed_files).

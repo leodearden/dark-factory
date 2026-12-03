@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 SCRIPT = Path(__file__).parent.parent / "deploy" / "install_laptop_gate_shim.sh"
 
 REAL_BIN = "/home/leo/src/dark-factory/.venv/bin/orchestrator"

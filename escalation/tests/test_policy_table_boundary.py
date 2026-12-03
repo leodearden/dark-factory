@@ -27,7 +27,7 @@ from escalation.policy_state import policy_state_path, set_class_state
 from escalation.queue import EscalationQueue
 from escalation.store_identity import StoreIdentity
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _TASK = '8422'
 _LANDING = 'landing_provenance'

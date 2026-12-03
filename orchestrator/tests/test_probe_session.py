@@ -12,6 +12,7 @@ from _probe_session import run_probe_session
 _PROBE = Path(__file__).with_name('_probe_session_probe.py')
 
 
+@pytest.mark.large
 def test_a_probe_session_leaves_the_hosts_default_temp_root_untouched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -64,6 +65,7 @@ def test_a_basetemp_smuggled_through_extra_is_refused_before_any_session_starts(
     assert not basetemp.exists() and not smuggled.exists(), 'a session started anyway'
 
 
+@pytest.mark.large
 def test_a_probe_session_runs_from_the_cwd_its_caller_names(tmp_path: Path) -> None:
     cwd = tmp_path / 'cwd'
     cwd.mkdir()

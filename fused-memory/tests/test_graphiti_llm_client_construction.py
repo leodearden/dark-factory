@@ -54,6 +54,8 @@ from fused_memory.config.schema import AnthropicProviderConfig, FusedMemoryConfi
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.services.plan_route import PlanRoute, PlanRouteSite
 
+pytestmark = pytest.mark.medium
+
 
 def _record_llm_config(monkeypatch) -> list[dict]:
     """Patch the module-level ``GraphitiLLMConfig`` with a recording wrapper.

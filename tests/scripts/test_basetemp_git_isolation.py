@@ -44,7 +44,7 @@ from df_pytest_isolation import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _CEILING_KEY = 'GIT_CEILING_DIRECTORIES'
 
@@ -772,6 +772,7 @@ def test_the_fleet_deploy_clock_redirect_is_requestable_by_name(request):
 class TestArmTestRootIsolation:
     """The bundle every test root calls arms the whole required set, independently checked."""
 
+    @pytest.mark.large
     def test_it_arms_every_required_fixture(self, tmp_path: Path) -> None:
         """A conftest that only calls arm_test_root_isolation gets every fixture this guard requires.
 

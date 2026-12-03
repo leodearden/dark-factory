@@ -37,6 +37,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = '42'
 FOLD_CATEGORY = 'preexisting_main_break'
 FOLD_FINGERPRINT = 'fp-5563'

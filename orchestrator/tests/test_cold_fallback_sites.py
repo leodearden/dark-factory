@@ -26,6 +26,8 @@ from orchestrator.git_ops import GitOps, WorktreeKind, _run
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 # The real script's disk guard refuses below 50 GiB free with rc 75.
 _REFUSING_SEED_SCRIPT = '#!/usr/bin/env bash\nexit 75\n'
 _PASSING_RESULT = VerifyResult(

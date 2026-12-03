@@ -19,7 +19,7 @@ import pytest
 from shared.project_layout import runs_db
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 LO =datetime(2026, 11, 20, 0, 0, tzinfo=UTC)
 HI = LO + timedelta(days=1)

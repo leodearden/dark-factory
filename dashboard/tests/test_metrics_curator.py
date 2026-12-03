@@ -31,6 +31,8 @@ from dashboard.data.metrics import (
 )
 from dashboard.loops import _MetricsStore
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------

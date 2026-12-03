@@ -15,6 +15,10 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.medium
+
 WRAPPER = Path(__file__).parent.parent / "reclaim-orphaned-worktrees.sh"
 
 

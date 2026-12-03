@@ -40,7 +40,7 @@ from dashboard.payload_budgets import (
     slack_violation,
 )
 
-pytestmark = pytest.mark.xdist_group('payload_fleet')
+pytestmark = [pytest.mark.xdist_group('payload_fleet'), pytest.mark.medium]
 
 _SWEPT: tuple[EndpointBudget, ...] = load_budget_table().endpoints
 """Every budgeted request, so a new table entry (and, through completeness, a new route) is swept."""

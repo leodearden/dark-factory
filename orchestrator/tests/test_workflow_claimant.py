@@ -39,6 +39,8 @@ from orchestrator.scheduler import BlastRadiusResult, SetTaskStatusRejected
 from orchestrator.task_ground_truth import ClaimantSource
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 
+pytestmark = pytest.mark.medium
+
 
 @dataclasses.dataclass(frozen=True)
 class _FilingRec:

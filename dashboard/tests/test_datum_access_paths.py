@@ -31,8 +31,11 @@ from typing import Any, TypeVar
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
+import pytest
 from _dashboard_helpers import node_path
 from _jsx_source_helpers import ScriptTagCollector
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # The finder
@@ -772,6 +775,7 @@ def client_bindings(sources: Mapping[str, str]) -> dict[str, list[str]]:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.large
 def test_client_bindings_reports_only_top_level_names():
     source = (
         'function TopFn() {\n'
@@ -845,6 +849,7 @@ def test_no_retired_asset_is_served_or_loaded(client):
     assert not found, 'a retired asset is still served or loaded:\n' + '\n'.join(found)
 
 
+@pytest.mark.large
 def test_no_served_script_binds_a_retired_client_name(client):
     served = {}
     for path in local_script_paths(client.get('/static/redux/index.html').text):

@@ -34,6 +34,8 @@ from shared.cli_invoke import AgentResult, AllAccountsCappedException, invoke_wi
 from shared.invocation_outcome import AuthFailed, CapHit, InvocationOutcome
 from shared.usage_gate import PoolFrozen
 
+pytestmark = pytest.mark.medium
+
 _BOUND_SECS = 2.0
 
 

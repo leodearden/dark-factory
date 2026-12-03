@@ -20,6 +20,8 @@ from client_feed.cli import main
 from client_feed.contract import INBOX_FILENAME, QuarantineReason
 from client_feed.filer_tools import CLOSED_TOOLS
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'acme-widgets'
 AT = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
 PROXY_VARIABLES = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')

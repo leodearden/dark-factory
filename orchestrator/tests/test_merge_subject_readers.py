@@ -26,6 +26,8 @@ from orchestrator.evals.task_sampler import discover_completed_tasks
 from orchestrator.git_ops import DEFAULT_COMMIT_CITATION_PATTERN, GitOps, render_citation_pattern
 from orchestrator.merge_lane.gates import ALREADY_LANDED_CITATION_PATTERN
 
+pytestmark = pytest.mark.medium
+
 _CITATION_LIB = Path(__file__).resolve().parents[1] / 'scripts' / 'warm-lane' / 'lib_task_citation.sh'
 
 

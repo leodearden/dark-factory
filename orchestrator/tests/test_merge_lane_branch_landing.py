@@ -11,6 +11,8 @@ from _workflow_helpers import _make_git_ops
 from orchestrator.git_ops import GitQueryFailed
 from orchestrator.merge_lane.branch_landing import branch_landing_membership
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.mark.asyncio
 class TestBranchLandingMembership:

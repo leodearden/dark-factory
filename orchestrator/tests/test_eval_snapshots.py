@@ -15,6 +15,8 @@ import pytest
 
 from orchestrator.artifacts import TaskArtifacts
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.mark.asyncio
 async def test_cleanup_removes_sibling_relocated_meta_root(tmp_path):

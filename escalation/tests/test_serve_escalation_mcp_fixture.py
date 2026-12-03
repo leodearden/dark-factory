@@ -42,6 +42,8 @@ from fastmcp.client.transports import StreamableHttpTransport
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import verify_cli_timeout
 
+pytestmark = pytest.mark.medium
+
 # The injected ``escalation_conftest`` is annotated ``Any`` for one reason:
 # ``@pytest.fixture`` types its result as ``FixtureFunctionDefinition``, which
 # does not declare the ``__wrapped__`` that pytest sets at runtime -- and the

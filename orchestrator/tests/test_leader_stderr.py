@@ -15,6 +15,8 @@ from _leader_stderr import (
 
 from orchestrator.verify_cancel import WatchdogTrigger
 
+pytestmark = pytest.mark.medium
+
 
 def _close_pipes(proc: subprocess.Popen) -> None:
     for pipe in (proc.stdin, proc.stderr):

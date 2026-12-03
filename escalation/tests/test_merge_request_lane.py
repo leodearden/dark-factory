@@ -59,6 +59,7 @@ pytestmark = [
     pytest.mark.skipif(
         not _ORCHESTRATOR_AVAILABLE, reason='orchestrator package not installed'
     ),
+    pytest.mark.medium,
 ]
 
 

@@ -51,6 +51,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Step-1: cadence predicate _shadow_compare_due
 # ---------------------------------------------------------------------------

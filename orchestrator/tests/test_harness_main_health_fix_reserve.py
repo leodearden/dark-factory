@@ -31,6 +31,8 @@ from shared.psi import PsiSample
 from orchestrator.config import PsiAdmissionConfig
 from orchestrator.run_slots import DispatchScope
 
+pytestmark = pytest.mark.host
+
 _LONG_POLL = 3600.0
 _GENERAL_SLOTS = 18
 _UNIT = 'orchestrator-reserve-test.service'

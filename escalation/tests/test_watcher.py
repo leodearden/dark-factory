@@ -29,6 +29,8 @@ from escalation.watcher import (
     watch,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def blocking_escalation() -> Escalation:

@@ -30,6 +30,8 @@ from shared.verify_admission import nice_prefix
 from orchestrator.config import FusedMemoryConfig, ModuleConfig, OrchestratorConfig, apply_reload
 from orchestrator.verify import run_verification
 
+pytestmark = pytest.mark.medium
+
 _TEST_CMD = 'true test-leg'
 _LINT_CMD = 'true lint-leg'
 _TYPE_CMD = 'true type-leg'
@@ -191,6 +193,7 @@ def _cpu_weight_settable() -> bool:
 @pytest.mark.usefixtures('code_default_config')
 class TestRealScopeCpuWeight:
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_task_scope_reads_back_weight_33(
         self, worktree, real_project_slice: RealProjectSlice,

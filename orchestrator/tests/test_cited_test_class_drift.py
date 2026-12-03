@@ -60,7 +60,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 # shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT; the module-level mark is
 # REQUIRED by test_whole_tree_scan_timeout_guard.py, which recomputes its
 # scanner census from source on every run and checks this mark's VALUE.
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # Resolved from THIS FILE, never from the process CWD: merge-verify runs pytest
 # from orchestrator/ while a plain run starts at the repo root.

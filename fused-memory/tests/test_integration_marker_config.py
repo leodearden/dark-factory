@@ -45,6 +45,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.large
+
 TESTS_DIR = Path(__file__).resolve().parent
 FUSED_MEMORY_DIR = TESTS_DIR.parent
 FUSED_MEMORY_PYPROJECT = FUSED_MEMORY_DIR / 'pyproject.toml'

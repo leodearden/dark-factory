@@ -33,7 +33,7 @@ from fused_memory.config.falkordb_endpoints import (
 )
 from fused_memory.config.schema import FusedMemoryConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 FM_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = FM_ROOT / 'scripts' / 'lane_dependency_probe.py'

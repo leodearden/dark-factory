@@ -23,6 +23,8 @@ from fused_memory.topic_slug import (
     is_valid_topic_slug,
 )
 
+pytestmark = pytest.mark.medium
+
 #: Accept/reject table shared by the leaf-module tests and the
 #: one-namespace-one-verdict closure test (D4).  Kept as a single table so
 #: the two consumers are provably checked against the SAME cases rather

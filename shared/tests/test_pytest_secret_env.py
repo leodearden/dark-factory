@@ -16,6 +16,8 @@ from df_pytest_isolation import ISOLATION_ENV_MARKERS
 
 from shared.secret_env import is_secret_env_name
 
+pytestmark = pytest.mark.medium
+
 PLANTED_SECRET = 'SECRET_SCRUB_PROBE_API_KEY'
 PLANTED_POOL_TOKEN = 'CLAUDE_OAUTH_TOKEN_SCRUBPROBE'
 PLANTED_NON_SECRET = 'SECRET_SCRUB_PROBE_URL'

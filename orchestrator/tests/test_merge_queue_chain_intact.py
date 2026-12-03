@@ -73,6 +73,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify_runner import HostLease
 
+pytestmark = pytest.mark.medium
+
 # ── Fixtures (git_repo seeds via seed_repo; the rest mirror
 #    test_merge_queue_verify_base_invariant.py) ──────────────────────────────
 

@@ -35,7 +35,7 @@ from sampler.metrics import ARM_METRICS, TICK_CLOCK, MetricSpec, SampleKey
 from sampler.store import SCHEMA, LoadSampleStore
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / 'scripts' / 'load-threshold-calibration.py'
@@ -282,6 +282,7 @@ def test_an_arm_the_script_scales_and_the_table_does_not_record_fails_at_load(mo
 # ── the argument surface ────────────────────────────────────────────────────
 
 
+@pytest.mark.large
 def test_main_accepts_argv_in_process_and_returns_zero(tmp_path: Path):
     module = load_script()
     db = seed_db(tmp_path / 'db.sqlite', {'runqueue_ratio': [1.0, 2.0, 3.0]})
@@ -291,6 +292,7 @@ def test_main_accepts_argv_in_process_and_returns_zero(tmp_path: Path):
     assert rc == 0
 
 
+@pytest.mark.large
 def test_every_documented_flag_is_accepted(tmp_path: Path):
     module = load_script()
     db = seed_db(tmp_path / 'db.sqlite', {'runqueue_ratio': [1.0, 2.0]})
@@ -730,6 +732,7 @@ def test_read_series_counts_the_tick_clock_rather_than_loading_it(tmp_path: Path
     assert len(read.series[('own_cpu_some10', 'leaf.service')]) == 100
 
 
+@pytest.mark.large
 def test_read_series_over_a_corpus_the_real_store_wrote(tmp_path: Path, capsys):
     """PRD boundary row 5: the script reads what LoadSampleStore.write_tick writes.
 
@@ -1904,6 +1907,7 @@ def test_the_defaults_shell_degrades_named_on_a_missing_binary(tmp_path: Path):
     assert [d.split(':', 1)[0] for d in degradations] == ['code_defaults_unavailable']
 
 
+@pytest.mark.large
 @pytest.mark.skipif(
     not Path('/home/leo/.local/bin/uv').exists(),
     reason='the shipped uv is absent on this host',
@@ -2075,6 +2079,7 @@ def git_out(repo: Path, *args: str) -> str:
                           capture_output=True, text=True).stdout
 
 
+@pytest.mark.large
 def test_the_report_is_written_with_a_dated_name_and_announced_on_stderr(
     tmp_path: Path, capsys
 ):
@@ -2107,6 +2112,7 @@ def test_the_report_is_written_with_a_dated_name_and_announced_on_stderr(
     assert json.loads(captured.out.strip().splitlines()[-1])['db'] == str(db)
 
 
+@pytest.mark.large
 def test_the_filename_heading_and_commit_subject_share_one_clock_read(tmp_path: Path,
                                                                      monkeypatch):
     """One `datetime.now(UTC)`, reused — not three reads that can straddle
@@ -2142,6 +2148,7 @@ def test_the_filename_heading_and_commit_subject_share_one_clock_read(tmp_path: 
     assert '2026-09-14' in git_out(repo, 'log', '-1', '--pretty=%s')
 
 
+@pytest.mark.large
 def test_a_report_dir_at_the_repo_root_still_commits(tmp_path: Path):
     """The repo is discovered, not computed from the report path.
 
@@ -2193,6 +2200,7 @@ def test_no_report_prints_everything_but_writes_no_file(tmp_path: Path):
     assert len(printed) > 1, result.stdout
 
 
+@pytest.mark.large
 def test_commit_touches_exactly_the_report_and_nothing_else(tmp_path: Path):
     """What `git commit --only` buys, and why a bare `git commit` is wrong.
 
@@ -2220,6 +2228,7 @@ def test_commit_touches_exactly_the_report_and_nothing_else(tmp_path: Path):
     assert 'seed.txt' in git_out(repo, 'diff', '--name-only')
 
 
+@pytest.mark.large
 def test_the_commit_subject_names_the_generating_script(tmp_path: Path):
     repo = make_repo(tmp_path)
     db = seed_db(tmp_path / 'db.sqlite', {'runqueue_ratio': [1.0, 2.0]})
@@ -2231,6 +2240,7 @@ def test_the_commit_subject_names_the_generating_script(tmp_path: Path):
     assert 'scripts/load-threshold-calibration.py' in subject, subject
 
 
+@pytest.mark.large
 def test_no_report_with_commit_commits_nothing(tmp_path: Path):
     """--commit nests inside the not-no-report branch, pinned rather than
     left accidental."""
@@ -2249,6 +2259,7 @@ def test_no_report_with_commit_commits_nothing(tmp_path: Path):
     assert list((repo / 'plans').iterdir()) == []
 
 
+@pytest.mark.large
 def test_a_rejected_commit_leaves_nothing_staged_behind_it(tmp_path: Path):
     """The index must come back, because the repo this runs in is shared.
 

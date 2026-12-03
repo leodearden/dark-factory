@@ -87,7 +87,7 @@ from orchestrator.verify_cmd import split_top_level_and
 from shared.testing_xdist_groups import single_xdist_group
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 
@@ -615,6 +615,7 @@ def test_the_npx_resolution_consumers_share_one_xdist_worker(request: pytest.Fix
     assert single_xdist_group(consumers) == _NPX_RESOLUTION_GROUP
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(_NPX_RESOLUTION_GROUP)
 def test_npx_in_a_fresh_worktree_does_not_resolve_the_pin_on_its_own(
     clean_worktree_resolution: dict[str, object],
@@ -648,6 +649,7 @@ def test_npx_in_a_fresh_worktree_does_not_resolve_the_pin_on_its_own(
     )
 
 
+@pytest.mark.large
 @pytest.mark.xdist_group(_NPX_RESOLUTION_GROUP)
 def test_npx_in_a_clean_worktree_resolves_the_pinned_version(
     clean_worktree_resolution: dict[str, object],

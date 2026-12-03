@@ -28,6 +28,8 @@ from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
 
+pytestmark = pytest.mark.medium
+
 FLAG_TYPE = 'memory_cites_unlanded_path'
 TASK_FILTER = {'task_id': '107'}
 INCIDENT_MEMORIES = {

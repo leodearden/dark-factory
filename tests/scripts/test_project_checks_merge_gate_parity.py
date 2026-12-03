@@ -39,7 +39,7 @@ from hook_checks_fixture import (
 from shared.proc_group import pid_running, read_stat_fields, unsafe_pgid_reason
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 BAD_TYPE = 'x: int = "not an int"\n'
 TIMED_LINE = re.compile(r'merge-gate checks\b.* in [0-9]+s')

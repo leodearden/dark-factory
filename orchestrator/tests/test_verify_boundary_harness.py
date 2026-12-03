@@ -34,6 +34,8 @@ from shared.proc_group import StatFields
 
 from orchestrator.verify_cancel import collect_descendants, read_ppid_map
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Task 2819 -- deterministic unit coverage for wait_for_marker_stable, the
 # create+utimensat settle helper that de-flakes the Row 5 marker-retention

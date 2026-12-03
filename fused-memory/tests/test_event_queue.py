@@ -37,6 +37,8 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.reconciliation.event_journal import EventJournal
 from fused_memory.reconciliation.event_queue import EventQueue, _iter_lines_reversed
 
+pytestmark = pytest.mark.medium
+
 
 async def _wait_for(
     get_current,

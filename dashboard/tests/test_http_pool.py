@@ -48,6 +48,8 @@ from starlette.datastructures import State
 from dashboard import http_pool
 from dashboard.app import lifespan
 
+pytestmark = pytest.mark.medium
+
 # The shipped pool's shape, for a small install where
 # ``app.py::_HTTP_MIN_CONNECTIONS`` is the binding term. Copied as literals
 # rather than derived from ``_build_http_limits``: this module is testing what

@@ -26,6 +26,8 @@ from orchestrator.cli import (
 )
 from orchestrator.config import OrchestratorConfig
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def spawn_temp_sweep(monkeypatch) -> MagicMock:

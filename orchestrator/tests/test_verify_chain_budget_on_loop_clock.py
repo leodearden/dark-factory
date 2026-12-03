@@ -14,6 +14,8 @@ from shared.testing_virtual_clock import virtual_clock_test
 from orchestrator.verify import _run_segmented
 from orchestrator.verify_cmd import ChainSegment
 
+pytestmark = pytest.mark.medium
+
 
 async def _spend_the_whole_segment_budget(
     cmd: str, cwd: Path, timeout: float, label: str,

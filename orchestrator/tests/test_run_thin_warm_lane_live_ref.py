@@ -23,7 +23,7 @@ from test_warm_lane_scripts_shipped import WARM_LANE_SCRIPT_DIR
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 @pytest.fixture

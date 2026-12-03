@@ -28,6 +28,8 @@ from client_feed.inbox import read_inbox
 from client_feed.policy import Policy
 from client_feed.publisher import run_pass
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'demo-client'
 T0 = datetime(2026, 11, 3, 9, 0, tzinfo=UTC)
 NOW = datetime(2026, 11, 3, 13, 0, tzinfo=UTC)

@@ -54,6 +54,8 @@ from orchestrator.flake_ledger import (
 from orchestrator.harness import Harness
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
 
+pytestmark = pytest.mark.medium
+
 # Canonical start-order registration list — task 2241 plan.json "HARNESS
 # MIGRATION": the loop-stall monitor first, so it watches every other
 # service's whole life and stops last (task 7366); then escalation-server and
@@ -272,6 +274,7 @@ class TestLifecycleRegistryRunWiring:
     the SAME instance, with the patched methods, is what run() awaits.
     """
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_start_all_awaited_during_startup(self, tmp_path: Path) -> None:
         h, _mock_mcp = _make_run_wired_harness(tmp_path)
@@ -285,6 +288,7 @@ class TestLifecycleRegistryRunWiring:
 
         h._lifecycle.start_all.assert_awaited_once()
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_stop_all_awaited_in_finally(self, tmp_path: Path) -> None:
         h, _mock_mcp = _make_run_wired_harness(tmp_path)
@@ -298,6 +302,7 @@ class TestLifecycleRegistryRunWiring:
 
         h._lifecycle.stop_all.assert_awaited_once()
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_start_all_awaited_before_dismiss_stale_escalations(
         self, tmp_path: Path,

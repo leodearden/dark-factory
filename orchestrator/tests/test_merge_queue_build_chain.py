@@ -67,6 +67,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.warm_lane_pool import LaneState
 
+pytestmark = pytest.mark.medium
+
 # ── worker / train-request helpers ───────────────────────────────────────────
 
 

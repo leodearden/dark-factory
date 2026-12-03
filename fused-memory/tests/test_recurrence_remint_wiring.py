@@ -22,6 +22,8 @@ from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.server import main as server_main
 
+pytestmark = pytest.mark.medium
+
 
 class _RecordingRemint:
     def __init__(self, roots: list[str]) -> None:

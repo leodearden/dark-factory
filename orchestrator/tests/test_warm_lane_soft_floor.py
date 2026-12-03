@@ -22,6 +22,8 @@ from pydantic import ValidationError
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, WarmLaneUnavailable, WorktreeInfo, _run
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Repo fixture (mirrors test_warm_lane_disk_guard.py's git_repo fixture)
 # ---------------------------------------------------------------------------

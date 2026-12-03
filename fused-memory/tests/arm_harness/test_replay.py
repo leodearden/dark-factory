@@ -32,6 +32,8 @@ from fused_memory.arm_harness.scratch_guard import GuardCheckpoint, ScratchGuard
 from fused_memory.backends.graphiti_client import build_llm_client
 from fused_memory.services.write_journal import OPERATOR_TELEMETRY_QUERY, WriteJournal
 
+pytestmark = pytest.mark.medium
+
 REFERENCE_TIME = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 

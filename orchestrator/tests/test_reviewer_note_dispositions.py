@@ -27,6 +27,8 @@ from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.escalation_router import REVIEWER_LEG_ID, read_hold
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 STARVATION = 'orchestrator-starvation-watchdog'
 UNKNOWN_ID = 'esc-42-999'
 CORRUPTION = {

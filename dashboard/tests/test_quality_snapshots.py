@@ -73,6 +73,8 @@ from dashboard.data.quality_store import (
 )
 from dashboard.loops import _quality_loop, _QualityStore
 
+pytestmark = pytest.mark.medium
+
 SHA_1 = '1' * 40
 SHA_2 = '2' * 40
 SHA_3 = '3' * 40

@@ -126,6 +126,7 @@ def test_config_dir_follows_either_directory_spelling(
     assert _pyright_config_dir(command, label="probe") == expected
 
 
+@pytest.mark.large
 @pytest.mark.parametrize("prefix", OPTED_IN_MODULE_PREFIXES, ids=OPTED_IN_MODULE_PREFIXES)
 def test_opted_in_type_gate_reports_a_vestigial_suppression(
     prefix: str,

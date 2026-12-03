@@ -45,7 +45,7 @@ from orchestrator.plan_descope import (
 )
 from orchestrator.workflow import WorkflowOutcome
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _SKIP = 'revalidation_skipped_no_overlap'
 

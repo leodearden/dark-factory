@@ -44,6 +44,8 @@ from orchestrator.verify_runner import (
 )
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 _ALPHA = ModuleConfig(
     prefix='alpha',
     test_command='uv run --project alpha pytest alpha/tests',

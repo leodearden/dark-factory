@@ -14,6 +14,8 @@ import pytest
 from orchestrator.evals import snapshots
 from orchestrator.evals.snapshots import create_eval_worktree, get_diff
 
+pytestmark = pytest.mark.medium
+
 
 def _git(args: list[str], cwd: Path) -> str:
     """Run a git command in *cwd* and return stripped stdout."""
@@ -204,6 +206,7 @@ class TestEvalWorktreeHermeticity:
                 capture_output=True,
             )
 
+    @pytest.mark.large
     def test_pinned_code_not_shadowed_by_ancestor_conftest(
         self, tmp_path: Path
     ) -> None:

@@ -40,6 +40,8 @@ from shared.memory_eval_verdicts import (
 
 from fused_memory.eval.retrieval_probe import EVAL_ID as E1_PROBE_EVAL_ID
 
+pytestmark = pytest.mark.medium
+
 _FM_ROOT = Path(__file__).parent.parent
 SCRIPT_PATH = _FM_ROOT / 'scripts' / 'memory_eval_runner.py'
 COMMITTED_CONFIG = _FM_ROOT / 'config' / 'memory-eval.yaml'

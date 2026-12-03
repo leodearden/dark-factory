@@ -13,6 +13,7 @@ import functools
 from collections.abc import Mapping
 from pathlib import Path
 
+import pytest
 import yaml
 from shared.testing_timeout_markers import (
     InversionVerdict,
@@ -20,6 +21,8 @@ from shared.testing_timeout_markers import (
     judge_inversion_band,
     scan_timeout_marker_sites,
 )
+
+pytestmark = pytest.mark.medium
 
 _TESTS_DIR = Path(__file__).resolve().parent
 _ORCH_YAML = _TESTS_DIR.parent / 'orchestrator.yaml'

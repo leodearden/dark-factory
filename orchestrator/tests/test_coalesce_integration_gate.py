@@ -45,6 +45,8 @@ from test_merge_queue_coalesce import git_config as git_config
 from test_merge_queue_coalesce import git_ops as git_ops
 from test_merge_queue_coalesce import git_repo as git_repo
 
+pytestmark = pytest.mark.medium
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 

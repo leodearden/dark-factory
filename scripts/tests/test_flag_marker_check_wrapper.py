@@ -33,6 +33,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 WRAPPER = Path(__file__).parent.parent / "fused-memory-flag-marker-check.sh"
 
 # Resolved HERE, in the parent, because the uv-resolution tests below hand the

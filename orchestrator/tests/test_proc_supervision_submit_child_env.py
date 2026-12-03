@@ -37,6 +37,8 @@ from orchestrator.proc_supervision import (
     RestartPlan,
 )
 
+pytestmark = pytest.mark.medium
+
 _LOGGER = 'orchestrator.proc_supervision'
 _PAYLOAD_RC = 7
 

@@ -9,6 +9,8 @@ import suite_census_pinning as pinning
 from source_measures import MetricsError, private_reads_in_tree
 from suite_census_fixtures import git_tree
 
+pytestmark = pytest.mark.medium
+
 MOD = '''\
 REASON = 'the window was measured at 247 s on a loaded host today'
 TAG = 'abc def'

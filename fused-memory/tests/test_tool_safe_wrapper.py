@@ -27,6 +27,8 @@ import pytest
 from fused_memory.server.main import _install_safe_tool_wrapper
 from fused_memory.server.tools import create_mcp_server
 
+pytestmark = pytest.mark.medium
+
 
 def _build_server_with_tool(handler):
     """Construct a real FastMCP server, register a fake tool, install the wrapper."""

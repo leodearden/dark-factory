@@ -14,6 +14,8 @@ from fused_memory.config.reload import RELOADABLE_FIELDS, apply_reload
 from fused_memory.config.schema import FusedMemoryConfig, PackSweepConfig
 from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
+pytestmark = pytest.mark.medium
+
 SHIPPED_CONFIG_YAML = Path(__file__).resolve().parent.parent / 'config' / 'config.yaml'
 
 

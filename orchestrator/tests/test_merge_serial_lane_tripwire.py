@@ -40,6 +40,8 @@ from orchestrator.merge_lane.types import (
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.verify_runner import HostAllocator, HostLease
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Config builder (per-file duplication — PRD D9: no cross-test-module imports
 # of private fixtures; mirrors test_merge_queue_persistent_worktree.py:59+)

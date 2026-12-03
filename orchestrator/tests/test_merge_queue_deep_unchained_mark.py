@@ -39,7 +39,7 @@ from orchestrator.event_store import EventType
 from orchestrator.merge_lane import MergeLane, MergeOutcome, MergeRequest
 from orchestrator.verify import VerifyResult
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _RED_FILES = frozenset({'S.txt', 'F1.txt'})
 """S and F1 are genuinely red: any tree holding either fails its verify."""

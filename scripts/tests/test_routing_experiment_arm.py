@@ -31,7 +31,7 @@ from config_reload_script_fakes import FakeEscalationMcp, path_python3_shimmed_t
 from git_env import scrubbed_git_env
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / 'routing_experiment_arm.sh'
 BASH = shutil.which('bash') or '/bin/bash'

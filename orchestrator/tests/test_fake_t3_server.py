@@ -13,6 +13,8 @@ from _fake_t3_server import HANG_UP, FakeT3Server, ToolSuccess, replies_in_turn
 
 from orchestrator import t3_mcp_client as client
 
+pytestmark = pytest.mark.medium
+
 T3_PAIRING_CODE = re.compile(r'[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{12}')
 
 

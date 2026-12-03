@@ -351,6 +351,7 @@ async def test_planning_mode_operational_llm_stamps_gate_marker(_real_stack, tmp
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host
 @pytest.mark.asyncio
 async def test_normal_submit_operational_gate_coerces_to_pure_gate(
     _real_stack, tmp_path, monkeypatch,
@@ -428,6 +429,7 @@ _LEGACY_PROBE_DESCRIPTION = (
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.host
 @pytest.mark.asyncio
 async def test_untagged_legacy_ask_still_routed_by_curator_fallback(
     _real_stack, tmp_path, monkeypatch,
@@ -533,6 +535,7 @@ async def test_planning_mode_operational_stamp_preserves_siblings_and_survives_u
     assert after['x_followup'] == 1, f'got {after!r}'
 
 
+@pytest.mark.host
 @pytest.mark.asyncio
 async def test_normal_submit_operational_stamp_reaches_stored_task(
     _real_stack, tmp_path, monkeypatch,
@@ -580,6 +583,7 @@ async def test_planning_mode_operational_response_carries_routing_notice(_real_s
     assert meta['always_escalates'] is True, f'got {meta!r}'
 
 
+@pytest.mark.host
 @pytest.mark.asyncio
 async def test_normal_submit_operational_ticket_response_carries_routing_notice(
     _real_stack, tmp_path, monkeypatch,
@@ -622,6 +626,7 @@ async def test_unconverted_submission_carries_no_routing_notice_or_stamp(
     assert PURE_GATE_FROM_KEY not in meta, f'got {meta!r}'
 
 
+@pytest.mark.host
 @pytest.mark.asyncio
 @pytest.mark.parametrize('metadata', [None, {'execution_class': 'code_tdd'}], ids=['none', 'code_tdd'])
 async def test_normal_submit_unconverted_ticket_carries_no_routing_notice_or_stamp(
@@ -711,6 +716,7 @@ async def test_planning_mode_declared_consolidation_gate_gets_no_notice_or_stamp
     assert PURE_GATE_FROM_KEY not in meta, f'got {meta!r}'
 
 
+@pytest.mark.host
 @pytest.mark.asyncio
 async def test_untagged_declared_gate_routed_by_registry_is_not_stamped(
     _real_stack, tmp_path, monkeypatch,

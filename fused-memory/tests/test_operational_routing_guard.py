@@ -23,6 +23,8 @@ from _census_helpers import census_lines
 from df_pytest_child_env import workspace_child_env
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 
+pytestmark = pytest.mark.medium
+
 
 def _consolidation_gate_metadata() -> dict:
     from fused_memory.reconciliation.consolidation_gate import (

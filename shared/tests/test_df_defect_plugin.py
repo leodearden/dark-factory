@@ -160,27 +160,32 @@ def project_a_runs(
 
 
 class TestMarkersAndCollectionMap:
+    @pytest.mark.large
     @pytest.mark.parametrize('label', ['serial', 'xdist'])
     def test_target_run_stays_green(self, project_a_runs, label):
         result, _ = project_a_runs[label]
         assert result.returncode == 0, result.stdout + result.stderr
 
+    @pytest.mark.large
     @pytest.mark.parametrize('label', ['serial', 'xdist'])
     def test_map_lists_exactly_the_well_formed_marked_items(self, project_a_runs, label):
         _, out = project_a_runs[label]
         assert _read_map(out / 'r.xml.tests.json') == _EXPECTED_MAP_A
 
+    @pytest.mark.large
     def test_serial_and_xdist_maps_agree(self, project_a_runs):
         serial = _read_map(project_a_runs['serial'][1] / 'r.xml.tests.json')
         xdist = _read_map(project_a_runs['xdist'][1] / 'r.xml.tests.json')
         assert serial == xdist
 
+    @pytest.mark.large
     def test_no_junitxml_writes_no_map(self, project_a):
         result = _run_pytest(project_a, '--strict-markers')
         assert result.returncode == 0, result.stdout + result.stderr
         for directory in (project_a, project_a / 'tests'):
             assert list(directory.glob('*.tests.json')) == []
 
+    @pytest.mark.large
     def test_nothing_marked_still_writes_an_empty_map(self, tmp_path):
         project = _write_project(
             tmp_path / 'unmarked',
@@ -190,6 +195,7 @@ class TestMarkersAndCollectionMap:
         assert result.returncode == 0, result.stdout + result.stderr
         assert json.loads((tmp_path / 'out' / 'r.xml.tests.json').read_text()) == {}
 
+    @pytest.mark.large
     def test_markers_listing_keeps_the_projects_own(self, project_a):
         result = _run_pytest(project_a, '--markers')
         assert result.returncode == 0, result.stdout + result.stderr
@@ -232,12 +238,14 @@ class TestACrashedRunRecordsNothing:
         assert result.returncode != 0, result.stdout + result.stderr
         return result, out
 
+    @pytest.mark.large
     @pytest.mark.parametrize('xdist', [(), ('-n', '2')], ids=['serial', 'xdist'])
     def test_a_crash_writes_neither_file(self, tmp_path, xdist):
         result, out = self._run_crashing(tmp_path, xdist)
         assert not (out / 'o.json').exists(), result.stdout + result.stderr
         assert not (out / 'r.xml.tests.json').exists(), result.stdout + result.stderr
 
+    @pytest.mark.large
     def test_an_xdist_crash_removes_a_stale_file(self, tmp_path):
         out = tmp_path / 'out'
         out.mkdir()
@@ -249,6 +257,7 @@ class TestACrashedRunRecordsNothing:
 
 
 class TestTargetsWithoutShared:
+    @pytest.mark.large
     @pytest.mark.parametrize('xdist', [(), ('-n', '2')], ids=['serial', 'xdist'])
     def test_shared_is_unimportable_in_every_process_the_plugin_runs_in(self, tmp_path, xdist):
         project = _write_project(
@@ -409,24 +418,28 @@ def _read_outcomes(path: Path) -> dict[str, dict]:
 
 
 class TestOutcomeRecorder:
+    @pytest.mark.large
     @pytest.mark.parametrize('label', ['serial', 'xdist'])
     def test_test_phase_outcomes(self, outcome_runs, label):
         result, path = outcome_runs[('B', label)]
         assert path.is_file(), result.stdout + result.stderr
         assert _read_outcomes(path) == _EXPECTED_OUTCOMES_B
 
+    @pytest.mark.large
     @pytest.mark.parametrize('label', ['serial', 'xdist'])
     def test_collection_errors_record_the_structural_cause(self, outcome_runs, label):
         result, path = outcome_runs[('C', label)]
         assert path.is_file(), result.stdout + result.stderr
         assert _read_outcomes(path) == _EXPECTED_OUTCOMES_C
 
+    @pytest.mark.large
     @pytest.mark.parametrize('name', ['B', 'C'])
     def test_serial_and_xdist_files_agree(self, outcome_runs, name):
         serial = _read_outcomes(outcome_runs[(name, 'serial')][1])
         xdist = _read_outcomes(outcome_runs[(name, 'xdist')][1])
         assert serial == xdist
 
+    @pytest.mark.large
     def test_no_option_writes_no_outcome_file(self, tmp_path):
         project = _write_project(
             tmp_path / 'project',
@@ -436,6 +449,7 @@ class TestOutcomeRecorder:
         assert result.returncode == 0, result.stdout + result.stderr
         assert sorted(p.name for p in (tmp_path / 'out').iterdir()) == ['r.xml', 'r.xml.tests.json']
 
+    @pytest.mark.large
     def test_records_span_the_side_outcome_vocabulary(self, outcome_runs):
         recorded = {
             record['side_outcome']

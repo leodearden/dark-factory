@@ -40,6 +40,8 @@ from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPriorityW
 from orchestrator.verify_admission_record import AdmissionLeg, legs_from_wire
 from orchestrator.verify_runner import result_from_json, result_to_json
 
+pytestmark = pytest.mark.medium
+
 _BLOCK_SRC = (
     'import os, sys, time\n'
     "open(sys.argv[2], 'w').close()\n"

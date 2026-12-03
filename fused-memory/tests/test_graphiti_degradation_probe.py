@@ -33,6 +33,8 @@ from fused_memory.reconciliation.prompts.stage2 import (
 )
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
 
+pytestmark = pytest.mark.medium
+
 _PROBE_SECTION = render_graphiti_degradation_probe_section(runs_probes=True)
 _READ_ONLY_SECTION = render_graphiti_degradation_probe_section(runs_probes=False)
 

@@ -44,7 +44,7 @@ from shared.task_deferral import (
 from shared.task_statuses import TaskStatus
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 NOW = datetime(2026, 10, 19, 12, 0, tzinfo=UTC)
 HUMAN_DECOMPOSED_NOTE = 'human_decomposed: possibly an uncommitted planning birth'

@@ -42,6 +42,8 @@ from dashboard.data import memory as memory_data
 from dashboard.data.db import DbPool
 from dashboard.data.metrics import METRICS_SCHEMA, collect_metrics_snapshot
 
+pytestmark = pytest.mark.medium
+
 _SATURATED_URL = 'http://saturated-pool.test'
 _FANOUT_LOGGER = 'dashboard.data.mcp_fanout'
 _GATHER_LOGGER = 'dashboard.data.utils'

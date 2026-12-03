@@ -62,6 +62,8 @@ from orchestrator.verify import run_scoped_verification
 from orchestrator.verify_cmd import ToolKind, VerifyCmd, render
 from orchestrator.verify_fallback_floor import NO_TESTS_RAN_CATEGORY
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # GOLDEN diff shapes (task κ corpus) — see module docstring for provenance.
 # ---------------------------------------------------------------------------

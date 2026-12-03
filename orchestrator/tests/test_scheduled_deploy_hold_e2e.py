@@ -27,6 +27,8 @@ from test_harness_verify_scope_reaper import _neutralise_heavy_startup
 
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.medium
+
 SELF_DEPLOY_ID = '7238'
 DEPENDENT_ID = '3189'
 
@@ -253,6 +255,7 @@ async def _run_startup(
 
 
 class TestStartupSettle:
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_startup_stamps_verified_after_the_self_restart(
         self, tmp_path: Path, session: _DeploySession, monkeypatch,
@@ -262,6 +265,7 @@ class TestStartupSettle:
         assert _deploy_state(session)['phase'] == 'verified'
         assert _deploy_state(session)['verified_at'] is not None
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_startup_leaves_scheduled_while_the_sweep_still_runs(
         self, tmp_path: Path, session: _DeploySession, monkeypatch,
@@ -271,6 +275,7 @@ class TestStartupSettle:
         assert _deploy_state(session)['phase'] == 'scheduled'
         assert _deploy_state(session)['verified_at'] is None
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_startup_stamps_failed_on_a_fire_time_failure(
         self, tmp_path: Path, session: _DeploySession, monkeypatch,
@@ -296,6 +301,7 @@ class TestStartupSettle:
 
         assert _deploy_state(session)['phase'] == 'failed'
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_startup_releases_a_2912_shaped_escalated_deploy(
         self, tmp_path: Path, session: _DeploySession, monkeypatch,

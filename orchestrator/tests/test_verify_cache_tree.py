@@ -11,6 +11,8 @@ from _orch_helpers import git_env_with_ceiling
 
 from orchestrator.verify_cache import tree_objects, workspace
 
+pytestmark = pytest.mark.medium
+
 _ROOT_PYPROJECT = """\
 [project]
 name = "fixture-root"

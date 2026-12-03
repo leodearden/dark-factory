@@ -20,7 +20,7 @@ from _shared_host_fixtures import REQUIRES_PROC, running_shared_host, write_lega
 from orchestrator import session_hooks as sh
 from orchestrator import session_records
 
-pytestmark = REQUIRES_PROC
+pytestmark = [REQUIRES_PROC, pytest.mark.medium]
 
 _CWD = '/home/leo/src/dark-factory'
 

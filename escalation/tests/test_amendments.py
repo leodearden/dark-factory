@@ -36,6 +36,8 @@ from escalation.amendments import (
 )
 from escalation.models import Escalation
 
+pytestmark = pytest.mark.medium
+
 
 def _esc(**overrides: Any) -> Escalation:
     """A real ``escalation.models.Escalation`` carrying its own non-empty framing."""

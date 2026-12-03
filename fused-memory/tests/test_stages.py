@@ -131,6 +131,8 @@ from fused_memory.reconciliation.task_filter import (
     id_key,
 )
 
+pytestmark = pytest.mark.medium
+
 _MOCK_TYPES = (AsyncMock, MagicMock)
 
 

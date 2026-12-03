@@ -34,7 +34,7 @@ from fused_memory.arm_harness.screening import (
 )
 from fused_memory.arm_harness.slate import load_embedding_slate
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 LLM_RECORD = 'plans/local-memory-models-eval-decision-llm.md'
 EMBEDDING_RECORD = 'plans/local-memory-models-eval-decision-embedding.md'

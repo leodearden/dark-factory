@@ -23,7 +23,7 @@ from review_all_program_fixture import FIXTURE_DIR, PROGRAM_DIR, load_state, run
 from review_all_program_seeded_run import StoreCopy
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 state = load_state()
 
