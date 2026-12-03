@@ -30,6 +30,7 @@ from _fm_polling import poll_until
 from _queued_write_fixtures import enqueued, queued
 from graphiti_core.nodes import EpisodeType
 
+from fused_memory.backends.graphiti_entity_types import entity_types_for
 from fused_memory.services.durable_queue import DurableWriteQueue
 from fused_memory.services.queued_writes import (
     DecodedReferents,
@@ -680,8 +681,10 @@ def _encoded(source, *referents, ambiguous=()):
     )).to_wire()
 
 
-#: The exact kwargs `_execute_graphiti_write` hands the backend today, for
-#: `_graphiti_payload()`. Epsilon must not change ANY of them.
+#: The exact kwargs `_execute_graphiti_write` hands the backend for a
+#: referent-free `_graphiti_payload()` row. Epsilon (task 3670) changed none of
+#: them; task 4876 added `entity_types`, which is None here and carries the Task
+#: entity type only when the decoded referent set is non-empty.
 #: `uuid` is None rather than absent: task 3561 made the executor pass
 #: `uuid=None` unconditionally, so None is what the backend actually receives
 #: and this dict stays an exact pin rather than a subset check.
@@ -695,12 +698,15 @@ _TODAYS_BACKEND_KWARGS = {
     'reference_time': None,
     'unverified_claim': False,
     'extraction_category': None,
+    'entity_types': None,
 }
 
 
 class TestExecuteGraphitiWriteConsumesReferents:
-    """The executor decodes the blob and stops there — epsilon's job ends at
-    making the set a live local. The backend signature is untouched."""
+    """The executor decodes the blob once. The set itself never reaches the
+    backend; what does is its one consequence for graphiti (task 4876): a
+    referent-free row reaches the backend with `entity_types=None`, and a row
+    whose decoded set is non-empty carries the Task entity type."""
 
     @pytest.mark.asyncio
     async def test_old_format_row_executes_byte_identically(self, service):
@@ -728,14 +734,33 @@ class TestExecuteGraphitiWriteConsumesReferents:
         assert 'referents' not in service.graphiti.add_episode.call_args[1]
 
     @pytest.mark.asyncio
-    async def test_new_format_row_executes_with_the_same_backend_kwargs(self, service):
+    async def test_a_row_naming_a_task_adds_only_the_task_entity_type(self, service):
         await service._execute_graphiti_write(
             _graphiti_value(referents=_encoded('derived', Referent(number='3127'))),
         )
 
         assert service.graphiti.add_episode.call_args[1] == {
             **_TODAYS_BACKEND_KWARGS, 'source': EpisodeType.text,
+            'entity_types': entity_types_for((Referent(number='3127'),)),
         }
+
+    @pytest.mark.asyncio
+    async def test_a_row_whose_referents_decode_empty_passes_no_entity_types(self, service):
+        await service._execute_graphiti_write(
+            _graphiti_value(referents=_encoded('derived')),
+        )
+
+        assert service.graphiti.add_episode.call_args[1]['entity_types'] is None
+
+    @pytest.mark.asyncio
+    async def test_a_declared_row_naming_a_task_passes_the_task_entity_type(self, service):
+        await service._execute_graphiti_write(
+            _graphiti_value(referents=_encoded('declared', Referent(number='605', project_id='reify'))),
+        )
+
+        assert service.graphiti.add_episode.call_args[1]['entity_types'] == entity_types_for(
+            (Referent(number='605', project_id='reify'),),
+        )
 
     @pytest.mark.asyncio
     async def test_a_malformed_blob_still_completes_the_write(self, service):
@@ -745,6 +770,7 @@ class TestExecuteGraphitiWriteConsumesReferents:
         )
 
         assert service.graphiti.add_episode.call_count == 1
+        assert service.graphiti.add_episode.call_args[1]['entity_types'] is None
 
 
 class TestReferentSourceCounter:
