@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from shared.eval_lane import is_eval_fixture_task_id
+from shared.task_submit import looks_like_task_id
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.briefing import BriefingAssembler
@@ -1389,12 +1390,20 @@ def _resume_plan_from_worktree(worktree: Path, task: dict) -> dict | None:
 # ---------------------------------------------------------------------------
 
 
+def _is_eval_cell_task_id(task_id: str) -> bool:
+    """A numeric task id or an eval fixture id, the ids an eval cell's tasks carry."""
+    return looks_like_task_id(task_id) or is_eval_fixture_task_id(task_id)
+
+
 def _build_eval_scheduler(
     orch_config: OrchestratorConfig,
     task_id: str,
     modules: list[str],
 ) -> tuple[Scheduler, _StubMcpSession]:
     """Build a production Scheduler wired with an in-memory MCP session stub.
+
+    The Scheduler accepts eval fixture ids as task ids, which the production
+    default refuses.
 
     Pre-installs the module lock for ``task_id`` so that a later
     ``handle_blast_radius_expansion`` call cannot ``KeyError`` (production
@@ -1404,7 +1413,7 @@ def _build_eval_scheduler(
     needed (e.g. tests asserting on ``_statuses``).
     """
     stub = _StubMcpSession()
-    scheduler = Scheduler(orch_config, mcp_session=stub)
+    scheduler = Scheduler(orch_config, mcp_session=stub, is_task_id=_is_eval_cell_task_id)
     # Pre-install the module lock so handle_blast_radius_expansion's
     # try_acquire_additional can find the _held[task_id] entry.
     scheduler.lock_table.try_acquire(task_id, modules)

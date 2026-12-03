@@ -17,7 +17,9 @@ import logging
 from unittest.mock import AsyncMock
 
 import pytest
+from _hermetic_task_stack import hermetic_task_stack
 
+from fused_memory.backends.task_backend_errors import TaskmasterError
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.tools import create_mcp_server
 
@@ -109,6 +111,76 @@ async def test_wraps_preserves_metadata():
     # documented pyright limitation.
     assert wrapped.__wrapped__ is h  # pyright: ignore[reportFunctionMemberAccess]
     assert inspect.signature(wrapped) == inspect.signature(h)
+
+
+@pytest.mark.asyncio
+async def test_malformed_task_id_logs_one_warning_without_traceback(caplog):
+    """A malformed task id is caller input: one WARNING line, no traceback,
+    and the same structured error dict every other exception produces.
+    """
+
+    @mcp_tool_errors()
+    async def h():
+        raise TaskmasterError('INVALID_TASK_ID', "non-numeric task id: 'infra'")
+
+    with caplog.at_level(logging.DEBUG, logger='fused_memory.server.tool_errors'):
+        result = await h()
+
+    assert result == {
+        'error': "INVALID_TASK_ID: non-numeric task id: 'infra'",
+        'error_type': 'TaskmasterError',
+    }
+    matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
+    assert len(matched) == 1
+    record = matched[0]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert record.getMessage().startswith('h ')
+    assert 'infra' in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_other_taskmaster_error_still_logs_at_error_level_with_traceback(caplog):
+    """Only the INVALID_TASK_ID code is quieted; any other TaskmasterError
+    keeps the ERROR record with its traceback.
+    """
+
+    @mcp_tool_errors()
+    async def h():
+        raise TaskmasterError('TASKMASTER_TOOL_ERROR', 'boom')
+
+    with caplog.at_level(logging.DEBUG, logger='fused_memory.server.tool_errors'):
+        await h()
+
+    matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
+    assert len(matched) == 1
+    assert matched[0].levelno == logging.ERROR
+    assert matched[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_get_task_with_a_synthetic_anchor_logs_no_traceback(tmp_path, caplog):
+    """Over the real get_task tool and SqliteTaskBackend, a synthetic
+    escalation anchor is answered with the INVALID_TASK_ID reply and one
+    WARNING line, with no traceback anywhere under fused_memory.
+    """
+    anchor = '__recovery_veto_streak__94'
+    caplog.set_level(logging.DEBUG)
+
+    async with hermetic_task_stack(tmp_path) as stack:
+        reply = await stack.call('get_task', {'id': anchor, 'project_root': str(tmp_path)})
+
+    assert reply['error_type'] == 'TaskmasterError'
+    assert f"INVALID_TASK_ID: non-numeric task id: '{anchor}'" in reply['error']
+    fused_records = [r for r in caplog.records if r.name.startswith('fused_memory')]
+    assert [r.getMessage() for r in fused_records if r.exc_info] == []
+    warnings = [
+        r for r in caplog.records
+        if r.name == 'fused_memory.server.tool_errors'
+        and r.levelno == logging.WARNING
+        and 'get_task' in r.getMessage()
+    ]
+    assert len(warnings) == 1
 
 
 # ---------------------------------------------------------------------------

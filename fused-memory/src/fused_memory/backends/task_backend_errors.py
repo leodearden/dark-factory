@@ -6,7 +6,8 @@ exception type without depending on the legacy Taskmaster MCP wrapper.
 
 The two adapter-level codes are kept here so callers and tests that
 ``raise TaskmasterError(TASKMASTER_TOOL_ERROR, ...)`` keep their wire
-contract intact across the cutover.
+contract intact across the cutover. ``INVALID_TASK_ID`` is the backend code
+for a malformed task id, recognised by :func:`is_invalid_task_id`.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from shared.task_deferral import DeferralRefusalCode
 
 TASKMASTER_TOOL_ERROR: str = 'TASKMASTER_TOOL_ERROR'
 TASKMASTER_UNAVAILABLE: str = 'TASKMASTER_UNAVAILABLE'
+INVALID_TASK_ID: str = 'INVALID_TASK_ID'
 
 
 class TaskmasterError(Exception):
@@ -42,6 +44,11 @@ class TaskmasterError(Exception):
         self.code = code
         self.message = message
         self.raw = raw
+
+
+def is_invalid_task_id(exc: BaseException) -> bool:
+    """Return True when *exc* rejects a malformed task id (code ``INVALID_TASK_ID``)."""
+    return isinstance(exc, TaskmasterError) and exc.code == INVALID_TASK_ID
 
 
 class DuplicateCandidateKeyError(TaskmasterError):
@@ -625,6 +632,7 @@ class NoFieldsToUpdateError(TaskmasterError):
 __all__ = [
     'TASKMASTER_TOOL_ERROR',
     'TASKMASTER_UNAVAILABLE',
+    'INVALID_TASK_ID',
     'DuplicateCandidateKeyError',
     'LeakedEnvelopeMarkupError',
     'TaskmasterError',
@@ -643,4 +651,5 @@ __all__ = [
     'status_via_update_task_error',
     'done_provenance_via_update_task_error',
     'metadata_not_an_object_error',
+    'is_invalid_task_id',
 ]

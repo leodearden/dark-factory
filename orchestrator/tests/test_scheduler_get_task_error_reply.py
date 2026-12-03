@@ -22,12 +22,6 @@ from orchestrator.scheduler import Scheduler
 # fused-memory/src/fused_memory/server/tool_errors.py::mcp_tool_errors converts.
 TASK_NOT_FOUND = {'error': 'Task 999 not found', 'error_type': 'TaskNotFoundError'}
 
-# A synthetic escalation anchor id that is not numeric.
-INVALID_TASK_ID = {
-    'error': "INVALID_TASK_ID: non-numeric task id: 'infra'",
-    'error_type': 'TaskmasterError',
-}
-
 # fused-memory/src/fused_memory/server/main.py::_safe_call_tool backstop.
 SERVER_BACKSTOP = {'error': 'handler escaped', 'error_type': 'ToolError'}
 
@@ -97,11 +91,10 @@ def _scheduler(tmp_path: Path, session: _GetTaskReplySession) -> Scheduler:
     ('task_id', 'payload'),
     [
         ('999', TASK_NOT_FOUND),
-        ('infra', INVALID_TASK_ID),
         ('7', SERVER_BACKSTOP),
         ('8', BAD_PROJECT_ROOT),
     ],
-    ids=['task-not-found', 'invalid-task-id', 'server-backstop', 'bad-project-root'],
+    ids=['task-not-found', 'server-backstop', 'bad-project-root'],
 )
 async def test_get_task_answers_none_for_any_error_reply(
     tmp_path: Path, envelope, task_id: str, payload: dict,
@@ -150,16 +143,16 @@ async def test_error_reply_logs_one_warning_naming_task_and_error_type(
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.WARNING, logger='orchestrator.scheduler')
-    session = _GetTaskReplySession(_text_only(INVALID_TASK_ID))
+    session = _GetTaskReplySession(_text_only(SERVER_BACKSTOP))
     scheduler = _scheduler(tmp_path, session)
 
-    assert await scheduler.get_task('infra') is None
+    assert await scheduler.get_task('7') is None
 
     records = _warnings_from(caplog, 'orchestrator.scheduler')
     assert len(records) == 1, [r.getMessage() for r in records]
     message = records[0].getMessage()
-    assert 'infra' in message
-    assert 'TaskmasterError' in message
+    assert '7' in message
+    assert 'ToolError' in message
 
 
 @pytest.mark.asyncio
@@ -209,7 +202,6 @@ async def test_read_task_reports_task_not_found_as_absence(
         (envelope, task_id, payload)
         for envelope in (_text_only, _structured_and_text, _is_error)
         for task_id, payload in (
-            ('infra', INVALID_TASK_ID),
             ('7', SERVER_BACKSTOP),
             ('8', BAD_PROJECT_ROOT),
         )
@@ -217,7 +209,7 @@ async def test_read_task_reports_task_not_found_as_absence(
     ids=[
         f'{envelope_id}-{payload_id}'
         for envelope_id in ('text-only', 'structured-content', 'is-error')
-        for payload_id in ('invalid-task-id', 'server-backstop', 'bad-project-root')
+        for payload_id in ('server-backstop', 'bad-project-root')
     ] + ['is-error-task-not-found'],
 )
 async def test_read_task_reports_any_other_error_reply_as_a_failed_read(
@@ -269,16 +261,16 @@ async def test_read_task_failed_read_logs_one_warning_naming_task_and_error_type
     tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:
     caplog.set_level(logging.WARNING, logger='orchestrator.scheduler')
-    session = _GetTaskReplySession(_text_only(INVALID_TASK_ID))
+    session = _GetTaskReplySession(_text_only(SERVER_BACKSTOP))
     scheduler = _scheduler(tmp_path, session)
 
-    assert isinstance(await scheduler.read_task('infra'), TaskReadFailed)
+    assert isinstance(await scheduler.read_task('7'), TaskReadFailed)
 
     records = _warnings_from(caplog, 'orchestrator.scheduler')
     assert len(records) == 1, [r.getMessage() for r in records]
     message = records[0].getMessage()
-    assert 'infra' in message
-    assert 'TaskmasterError' in message
+    assert '7' in message
+    assert 'ToolError' in message
 
 
 @pytest.mark.asyncio
@@ -292,3 +284,41 @@ async def test_read_task_absence_logs_no_warning(
     assert await scheduler.read_task('999') == TaskAbsent()
 
     assert _warnings_from(caplog, 'orchestrator.scheduler') == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'task_id',
+    [
+        'infra',
+        'task-path-guard',
+        '__recovery_veto_streak__94',
+        '__offline_lane__qdrant-integration',
+        '__verify_host_unreachable__laptop',
+        '__landing_git_error_storm__',
+        '',
+        '15.2',
+        None,
+        'df_task_12',
+        'shadow_5383_01JCELL',
+    ],
+    ids=[
+        'infra', 'task-path-guard', 'recovery-veto-streak', 'offline-lane',
+        'verify-host-unreachable', 'landing-git-error-storm', 'empty', 'dotted',
+        'json-null', 'eval-corpus-fixture', 'eval-shadow-fixture',
+    ],
+)
+async def test_non_task_id_is_answered_locally_without_dispatch(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, task_id: str,
+) -> None:
+    caplog.set_level(logging.WARNING, logger='orchestrator.scheduler')
+    caplog.set_level(logging.WARNING, logger='shared.mcp_envelope')
+    session = _GetTaskReplySession(_text_only(dict(WELL_FORMED_ROW)))
+    scheduler = _scheduler(tmp_path, session)
+
+    assert await scheduler.get_task(task_id) is None
+    assert isinstance(await scheduler.read_task(task_id), TaskReadFailed)
+    assert await scheduler.get_status(task_id) is None
+
+    assert session.get_task_ids == []
+    assert _warnings_from(caplog, 'orchestrator.scheduler', 'shared.mcp_envelope') == []

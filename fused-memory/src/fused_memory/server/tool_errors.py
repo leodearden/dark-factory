@@ -13,6 +13,9 @@ follow by hand (see e.g. ``set_task_status`` and ``search_tasks``):
 ``_install_safe_tool_wrapper`` (fused_memory.server.main) remains as a
 central defence-in-depth backstop beneath this decorator; this module does
 not replace it.
+
+A malformed task id is caller input, so it is logged as one WARNING line
+without a traceback; the error dict it returns is the same.
 """
 
 from __future__ import annotations
@@ -22,6 +25,8 @@ import functools
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
+
+from fused_memory.backends.task_backend_errors import is_invalid_task_id
 
 logger = logging.getLogger(__name__)
 
@@ -47,15 +52,19 @@ def mcp_tool_errors(
             except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
                 raise
             except Exception as e:
-                # logger.exception (full traceback) uniformly, matching the
-                # convention list_tickets/cancel_ticket's hand-written tails
-                # already used. For submit_task/resolve_ticket specifically,
+                # logger.exception (full traceback) for every exception but
+                # a malformed task id, matching the convention
+                # list_tickets/cancel_ticket's hand-written tails already
+                # used. For submit_task/resolve_ticket specifically,
                 # this is an intentional verbosity increase over their
                 # pre-refactor logger.error(...) (message-only) tails: any
                 # log scraper/alert keyed on the old single-line
                 # 'submit_task error: ...' / 'resolve_ticket error: ...'
                 # format will now also see an attached stack trace.
-                logger.exception(f'{op} error: {e}')
+                if is_invalid_task_id(e):
+                    logger.warning(f'{op} rejected a malformed task id: {e}')
+                else:
+                    logger.exception(f'{op} error: {e}')
                 return {'error': str(e), 'error_type': type(e).__name__}
 
         # Set after functools.wraps: update_wrapper copies fn.__dict__ onto

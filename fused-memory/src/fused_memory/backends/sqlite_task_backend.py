@@ -64,6 +64,7 @@ from fused_memory.backends.metadata_lookup import (
     validate_metadata_lookup,
 )
 from fused_memory.backends.task_backend_errors import (
+    INVALID_TASK_ID,
     AppendUnsupportedFieldError,
     DefectRecordsWriteAuthorityError,
     DeferralWriteAuthorityError,
@@ -246,16 +247,16 @@ def _parse_task_id(raw: str | int) -> int:
     """
     s = str(raw).strip()
     if not s:
-        raise TaskmasterError('INVALID_TASK_ID', f'empty task id: {raw!r}')
+        raise TaskmasterError(INVALID_TASK_ID, f'empty task id: {raw!r}')
     if '.' in s:
         raise TaskmasterError(
-            'INVALID_TASK_ID', f'dotted task ids are not supported: {raw!r}',
+            INVALID_TASK_ID, f'dotted task ids are not supported: {raw!r}',
         )
     try:
         return int(s)
     except ValueError as exc:
         raise TaskmasterError(
-            'INVALID_TASK_ID', f'non-numeric task id: {raw!r}',
+            INVALID_TASK_ID, f'non-numeric task id: {raw!r}',
         ) from exc
 
 

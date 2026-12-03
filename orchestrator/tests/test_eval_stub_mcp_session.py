@@ -7,6 +7,7 @@ import logging
 
 import pytest
 from shared.mcp_envelope import parse_tool_result
+from shared.task_read import TaskFound, TaskReadFailed
 from shared.task_submit import SubmitFailed, parse_submit_task_result
 
 from orchestrator.config import OrchestratorConfig
@@ -474,6 +475,37 @@ class TestBuildEvalScheduler:
         # Expansion fails → result is not applied and the task resets to pending.
         assert result.applied is False
         assert stub._statuses.get('task-99') == 'pending'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'task_id',
+        ['df_task_12', 'df_task_2430_adv_plan', 'shadow_5383_01JCELL', '123'],
+    )
+    async def test_reads_back_the_status_it_recorded_for_an_eval_cell_task(
+        self, task_id: str,
+    ):
+        scheduler, _ = _build_eval_scheduler(
+            OrchestratorConfig(), task_id, ['some_module'],
+        )
+        await scheduler.set_task_status(task_id, 'in-progress')
+
+        assert await scheduler.get_status(task_id) == 'in-progress'
+        read = await scheduler.read_task(task_id)
+        assert isinstance(read, TaskFound)
+        assert read.task['status'] == 'in-progress'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('anchor', ['infra', '__recovery_veto_streak__94'])
+    async def test_still_answers_a_synthetic_anchor_without_reading_it(
+        self, anchor: str,
+    ):
+        scheduler, _ = _build_eval_scheduler(
+            OrchestratorConfig(), 'df_task_12', ['some_module'],
+        )
+        await scheduler.set_task_status(anchor, 'in-progress')
+
+        assert await scheduler.get_status(anchor) is None
+        assert isinstance(await scheduler.read_task(anchor), TaskReadFailed)
 
 
 class TestStubMcpSessionSubmitTask:
