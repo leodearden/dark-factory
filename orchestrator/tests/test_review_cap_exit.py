@@ -230,6 +230,7 @@ async def test_same_instance_identical_reentry_is_filed_once_at_the_flush(tmp_pa
     assert dispositions == [SuggestionDisposition.DEFERRED, SuggestionDisposition.DEFERRED]
     assert flushed == SuggestionDisposition.CURATOR
     post.assert_awaited_once()
+    assert post.await_args is not None
     assert len(post.await_args.args[0]) == 1
 
 
