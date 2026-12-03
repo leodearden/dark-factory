@@ -6,6 +6,7 @@ Step-3 adds the orchestrator_live signal, OR-aggregation, and the convenience wr
 
 from __future__ import annotations
 
+import json
 import logging
 import subprocess
 from datetime import UTC, datetime, timedelta
@@ -23,15 +24,20 @@ import fused_memory.services.live_workflow_detector as detector_module
 from fused_memory.services.live_workflow_detector import (
     DEFAULT_MAX_WORKTREE_AGE_HOURS,
     ClaimantLabel,
+    Corroboration,
+    CorroborationInputs,
     WorkflowLiveness,
     _routing_decided_after_restart,
     claimant_label,
     corroboration_for_task,
+    corroboration_verdict,
     detect_live_workflow,
     has_live_workflow_corroboration,
+    is_corroboration_gated,
     is_pure_gate_metadata,
     is_unclaimed_awaiting_dependency,
     is_workflow_live_for_task,
+    read_corroboration_inputs,
 )
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -2140,6 +2146,200 @@ class TestCorroborationForTask:
             task, _CORROB_TASK_ID, now=_CORROB_NOW,
             scheduler_state=None, orchestrator_started_at=None,
         ) is False
+
+
+_DETECTOR_LOGGER = 'fused_memory.services.live_workflow_detector'
+
+
+def _detector_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.name == _DETECTOR_LOGGER and r.levelno == logging.WARNING
+    ]
+
+
+class TestReadCorroborationInputs:
+    """read_corroboration_inputs: the two on-disk reads, with a failed read never read as absence."""
+
+    _STARTED = datetime(2026, 7, 23, 10, 0, 0, tzinfo=UTC)
+
+    def _orchestrator_dir(self, tmp_path):
+        directory = tmp_path / 'data' / 'orchestrator'
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+
+    def _write_lock(self, tmp_path):
+        (self._orchestrator_dir(tmp_path) / 'orchestrator.lock').write_text(
+            f'PID 12345 started {self._STARTED.isoformat()}\n', encoding='utf-8',
+        )
+
+    def _write_scheduler_state(self, tmp_path, text: str):
+        (self._orchestrator_dir(tmp_path) / 'scheduler_state.json').write_text(
+            text, encoding='utf-8',
+        )
+
+    def test_real_files_are_parsed_and_complete(self, tmp_path):
+        state = {'parks': {_CORROB_TASK_ID: {}}, 'current_holders': {'mod': _CORROB_TASK_ID}}
+        self._write_lock(tmp_path)
+        self._write_scheduler_state(tmp_path, json.dumps(state))
+
+        inputs = read_corroboration_inputs(tmp_path)
+
+        assert inputs == CorroborationInputs(
+            scheduler_state=SchedulerStateSnapshot.from_json(state),
+            orchestrator_started_at=self._STARTED,
+            complete=True,
+        )
+
+    def test_absent_files_are_a_successful_read(self, tmp_path):
+        inputs = read_corroboration_inputs(tmp_path)
+
+        assert inputs == CorroborationInputs(
+            scheduler_state=SchedulerStateSnapshot.empty(),
+            orchestrator_started_at=None,
+            complete=True,
+        )
+
+    def test_corrupt_scheduler_state_is_incomplete_not_empty(self, tmp_path, caplog):
+        self._write_lock(tmp_path)
+        self._write_scheduler_state(tmp_path, 'not json {')
+
+        with caplog.at_level(logging.WARNING, logger=_DETECTOR_LOGGER):
+            inputs = read_corroboration_inputs(tmp_path)
+
+        assert inputs.complete is False
+        assert inputs.scheduler_state is None
+        assert inputs.orchestrator_started_at == self._STARTED
+        warnings = _detector_warnings(caplog)
+        assert any('read_scheduler_state' in message for message in warnings), warnings
+
+    def test_raising_start_time_read_is_incomplete(self, tmp_path, monkeypatch, caplog):
+        def _raise(_project_root):
+            raise OSError('lock unreadable')
+
+        monkeypatch.setattr(detector_module, 'orchestrator_started_at', _raise)
+
+        with caplog.at_level(logging.WARNING, logger=_DETECTOR_LOGGER):
+            inputs = read_corroboration_inputs(tmp_path)
+
+        assert inputs.complete is False
+        assert inputs.orchestrator_started_at is None
+        assert inputs.scheduler_state == SchedulerStateSnapshot.empty()
+        warnings = _detector_warnings(caplog)
+        assert any('orchestrator_started_at' in message for message in warnings), warnings
+
+
+class TestIsCorroborationGated:
+    """is_corroboration_gated: the task-2963 gate applies only to an in-progress task dict."""
+
+    def test_in_progress_mapping_is_gated(self):
+        assert is_corroboration_gated('in-progress', {'id': _CORROB_TASK_ID}) is True
+
+    @pytest.mark.parametrize(
+        'status', ['pending', 'blocked', 'review', 'done', 'cancelled', 'deferred', None],
+    )
+    def test_other_statuses_are_not_gated(self, status):
+        assert is_corroboration_gated(status, {'id': _CORROB_TASK_ID}) is False
+
+    @pytest.mark.parametrize('task', [None, 'task 2763', ['in-progress']])
+    def test_non_mapping_task_is_not_gated(self, task):
+        assert is_corroboration_gated('in-progress', task) is False
+
+
+_COMPLETE_INPUTS = CorroborationInputs(
+    scheduler_state=SchedulerStateSnapshot.empty(),
+    orchestrator_started_at=None,
+    complete=True,
+)
+_INCOMPLETE_INPUTS = CorroborationInputs(
+    scheduler_state=None,
+    orchestrator_started_at=None,
+    complete=False,
+)
+
+
+class TestCorroborationVerdict:
+    """corroboration_verdict: the guard, the assembler and the UNKNOWN contract in one call."""
+
+    def _task(self, heartbeat_at: datetime) -> dict:
+        return {
+            'id': _CORROB_TASK_ID,
+            'status': 'in-progress',
+            'claimant_run_id': 'run-1/sess-1/pid=42',
+            'heartbeat_at': heartbeat_at.isoformat(),
+        }
+
+    def _fresh_task(self) -> dict:
+        return self._task(_CORROB_NOW - timedelta(minutes=1))
+
+    def _stale_task(self) -> dict:
+        return self._task(_CORROB_NOW - timedelta(minutes=30))
+
+    def _verdict(self, task: object, *, status='in-progress', inputs=_COMPLETE_INPUTS, now=_CORROB_NOW):
+        return corroboration_verdict(
+            task, _CORROB_TASK_ID, status=status, now=now, inputs=inputs,
+        )
+
+    def test_non_in_progress_status_is_not_gated(self):
+        assert self._verdict(self._stale_task(), status='pending') is Corroboration.NOT_GATED
+
+    def test_non_mapping_task_is_not_gated(self):
+        assert self._verdict(None) is Corroboration.NOT_GATED
+
+    def test_fresh_heartbeat_is_corroborated(self):
+        assert self._verdict(self._fresh_task()) is Corroboration.CORROBORATED
+
+    def test_stale_heartbeat_over_complete_inputs_is_uncorroborated(self):
+        assert self._verdict(self._stale_task()) is Corroboration.UNCORROBORATED
+
+    def test_stale_heartbeat_over_incomplete_inputs_is_unknown(self):
+        verdict = self._verdict(self._stale_task(), inputs=_INCOMPLETE_INPUTS)
+        assert verdict is Corroboration.UNKNOWN
+
+    def test_positive_evidence_survives_incomplete_inputs(self):
+        verdict = self._verdict(self._fresh_task(), inputs=_INCOMPLETE_INPUTS)
+        assert verdict is Corroboration.CORROBORATED
+
+    def test_assembler_error_is_unknown_and_logged(self, monkeypatch, caplog):
+        def _raise(*_args, **_kwargs):
+            raise RuntimeError('assembler exploded')
+
+        monkeypatch.setattr(detector_module, 'corroboration_for_task', _raise)
+
+        with caplog.at_level(logging.WARNING, logger=_DETECTOR_LOGGER):
+            verdict = self._verdict(self._stale_task())
+
+        assert verdict is Corroboration.UNKNOWN
+        warnings = _detector_warnings(caplog)
+        assert any(_CORROB_TASK_ID in message for message in warnings), warnings
+
+    def test_supplied_now_is_honoured_not_the_wall_clock(self):
+        snapshot_at = datetime.now(UTC) - timedelta(days=30)
+        task = self._task(snapshot_at - timedelta(minutes=1))
+
+        verdict = self._verdict(task, now=snapshot_at)
+
+        assert verdict is Corroboration.CORROBORATED
+
+
+class TestCorroborationDetectorInput:
+    """Corroboration.detector_input: UNKNOWN resolves to whichever side LIVE protects."""
+
+    @pytest.mark.parametrize(
+        ('verdict', 'live_is_protective', 'expected'),
+        [
+            (Corroboration.NOT_GATED, True, None),
+            (Corroboration.NOT_GATED, False, None),
+            (Corroboration.CORROBORATED, True, True),
+            (Corroboration.CORROBORATED, False, True),
+            (Corroboration.UNCORROBORATED, True, False),
+            (Corroboration.UNCORROBORATED, False, False),
+            (Corroboration.UNKNOWN, True, None),
+            (Corroboration.UNKNOWN, False, False),
+        ],
+    )
+    def test_detector_input_table(self, verdict, live_is_protective, expected):
+        assert verdict.detector_input(live_is_protective=live_is_protective) is expected
 
 
 class TestClaimantLabel:
