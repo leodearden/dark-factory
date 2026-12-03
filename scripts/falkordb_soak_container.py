@@ -6,24 +6,23 @@ Every container this harness creates, starts, stops or removes carries the
 so it never acts on production (docker-falkordb-1) or the shared scratch
 instance. The single exception is ``copy-out``, which only READS a running
 server: INFO and CONFIG GET through redis-cli, and the host files its data
-mount holds. Stdlib only, beside falkordb_aof_gate.py whose helpers it reuses.
+mount holds. Sits beside falkordb_aof_gate.py, whose helpers it reuses.
 """
 
 import argparse
 import dataclasses
 import enum
 import json
-import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import _checkout as _checkout
 from falkordb_aof_gate import (
     AOF_CONFIG_KEYS,
     DATA_DIR_IN_CONTAINER,
@@ -36,6 +35,7 @@ from falkordb_aof_gate import (
     run_command,
 )
 from falkordb_export_copy import RDB_FILE, ExportFailed, SaveState
+from shared.safe_io import atomic_write_text
 
 PRIVATE_NAME_PREFIX = "falkordb-soak-"
 PONG = "PONG"
@@ -164,12 +164,7 @@ def outcome_record(outcome: StartOutcome) -> dict[str, Any]:
 
 
 def write_record(path: Path, record: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    with os.fdopen(fd, "w") as handle:
-        json.dump(record, handle, indent=2)
-        handle.write("\n")
-    os.replace(temp, path)
+    atomic_write_text(path, json.dumps(record, indent=2) + "\n", mkdir=True)
 
 
 def log(message: str) -> None:
