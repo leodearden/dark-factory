@@ -40,6 +40,7 @@ from orchestrator.config import (
     load_config,
     project_review_config,
 )
+from orchestrator.offline_lane_records import LEGACY_COMMANDS, command_key
 
 # Shared diagnostic phrase used by both lock_depth boundary tests.
 # Hoisted to module scope so both the positive and negative tests reference one
@@ -3369,6 +3370,31 @@ class TestLaneCommandOutageProbe:
         (command,) = config.git.offline_lane_commands
         assert command.outage_probe == 'python scripts/lane_dependency_probe.py'
         assert command.outage_probe_timeout_secs == 60
+
+
+class TestLaneCommandValidation:
+    """``LaneCommand`` names key run records and escalations; its cwd stays in the worktree."""
+
+    @pytest.mark.parametrize(
+        'name', ['Nightly Deep', 'qdrant_integration', 'Qdrant', 'a/b', '..', '', '-lead', 'double--hyphen'],
+    )
+    def test_a_name_that_is_not_its_own_record_key_is_rejected(self, name):
+        with pytest.raises(ValidationError) as excinfo:
+            LaneCommand(name=name, command='pytest')
+
+        assert repr(name) in str(excinfo.value)
+        assert command_key(name) in str(excinfo.value)
+
+    @pytest.mark.parametrize('name', sorted(LEGACY_COMMANDS))
+    def test_a_legacy_leg_name_is_rejected(self, name):
+        with pytest.raises(ValidationError) as excinfo:
+            LaneCommand(name=name, command='pytest')
+
+        assert name in str(excinfo.value)
+
+    @pytest.mark.parametrize('name', ['q', 'e2e', 'qdrant-integration', 'warm-lane-bash', 'verify-cache-audit'])
+    def test_slug_names_are_accepted(self, name):
+        assert LaneCommand(name=name, command='pytest').name == name
 
 
 @pytest.mark.usefixtures("code_default_config")
