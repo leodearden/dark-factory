@@ -265,3 +265,10 @@ def test_a_gate_role_refuses_off_gate_items_under_xdist(tmp_path: Path, monkeypa
     for name, cls in (('large', 'large'), ('host', 'host'), ('integration', 'host')):
         assert f'test_refusal.py::test_{name} is {cls}' in output, output
     assert '1 passed' in output, output
+
+
+def test_enforcement_not_advice_is_the_default(inner: pytest.Pytester) -> None:
+    inner.makepyfile(test_inner=_module(f'def test_spawns():\n    {_SPAWN}'))
+    result = inner.runpytest_inprocess()
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(['*CostClassViolation*spawn `true` requires medium*'])
