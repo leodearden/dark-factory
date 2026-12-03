@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import _init_harness_state_for_test
+from _packaged_defaults import load_packaged_defaults
 from pydantic import ValidationError
 
 from orchestrator.config import OrchestratorConfig
@@ -83,6 +84,21 @@ class TestTransientRequeueCapConfig:
     def test_zero_raises_validation_error(self, tmp_path: Path):
         with pytest.raises(ValidationError):
             OrchestratorConfig(project_root=tmp_path, transient_requeue_cap=0)
+
+
+# --- Config: requeue_cap field ---------------------------------------------
+
+
+@pytest.mark.usefixtures('code_default_config')
+class TestRequeueCapConfig:
+    def test_default_is_10(self):
+        assert OrchestratorConfig().requeue_cap == 10
+
+    def test_field_default_agrees_with_packaged_defaults(self):
+        assert (
+            OrchestratorConfig.model_fields['requeue_cap'].default
+            == load_packaged_defaults()['requeue_cap']
+        )
 
 
 # --- is_transient_api_requeue predicate --------------------------------------
@@ -992,8 +1008,37 @@ class TestHarnessIntegration:
         assert call is not None
         assert call.args == ('t1',)
         assert call.kwargs['run_id'] == 'run-test'
+        assert call.kwargs['cap'] == config.requeue_cap
         # cumulative cost summed across all 3 attempts
         assert call.kwargs['cost_usd'] == pytest.approx(3 * (5.0 + 2.5))
+
+    @pytest.mark.usefixtures('code_default_config')
+    @pytest.mark.asyncio
+    async def test_shipped_default_cap_fires_at_its_value(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        from orchestrator.workflow import WorkflowOutcome
+
+        cfg = OrchestratorConfig(max_per_module=1, project_root=tmp_path)
+        cap = cfg.requeue_cap
+        harness = _make_harness(cfg)
+        trigger = AsyncMock()
+        monkeypatch.setattr(harness.scheduler, 'trigger_retry_cap_exhausted', trigger)
+
+        for _ in range(cap - 1):
+            requeued = await harness._apply_retry_cap(
+                't1', _build_report(WorkflowOutcome.REQUEUED), True,
+            )
+            assert requeued is True
+        assert trigger.await_count == 0
+
+        requeued_at_cap = await harness._apply_retry_cap(
+            't1', _build_report(WorkflowOutcome.REQUEUED), True,
+        )
+        assert requeued_at_cap is False
+        assert trigger.await_count == 1
+        assert trigger.await_args is not None
+        assert trigger.await_args.kwargs['cap'] == cap
 
     @pytest.mark.asyncio
     async def test_done_clears_counter(self, config: OrchestratorConfig):
