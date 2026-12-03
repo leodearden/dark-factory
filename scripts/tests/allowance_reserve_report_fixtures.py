@@ -402,7 +402,7 @@ async def project_store_with_waits(
     ) as (gate, store):
         cap_all_but_reserve(gate)
         await asyncio.gather(
-            *(_frozen_wait(gate, _task(root.name, 'low', task_id, 'implementer'), UNCLASSIFIED_WAIT_SECS)
+            *(_frozen_wait(gate, _task(root.name, 'low', task_id, 'implementer'), LOW_WAIT_SECS)
               for task_id in task_ids)
         )
         await store.written(ReserveEvent.WAIT_ENDED, len(task_ids))
