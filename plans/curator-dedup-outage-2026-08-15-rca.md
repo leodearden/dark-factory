@@ -395,7 +395,13 @@ writes it from the curator's structured classification:
 
 - `zero-output-hang`: `CuratorDecision.degraded_by_zot`;
 - `degraded-decision`: any other `CuratorDecision.degraded` create;
-- `no-curator-decision`: a live curator produced no decision for the ticket;
+- `no-curator-decision`: a submission with no title. A live curator cannot
+  read it (`TaskInterceptor._build_candidate` builds no candidate), so it is
+  never asked to judge, and nothing dedupes the ticket. It counts toward the
+  share on purpose: a window where they reach it means some caller is filing
+  past dedup, and the record names the mode, so an operator will not read it
+  as a curator fault. tickets.db holds one such create ever (dark_factory,
+  2026-10-20T20:21Z; read-only query, 2026-12-03);
 - `curator-unavailable`: no curator existed (closed, construction failed,
   unknown). A curator disabled by config is not failing, so its creates
   record no mode.

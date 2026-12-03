@@ -1525,9 +1525,11 @@ curator verdict (<modes>), C combined`. It means that in the last
 resolved and at least `min_fail_open_share` of them were created with no
 curator verdict behind them, as recorded in `tickets.fail_open_mode`. The
 detail's `fail_open_modes` lists which: `zero-output-hang`,
-`degraded-decision`, `no-curator-decision` or `curator-unavailable`. Latency is
-not part of the signature (task 11620;
-`plans/curator-dedup-outage-2026-08-15-rca.md` §10).
+`degraded-decision`, `no-curator-decision` or `curator-unavailable`.
+`no-curator-decision` is a submission with no title, which the curator cannot
+read and so never judges: a share of those means some caller is filing past
+dedup, not that the curator is down. Latency is not part of the signature
+(task 11620; `plans/curator-dedup-outage-2026-08-15-rca.md` §10).
 
 The janitor records each filing in `tickets.db` (table
 `dedup_outage_filings`), so it does not refile a signature it already
@@ -1538,9 +1540,15 @@ combine and a fresh signature then builds among the tickets resolved after it.
 The detail's `evidence_since` says where the filed evidence begins.
 
 - **First look.** The detail's `fail_open_modes` names the failure family, and
-  its `top_create_reasons` names the path directly: `create: llm-failed: …`,
+  its `top_create_reasons` names the path directly: `create: parse-failed: …`,
+  `create: llm-error-escalated` or `create: curator-failed: <ExcType>: …` (a
+  zero-output hang),
   `create: curator-unavailable: construction-failed: <ExcType>: <first line>`,
-  `create: zero-output-breaker-open`, and so on. Then look for task 4448's
+  and so on. A raising LLM call and an open zero-output breaker create
+  nothing: their tickets park as `awaiting_curation`, and the janitor's
+  curation-backlog escalation reports them
+  (`curation_deferral.py::backlog_severity`), not this record.
+  Then look for task 4448's
   `curator_consecutive_degraded` escalation from `fused-memory/task-curator`,
   one pending record per project whose `dedupe_count` counts later runs. The
   record shows the first run's cause; each later run's is in the fused-memory

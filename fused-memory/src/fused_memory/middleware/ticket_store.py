@@ -78,7 +78,11 @@ TASK_LANDED_STATUSES: Final = (TicketStatus.CREATED, TicketStatus.COMBINED)
 
 
 class FailOpenMode(StrEnum):
-    """How a created ticket came to exist with no curator verdict behind it."""
+    """How a created ticket came to exist with no curator verdict behind it.
+
+    ``NO_CURATOR_DECISION`` is a submission with no title: a live curator cannot
+    read it, so it is never asked to judge, and nothing dedupes it.
+    """
 
     ZERO_OUTPUT_HANG = 'zero-output-hang'
     DEGRADED_DECISION = 'degraded-decision'
