@@ -37,10 +37,14 @@ _WEEKDAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
 
 
 class RecordingCostStore(CostStore):
-    """A CostStore that signals each account event it has finished writing."""
+    """A CostStore that signals each account event it has finished writing.
 
-    def __init__(self, db_path: Path) -> None:
+    Each row is stamped *backdate* earlier than its producer stamped it; nothing else in it changes.
+    """
+
+    def __init__(self, db_path: Path, *, backdate: timedelta = timedelta(0)) -> None:
         super().__init__(db_path)
+        self.backdate = backdate
         self._written: Counter[str] = Counter()
         self._changed = asyncio.Condition()
 
@@ -60,7 +64,7 @@ class RecordingCostStore(CostStore):
             project_id=project_id,
             run_id=run_id,
             details=details,
-            created_at=created_at,
+            created_at=(datetime.fromisoformat(created_at) - self.backdate).isoformat(),
         )
         async with self._changed:
             self._written[event_type] += 1
@@ -98,18 +102,25 @@ async def attached_gate(
     block: Mapping[str, object] | None,
     run_id: str,
     project_id: str | None,
+    started_ago: timedelta = timedelta(0),
 ) -> AsyncIterator[tuple[UsageGate, RecordingCostStore]]:
-    """A reserve gate on *now*'s clock, attached to a store at *store_path*; its config row is written."""
+    """A reserve gate attached to a store at *store_path*, its config row written, its clock at *now*.
+
+    The gate's process started *started_ago* before *now*: its config row is stamped then.
+    """
     gate_dir.mkdir(parents=True, exist_ok=True)
-    store = RecordingCostStore(store_path)
+    store = RecordingCostStore(store_path, backdate=started_ago)
     await store.open()
-    gate = reserve_gate(gate_dir, clock=ReserveClock(now), block=block)
+    clock = ReserveClock(now - started_ago)
+    gate = reserve_gate(gate_dir, clock=clock, block=block)
     gate.run_id = run_id
     gate.project_id = project_id
     try:
         gate.attach_cost_store(store)
         if block is not None:
             await store.written('reserve_config')
+        clock.advance(started_ago)
+        store.backdate = timedelta(0)
         yield gate, store
     finally:
         await gate.shutdown()
@@ -365,11 +376,16 @@ async def build_fleet(tmp_path: Path) -> Fleet:
     return fleet
 
 
-async def project_store_with_waits(root: Path, tmp: Path, *, now: datetime, task_ids: Sequence[str]) -> Path:
-    """*root*'s store after low-tier tasks *task_ids* each waited on the reserve together; no scheduler events."""
+async def project_store_with_waits(
+    root: Path, tmp: Path, *, now: datetime, task_ids: Sequence[str], started_ago: timedelta = timedelta(0)
+) -> Path:
+    """*root*'s store after low-tier tasks *task_ids* each waited on the reserve together; no scheduler events.
+
+    The process that waited started *started_ago* before *now*.
+    """
     async with attached_gate(
         runs_db(root), tmp / f'gate-waits-{root.name}', now=now,
-        block=protected_block(now), run_id='run-w1', project_id=root.name,
+        block=protected_block(now), run_id='run-w1', project_id=root.name, started_ago=started_ago,
     ) as (gate, store):
         cap_all_but_reserve(gate)
         await asyncio.gather(

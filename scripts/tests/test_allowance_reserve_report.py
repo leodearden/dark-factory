@@ -518,6 +518,30 @@ class TestReportStates:
         assert current == ['delta: 1 call, $3.00', 'epsilon: 1 call, $2.00']
         assert '$5.00' in _line_with(weeks[-1], 'Limit:')
 
+    async def test_a_process_started_before_the_reported_weeks_is_active(self, tmp_path: Path):
+        zeta = tmp_path / 'zeta'
+        await project_store_with_waits(
+            zeta, tmp_path, now=real_now(), task_ids=('t1', 't2'), started_ago=timedelta(days=8)
+        )
+
+        result = run_report(['--weeks', '2', '--project-root', str(zeta)], {'HOME': str(tmp_path)})
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _store_line(_block(_header(result.stdout), 'Stores'), zeta).startswith(f'{zeta}: active')
+        previous, current = _weeks(result.stdout)
+        waits = _store_line(_block(current, 'Waits per store'), zeta)
+        assert waits.startswith(f'{zeta}: 2 waits;')
+        assert 'peak 2 waiting tasks' in waits
+        scheduler = _store_line(_block(current, 'Scheduler signals per store'), zeta)
+        assert scheduler == f'{zeta}: records no scheduler events'
+        assert _store_line(_block(previous, 'Waits per store'), zeta).startswith(f'{zeta}: 0 waits;')
+
+    def test_a_week_before_the_switch_on_is_not_active(self, fleet: Fleet, fleet_report):
+        previous = _weeks(fleet_report.stdout)[0]
+        for store in (fleet.alpha, fleet.curator_store):
+            for heading in ('Waits per store', 'Scheduler signals per store'):
+                assert _store_line(_block(previous, heading), store) == f'{store}: {report.NOT_ACTIVE}'
+
 
 def _lines_with(section: str, text: str) -> str:
     return '\n'.join(line for line in section.splitlines() if text in line)
