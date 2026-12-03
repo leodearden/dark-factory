@@ -1516,16 +1516,29 @@ value is anchored at the checkout by
 ### Is the curator deduping, or just creating?
 
 The ticket janitor files a dedup-outage escalation when a window shows that
-the curator is creating tasks with no LLM judgement, so semantic dedup is off.
-The escalation is `infra_issue` / `blocking`, from agent role
+the curator is creating tasks with no curator verdict behind them, so semantic
+dedup is off. The escalation is `infra_issue` / `blocking`, from agent role
 `fused-memory/ticket-janitor` with task id `task-curator`. Its summary reads
-`curator dedup outage signature for project …`. It means that in the last
-`curator.janitor.dedup_outage.window_seconds`, N tickets resolved, ZERO were
-combined, and the median resolve was at or below `max_median_resolve_seconds`.
-That latency is faster than any real model call.
+`curator dedup outage signature for project …: F of N tickets created with no
+curator verdict (<modes>), C combined`. It means that in the last
+`curator.janitor.dedup_outage.window_seconds`, at least `min_samples` tickets
+resolved and at least `min_fail_open_share` of them were created with no
+curator verdict behind them, as recorded in `tickets.fail_open_mode`. The
+detail's `fail_open_modes` lists which: `zero-output-hang`,
+`degraded-decision`, `no-curator-decision` or `curator-unavailable`. Latency is
+not part of the signature (task 11620;
+`plans/curator-dedup-outage-2026-08-15-rca.md` §10).
 
-- **First look.** The escalation detail's `top_create_reasons` names the path
-  directly: `create: llm-failed: …`,
+The janitor records each filing in `tickets.db` (table
+`dedup_outage_filings`), so it does not refile a signature it already
+reported, across restarts or after the record is closed, benign or not. It
+refiles only when the window turns over, when a fail-open mode appears that
+the last filing did not name, or when the curator makes a real (model-verdict)
+combine and a fresh signature then builds among the tickets resolved after it.
+The detail's `evidence_since` says where the filed evidence begins.
+
+- **First look.** The detail's `fail_open_modes` names the failure family, and
+  its `top_create_reasons` names the path directly: `create: llm-failed: …`,
   `create: curator-unavailable: construction-failed: <ExcType>: <first line>`,
   `create: zero-output-breaker-open`, and so on. Then look for task 4448's
   `curator_consecutive_degraded` escalation from `fused-memory/task-curator`,
@@ -1540,8 +1553,12 @@ That latency is faster than any real model call.
 
       sqlite3 -readonly data/reconciliation/curator_events.db "SELECT role, COUNT(*), MAX(completed_at) FROM invocations WHERE completed_at >= strftime('%Y-%m-%dT%H:%M:%S','now','-1 day') GROUP BY role;"
 
-  Then check the signature itself, created vs combined per day, with mean
-  resolve seconds:
+  Then check the signature itself, the last 6h of created tickets by
+  fail-open mode (an empty mode is a create a curator verdict stands behind):
+
+      sqlite3 -readonly data/reconciliation/tickets.db "SELECT fail_open_mode, COUNT(*) FROM tickets WHERE status='created' AND resolved_at >= strftime('%Y-%m-%dT%H:%M:%S','now','-6 hours') GROUP BY 1;"
+
+  And the daily mix, created vs combined per day, with mean resolve seconds:
 
       sqlite3 -readonly data/reconciliation/tickets.db "SELECT substr(resolved_at,1,10) d, SUM(status='created'), SUM(status='combined'), ROUND(AVG((julianday(resolved_at)-julianday(created_at))*86400.0),1) FROM tickets WHERE resolved_at >= date('now','-7 days') AND status IN ('created','combined') GROUP BY d;"
 
