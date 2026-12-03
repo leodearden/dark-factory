@@ -5,7 +5,10 @@ root and its exit hook deletes other sessions' leftovers outside any test
 timeout. Why: task 10939 (esc-6986-4,
 plans/whole-tree-timeout-study-2026-11-19/REPORT.md §3B). A leg also removes
 the roots that legs killed without unwinding left behind, once they are older
-than STALE_ROOT_AGE_SECS (task 12088).
+than STALE_ROOT_AGE_SECS (task 12088). Roots sit at <tmp>/dfpt-<uid>/<4 hex>,
+short enough for a socket in a test's tmp_path to fit the AF_UNIX path limit
+(task 12494); the pre-12494 <tmp>/df-pytest-temproots-<uid> dir is reaped the
+same way and removed once empty.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import secrets
 import shutil
 import stat
 import tempfile
@@ -31,9 +35,21 @@ PYTEST_TEMP_ROOT_ENV = 'PYTEST_DEBUG_TEMPROOT'
 
 STALE_ROOT_AGE_SECS = 24 * 3600.0
 
+_LEG_DIR_NAME_BYTES = 2
+_LEG_DIR_NAME_ATTEMPTS = 100
+
+
+def _roots_dir_name(prefix: str) -> str:
+    return f'{prefix}-{os.getuid()}'
+
 
 def private_roots_dir() -> Path:
-    return Path(tempfile.gettempdir()) / f'df-pytest-temproots-{os.getuid()}'
+    return Path(tempfile.gettempdir()) / _roots_dir_name('dfpt')
+
+
+def _legacy_roots_dir_beside(roots_dir: Path) -> Path:
+    """Where roots were allocated before task 12494, in *roots_dir*'s temp dir; reaped like it and removed once empty."""
+    return roots_dir.with_name(_roots_dir_name('df-pytest-temproots'))
 
 
 @dataclass(frozen=True)
@@ -52,7 +68,19 @@ def _allocate() -> Path:
     parent = private_roots_dir()
     parent.mkdir(mode=0o700, exist_ok=True)
     _require_private_dir(parent)
-    return Path(tempfile.mkdtemp(dir=parent))
+    return _make_leg_dir(parent)
+
+
+def _make_leg_dir(parent: Path) -> Path:
+    """A new empty directory in *parent* under a short random name; a name already taken is never adopted."""
+    for _ in range(_LEG_DIR_NAME_ATTEMPTS):
+        leg = parent / secrets.token_hex(_LEG_DIR_NAME_BYTES)
+        try:
+            os.mkdir(leg, 0o700)
+        except FileExistsError:
+            continue
+        return leg
+    raise FileExistsError(f'all {_LEG_DIR_NAME_ATTEMPTS} leg directory names tried in {parent} were taken')
 
 
 def _allocate_or_warn() -> Path | None:
@@ -133,6 +161,19 @@ def _claim_if_stale(entry: os.DirEntry[str], cutoff: float) -> Path | None:
         return None
 
 
+def _retire_legacy_roots_dir(legacy: Path) -> None:
+    if not os.path.lexists(legacy):
+        return
+    _reap_stale_roots(legacy)
+    with contextlib.suppress(OSError):
+        os.rmdir(legacy)
+
+
+def _reap_on_leg_exit(roots_dir: Path) -> None:
+    _reap_stale_roots(roots_dir)
+    _retire_legacy_roots_dir(_legacy_roots_dir_beside(roots_dir))
+
+
 async def _remove_through_cancels(loop: asyncio.AbstractEventLoop, path: Path) -> None:
     removal = loop.run_in_executor(None, _remove_tree, path)
     try:
@@ -161,4 +202,4 @@ async def private_pytest_temp_root() -> AsyncIterator[PytestTempRoot]:
         if allocation.done() and (path := allocation.result()) is not None:
             await _remove_through_cancels(loop, path)
     if root.path is not None:
-        await loop.run_in_executor(None, _reap_stale_roots, root.path.parent)
+        await loop.run_in_executor(None, _reap_on_leg_exit, root.path.parent)

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import itertools
 import logging
 import os
+import secrets
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -24,6 +27,10 @@ from orchestrator.pytest_temp_root import (
 )
 
 pytestmark = pytest.mark.asyncio
+
+AF_UNIX_PATH_LIMIT_BYTES = 108
+SOCKET_HEADROOM_BYTES = 10
+REPRESENTATIVE_HOST_TEMP_DIR = Path('/tmp')
 
 
 @pytest.fixture
@@ -45,7 +52,7 @@ def build_pytest_shaped_tree(root: Path) -> None:
 
 
 async def test_a_root_is_a_fresh_empty_dir_in_the_private_roots_dir(temp_dir: Path) -> None:
-    assert private_roots_dir() == temp_dir / f'df-pytest-temproots-{os.getuid()}'
+    assert private_roots_dir() == temp_dir / f'dfpt-{os.getuid()}'
     async with private_pytest_temp_root() as outer, private_pytest_temp_root() as inner:
         for root in (outer, inner):
             assert root.path is not None
@@ -53,6 +60,25 @@ async def test_a_root_is_a_fresh_empty_dir_in_the_private_roots_dir(temp_dir: Pa
             assert list(root.path.iterdir()) == []
             assert root.path.parent == private_roots_dir()
         assert outer.path != inner.path
+
+
+async def test_a_socket_in_a_tests_tmp_path_under_a_root_leaves_10_bytes_under_the_af_unix_limit(
+    temp_dir: Path,
+) -> None:
+    async with private_pytest_temp_root() as root:
+        assert root.path is not None
+        root_on_the_host = REPRESENTATIVE_HOST_TEMP_DIR / root.path.relative_to(temp_dir)
+    tmp_path_name_truncated_by_pytest = 't' * 30 + '0'
+    socket_path = (
+        root_on_the_host / 'pytest-of-leo' / 'pytest-0' / 'popen-gw3'
+        / tmp_path_name_truncated_by_pytest / 'daemon.sock'
+    )
+    socket_path_bytes = len(os.fsencode(socket_path))
+    headroom = AF_UNIX_PATH_LIMIT_BYTES - socket_path_bytes
+    assert headroom >= SOCKET_HEADROOM_BYTES, (
+        f'{socket_path} is {socket_path_bytes} bytes, leaving {headroom} under the '
+        f'{AF_UNIX_PATH_LIMIT_BYTES}-byte AF_UNIX limit; at least {SOCKET_HEADROOM_BYTES} are required'
+    )
 
 
 async def test_export_names_the_root_over_any_ambient_one(temp_dir: Path) -> None:
@@ -126,6 +152,55 @@ async def test_allocation_failure_runs_the_body_with_env_unchanged(
         record.name == 'orchestrator.pytest_temp_root' and record.levelno == logging.WARNING
         for record in caplog.records
     )
+
+
+def _leg_dir_names_drawn_from(names: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make secrets.token_hex hand out *names* in order, repeating the last."""
+    drawn = itertools.chain(names, itertools.repeat(names[-1]))
+    monkeypatch.setattr(secrets, 'token_hex', lambda *_: next(drawn))
+
+
+def _taken_leg_dir(name: str) -> Path:
+    private_roots_dir().mkdir(mode=0o700)
+    taken = private_roots_dir() / name
+    taken.mkdir()
+    (taken / 'file').write_text('x')
+    return taken
+
+
+async def test_a_leg_dir_name_already_taken_is_skipped_not_adopted(
+    temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _leg_dir_names_drawn_from(['beef', 'cafe'], monkeypatch)
+    taken = _taken_leg_dir('beef')
+
+    async with private_pytest_temp_root() as root:
+        assert root.path is not None
+        assert root.path == private_roots_dir() / 'cafe'
+        assert list(root.path.iterdir()) == []
+
+    assert [entry.name for entry in taken.iterdir()] == ['file']
+    assert (taken / 'file').read_text() == 'x'
+
+
+async def test_allocation_falls_back_to_pytests_default_when_every_leg_dir_name_is_taken(
+    temp_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _leg_dir_names_drawn_from(['beef'], monkeypatch)
+    taken = _taken_leg_dir('beef')
+    env = {'A': '1'}
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
+        async with private_pytest_temp_root() as root:
+            assert root.path is None
+            assert root.export_into(env) == env
+
+    assert any(
+        record.name == 'orchestrator.pytest_temp_root' and record.levelno == logging.WARNING
+        for record in caplog.records
+    )
+    assert [entry.name for entry in taken.iterdir()] == ['file']
+    assert (taken / 'file').read_text() == 'x'
 
 
 def _symlinked_to_a_dir_elsewhere(parent: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -402,3 +477,93 @@ async def test_an_unexpected_failure_removing_the_root_reaches_the_leg(
     with pytest.raises(Unexpected):
         async with private_pytest_temp_root():
             pass
+
+
+def _legacy_roots_dir(temp_dir: Path) -> Path:
+    return temp_dir / f'df-pytest-temproots-{os.getuid()}'
+
+
+def _aged_root_in(parent: Path, name: str, *, by_secs: float) -> Path:
+    root = parent / name
+    root.mkdir()
+    build_pytest_shaped_tree(root)
+    _age(root, by_secs)
+    return root
+
+
+async def test_a_leg_ending_reaps_stale_roots_in_the_legacy_roots_dir_and_keeps_younger_ones(
+    temp_dir: Path,
+) -> None:
+    legacy = _legacy_roots_dir(temp_dir)
+    legacy.mkdir(mode=0o700)
+    _aged_root_in(legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
+    _aged_root_in(legacy, 'young', by_secs=0.5 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root():
+        pass
+
+    assert [entry.name for entry in legacy.iterdir()] == ['young']
+
+
+async def test_the_legacy_roots_dir_is_removed_once_its_last_root_is_reaped(temp_dir: Path) -> None:
+    legacy = _legacy_roots_dir(temp_dir)
+    legacy.mkdir(mode=0o700)
+    _aged_root_in(legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root():
+        pass
+
+    assert not os.path.lexists(legacy)
+    assert private_roots_dir().is_dir()
+
+
+async def test_a_host_without_a_legacy_roots_dir_reaps_without_a_warning(
+    temp_dir: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger='orchestrator.pytest_temp_root'):
+        async with private_pytest_temp_root():
+            pass
+
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+    assert not os.path.lexists(_legacy_roots_dir(temp_dir))
+
+
+@pytest.mark.parametrize(
+    ('arrange', 'is_still_the_same_kind'),
+    [(_symlinked_to_a_dir_elsewhere, stat.S_ISLNK), (_open_to_other_users, stat.S_ISDIR)],
+)
+async def test_a_legacy_roots_dir_another_user_could_control_is_neither_reaped_nor_removed(
+    tmp_path: Path, temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+    arrange: Any, is_still_the_same_kind: Any,
+) -> None:
+    legacy = _legacy_roots_dir(temp_dir)
+    where_its_roots_are = arrange(legacy, tmp_path, monkeypatch)
+    aged = where_its_roots_are / 'aged'
+    aged.mkdir()
+    _age(aged, 2 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root() as root:
+        assert root.path is not None
+
+    assert aged.is_dir()
+    assert is_still_the_same_kind(legacy.lstat().st_mode)
+
+
+async def test_the_legacy_roots_dir_retired_is_the_one_beside_the_legs_own_roots_dir(
+    tmp_path: Path, temp_dir: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    legacy = _legacy_roots_dir(temp_dir)
+    legacy.mkdir(mode=0o700)
+    _aged_root_in(legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
+    another_temp_dir = tmp_path / 'another-tmp'
+    another_temp_dir.mkdir()
+    another_legacy = _legacy_roots_dir(another_temp_dir)
+    another_legacy.mkdir(mode=0o700)
+    _aged_root_in(another_legacy, 'stale', by_secs=2 * STALE_ROOT_AGE_SECS)
+
+    async with private_pytest_temp_root() as root:
+        assert root.path is not None
+        monkeypatch.setattr(tempfile, 'tempdir', str(another_temp_dir))
+
+    assert not os.path.lexists(legacy)
+    assert [entry.name for entry in another_legacy.iterdir()] == ['stale']
