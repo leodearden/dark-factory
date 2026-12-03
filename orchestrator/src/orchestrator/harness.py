@@ -240,7 +240,14 @@ from orchestrator.recovery_emission import (
 )
 from orchestrator.recovery_pins import records_pin_recovery
 from orchestrator.requeue_cause import RequeueCause
-from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
+from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick, dispatch_work_class
+from orchestrator.reserve_slot_wait import (
+    SLOT_WAIT_SENTINEL,
+    SlotWait,
+    SlotWaitOutcome,
+    slot_wait_escalation,
+    slot_wait_event_data,
+)
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
@@ -2052,6 +2059,9 @@ class Harness:
         # and the WARNING for a gate whose reserve query raised.
         self._last_reserve_hold_log: float = float('-inf')
         self._last_reserve_query_warning: float = float('-inf')
+        # The wall clock that times the loop's wait for a run slot behind
+        # reserve waiters (reserve_slot_wait.py); tests set the reserve's clock.
+        self.slot_wait_clock: Callable[[], datetime] = functools.partial(datetime.now, UTC)
         # Reason captured by _load_persisted_scheduler_pause() at run() startup,
         # filed as a (deduped) L1 escalation once the escalation queue exists.
         self._restored_pause_reason: str | None = None
@@ -3097,10 +3107,13 @@ class Harness:
                 self.config.main_health_fix_reserved_slots,
             )
 
+            slot_wait: SlotWait | None = None
             while True:
                 # A slot is taken before a task is picked, so no picked task
                 # holds its module locks while waiting for one (task 8480).
                 scope = slots.free_scope()
+                if scope is not DispatchScope.ANY:
+                    slot_wait = self._observe_slot_wait(slot_wait)
                 if scope is None:
                     await self._wait_for_slot_turnover()
                     continue
@@ -3112,8 +3125,12 @@ class Harness:
                 await self._enforce_cost_ceilings()
 
                 assignment = await self.scheduler.acquire_next(scope)
+                ended_wait = None
+                if scope is DispatchScope.ANY:
+                    ended_wait, slot_wait = slot_wait, None
 
                 if assignment is None:
+                    self._end_slot_wait(ended_wait, None, SlotWaitOutcome.NOTHING_PICKED)
                     if not self._live_tasks:
                         if self.scheduler.is_paused:
                             # Paused ≠ done.  acquire_next() returns None while
@@ -3216,7 +3233,12 @@ class Harness:
                 lease = SlotLease(
                     assignment.task_id, self.scheduler, await slots.claim(scope, assignment.task),
                 )
-                if self._put_back_if_reserve_holds(assignment, lease):
+                put_back = self._put_back_if_reserve_holds(assignment, lease)
+                self._end_slot_wait(
+                    ended_wait, assignment,
+                    SlotWaitOutcome.PUT_BACK if put_back else SlotWaitOutcome.STARTED,
+                )
+                if put_back:
                     continue
                 if scope is DispatchScope.MAIN_HEALTH_FIX:
                     logger.info(
@@ -10180,11 +10202,6 @@ class Harness:
             project_id = self.config.fused_memory.project_id
             signature = config_unknown_keys_signature(census)
             root_cause = f'config_unknown_keys:{project_id}:{signature}'
-            if queue.find_pending_l2_by_root_cause(root_cause) is not None:
-                return  # dedup: one open L2 per unknown-key-set (same-set escape)
-
-            from escalation.models import Escalation
-
             key_lines = '\n'.join(
                 f'  {uk.path}'
                 + (f'  → did you mean {uk.shadow_hint}?' if uk.shadow_hint else '')
@@ -10221,43 +10238,22 @@ class Harness:
                 'auto-resolves.  Excused keys stay listed by check-config at '
                 'exit 0, so the opt-out remains auditable.'
             )
-            esc = Escalation(
-                id=queue.make_id(_CONFIG_UNKNOWN_KEYS_SENTINEL),
-                task_id=_CONFIG_UNKNOWN_KEYS_SENTINEL,
-                agent_role='orchestrator-config-key-guard',
-                severity='critical',
-                level=2,
-                category='infra_issue',
-                root_cause=root_cause,
-                summary=summary,
-                detail=detail,
-                suggested_action='fix_unknown_config_keys',
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-            queue.submit(esc)
-            try:
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.escalation_created,
-                        task_id=_CONFIG_UNKNOWN_KEYS_SENTINEL,
-                        data={
-                            'escalation_id': esc.id,
-                            'category': esc.category,
-                            'severity': esc.severity,
-                            'level': esc.level,
-                            'reason': 'config-unknown-keys',
-                        },
-                    )
-            except Exception:
-                # Isolated: the L2 is already filed, so an emit failure is an
-                # observability-only miss, never a "failed to file L2".
-                logger.warning(
-                    'config-unknown-keys: L2 %s filed but escalation_created '
-                    'emit failed', esc.id, exc_info=True,
-                )
-            logger.warning(
-                'config-unknown-keys: filed born-at-L2 %s for %d unknown key(s): %s',
-                esc.id, len(census), ', '.join(uk.path for uk in census),
+            self._submit_keyed_l2(
+                _CONFIG_UNKNOWN_KEYS_SENTINEL,
+                lambda escalation_id: Escalation(
+                    id=escalation_id,
+                    task_id=_CONFIG_UNKNOWN_KEYS_SENTINEL,
+                    agent_role='orchestrator-config-key-guard',
+                    severity='critical',
+                    level=2,
+                    category='infra_issue',
+                    root_cause=root_cause,
+                    summary=summary,
+                    detail=detail,
+                    suggested_action='fix_unknown_config_keys',
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                ),
+                reason='config-unknown-keys',
             )
         except Exception:
             # Fail-open (RCA 2026-07-08): a startup guard fault must never abort
@@ -10267,6 +10263,47 @@ class Harness:
                 'config-unknown-keys: failed to file/heal escalation (non-fatal)',
                 exc_info=True,
             )
+
+    def _submit_keyed_l2(
+        self, sentinel: str, build: Callable[[str], Escalation], *, reason: str,
+    ) -> bool:
+        """File the born-at-L2 escalation *build* makes under *sentinel*'s ids, unless one with its root cause is pending.
+
+        The shared tail of the keyed startup and run-loop filers: dedup on
+        ``find_pending_l2_by_root_cause``, submit, an ``escalation_created``
+        event carrying *reason*, and a WARNING. None-safe on a missing queue
+        and fail-open; True only when it filed.
+        """
+        queue = getattr(self, '_escalation_queue', None)
+        if queue is None:
+            return False
+        try:
+            esc = build(queue.make_id(sentinel))
+            if queue.find_pending_l2_by_root_cause(esc.root_cause) is not None:
+                return False
+            queue.submit(esc)
+        except Exception:
+            logger.warning('%s: failed to file the born-at-L2 escalation (non-fatal)', reason, exc_info=True)
+            return False
+        try:
+            if self.event_store:
+                self.event_store.emit(
+                    EventType.escalation_created,
+                    task_id=esc.task_id,
+                    data={
+                        'escalation_id': esc.id,
+                        'category': esc.category,
+                        'severity': esc.severity,
+                        'level': esc.level,
+                        'reason': reason,
+                    },
+                )
+        except Exception:
+            # Isolated: the L2 is already filed, so an emit failure is an
+            # observability-only miss, never a "failed to file L2".
+            logger.warning('%s: L2 %s filed but escalation_created emit failed', reason, esc.id, exc_info=True)
+        logger.warning('%s: filed born-at-L2 %s: %s', reason, esc.id, esc.summary)
+        return True
 
     async def _run_slot(
         self, assignment, lease: SlotLease
@@ -15058,6 +15095,57 @@ class Harness:
             hold.task_id, hold.tier, hold.release_at.isoformat(),
         )
         return True
+
+    def _reserve_waiters(self) -> int:
+        """Calls waiting on the allowance reserve now; 0 without a gate that says."""
+        waiters = getattr(self.usage_gate, 'reserve_waiters', 0)
+        return waiters if isinstance(waiters, int) else 0
+
+    def _observe_slot_wait(self, wait: SlotWait | None) -> SlotWait:
+        """Begin or sample the loop's wait for a general run slot, escalating it once when due (task 10431)."""
+        now = self.slot_wait_clock()
+        wait = (wait or SlotWait(started_at=now, reserve_waiters=0)).observed(self._reserve_waiters())
+        if not wait.escalation_due(now):
+            return wait
+        refused = self._allowance_reserve_refusal(WorkClass(kind=WorkKind.BACKGROUND))
+        if refused is None:
+            return wait
+        project_id = self.config.fused_memory.project_id
+        self._submit_keyed_l2(
+            SLOT_WAIT_SENTINEL,
+            lambda escalation_id: slot_wait_escalation(
+                escalation_id=escalation_id, project_id=project_id,
+                waiting=wait.reserve_waiters, slots=self.config.max_concurrent_tasks,
+                waited=wait.waited(now), release_at=refused.release_at,
+                filing_claimant_run_id=self._filing_claimant_run_id,
+            ),
+            reason='reserve-slot-wait',
+        )
+        return wait.escalated_now()
+
+    def _end_slot_wait(
+        self, wait: SlotWait | None, assignment: TaskAssignment | None, outcome: SlotWaitOutcome,
+    ) -> None:
+        """Record *wait*, ended by the first tick with a general slot free, when it is long enough to count."""
+        if wait is None or self.event_store is None:
+            return
+        now = self.slot_wait_clock()
+        if not wait.recordable(now):
+            return
+        tier = None if assignment is None else dispatch_work_class(
+            project_id=self.config.fused_memory.project_id, task_id=assignment.task_id,
+            lookup=self.scheduler.task_priority, own_priority=assignment.task.get('priority'),
+        ).tier
+        try:
+            self.event_store.emit(
+                EventType.reserve_slot_wait,
+                task_id=None if assignment is None else assignment.task_id,
+                data=slot_wait_event_data(
+                    wait, now, slots=self.config.max_concurrent_tasks, tier=tier, outcome=outcome,
+                ),
+            )
+        except Exception:
+            logger.warning('reserve_slot_wait emit failed', exc_info=True)
 
     async def _wait_for_slot_turnover(self) -> None:
         """Wait for a live slot to end, at most idle_poll_secs, so newly filed work is still seen every poll."""
