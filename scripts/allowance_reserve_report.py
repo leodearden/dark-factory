@@ -13,6 +13,7 @@ import argparse
 import itertools
 import json
 import os
+import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
@@ -543,6 +544,49 @@ def config_rows_of(store: Store) -> list[ConfigRow]:
         conn.close()
 
 
+# --- the proxy's log ------------------------------------------------------------------------------
+
+_LOG_STAMP: Final = re.compile(r'\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]')
+
+
+@dataclass(frozen=True)
+class ProxyCounts:
+    """Requests the proxy sent to the reserve, per reported week, and where its log begins."""
+
+    first: datetime | None
+    per_week: Mapping[datetime, int]
+
+    def count(self, week: Week) -> int:
+        return self.per_week.get(week.start, 0)
+
+
+def _log_stamp(line: str) -> datetime | None:
+    """A line's leading stamp; the proxy writes host-local time with no zone."""
+    match = _LOG_STAMP.match(line)
+    if match is None:
+        return None
+    return datetime.strptime(match.group(1), '%Y-%m-%d %H:%M:%S').astimezone(UTC)
+
+
+def count_proxy_requests(path: Path, account: str, weeks: Sequence[Week]) -> ProxyCounts:
+    """Count the selector lines naming *account* as their auth, per week; no line content is kept."""
+    token = re.compile(rf'(?<!\S)auth=claude-{re.escape(account)}\.json(?!\S)')
+    first: datetime | None = None
+    per_week: Counter[datetime] = Counter()
+    with path.open(encoding='utf-8', errors='replace') as log:
+        for line in log:
+            if first is None:
+                first = _log_stamp(line)
+            if token.search(line) is None or (at := _log_stamp(line)) is None:
+                continue
+            per_week.update(week.start for week in weeks if week.holds(at))
+    return ProxyCounts(first, per_week)
+
+
+def proxy_log_path() -> Path:
+    return Path.home() / PROXY_LOG_RELPATH
+
+
 # --- stores --------------------------------------------------------------------------------------
 
 
@@ -730,6 +774,7 @@ class Report:
     choice: CalendarChoice
     weeks: tuple[Week, ...]
     readings: tuple[StoreReading, ...]
+    proxy: ProxyCounts | None
     unreadable: tuple[tuple[str, str], ...]
 
     @property
@@ -783,7 +828,12 @@ def build_report(stores: Sequence[Store], weeks: int, now: datetime) -> Report:
             readings.append(read_store(store, rows, choice.calendar.account, lower))
         except UnreadableStore as exc:
             unreadable.append((store.label, str(exc)))
-    return Report(now, choice, reported, tuple(readings), tuple(unreadable))
+    proxy: ProxyCounts | None = None
+    try:
+        proxy = count_proxy_requests(proxy_log_path(), choice.calendar.account, reported)
+    except OSError as exc:
+        unreadable.append((f'proxy log {proxy_log_path()}', exc.strerror or str(exc)))
+    return Report(now, choice, reported, tuple(readings), proxy, tuple(unreadable))
 
 
 @dataclass(frozen=True)
@@ -995,6 +1045,19 @@ def render_scheduler(report: Report, week: Week) -> list[str]:
     ]
 
 
+def render_proxy(report: Report, week: Week) -> str:
+    heading = f'Interactive proxy requests to {report.account}'
+    proxy = report.proxy
+    if proxy is None:
+        return f'{heading}: not counted, the proxy log could not be read'
+    if proxy.first is None or week.end <= proxy.first:
+        return f'{heading}: the log does not cover this week (it starts at {when(proxy.first)})'
+    counted = plural(proxy.count(week), 'request')
+    if week.start < proxy.first:
+        return f'{heading}: {counted}, partial: the log starts at {when(proxy.first)}'
+    return f'{heading}: {counted}'
+
+
 def render_week(report: Report, week: Week) -> list[str]:
     progress = ', in progress' if week.in_progress else ''
     return [
@@ -1006,6 +1069,7 @@ def render_week(report: Report, week: Week) -> list[str]:
         *render_spend_by_window(report, week),
         *render_waits(report, week),
         *render_scheduler(report, week),
+        render_proxy(report, week),
     ]
 
 
