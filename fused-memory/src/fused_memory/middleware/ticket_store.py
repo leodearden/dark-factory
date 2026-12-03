@@ -14,6 +14,10 @@ any reason, and ``last_defer_error`` is the latest deferral's scrubbed error.
 All of them survive the requeue. A parked ticket has no terminal bound: it
 waits for a verdict.
 
+A resolved row's ``model_verdict`` records that a model verdict put it where it
+landed; a ``created`` row's ``fail_open_mode`` records the :class:`FailOpenMode`
+of a create that no curator verdict stands behind.
+
 A ``pending`` row whose worker is gone (a restart, or a dead worker) is
 recovered by one rule: one already deferred (``attempts > 0``) is re-parked,
 due now; one never deferred is failed. A restart also makes every parked row
@@ -66,6 +70,15 @@ class TicketStatus(StrEnum):
 OPEN_TICKET_STATUSES: Final = frozenset({TicketStatus.PENDING, TicketStatus.AWAITING_CURATION})
 TERMINAL_TICKET_STATUSES: Final = frozenset(TicketStatus) - OPEN_TICKET_STATUSES
 TASK_LANDED_STATUSES: Final = (TicketStatus.CREATED, TicketStatus.COMBINED)
+
+
+class FailOpenMode(StrEnum):
+    """How a created ticket came to exist with no curator verdict behind it."""
+
+    ZERO_OUTPUT_HANG = 'zero-output-hang'
+    DEGRADED_DECISION = 'degraded-decision'
+    NO_CURATOR_DECISION = 'no-curator-decision'
+    CURATOR_UNAVAILABLE = 'curator-unavailable'
 
 
 class ResolveReason(StrEnum):
@@ -166,7 +179,8 @@ CREATE TABLE IF NOT EXISTS tickets (
     reason_first_deferred_at TEXT,
     last_deferred_at TEXT,
     first_deferred_at TEXT,
-    model_verdict INTEGER NOT NULL DEFAULT 0
+    model_verdict INTEGER NOT NULL DEFAULT 0,
+    fail_open_mode TEXT
 );
 """
 
@@ -251,6 +265,7 @@ _CURATION_COLUMNS: Final = {
     'last_deferred_at': 'TEXT',
     'first_deferred_at': 'TEXT',
     'model_verdict': 'INTEGER NOT NULL DEFAULT 0',
+    'fail_open_mode': 'TEXT',
 }
 
 
@@ -410,6 +425,7 @@ class TicketStore:
         result_json: str | None = None,
         from_statuses: tuple[str, ...] = (TicketStatus.PENDING,),
         model_verdict: bool = False,
+        fail_open_mode: FailOpenMode | None = None,
     ) -> bool:
         """Update the ticket to a terminal status.
 
@@ -417,7 +433,9 @@ class TicketStore:
         double-resolve attempt returns ``False`` without clobbering the
         existing terminal data. *model_verdict* records that the ticket landed
         where a model verdict put it, so only a ``TASK_LANDED_STATUSES``
-        resolve may set it.
+        resolve may set it. *fail_open_mode* records how a ``created`` ticket
+        came to exist with no curator verdict behind it, so only a ``created``
+        resolve without a model verdict may set it.
         """
         if not from_statuses:
             raise ValueError('mark_resolved needs at least one status to resolve from')
@@ -427,17 +445,29 @@ class TicketStore:
                 f'{"/".join(TASK_LANDED_STATUSES)} resolve, got ticket {ticket_id} '
                 f'model_verdict={model_verdict!r} status={str(status)!r}'
             )
+        if fail_open_mode is not None and status != TicketStatus.CREATED:
+            raise ValueError(
+                f'mark_resolved: fail_open_mode may be set only on a '
+                f'{TicketStatus.CREATED} resolve, got ticket {ticket_id} '
+                f'fail_open_mode={str(fail_open_mode)!r} status={str(status)!r}'
+            )
+        if fail_open_mode is not None and model_verdict:
+            raise ValueError(
+                f'mark_resolved: a fail-open create has no model verdict behind it, got ticket '
+                f'{ticket_id} fail_open_mode={str(fail_open_mode)!r} model_verdict={model_verdict!r}'
+            )
         now = datetime.now(UTC).isoformat()
         async with self._require_access().write() as db:
             cursor = await db.execute(
                 f"""
                 UPDATE tickets
                 SET status = ?, task_id = ?, reason = ?, result_json = ?, resolved_at = ?,
-                    next_attempt_at = NULL, model_verdict = ?
+                    next_attempt_at = NULL, model_verdict = ?, fail_open_mode = ?
                 WHERE ticket_id = ? AND status IN ({_placeholders(from_statuses)})
                 """,
                 (
                     status, task_id, reason, result_json, now, int(model_verdict),
+                    None if fail_open_mode is None else fail_open_mode.value,
                     ticket_id, *from_statuses,
                 ),
             )
