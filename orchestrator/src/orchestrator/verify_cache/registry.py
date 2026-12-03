@@ -18,7 +18,7 @@ from typing import Any, NamedTuple, TypeVar
 from shared.project_layout import orchestrator_data_dir
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
-from orchestrator.verify_cache.keys import UnitKey
+from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 from orchestrator.verify_evidence import UnitTier
 
@@ -65,6 +65,19 @@ CREATE TABLE IF NOT EXISTS consumed (
     recorded_at TEXT NOT NULL,
     consumed_at TEXT NOT NULL,
     PRIMARY KEY (landing_sha, entry_id)
+);
+CREATE TABLE IF NOT EXISTS recordings (
+    module TEXT NOT NULL,
+    nodeid TEXT NOT NULL,
+    test_file TEXT NOT NULL,
+    test_file_oid TEXT NOT NULL,
+    conftest_chain TEXT NOT NULL,
+    reads TEXT NOT NULL,
+    interpreter TEXT,
+    uv_lock_blob TEXT,
+    sha TEXT NOT NULL,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (module, nodeid)
 );
 CREATE TABLE IF NOT EXISTS policy_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -145,6 +158,31 @@ _CANDIDATE_FIELDS = frozenset(f.name for f in dataclasses.fields(Candidate))
 
 
 @dataclass(frozen=True)
+class TestRecording:
+    """What one test of *module* read when it last ran green at *sha*, and the
+    interpreter and uv.lock blob it ran under (verify_cache/recording.py)."""
+
+    module: str
+    nodeid: str
+    inputs: RecordedInputs
+    interpreter: str | None
+    uv_lock_blob: str | None
+    sha: str
+    recorded_at: datetime
+
+    def __post_init__(self) -> None:
+        _require_aware('recording.recorded_at', self.recorded_at)
+        if not self.module:
+            raise ValueError(f'recording.module is empty for {self.nodeid!r}')
+        if '::' not in self.nodeid:
+            raise ValueError(f"recording.nodeid {self.nodeid!r} names no test ('::')")
+
+    @property
+    def unit_id(self) -> str:
+        return f'test:{self.nodeid}'
+
+
+@dataclass(frozen=True)
 class KillSwitch:
     """The kill switch's window alone, as a remote verify is shipped it."""
 
@@ -216,6 +254,7 @@ class RegistrySummary:
     entries_by_tier: Mapping[UnitTier, int]
     consumed: int
     policy: PolicyState = field(default_factory=PolicyState)
+    recordings_by_module: Mapping[str, int] = field(default_factory=dict)
 
 
 def _utc_now() -> datetime:
@@ -274,6 +313,23 @@ class Registry:
         pruned = await self._call(lambda conn: _prune(conn, entries_recorded_before, consumed_before))
         logger.info('verify_cache.prune entries=%d consumed=%d', pruned.entries, pruned.consumed)
         return pruned
+
+    async def replace_module_recordings(self, module: str, recordings: Iterable[TestRecording]) -> int:
+        """Replace every recording of *module* with *recordings*, in one
+        transaction stamped with one recorded_at; the count written."""
+        rows = tuple(recordings)
+        for recording in rows:
+            if recording.module != module:
+                raise ValueError(f'recording {recording.nodeid!r} is of module {recording.module!r}, not {module!r}')
+        now = self._clock()
+        return await self._call(lambda conn: _replace_module_recordings(conn, module, rows, now))
+
+    async def test_recordings(
+        self, module: str, nodeids: Iterable[str] | None = None,
+    ) -> Mapping[str, TestRecording]:
+        """*module*'s recordings by nodeid, only those of *nodeids* when given."""
+        wanted = None if nodeids is None else frozenset(nodeids)
+        return await self._call(lambda conn: _test_recordings(conn, module, wanted))
 
     async def policy_state(self) -> PolicyState:
         return await self._call(_policy_state)
@@ -402,6 +458,42 @@ def _consumed_for(conn: sqlite3.Connection, landing_sha: str) -> tuple[Entry, ..
     return tuple(_entry(row) for row in rows)
 
 
+_RECORDING_COLUMNS = (
+    'module, nodeid, test_file, test_file_oid, conftest_chain, reads, interpreter, uv_lock_blob, sha, recorded_at'
+)
+
+
+def _replace_module_recordings(
+    conn: sqlite3.Connection, module: str, recordings: tuple[TestRecording, ...], now: datetime,
+) -> int:
+    conn.execute('DELETE FROM recordings WHERE module = ?', (module,))
+    conn.executemany(
+        f'INSERT INTO recordings ({_RECORDING_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        [
+            (
+                module, recording.nodeid, *recording.inputs.test_file,
+                json.dumps([list(pair) for pair in recording.inputs.conftest_chain]),
+                json.dumps(list(recording.inputs.reads)),
+                recording.interpreter, recording.uv_lock_blob, recording.sha, now.isoformat(),
+            )
+            for recording in recordings
+        ],
+    )
+    return len(recordings)
+
+
+def _test_recordings(
+    conn: sqlite3.Connection, module: str, nodeids: frozenset[str] | None,
+) -> Mapping[str, TestRecording]:
+    rows = conn.execute(f'SELECT {_RECORDING_COLUMNS} FROM recordings WHERE module = ?', (module,)).fetchall()
+    recordings = (_test_recording(row) for row in rows)
+    return MappingProxyType({
+        recording.nodeid: recording
+        for recording in recordings
+        if nodeids is None or recording.nodeid in nodeids
+    })
+
+
 def _policy_state(conn: sqlite3.Connection) -> PolicyState:
     row = conn.execute(
         'SELECT disabled_until, reason, streak, leaks, updated_at FROM policy_state WHERE id = 1',
@@ -439,7 +531,11 @@ def _summarize(conn: sqlite3.Connection, path: Path) -> RegistrySummary:
             by_tier[UnitTier(tier)] = count
     consumed = conn.execute('SELECT COUNT(*) FROM consumed').fetchone()[0] if 'consumed' in tables else 0
     policy = _policy_state(conn) if 'policy_state' in tables else PolicyState()
-    return RegistrySummary(path, True, by_tier, consumed, policy)
+    recordings = (
+        dict(conn.execute('SELECT module, COUNT(*) FROM recordings GROUP BY module ORDER BY module'))
+        if 'recordings' in tables else {}
+    )
+    return RegistrySummary(path, True, by_tier, consumed, policy, recordings)
 
 
 def _entry(row: tuple[Any, ...]) -> Entry:
@@ -453,6 +549,23 @@ def _entry(row: tuple[Any, ...]) -> Entry:
         inputs=tuple((str(name), str(value)) for name, value in json.loads(inputs)),
         evidence_event_id=evidence_event_id,
         run_id=run_id,
+        sha=sha,
+        recorded_at=datetime.fromisoformat(recorded_at),
+    )
+
+
+def _test_recording(row: tuple[Any, ...]) -> TestRecording:
+    module, nodeid, test_file, test_file_oid, conftest_chain, reads, interpreter, uv_lock_blob, sha, recorded_at = row
+    return TestRecording(
+        module=module,
+        nodeid=nodeid,
+        inputs=RecordedInputs(
+            test_file=(str(test_file), str(test_file_oid)),
+            conftest_chain=tuple((str(path), str(oid)) for path, oid in json.loads(conftest_chain)),
+            reads=tuple(str(path) for path in json.loads(reads)),
+        ),
+        interpreter=interpreter,
+        uv_lock_blob=uv_lock_blob,
         sha=sha,
         recorded_at=datetime.fromisoformat(recorded_at),
     )
