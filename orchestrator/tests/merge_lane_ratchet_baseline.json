@@ -133,7 +133,7 @@
     "orchestrator/src/orchestrator/merge_lane/outcome_facts.py": {"cognitive": 1, "function_local_imports": 0, "lines": 52, "prose_lines": 17, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/ports.py": {"cognitive": 1, "function_local_imports": 0, "lines": 311, "prose_lines": 71, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py": {"cognitive": 54, "function_local_imports": 0, "lines": 905, "prose_lines": 349, "reexport_names": 0},
-    "orchestrator/src/orchestrator/merge_lane/queue_store.py": {"cognitive": 85, "function_local_imports": 0, "lines": 972, "prose_lines": 444, "reexport_names": 0},
+    "orchestrator/src/orchestrator/merge_lane/queue_store.py": {"cognitive": 85, "function_local_imports": 0, "lines": 973, "prose_lines": 444, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/rebased_head.py": {"cognitive": 6, "function_local_imports": 0, "lines": 77, "prose_lines": 22, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/remerge_base.py": {"cognitive": 57, "function_local_imports": 0, "lines": 257, "prose_lines": 56, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/request_ledger.py": {"cognitive": 23, "function_local_imports": 0, "lines": 484, "prose_lines": 200, "reexport_names": 0},

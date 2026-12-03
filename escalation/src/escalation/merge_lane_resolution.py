@@ -59,7 +59,7 @@ SubmitterLane = Literal['high', 'normal']
 
 # Every lane, the queue-assigned ones included: a copy of
 # ``orchestrator/src/orchestrator/merge_lane/types.py::MergeLaneName``, the type of
-# an operator's relane target.
+# an operator's relane target, pinned to ``MERGE_LANES`` by the same test module.
 MergeLaneName = Literal['high', 'docs', 'normal']
 
 
@@ -162,10 +162,12 @@ def durable_relane_lane(lane: MergeLaneName) -> SubmitterLane:
     """The ``metadata.merge_lane`` a relane into *lane* persists for a re-enqueue.
 
     Task metadata names only submitter lanes, never a queue-assigned one: a
-    request relaned into ``'docs'`` durably reads ``'normal'``, and intake
-    classification places it in the docs lane again when it re-enqueues.
+    request relaned into one such as ``'docs'`` durably reads ``'normal'``, and
+    intake classification places it in the docs lane again when it re-enqueues.
     """
-    return lane if lane != 'docs' else 'normal'
+    from orchestrator.merge_lane.intake import SUBMITTER_LANES
+
+    return cast(SubmitterLane, lane) if lane in SUBMITTER_LANES else 'normal'
 
 
 def resolve_merge_lane(

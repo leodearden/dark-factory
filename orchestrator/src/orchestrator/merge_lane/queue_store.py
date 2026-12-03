@@ -52,6 +52,7 @@ from shared import safe_io
 from shared.safe_io import load_json_or_warn
 
 from orchestrator.event_store import EventType
+from orchestrator.merge_lane.intake import normalize_lane
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     InFlightMergeRegistry,
@@ -625,7 +626,7 @@ async def _finalize_dropped_landing(
             snapshot_tip=record.snapshot_tip,
             generation=record.generation,
             outcome=outcome,
-            lane=record.lane,
+            lane=normalize_lane(record.lane),
         )
         event_store.emit(
             EventType.merge_finalized,

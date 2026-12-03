@@ -26,6 +26,7 @@ import pytest
 from escalation.merge_lane_resolution import (
     InvalidMergeLane,
     LaneChoice,
+    MergeLaneName,
     QueueAssignedLane,
     SubmitterLane,
     resolve_merge_lane,
@@ -244,6 +245,10 @@ class TestVocabularyIsNotForked:
         assertion is what does.
         """
         assert set(get_args(SubmitterLane)) == set(SUBMITTER_LANES)
+
+    def test_the_every_lane_literal_matches_the_runtime_vocabulary(self):
+        """``MergeLaneName`` is the same kind of static copy, of ``MERGE_LANES``, the queue-assigned lanes included."""
+        assert set(get_args(MergeLaneName)) == set(MERGE_LANES)
 
     def test_lane_source_vocabulary_is_closed(self):
         sources = {
