@@ -13,13 +13,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from pathlib import Path
 
-from shared.scheduler_state import SchedulerStateSnapshot
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
 from shared.timestamps import parse_timestamp_or_warn
 
-from fused_memory.mcp_tools.scheduler_state import read_scheduler_state
 from fused_memory.models.reconciliation import FindingSeverity
 from fused_memory.models.scope import ProjectRoot
 from fused_memory.reconciliation.task_filter import (
@@ -31,17 +28,16 @@ from fused_memory.services.landed_on_main import LandingQuery, LandingVerdict, p
 from fused_memory.services.live_workflow_detector import (
     DEFAULT_BRANCH_PREFIX,
     ClaimantLabel,
+    CorroborationInputs,
     WorkflowLiveness,
     claimant_label,
-    corroboration_for_task,
+    corroboration_verdict,
     detect_live_workflow,
     is_pure_gate_metadata,
+    read_corroboration_inputs,
     worktree_index_kwargs,
 )
-from fused_memory.services.orchestrator_detector import (
-    is_orchestrator_live_for,
-    orchestrator_started_at,
-)
+from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
 
 logger = logging.getLogger(__name__)
 
@@ -328,7 +324,7 @@ async def build_live_workflow_snapshot(
 
     Each task's ``status``, ``metadata.task_kind``, pure-gate shape
     (:func:`is_pure_gate_metadata`) and, for an in-progress task, its
-    corroboration verdict (:func:`corroboration_for_task`, task 2963) are
+    corroboration verdict (:func:`corroboration_verdict`, task 2963) are
     forwarded to :func:`detect_live_workflow`, whose docstring owns the rules
     those inputs drive.  A detector error for one task is logged at WARNING and
     that task is treated as not live (fail-safe, matching the harness gate).
@@ -345,11 +341,11 @@ async def build_live_workflow_snapshot(
 
     PER-RENDER HOISTS.  Four inputs to :func:`detect_live_workflow` are
     invariant across every task in one render, so each is computed ONCE here
-    and threaded down through ``kwargs``:
+    and threaded down:
 
     1. :func:`is_orchestrator_live_for` — one lock file per project_root.
-    2. :func:`read_scheduler_state` — one snapshot per project_root.
-    3. :func:`orchestrator_started_at` — one restart boundary per project_root.
+    2-3. :func:`read_corroboration_inputs` — the scheduler snapshot and the
+       restart boundary, read once through the detector's corroboration seam.
     4. :func:`worktree_index_kwargs` — the whole-repo ``git worktree list
        --porcelain``.
 
@@ -367,7 +363,9 @@ async def build_live_workflow_snapshot(
     synchronous file I/O behind would just shrink the stall rather than end it.
     One hop rather than three keeps the thread-pool churn flat.
 
-    All four are wrapped fail-safe.  The worktree index owns its own wrapper,
+    All four are wrapped fail-safe.  A failed corroboration-input read is
+    logged by the detector and makes a negative verdict UNKNOWN, which leaves
+    the task-2963 gate inert here.  The worktree index owns its own wrapper,
     :func:`worktree_index_kwargs`, because the same three-valued contract has
     to hold for the harness integrity gate's identical hoist: *unknown* omits
     the kwarg and restores exactly the pre-hoist behaviour (each task probes for
@@ -502,26 +500,17 @@ def _metadata_of(task: Mapping) -> Mapping:
 
 def _read_local_hoists(
     project_root: ProjectRoot,
-) -> tuple[bool | None, SchedulerStateSnapshot | None, datetime | None]:
-    """The three local-file hoists, each fail-safe to None; run in ONE thread hop.
+) -> tuple[bool | None, CorroborationInputs]:
+    """The local-file hoists, run in ONE thread hop.
 
     A None orchestrator check lets :func:`detect_live_workflow` derive it per
-    task; a None scheduler snapshot or start time means that corroboration
-    signal cannot fire.
+    task.
     """
     try:
         orch_live: bool | None = is_orchestrator_live_for(project_root)
     except Exception:
         orch_live = None
-    try:
-        sched: SchedulerStateSnapshot | None = read_scheduler_state(Path(project_root))
-    except Exception:
-        sched = None
-    try:
-        started: datetime | None = orchestrator_started_at(project_root)
-    except Exception:
-        started = None
-    return orch_live, sched, started
+    return orch_live, read_corroboration_inputs(project_root)
 
 
 async def _detect_liveness(
@@ -531,9 +520,7 @@ async def _detect_liveness(
     claims_read_at: datetime,
 ) -> tuple[bool | None, list[WorkflowLiveness | None]]:
     """The hoisted project-wide lock check, and each probed task's liveness (None on error)."""
-    project_orch_live, scheduler_state, orch_started = await asyncio.to_thread(
-        _read_local_hoists, project_root
-    )
+    project_orch_live, inputs = await asyncio.to_thread(_read_local_hoists, project_root)
     kwargs: dict = {} if now is None else {'now': now}
     if project_orch_live is not None:
         kwargs['_orchestrator_live'] = project_orch_live
@@ -543,39 +530,11 @@ async def _detect_liveness(
 
     livenesses: list[WorkflowLiveness | None] = []
     for task_id, task in probed:
-        corroborated = _corroboration(
-            task, task_id, claims_read_at, scheduler_state, orch_started,
-        )
+        corroborated = corroboration_verdict(
+            task, task_id, status=task.get('status'), now=claims_read_at, inputs=inputs,
+        ).detector_input(live_is_protective=True)
         livenesses.append(await _detect_one(task_id, task, project_root, corroborated, kwargs))
     return project_orch_live, livenesses
-
-
-def _corroboration(
-    task: dict,
-    task_id: str,
-    claims_read_at: datetime,
-    scheduler_state: SchedulerStateSnapshot | None,
-    orchestrator_started: datetime | None,
-) -> bool | None:
-    """The task-2963 verdict for an in-progress task; None (gate inert) otherwise or on error.
-
-    Failing to None is failing TOWARD live: only an explicit False downgrades.
-    """
-    if task.get('status') != 'in-progress':
-        return None
-    try:
-        return corroboration_for_task(
-            task, task_id, now=claims_read_at,
-            scheduler_state=scheduler_state,
-            orchestrator_started_at=orchestrator_started,
-        )
-    except Exception:
-        logger.warning(
-            'reconciliation.render_live_workflow_section: '
-            'corroboration error for task_id=%s; leaving the gate inert',
-            task_id,
-        )
-        return None
 
 
 async def _detect_one(
