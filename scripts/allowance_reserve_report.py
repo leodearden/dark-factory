@@ -10,12 +10,13 @@ pins every copy to its owner.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import sqlite3
 import sys
-from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
@@ -45,6 +46,7 @@ PROXY_LOG_RELPATH: Final = Path('.cli-proxy-api/auths/logs/main.log')
 WEEKLY_LIMIT_ESTIMATE_USD: Final = 2190
 ALLOWANCE_WEIGHTS: Final = {'claude-fable-5-1': 2}
 NOT_RECORDED: Final = ('reconciliation', 'the nightly census', 'evals')
+AFTER_RESTART: Final = timedelta(hours=1)
 WEEKDAYS: Final = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
 WEEK: Final = timedelta(days=7)
 Row = TypeVar('Row')
@@ -131,6 +133,15 @@ def _details(text: str | None) -> Mapping[str, object]:
 def _text(details: Mapping[str, object], key: str) -> str | None:
     value = details.get(key)
     return None if value is None else str(value)
+
+
+def _flag(details: Mapping[str, object], key: str) -> bool:
+    return details.get(key) is True
+
+
+def _count(details: Mapping[str, object], key: str) -> int | None:
+    value = details.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _number(details: Mapping[str, object], key: str) -> float | None:
@@ -281,6 +292,83 @@ class ServedRow:
 
 
 @dataclass(frozen=True)
+class WaitRow:
+    """One ended reserve wait (reserve_wait_ended); it began waited_secs before it ended."""
+
+    store: str
+    run_id: str | None
+    project_id: str
+    tier: str | None
+    kind: str | None
+    role: str | None
+    task_id: str | None
+    unclassified: bool
+    waited_secs: float
+    ended_by: str | None
+    ended_at: datetime
+
+    @classmethod
+    def of(cls, row: EventRow) -> WaitRow:
+        return cls(
+            store=row.store,
+            run_id=row.run_id,
+            project_id=_text(row.details, 'project_id') or row.project_id or row.store,
+            tier=_text(row.details, 'tier'),
+            kind=_text(row.details, 'kind'),
+            role=_text(row.details, 'role'),
+            task_id=_text(row.details, 'task_id'),
+            unclassified=_flag(row.details, 'unclassified'),
+            waited_secs=_number(row.details, 'waited_secs') or 0.0,
+            ended_by=_text(row.details, 'ended_by'),
+            ended_at=row.created_at,
+        )
+
+    @property
+    def started_at(self) -> datetime:
+        return self.ended_at - timedelta(seconds=self.waited_secs)
+
+    @property
+    def group(self) -> str:
+        return ' / '.join(part or '-' for part in (self.project_id, self.tier, self.kind))
+
+    @property
+    def holds_a_task_slot(self) -> bool:
+        return self.kind == 'task' and self.task_id is not None
+
+
+@dataclass(frozen=True)
+class WaitStart:
+    store: str
+    run_id: str | None
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class SlotWaitRow:
+    """One reserve_slot_wait event: the run loop waited for a slot while calls waited on the reserve."""
+
+    waited_secs: float | None
+    reserve_waiters: int | None
+    slots: int | None
+    tier: str | None
+    outcome: str | None
+    task_id: str | None
+    at: datetime
+
+    @classmethod
+    def of(cls, task_id: str | None, data: Mapping[str, object], at: datetime) -> SlotWaitRow:
+        return cls(
+            waited_secs=_number(data, 'waited_secs'),
+            reserve_waiters=_count(data, 'reserve_waiters'),
+            slots=_count(data, 'slots'),
+            tier=_text(data, 'tier'),
+            outcome=_text(data, 'outcome'),
+            task_id=task_id,
+            at=at,
+        )
+
+
+@dataclass(frozen=True)
 class InvocationRow:
     """One call on the reserve account, from the invocations table."""
 
@@ -324,6 +412,36 @@ def read_invocations(conn: sqlite3.Connection, store: Store, account: str, lower
 
 
 @dataclass(frozen=True)
+class SchedulerEvents:
+    """The orchestrator's reserve events in one store; a store with no events table has none."""
+
+    slot_waits: tuple[SlotWaitRow, ...]
+
+
+def has_table(conn: sqlite3.Connection, name: str) -> bool:
+    found = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)).fetchone()
+    return found is not None
+
+
+def read_scheduler_events(conn: sqlite3.Connection, lower: datetime) -> SchedulerEvents | None:
+    if not has_table(conn, 'events'):
+        return None
+    types = tuple(event.value for event in OrchestratorEvent)
+    rows = conn.execute(
+        'SELECT event_type, task_id, data, timestamp FROM events WHERE timestamp >= ? AND event_type IN (?, ?)',
+        (lower.isoformat(), *types),
+    ).fetchall()
+    parsed = [(event_type, task_id, _details(data), parse_instant(at)) for event_type, task_id, data, at in rows]
+    return SchedulerEvents(
+        slot_waits=tuple(
+            SlotWaitRow.of(task_id, data, at)
+            for event_type, task_id, data, at in parsed
+            if event_type == OrchestratorEvent.SLOT_WAIT
+        ),
+    )
+
+
+@dataclass(frozen=True)
 class StoreReading:
     """Everything the report reads from one store over the reported weeks."""
 
@@ -333,6 +451,20 @@ class StoreReading:
     drifts: tuple[DriftRow, ...]
     served: tuple[ServedRow, ...]
     invocations: tuple[InvocationRow, ...]
+    waits: tuple[WaitRow, ...]
+    wait_starts: tuple[WaitStart, ...]
+    scheduler: SchedulerEvents | None
+
+    def reported_since(self, since: datetime) -> ConfigRow | None:
+        """The newest reserve_config row at or after *since*."""
+        rows = [row for row in self.configs if row.created_at >= since]
+        return rows[-1] if rows else None
+
+    @property
+    def slots(self) -> int | None:
+        """The store's slot count as its reserve_slot_wait rows record it, or None."""
+        recorded = [row.slots for row in self.scheduler.slot_waits if row.slots] if self.scheduler else []
+        return max(recorded) if recorded else None
 
 
 def read_store(store: Store, configs: Sequence[ConfigRow], account: str, lower: datetime) -> StoreReading:
@@ -340,6 +472,7 @@ def read_store(store: Store, configs: Sequence[ConfigRow], account: str, lower: 
     try:
         events = read_account_events(conn, store, lower)
         invocations = read_invocations(conn, store, account, lower)
+        scheduler = read_scheduler_events(conn, lower)
     except (sqlite3.Error, ValueError) as exc:
         raise UnreadableStore(str(exc)) from exc
     finally:
@@ -352,6 +485,13 @@ def read_store(store: Store, configs: Sequence[ConfigRow], account: str, lower: 
         drifts=tuple(DriftRow.of(row) for row in reserve if row.event_type == AccountEvent.SCHEDULE_DRIFT),
         served=tuple(ServedRow.of(row) for row in reserve if row.event_type == AccountEvent.SERVED),
         invocations=tuple(invocations),
+        waits=tuple(WaitRow.of(row) for row in reserve if row.event_type == AccountEvent.WAIT_ENDED),
+        wait_starts=tuple(
+            WaitStart(row.store, row.run_id, row.created_at)
+            for row in reserve
+            if row.event_type == AccountEvent.WAIT_STARTED
+        ),
+        scheduler=scheduler,
     )
 
 
@@ -394,7 +534,11 @@ def calls(count: int) -> str:
 
 
 def hours(seconds: float) -> str:
-    return f'{seconds / 3600:.2f} h'
+    return f'{seconds / 3600:.4g} h'
+
+
+def plural(count: int, noun: str) -> str:
+    return f'{count} {noun}' if count == 1 else f'{count} {noun}s'
 
 
 # --- --state -------------------------------------------------------------------------------------
@@ -439,6 +583,87 @@ def run_state(stores: Sequence[Store], since: datetime) -> int:
     passed = sum(verdict.passed for verdict in verdicts)
     print(f'{passed} of {len(verdicts)} stores report an active reserve since {when(since)}')
     return 0 if passed == len(verdicts) else STATE_FAILED
+
+
+# --- wait analysis -------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Period:
+    """A time in which every slot was held by a task waiting on the reserve."""
+
+    start: datetime
+    end: datetime
+    runs: frozenset[str | None]
+
+    @property
+    def seconds(self) -> float:
+        return (self.end - self.start).total_seconds()
+
+
+def sweep(waits: Sequence[WaitRow]) -> Iterator[tuple[datetime, tuple[WaitRow, ...]]]:
+    """Each instant at which some wait began or ended, with the waits in progress from then on."""
+    edges = sorted(
+        [(wait.started_at, 1, index) for index, wait in enumerate(waits)]
+        + [(wait.ended_at, 0, index) for index, wait in enumerate(waits)]
+    )
+    active: dict[int, WaitRow] = {}
+    for at, group in itertools.groupby(edges, key=lambda edge: edge[0]):
+        for _, starts, index in group:
+            if starts:
+                active[index] = waits[index]
+            else:
+                active.pop(index, None)
+        yield at, tuple(active.values())
+
+
+def waiting_tasks(active: Iterable[WaitRow]) -> int:
+    return len({wait.task_id for wait in active})
+
+
+def peak_waiting(waits: Sequence[WaitRow]) -> int:
+    return max((waiting_tasks(active) for _, active in sweep(waits)), default=0)
+
+
+def full_periods(waits: Sequence[WaitRow], slots: int) -> list[Period]:
+    """The periods in which at least *slots* distinct tasks waited on the reserve at once."""
+    periods: list[Period] = []
+    opened: tuple[datetime, frozenset[str | None]] | None = None
+    for at, active in sweep(waits):
+        full = waiting_tasks(active) >= slots
+        if full and opened is None:
+            opened = (at, frozenset(wait.run_id for wait in active))
+        elif not full and opened is not None:
+            periods.append(Period(opened[0], at, opened[1]))
+            opened = None
+    return periods
+
+
+def after_restart(period: Period, configs: Iterable[ConfigRow]) -> bool:
+    """Whether *period* began within AFTER_RESTART of the start of a run holding its waits.
+
+    A run's waits never precede its own reserve_config row, so there is no lower bound: a wait's start
+    is its end less a duration rounded to 0.1 s, and may read a few milliseconds before that row.
+    """
+    return any(
+        config.run_id in period.runs and period.start - config.created_at < AFTER_RESTART for config in configs
+    )
+
+
+def unended_starts(starts: Sequence[WaitStart], waits: Sequence[WaitRow], lower: datetime) -> list[WaitStart]:
+    """Per run, the latest starts beyond the waits it recorded ending: waits with no recorded end."""
+    ended = Counter(wait.run_id for wait in waits if wait.started_at >= lower)
+    unended: list[WaitStart] = []
+    for run_id, run_starts in itertools.groupby(sorted(starts, key=_run_then_time), key=lambda s: s.run_id):
+        ordered = list(run_starts)
+        missing = len(ordered) - ended[run_id]
+        if missing > 0:
+            unended += ordered[-missing:]
+    return unended
+
+
+def _run_then_time(start: WaitStart) -> tuple[str, datetime]:
+    return (start.run_id or '', start.created_at)
 
 
 # --- the weekly report ---------------------------------------------------------------------------
@@ -486,6 +711,21 @@ class Report:
 
     def served(self, week: Week) -> list[ServedRow]:
         return [row for reading in self.readings for row in reading.served if week.holds(row.created_at)]
+
+    def waits(self, week: Week) -> list[WaitRow]:
+        return [row for reading in self.readings for row in reading.waits if week.holds(row.ended_at)]
+
+    @property
+    def since(self) -> datetime:
+        return self.weeks[0].start
+
+    @property
+    def lower(self) -> datetime:
+        return self.since - SQL_SLACK
+
+    def active(self, reading: StoreReading) -> bool:
+        reported = reading.reported_since(self.since)
+        return reported is not None and reported.active
 
 
 def build_report(stores: Sequence[Store], weeks: int, now: datetime) -> Report:
@@ -592,6 +832,81 @@ def render_banners(report: Report, week: Week) -> list[str]:
     return lines if drifts else [*lines, 'Schedule drift: none']
 
 
+@dataclass(frozen=True)
+class WaitTally:
+    waits: int = 0
+    seconds: float = 0.0
+
+    def add(self, wait: WaitRow) -> WaitTally:
+        return WaitTally(self.waits + 1, self.seconds + wait.waited_secs)
+
+    def __str__(self) -> str:
+        return f'{plural(self.waits, "wait")}, {hours(self.seconds)}'
+
+
+def wait_tallies(waits: Iterable[WaitRow], key: Callable[[WaitRow], str]) -> dict[str, WaitTally]:
+    tallies: dict[str, WaitTally] = defaultdict(WaitTally)
+    for wait in waits:
+        tallies[key(wait)] = tallies[key(wait)].add(wait)
+    return dict(sorted(tallies.items()))
+
+
+def render_wait_tallies(heading: str, tallies: Mapping[str, WaitTally]) -> list[str]:
+    return [heading, *(f'  {key}: {tally}' for key, tally in tallies.items())] if tallies else [heading, '  0 waits']
+
+
+def render_slots_held(waits: Sequence[WaitRow], slots: int | None, configs: Sequence[ConfigRow]) -> str:
+    task_waits = [wait for wait in waits if wait.holds_a_task_slot]
+    peak = plural(peak_waiting(task_waits), 'waiting task')
+    if slots is None:
+        return f'peak {peak} against a slot count not recorded; every slot held: not known without a slot count'
+    periods = full_periods(task_waits, slots)
+    held = f'every slot held {plural(len(periods), "time")}'
+    if periods:
+        restarted = sum(after_restart(period, configs) for period in periods)
+        held += (
+            f' for {hours(sum(period.seconds for period in periods))}, '
+            f'{restarted} of them within {hours(AFTER_RESTART.total_seconds())} of a restart'
+        )
+    return f'peak {peak} against {plural(slots, "slot")}; {held}'
+
+
+def render_store_waits(report: Report, reading: StoreReading, week: Week) -> str:
+    label = reading.store.label
+    if not report.active(reading):
+        return f'{label}: {NOT_ACTIVE}'
+    waits = [wait for wait in reading.waits if week.holds(wait.ended_at)]
+    unended = [
+        start
+        for start in unended_starts(reading.wait_starts, reading.waits, report.lower)
+        if week.holds(start.created_at)
+    ]
+    return (
+        f'{label}: {plural(len(waits), "wait")}; {render_slots_held(waits, reading.slots, reading.configs)}; '
+        f'{plural(len(unended), "wait")} with no recorded end'
+    )
+
+
+def render_waits(report: Report, week: Week) -> list[str]:
+    waits = report.waits(week)
+    return [
+        *render_wait_tallies(
+            f'Reserve waits on {report.account} (reserve_wait_ended, by project / tier / kind):',
+            wait_tallies((wait for wait in waits if not wait.unclassified), key=lambda wait: wait.group),
+        ),
+        *render_wait_tallies(
+            'Unclassified waits (by store and process):',
+            wait_tallies(
+                (wait for wait in waits if wait.unclassified),
+                key=lambda wait: f'{wait.store} run {wait.run_id}',
+            ),
+        ),
+        'Waits per store (every slot held: distinct waiting tasks >= slots; a restart: '
+        'the reserve_config row of the run holding the waits):',
+        *(f'  {render_store_waits(report, reading, week)}' for reading in report.readings),
+    ]
+
+
 def render_week(report: Report, week: Week) -> list[str]:
     progress = ', in progress' if week.in_progress else ''
     return [
@@ -601,6 +916,7 @@ def render_week(report: Report, week: Week) -> list[str]:
         *render_spend_by_project(report, week),
         *render_banners(report, week),
         *render_spend_by_window(report, week),
+        *render_waits(report, week),
     ]
 
 
