@@ -108,6 +108,14 @@ Work done outside every fixture and test is charged with
 builds the `first_party_tree` parse at collection time this way, so every test
 requesting `first_party_tree` reads as `medium`: "one shared parsed tree".
 
+## Observing what a test is charged
+
+`add_item_observer(config, factory)`, called from `pytest_configure` after
+`arm_cost_class_enforcement`, feeds every costful call charged to a test to the
+observer `factory(item)` made for that test, with the phase or fixture the call
+came through, before enforcement sees it. The census is the first such
+observer. The verify-result cache's per-test observer ζ1 joins the same way.
+
 ## Keeping large and host off the gate
 
 Two mechanisms, the second a check on the first:

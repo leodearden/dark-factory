@@ -260,6 +260,45 @@ def test_the_census_writes_one_row_per_executed_item_under_every_mode(
     }
 
 
+_OBSERVING_CONFTEST = _ARMING_CONFTEST + (
+    '    seen = config.stash.setdefault(SEEN, [])\n'
+    '    df_pytest_cost_class.add_item_observer(\n'
+    '        config, lambda item: lambda call, via: seen.append((item.name, via, call.kind.value)),\n'
+    '    )\n'
+    '\n\nSEEN = __import__("pytest").StashKey()\n'
+    '\n\ndef pytest_unconfigure(config):\n'
+    '    import json, pathlib\n'
+    "    pathlib.Path(config.rootpath, 'seen.json').write_text(json.dumps(config.stash.get(SEEN, [])))\n"
+)
+
+
+@pytest.mark.parametrize('mode', ['off', 'raise'])
+def test_an_item_observer_sees_every_charged_call_with_its_via(
+    inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    monkeypatch.setenv(MODE_ENV, mode)
+    inner.makeconftest(_OBSERVING_CONFTEST)
+    inner.makepyfile(test_inner=_module(
+        f"@pytest.fixture(scope='module')\ndef tree():\n    {_SPAWN}",
+        f'@pytest.mark.medium\ndef test_costly(tree):\n    {_SPAWN}',
+        'def test_quiet():\n    pass',
+    ))
+    inner.runpytest_inprocess().assert_outcomes(passed=2)
+    seen = json.loads((inner.path / 'seen.json').read_text())
+    assert sorted(map(tuple, seen)) == [('test_costly', 'call', 'spawn'), ('test_costly', 'fixture:tree', 'spawn')]
+
+
+def test_an_item_observer_added_before_arming_is_a_usage_error(inner: pytest.Pytester) -> None:
+    inner.makeconftest(
+        'import df_pytest_cost_class\n\n\ndef pytest_configure(config):\n'
+        '    df_pytest_cost_class.add_item_observer(config, lambda item: lambda call, via: None)\n'
+    )
+    inner.makepyfile(test_inner=_module('def test_nothing():\n    pass'))
+    result = inner.runpytest_inprocess()
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    assert 'arm_cost_class_enforcement' in result.stderr.str()
+
+
 _GATE_REFUSAL_MODULE = (
     'from pathlib import Path\n\nimport pytest\n\n\n'
     "def _ran(name):\n    Path(__file__).with_name(f'ran-{name}').touch()\n\n\n"

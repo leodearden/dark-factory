@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 import warnings
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -580,27 +580,32 @@ def gate_refusal_message(nodeid: str, cost_class: CostClass, role: str) -> str:
     )
 
 
+ItemObserver = Callable[[CostfulCall, str], None]
+"""Sees each costful call charged to one item, with the phase or fixture it came through."""
+ItemObserverFactory = Callable[[pytest.Item], ItemObserver]
+
+
 @dataclass
 class _ItemCharge:
-    """One item's costful calls, each with the phase or fixture it came through (its *via*).
+    """One item's costful calls, each fed with its *via* to the item's observers, then held to its class.
 
     *parents* are the item's node ids, nearest first: pytest matches a fixture's
     baseid against them.
     """
 
     nodeid: str
-    path: str
     enforcement: Enforcement
+    observers: tuple[ItemObserver, ...]
     parents: tuple[str, ...]
     param_indices: Mapping[str, int]
-    observed: list[tuple[str, CostfulCall]] = field(default_factory=list)
     fixtures_charged: set[str] = field(default_factory=set)
 
     @classmethod
-    def of(cls, item: pytest.Item, mode: Mode) -> _ItemCharge:
+    def of(cls, item: pytest.Item, mode: Mode, factories: Iterable[ItemObserverFactory]) -> _ItemCharge:
         callspec = getattr(item, 'callspec', None)
         return cls(
-            item.nodeid, str(item.path), Enforcement(item_cost_class(item), mode, item.nodeid),
+            item.nodeid, Enforcement(item_cost_class(item), mode, item.nodeid),
+            observers=tuple(factory(item) for factory in factories),
             parents=tuple(node.nodeid for node in item.iter_parents()),
             param_indices=MappingProxyType(dict(callspec.indices) if callspec is not None else {}),
         )
@@ -609,26 +614,14 @@ class _ItemCharge:
         return functools.partial(self.observe, via=via)
 
     def observe(self, call: CostfulCall, *, via: str) -> None:
-        self.observed.append((via, call))
+        for observer in self.observers:
+            observer(call, via)
         self.enforcement.check(call, f'{self.nodeid} via {via}')
 
     def swallowed_violation(self) -> CostClassViolation:
         messages = (violation_message(self.nodeid, self.enforcement.declared, call)
                     for call in self.enforcement.violations)
         return CostClassViolation('the test caught its own cost-class violations:\n' + '\n'.join(messages))
-
-    def census_row(self) -> dict[str, object]:
-        required = max((call.required for _, call in self.observed), default=CostClass.SMALL)
-        return {
-            'nodeid': self.nodeid,
-            'path': self.path,
-            'declared': self.enforcement.declared.label,
-            'required': required.label,
-            'calls': [
-                {'kind': call.kind.value, 'detail': call.detail, 'required': call.required.label, 'via': via}
-                for via, call in self.observed
-            ],
-        }
 
 
 _ITEM_CHARGE = pytest.StashKey[_ItemCharge]()
@@ -686,9 +679,9 @@ class _FixtureCosts:
 
 
 class _CostClassPlugin:
-    def __init__(self, mode: Mode, census_dir: Path | None) -> None:
+    def __init__(self, mode: Mode) -> None:
         self.mode = mode
-        self.census_dir = census_dir
+        self.item_observer_factories: tuple[ItemObserverFactory, ...] = ()
         self.fixture_costs = _FixtureCosts()
         self.running: _ItemCharge | None = None
 
@@ -722,7 +715,8 @@ class _CostClassPlugin:
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_setup(self, item: pytest.Item) -> Iterator[None]:
-        charge = item.stash[_ITEM_CHARGE] = self.running = _ItemCharge.of(item, self.mode)
+        charge = _ItemCharge.of(item, self.mode, self.item_observer_factories)
+        item.stash[_ITEM_CHARGE] = self.running = charge
         with observing(charge.observer('setup')):
             result = yield
         for argname in item.fixturenames if isinstance(item, pytest.Function) else ():
@@ -753,37 +747,88 @@ class _CostClassPlugin:
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_teardown(self, item: pytest.Item) -> Iterator[None]:
         self.running = None
-        try:
-            with observing():
-                return (yield)
-        finally:
-            charge = item.stash.get(_ITEM_CHARGE, None)
-            if charge is not None and self.census_dir is not None:
-                _append_census_row(self.census_dir, charge.census_row())
+        with observing():
+            return (yield)
 
 
-def _append_census_row(census_dir: Path, row: dict[str, object]) -> None:
-    worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
-    with (census_dir / f'{worker}-{os.getpid()}.jsonl').open('a', encoding='utf-8') as sink:
-        sink.write(json.dumps(row) + '\n')
+@dataclass
+class _CensusRecord:
+    item: pytest.Item
+    calls: list[tuple[str, CostfulCall]] = field(default_factory=list)
+
+    def observe(self, call: CostfulCall, via: str) -> None:
+        self.calls.append((via, call))
+
+    def row(self) -> dict[str, object]:
+        required = max((call.required for _, call in self.calls), default=CostClass.SMALL)
+        return {
+            'nodeid': self.item.nodeid,
+            'path': str(self.item.path),
+            'declared': item_cost_class(self.item).label,
+            'required': required.label,
+            'calls': [
+                {'kind': call.kind.value, 'detail': call.detail, 'required': call.required.label, 'via': via}
+                for via, call in self.calls
+            ],
+        }
+
+
+_CENSUS_RECORD = pytest.StashKey[_CensusRecord]()
+_CENSUS_PLUGIN_NAME = 'df-cost-class-census'
+
+
+class _Census:
+    """The census: one JSONL row per item, written under *census_dir* once the item is torn down."""
+
+    def __init__(self, census_dir: Path) -> None:
+        self.census_dir = census_dir
+
+    def observer_for(self, item: pytest.Item) -> ItemObserver:
+        record = item.stash[_CENSUS_RECORD] = _CensusRecord(item)
+        return record.observe
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_makereport(self, item: pytest.Item) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+        report = yield
+        record = item.stash.get(_CENSUS_RECORD, None)
+        if record is not None and report.when == 'teardown':
+            worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
+            with (self.census_dir / f'{worker}-{os.getpid()}.jsonl').open('a', encoding='utf-8') as sink:
+                sink.write(json.dumps(record.row()) + '\n')
+        return report
 
 
 def arm_cost_class_enforcement(config: pytest.Config) -> None:
     """Hold every test of this session to its cost class, from ``pytest_configure``.
 
     Idempotent, because a session that collects several test roots runs each
-    root's ``pytest_configure``. The mode is resolved once, here.
+    root's ``pytest_configure``. The mode is resolved once, here. Under
+    ``DF_COST_CLASS_CENSUS`` the census is the first item observer.
     """
     if config.pluginmanager.has_plugin(_PLUGIN_NAME):
         return
     mode = resolve_mode(os.environ)
-    census = os.environ.get(CENSUS_ENV)
-    census_dir = Path(census) if census else None
-    if census_dir is not None:
-        census_dir.mkdir(parents=True, exist_ok=True)
     install_interception()
     _install_fixture_value_interception()
-    config.pluginmanager.register(_CostClassPlugin(mode, census_dir), _PLUGIN_NAME)
+    config.pluginmanager.register(_CostClassPlugin(mode), _PLUGIN_NAME)
+    census = os.environ.get(CENSUS_ENV)
+    if census:
+        census_dir = Path(census)
+        census_dir.mkdir(parents=True, exist_ok=True)
+        recorder = _Census(census_dir)
+        config.pluginmanager.register(recorder, _CENSUS_PLUGIN_NAME)
+        add_item_observer(config, recorder.observer_for)
+
+
+def add_item_observer(config: pytest.Config, factory: ItemObserverFactory) -> None:
+    """Feed every item's costful calls to the observer *factory* makes for it, ahead of enforcement.
+
+    Call from ``pytest_configure`` after ``arm_cost_class_enforcement(config)``.
+    """
+    plugin = config.pluginmanager.get_plugin(_PLUGIN_NAME)
+    if not isinstance(plugin, _CostClassPlugin):
+        raise pytest.UsageError('add_item_observer needs arm_cost_class_enforcement(config) to run first')
+    plugin.item_observer_factories = (*plugin.item_observer_factories, factory)
 
 
 _GETFIXTUREVALUE = 'getfixturevalue'
