@@ -103,11 +103,16 @@ Ordering key under `order='arrival'`: `(role_class, plan_arrival, leg_seq)`.
   key set is asserted equal to `shared.verify_admission`'s gated roles (heuristic 11 SPOT;
   INV-5) — `is_gated_role` stays the single authority for *which* roles are gated.
 - `plan_arrival` is per **plan**, not per leg. `run_scoped_verification` caps a plan's
-  concurrent modules with `_fanout_sem` (`max_concurrent_module_verifies`, 4), so a plan's
-  5th module reaches the gate only after an earlier one finishes; a per-leg stamp would send
-  it to the back. A retry inside one `run_verification` call reuses the plan's stamp. A new
-  verify call after a debugger fix is a new plan with a new stamp — no task-level aging (a
-  repeat failer must not own the head of the queue).
+  concurrent modules with `_fanout_sem` (`max_concurrent_module_verifies`, 4), and a module
+  holds its fan-out slot until its whole `run_verification` returns, tail included, so the
+  plan's 5th module reaches the gate only after an earlier module has finished. With the
+  plan's stamp, that leg takes its plan's place among the legs waiting when it arrives; a
+  per-leg stamp would send it behind every later plan already waiting. The gate reserves no
+  turn for a leg that has not arrived (decision 9), so a turn that frees before the leg
+  arrives goes to the next waiter, which can be a later plan's leg. A retry inside one
+  `run_verification` call reuses the plan's stamp. A new verify call after a debugger fix is
+  a new plan with a new stamp — no task-level aging (a repeat failer must not own the head of
+  the queue).
 - **Background promotion**: a background waiter older than `promote_after_secs` is ranked as
   class 0 **with its original `plan_arrival`**. It can never overtake a task that arrived
   before it; it stops being overtaken by tasks that arrived after it. So background is
@@ -163,7 +168,7 @@ Driven through `gate_for(tmp_path)` and the real flock — no patching of privat
 | 2 | same, `order='unordered'`, many trials | every permutation occurs |
 | 3 | background plan arrives before task plan T; slot held | T granted first |
 | 4 | background waiter older than `promote_after_secs`; tasks T1 (older), T2 (younger) waiting | T1, background, T2 |
-| 5 | plan with 6 modules under `_fanout_sem` 4; plan Q arrives after it | the plan's 5th and 6th legs are granted before Q |
+| 5 | `order='arrival'`; plan with 6 modules under `_fanout_sem` 4; plan Q arrives after it and waits | each of the plan's later legs that arrives while Q still waits is granted before Q; a turn that frees before the plan's next leg arrives goes to Q (decision 9) |
 | 6 | a queued waiter is cancelled | it is absent from `snapshot()`; the next waiter is granted; no slot leaks (probe with `wait=False`) |
 | 7 | an admitted waiter is cancelled mid flock poll | turn passes on; the late-acquired flock is released |
 | 8 | `role='merge'` | returns immediately; gate snapshot and executor untouched |
@@ -201,6 +206,20 @@ Driven through `gate_for(tmp_path)` and the real flock — no patching of privat
    (its bash semaphore recorded 58 waits in a month, p50 3 s). Reify has one service class,
    so arrival order is the whole policy there. `REIFY_SLOT_EVENT_LOG` stays off — the new
    events measure the queue that matters.
+9. **Work-conserving gate: a later leg keeps its plan's place only once it is queued**
+   (2026-12-03, task 12537, from esc-12522-1). The gate grants a free slot to the best waiter
+   queued at that moment, under every order, and holds no turn for a plan's legs that are
+   still behind `_fanout_sem`. Declined: reserving a turn for a plan's unarrived legs. It
+   idles a saturated slot, and the gate would have to know each plan's module count.
+   Declined: releasing the fan-out slot when the gated test leg ends. A module's lint/type
+   legs and tail would then run alongside the next module, which breaks the per-worktree
+   bound that `orchestrator/src/orchestrator/verify.py::_module_fanout_semaphore` exists for.
+   The cost is bounded: an unarrived leg can be passed only by turns that free during its
+   plan's tail-plus-head gap, and once it is queued it again ranks ahead of every later
+   plan's waiters. Both halves are pinned at the gate by
+   `orchestrator/tests/test_verify_admission_gate.py::TestArrivalOrder`; the queued half is
+   pinned end to end by
+   `orchestrator/tests/test_verify_admission_order_integration.py::TestPlanEvent::test_a_plans_later_legs_keep_its_place_ahead_of_a_later_plan`.
 
 ## Pre-conditions for activating
 
