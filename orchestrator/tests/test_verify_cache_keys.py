@@ -521,7 +521,7 @@ class TestTreeAndTestKeys:
         assert unit.tier is UnitTier.TEST
 
     def test_a_matching_recording_keys_every_recorded_path(self):
-        unit = _test_key({path: oid for path, oid in zip(_RECORDED.paths, ('f' * 40, 'c' * 40, 'a' * 40))})
+        unit = _test_key({path: oid for path, oid in zip(_RECORDED.paths, ('f' * 40, 'c' * 40, 'a' * 40), strict=True)})
 
         assert unit is not None
         names = {name for name, _value in unit.inputs}

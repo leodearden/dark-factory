@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import itertools
 import posixpath
 import shlex
 from collections.abc import Iterable, Iterator, Mapping
@@ -184,6 +185,22 @@ class RecordedInputs:
     conftest_chain: tuple[tuple[str, str], ...]
     reads: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        for path in self.paths:
+            _require_tree_path(path)
+        for before, path in itertools.pairwise(self.reads):
+            if path <= before:
+                raise ValueError(f'recorded read {path!r} is not after {before!r}: reads are sorted and unique')
+        pinned = {self.test_file[0], *(path for path, _oid in self.conftest_chain)}
+        for path in self.reads:
+            if path in pinned:
+                raise ValueError(f'recorded read {path!r} repeats the test file or a conftest')
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        """The test file, then each conftest, then each read."""
+        return (self.test_file[0], *(path for path, _oid in self.conftest_chain), *self.reads)
+
 
 def test_unit_key(
     nodeid: str,
@@ -195,7 +212,7 @@ def test_unit_key(
     """The per-test key in a tree whose oids are *current_oids*; None when the
     test file or a conftest moved since the recording (A4: re-record, never key).
 
-    Shape only: the recordings come from the per-test tier's recorder.
+    Recordings come from verify_cache/recording.py.
     """
     pinned = (recorded.test_file, *recorded.conftest_chain)
     if any(current_oids[path] != oid for path, oid in pinned):
@@ -205,11 +222,17 @@ def test_unit_key(
         f'test:{nodeid}', UnitTier.TEST, spec_hash,
         (
             *((f'tree:{path}', oid) for path, oid in pinned),
-            *((f'read:{path}', current_oids[path] or ABSENT) for path in dict.fromkeys(recorded.reads)),
+            *((f'read:{path}', current_oids[path] or ABSENT) for path in recorded.reads),
             ('spec', spec_hash),
             *toolchain.as_inputs(),
         ),
     )
+
+
+def _require_tree_path(path: str) -> None:
+    """A recorded path is tree-relative: not absolute, no '..' or empty segment, no newline."""
+    if path.startswith('/') or '\n' in path or any(part in ('', '..') for part in path.split('/')):
+        raise ValueError(f'recorded path {path!r} is not a plain tree-relative path')
 
 
 def _unit_id_fits(tier: UnitTier, unit_id: str) -> bool:
