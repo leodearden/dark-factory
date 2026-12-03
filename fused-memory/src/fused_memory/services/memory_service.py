@@ -31,6 +31,7 @@ from fused_memory.backends.graphiti_client import (
     read_all_valid_edges_checked,
     read_entity_nodes_checked,
 )
+from fused_memory.backends.graphiti_entity_types import entity_types_for
 from fused_memory.backends.llm_token_usage import TokenMeasurement
 from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
@@ -5974,8 +5975,8 @@ class MemoryService:
         # and `ambiguous` reach leaf zeta's `_verify_episode_referents` (task
         # 3671) through `_reconcile_episode_identity` below, INSIDE the
         # identity-lock critical section, so no wrongly-attached state is ever
-        # externally visible between the write and its verification. Nothing
-        # the BACKEND sees changes.
+        # externally visible between the write and its verification. The
+        # backend sees only `entity_types_for(referents.refs)` (task 4876).
         referents = value.referents
         # INV-4 escape: EVERY Graphiti write is bucketed, so the absent and
         # degraded paths are counted rather than silently falling through. See
@@ -6031,6 +6032,7 @@ class MemoryService:
                     reference_time=reference_time,
                     unverified_claim=value.unverified_claim,
                     extraction_category=memory_category,
+                    entity_types=entity_types_for(referents.refs),
                 ),
                 # The only LLM-bearing graphiti path. Deletes and edge updates
                 # spend no LLM, so they stay unprobed rather than journaling a

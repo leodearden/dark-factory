@@ -1253,8 +1253,9 @@ class TestExecuteGraphitiWriteHandsReferentsToZeta:
         assert kwargs['referents'] == (Referent(number='3127'),)
 
     @pytest.mark.asyncio
-    async def test_the_backend_kwargs_are_still_untouched(self, service):
-        """zeta reads the set AFTER the write; the backend never sees it."""
+    async def test_the_backend_sees_only_the_task_entity_type_never_the_set(self, service):
+        """zeta reads the set AFTER the write; the backend never sees it, only
+        the Task entity type the set gates (task 4876)."""
         service._reconcile_episode_identity = AsyncMock(return_value={})
 
         await service._execute_graphiti_write(
@@ -1263,6 +1264,7 @@ class TestExecuteGraphitiWriteHandsReferentsToZeta:
 
         assert service.graphiti.add_episode.call_args[1] == {
             **_TODAYS_BACKEND_KWARGS, 'source': EpisodeType.text,
+            'entity_types': entity_types_for((Referent(number='3127'),)),
         }
 
     @pytest.mark.asyncio
