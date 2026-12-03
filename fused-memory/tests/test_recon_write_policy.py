@@ -714,7 +714,7 @@ class TestGate2CorroborationForwarding:
         def _boom(*args, **kwargs):
             raise RuntimeError('corroboration exploded')
 
-        monkeypatch.setattr(recon_write_policy, 'corroboration_for_task', _boom)
+        monkeypatch.setattr(detector_module, 'corroboration_for_task', _boom)
 
         verdict = await _check(
             'set_task_status',
@@ -726,6 +726,63 @@ class TestGate2CorroborationForwarding:
 
         assert captured['kwargs'].get('corroborated') is None
         assert verdict.is_rejection is False
+
+    async def test_unreadable_corroboration_input_fails_safe_toward_live(
+        self, monkeypatch, tmp_path,
+    ):
+        """FAIL-SAFE — a raising scheduler-state read leaves the negative
+        verdict unknown, which forwards None: the stale heartbeat alone must
+        not let a recon write race a workflow the unread state might name."""
+        captured = self._capture_detector_kwargs(monkeypatch)
+
+        def _unreadable(*args, **kwargs):
+            raise OSError('scheduler_state.json unreadable')
+
+        monkeypatch.setattr(detector_module, 'read_scheduler_state_strict', _unreadable)
+
+        await _check(
+            'set_task_status',
+            task_id='599',
+            project_root=str(tmp_path),
+            live_status='in-progress',
+            task_snapshot=self._snapshot(_STALE_HEARTBEAT),
+        )
+
+        assert captured['kwargs'].get('corroborated') is None
+
+    @pytest.mark.parametrize('live_status', ['pending', 'blocked', 'review'])
+    async def test_non_in_progress_status_performs_no_disk_read(
+        self, monkeypatch, tmp_path, live_status,
+    ):
+        """LAZINESS — the in-progress guard runs before either on-disk read,
+        so a write the gate cannot apply to pays for neither."""
+        self._capture_detector_kwargs(monkeypatch)
+        reads: list[str] = []
+
+        def _recording_read(name):
+            def _read(*args, **kwargs):
+                reads.append(name)
+                return None
+            return _read
+
+        monkeypatch.setattr(
+            detector_module, 'read_scheduler_state_strict',
+            _recording_read('read_scheduler_state_strict'),
+        )
+        monkeypatch.setattr(
+            detector_module, 'orchestrator_started_at',
+            _recording_read('orchestrator_started_at'),
+        )
+
+        await _check(
+            'set_task_status',
+            task_id='599',
+            project_root=str(tmp_path),
+            live_status=live_status,
+            task_snapshot=self._snapshot(_STALE_HEARTBEAT, status=live_status),
+        )
+
+        assert reads == []
 
     async def test_task_metadata_forwarding_is_unchanged_alongside_task_snapshot(
         self, monkeypatch, tmp_path,
@@ -2648,10 +2705,12 @@ class TestInterceptorSetTaskStatusReconCheckOffload:
             return _read
 
         monkeypatch.setattr(
-            recon_write_policy, 'read_scheduler_state', _blocking_read('read_scheduler_state'),
+            detector_module,
+            'read_scheduler_state_strict',
+            _blocking_read('read_scheduler_state_strict'),
         )
         monkeypatch.setattr(
-            recon_write_policy,
+            detector_module,
             'orchestrator_started_at',
             _blocking_read('orchestrator_started_at'),
         )
@@ -2670,7 +2729,7 @@ class TestInterceptorSetTaskStatusReconCheckOffload:
             '599', 'pending', str(tmp_path), agent_id=AGENT_ID,
         )
 
-        assert sorted(reads) == ['orchestrator_started_at', 'read_scheduler_state']
+        assert sorted(reads) == ['orchestrator_started_at', 'read_scheduler_state_strict']
         probe.assert_loop_stayed_free()
 
     @pytest.mark.asyncio
