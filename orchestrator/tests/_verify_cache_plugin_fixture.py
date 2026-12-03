@@ -88,3 +88,53 @@ def outcomes(output: str) -> dict[str, str]:
         if outcome in ('PASSED', 'FAILED', 'ERROR', 'SKIPPED', 'XFAIL', 'XPASS') and '::' in rest:
             found[rest.split(' ')[0]] = outcome
     return found
+
+
+#: A repository whose tests each exercise one recorded input: t1 runs pkg.a,
+#: t2 runs pkg.b and reads plans/x.yaml, t3 spawns git in the repo, t4 is
+#: marked repo_state and t5 is skipped.
+RECORD_FIXTURE_FILES = {
+    'pkg/__init__.py': '',
+    'pkg/a.py': 'def f():\n    return 1\n',
+    'pkg/b.py': 'def g():\n    return 2\n',
+    'plans/x.yaml': 'x: 1\n',
+    'tests/conftest.py': (
+        'import sys\nfrom pathlib import Path\n\n'
+        'sys.path.insert(0, str(Path(__file__).resolve().parent.parent))\n'
+    ),
+    'tests/test_x.py': '''\
+import subprocess
+from pathlib import Path
+
+import pytest
+
+import pkg.a
+import pkg.b
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def test_t1():
+    assert pkg.a.f() == 1
+
+
+def test_t2():
+    assert pkg.b.g() == 2
+    (REPO / 'plans' / 'x.yaml').read_text()
+
+
+def test_t3():
+    subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=REPO, check=True, capture_output=True)
+
+
+@pytest.mark.repo_state
+def test_t4():
+    pass
+
+
+@pytest.mark.skip(reason='fixture')
+def test_t5():
+    pass
+''',
+}
+RECORD_FIXTURE_TEST_FILE = 'tests/test_x.py'

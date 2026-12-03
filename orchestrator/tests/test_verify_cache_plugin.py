@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import subprocess
 from pathlib import Path
 
 import df_verify_cache_plugin as plugin
 import pytest
-from _verify_cache_plugin_fixture import PluginRepo, outcomes
+from _verify_cache_plugin_fixture import RECORD_FIXTURE_FILES, PluginRepo, outcomes
 
 ReadClass = plugin.ReadClass
 
@@ -317,3 +318,97 @@ class TestEnforcement:
         assert done.returncode == 0, done.stdout + done.stderr
         assert set(outcomes(done.stdout).values()) == {'PASSED'}, done.stdout
         assert len(outcomes(done.stdout)) == 6, done.stdout
+
+
+_T = 'tests/test_x.py::test_t'
+
+
+class RecordRepo:
+    def __init__(self, root: Path) -> None:
+        self.repo = PluginRepo.create(root / 'repo', RECORD_FIXTURE_FILES)
+        self._scratch = root
+        self._runs: dict[str, tuple[subprocess.CompletedProcess[str], Path]] = {}
+
+    def run(self, name: str, *args: str) -> tuple[subprocess.CompletedProcess[str], Path]:
+        if name not in self._runs:
+            record_dir = self._scratch / f'record-{name}'
+            env = {plugin.RECORD_ENV: '1', plugin.RECORD_DIR_ENV: str(record_dir), plugin.ROLE_ENV: 'merge'}
+            self._runs[name] = (self.repo.run(env, *args), record_dir)
+        return self._runs[name]
+
+    def shards(self, name: str, *args: str) -> list[tuple[str, dict]]:
+        done, record_dir = self.run(name, *args)
+        assert done.returncode == 0, done.stdout + done.stderr
+        return [(path.name, json.loads(path.read_text())) for path in sorted(record_dir.glob('shard-*.json'))]
+
+    def tests(self, name: str, *args: str) -> dict[str, dict]:
+        records = [test for _name, shard in self.shards(name, *args) for test in shard['tests']]
+        nodeids = [record['nodeid'] for record in records]
+        assert sorted(nodeids) == [f'{_T}{n}' for n in range(1, 6)], nodeids
+        return {record['nodeid']: record for record in records}
+
+
+@pytest.fixture(scope='class')
+def recorded(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
+    return RecordRepo(tmp_path_factory.mktemp('record'))
+
+
+class TestRecordMode:
+    def test_a_recording_session_passes_and_writes_shards_of_the_current_format(self, recorded):
+        shards = recorded.shards('serial')
+
+        assert shards
+        assert {shard['format'] for _name, shard in shards} == {plugin.SHARD_FORMAT}
+
+    def test_each_test_is_recorded_once_under_its_repo_nodeid(self, recorded):
+        assert set(recorded.tests('serial')) == {f'{_T}{n}' for n in range(1, 6)}
+
+    def test_each_test_covers_only_the_code_it_ran(self, recorded):
+        tests = recorded.tests('serial')
+
+        assert 'pkg/a.py' in tests[f'{_T}1']['covered']
+        assert 'pkg/b.py' not in tests[f'{_T}1']['covered']
+        assert 'pkg/b.py' in tests[f'{_T}2']['covered']
+        assert 'pkg/a.py' not in tests[f'{_T}2']['covered']
+
+    def test_a_tracked_read_is_recorded(self, recorded):
+        assert 'plans/x.yaml' in recorded.tests('serial')[f'{_T}2']['reads']
+
+    def test_a_subprocess_in_the_repo_is_recorded_unkeyable_but_not_enforced(self, recorded):
+        t3 = recorded.tests('serial')[f'{_T}3']
+
+        assert len(t3['unkeyable']) == 1
+        assert str(recorded.repo.root) in t3['unkeyable'][0]
+        assert t3['outcome'] == 'passed'
+
+    def test_a_marked_test_and_a_skipped_test_say_so(self, recorded):
+        tests = recorded.tests('serial')
+
+        assert tests[f'{_T}4']['repo_state'] is True
+        assert tests[f'{_T}1']['repo_state'] is False
+        assert tests[f'{_T}5']['outcome'] == 'skipped'
+
+    def test_each_test_names_its_file_and_conftest_chain(self, recorded):
+        for record in recorded.tests('serial').values():
+            assert record['test_file'] == 'tests/test_x.py'
+            assert record['conftests'] == ['conftest.py', 'tests/conftest.py']
+
+    def test_the_session_reads_name_the_root_plugin_and_the_ini_file(self, recorded):
+        shards = recorded.shards('serial')
+
+        assert shards
+        for _name, shard in shards:
+            assert {'df_verify_cache_plugin.py', 'pytest.ini'} <= set(shard['session_reads'])
+
+    def test_each_xdist_worker_writes_its_own_shard_and_each_test_appears_once(self, recorded):
+        shards = recorded.shards('xdist', '-p', 'xdist', '-n', '2')
+
+        assert shards
+        assert all(name.startswith(('shard-gw0-', 'shard-gw1-')) for name, _shard in shards), shards
+        assert set(recorded.tests('xdist', '-p', 'xdist', '-n', '2')) == {f'{_T}{n}' for n in range(1, 6)}
+
+    def test_recording_without_a_record_dir_is_a_usage_error_naming_it(self, recorded):
+        done = recorded.repo.run({plugin.RECORD_ENV: '1'})
+
+        assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
+        assert plugin.RECORD_DIR_ENV in done.stderr
