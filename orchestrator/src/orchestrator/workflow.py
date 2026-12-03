@@ -239,6 +239,7 @@ from orchestrator.review_defects import (
     with_live_defect_records,
 )
 from orchestrator.review_inputs import gather_review_subject
+from orchestrator.review_issue_contract import LocationKind, location_kind_of
 from orchestrator.review_lineage import (
     RetiredReview,
     retire_quarantined_lineages,
@@ -12605,7 +12606,12 @@ class TaskWorkflow:
         amendment pass can't expand the task's lock footprint, and handles
         new files created inside a locked module by construction (a new path
         under a locked module normalizes to the same module key).
+
+        The amender patches code, so a suggestion whose ``location`` is a
+        commit message or a task record this task edited is never in scope; it
+        falls through to the deferral, which holds it (task 8031).
         """
+        suggestions = [s for s in suggestions if location_kind_of(s) is LocationKind.FILE]
         if not suggestions:
             return []
         locked = set(self.modules)
