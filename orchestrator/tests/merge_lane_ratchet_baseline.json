@@ -2119,6 +2119,7 @@
     "orchestrator/tests/test_one_step_variant_boundary.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_orphan_reaper.py": {"patch_targets": [], "private_reads": 23},
     "orchestrator/tests/test_outcome_kind.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_own_work_replay.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_permit_ledger.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_plan_files_rebase_dropped.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_plan_files_touched_merge_commits.py": {"patch_targets": [], "private_reads": 0},
