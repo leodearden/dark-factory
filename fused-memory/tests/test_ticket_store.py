@@ -14,6 +14,7 @@ from test_daemon_connect_consolidation import assert_connection_thread_is_daemon
 from fused_memory.middleware.curation_deferral import BacklogKind, CurationRetryPolicy, DeferReason
 from fused_memory.middleware.ticket_store import (
     CurationBacklog,
+    DedupOutageFiling,
     FailOpenMode,
     OrphanedPendingRecovery,
     TicketStatus,
@@ -1023,6 +1024,96 @@ class TestDedupHealthWindow:
         assert isinstance(health, DedupHealth)
         with pytest.raises(dataclasses.FrozenInstanceError):
             health.resolved = 1  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# dedup_outage_filings — the janitor's durable record of what it last reported
+# ---------------------------------------------------------------------------
+
+
+_FILED_AT = datetime(2026, 11, 24, 12, 3, 0, tzinfo=UTC)
+_BOTH_MODES = frozenset({FailOpenMode.DEGRADED_DECISION, FailOpenMode.ZERO_OUTPUT_HANG})
+
+
+class TestDedupOutageFilings:
+    @pytest.mark.asyncio
+    async def test_a_fresh_store_has_no_filing(self, store):
+        assert await store.last_dedup_outage_filing('proj') is None
+
+    @pytest.mark.asyncio
+    async def test_a_filing_round_trips(self, store):
+        filing = DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        )
+
+        await store.record_dedup_outage_filing('proj', filing)
+        read_back = await store.last_dedup_outage_filing('proj')
+
+        assert read_back == filing
+        assert read_back.filed_at.utcoffset() == timedelta(0)
+
+    @pytest.mark.asyncio
+    async def test_a_second_filing_replaces_the_first(self, store):
+        await store.record_dedup_outage_filing('proj', DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        ))
+        second = DedupOutageFiling(
+            filed_at=_FILED_AT + timedelta(hours=7),
+            fail_open_modes=frozenset({FailOpenMode.CURATOR_UNAVAILABLE}),
+            escalation_id='esc-ticket-janitor-9',
+        )
+
+        await store.record_dedup_outage_filing('proj', second)
+
+        assert await store.last_dedup_outage_filing('proj') == second
+
+    @pytest.mark.asyncio
+    async def test_a_filing_belongs_to_its_project_alone(self, store):
+        await store.record_dedup_outage_filing('a', DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        ))
+
+        assert await store.last_dedup_outage_filing('b') is None
+
+    @pytest.mark.asyncio
+    async def test_a_filing_survives_a_restart(self, tmp_path):
+        db_path = tmp_path / 'tickets.db'
+        filing = DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        )
+        first = TicketStore(db_path)
+        await first.initialize()
+        try:
+            await first.record_dedup_outage_filing('proj', filing)
+        finally:
+            await first.close()
+
+        restarted = TicketStore(db_path)
+        await restarted.initialize()
+        try:
+            assert await restarted.last_dedup_outage_filing('proj') == filing
+        finally:
+            await restarted.close()
+
+    def test_a_naive_filed_at_is_refused(self):
+        naive = datetime(2026, 11, 24, 12, 3, 0)
+
+        with pytest.raises(ValueError) as raised:
+            DedupOutageFiling(
+                filed_at=naive, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+            )
+
+        assert naive.isoformat() in str(raised.value)
+
+    def test_a_filing_without_a_fail_open_mode_is_refused(self):
+        with pytest.raises(ValueError) as raised:
+            DedupOutageFiling(
+                filed_at=_FILED_AT, fail_open_modes=frozenset(),
+                escalation_id='esc-ticket-janitor-3',
+            )
+
+        assert 'fail_open_modes' in str(raised.value)
+        assert 'esc-ticket-janitor-3' in str(raised.value)
 
 
 # ---------------------------------------------------------------------------
