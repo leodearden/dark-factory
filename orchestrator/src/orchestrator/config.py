@@ -59,6 +59,7 @@ from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+from orchestrator.offline_lane_records import LEGACY_COMMANDS, command_key
 from orchestrator.routing import DEFAULT_ALLOWED_MODELS, DEFAULT_LADDER
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.task_priority import PRIORITY_TIERS
@@ -2347,7 +2348,12 @@ class LaneCommand(BaseModel):
     name: str = Field(
         description=(
             'Short, stable identifier for this sub-run, used in the '
-            "``offline-lane: <name> sub-run ...`` log line. Required."
+            "``offline-lane: <name> sub-run ...`` log line. Required. It keys "
+            'the run-record directory, the episode record and the sentinel '
+            'escalation id, so it must be its own '
+            '``offline_lane_records.py::command_key`` (lowercase [a-z0-9] runs '
+            'joined by single hyphens), must not be a legacy leg name, and '
+            'must be unique within ``git.offline_lane_commands``. Checked at load.'
         ),
     )
     command: str = Field(
@@ -2415,6 +2421,23 @@ class LaneCommand(BaseModel):
             'by ``reload_config``.'
         ),
     )
+
+    @field_validator('name', mode='after')
+    @classmethod
+    def _name_is_its_own_record_key(cls, name: str) -> str:
+        if name in LEGACY_COMMANDS:
+            raise ValueError(
+                f'LaneCommand.name {name!r} is reserved for the legacy '
+                f'numeric/infra legs ({sorted(LEGACY_COMMANDS)!r})'
+            )
+        if command_key(name) != name:
+            raise ValueError(
+                f'LaneCommand.name {name!r} must be its own run-record key '
+                f'(lowercase [a-z0-9] runs joined by single hyphens), e.g. '
+                f'{command_key(name)!r}; it keys the run-record directory, the '
+                f'episode record and the sentinel escalation id'
+            )
+        return name
 
 
 class GitConfig(BaseModel):
