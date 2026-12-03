@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -19,6 +20,7 @@ from allowance_reserve_report_fixtures import (
     build_fleet,
     fleet_args,
     project_store_with_config,
+    project_store_with_waits,
     protected_block,
     real_now,
     report_env,
@@ -303,3 +305,57 @@ class TestWeeklyReport:
         previous, current = _weeks(fleet_report.stdout)
         assert _block(previous, 'Protected window on max-h') == ['0 calls']
         assert _block(current, 'Release window on max-h') == ['0 calls']
+
+    def test_waits_by_project_tier_and_kind(self, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        waits = _block(current, 'Reserve waits')
+        assert len(waits) == 1, waits
+        assert waits[0].startswith('alpha / low / task: 2 waits, ')
+        assert _hours_in(waits[0]) > 0
+
+    def test_unclassified_waits_by_store_and_process(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        unclassified = _block(current, 'Unclassified waits')
+        assert len(unclassified) == 1, unclassified
+        assert unclassified[0].startswith(f'{fleet.alpha} run run-a1: 1 wait, ')
+        assert _hours_in(unclassified[0]) > 0
+
+    def test_per_store_peak_against_slots_and_every_slot_held(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        alpha = _store_line(_block(current, 'Waits per store'), fleet.alpha)
+        assert 'peak 2 waiting tasks against 2 slots' in alpha
+        assert 'every slot held 1 time for ' in alpha
+        assert '1 of them within 1 h of a restart' in alpha
+        assert '0 waits with no recorded end' in alpha
+
+    def test_an_active_store_with_no_waits_prints_zero(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        curator = _store_line(_block(current, 'Waits per store'), fleet.curator_store)
+        assert curator.startswith(f'{fleet.curator_store}: 0 waits;')
+
+    def test_a_store_with_no_reserve_says_so_instead_of_a_count(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        beta = _store_line(_block(current, 'Waits per store'), fleet.beta)
+        assert beta == f'{fleet.beta}: reserve not active in this process'
+
+    async def test_a_store_with_no_slot_count_says_it_is_not_recorded(self, tmp_path: Path):
+        now = real_now()
+        gamma = tmp_path / 'gamma'
+        await project_store_with_waits(gamma, tmp_path, now=now, task_ids=('t1', 't2'))
+
+        result = run_report(['--weeks', '1', '--project-root', str(gamma)], {'HOME': str(tmp_path)})
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        line = _store_line(_block(_weeks(result.stdout)[-1], 'Waits per store'), gamma)
+        assert 'peak 2 waiting tasks against a slot count not recorded' in line
+        assert re.search(r'against \d+ slot', line) is None
+
+
+def _hours_in(line: str) -> float:
+    return float(line.rsplit(', ', 1)[1].removesuffix(' h'))
+
+
+def _store_line(block: list[str], store: Path) -> str:
+    lines = [line for line in block if line.startswith(f'{store}:')]
+    assert len(lines) == 1, (store, block)
+    return lines[0]

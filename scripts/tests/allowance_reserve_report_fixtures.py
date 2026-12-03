@@ -316,6 +316,21 @@ async def build_fleet(tmp_path: Path) -> Fleet:
     return fleet
 
 
+async def project_store_with_waits(root: Path, tmp: Path, *, now: datetime, task_ids: Sequence[str]) -> Path:
+    """*root*'s store after low-tier tasks *task_ids* each waited on the reserve together; no scheduler events."""
+    async with attached_gate(
+        runs_db(root), tmp / f'gate-waits-{root.name}', now=now,
+        block=protected_block(now), run_id='run-w1', project_id=root.name,
+    ) as (gate, store):
+        cap_all_but_reserve(gate)
+        await asyncio.gather(
+            *(_frozen_wait(gate, _task(root.name, 'low', task_id, 'implementer'), UNCLASSIFIED_WAIT_SECS)
+              for task_id in task_ids)
+        )
+        await store.written(ReserveEvent.WAIT_ENDED, len(task_ids))
+    return runs_db(root)
+
+
 def fleet_args(fleet: Fleet, weeks: int = 2) -> list[str]:
     return [
         '--weeks', str(weeks),
