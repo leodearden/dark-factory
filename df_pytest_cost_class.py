@@ -156,15 +156,18 @@ def _is_assignment(word: str) -> bool:
 
 
 def _classify_program(argv: Sequence[str], *, path_env: str, repo_root: Path, temp_root: Path) -> CostClass:
+    """A fake (a file under *temp_root*) costs a spawn, never the tool it stands in for.
+
+    An unresolvable toolchain stays large: another host may have it.
+    """
     name = os.path.basename(argv[0])
+    found = shutil.which(argv[0], path=path_env)
+    resolved = None if found is None else Path(found).resolve()
+    faked = resolved is not None and _is_under(resolved, temp_root)
     if name in LARGE_EXECUTABLES or _python_module(argv) in LARGE_PYTHON_MODULES:
-        return CostClass.LARGE
-    if name in HOST_EXECUTABLES:
-        found = shutil.which(argv[0], path=path_env)
-        if found is not None:
-            resolved = Path(found).resolve()
-            if not (_is_under(resolved, temp_root) or _is_under(resolved, repo_root)):
-                return CostClass.HOST
+        return CostClass.MEDIUM if faked else CostClass.LARGE
+    if name in HOST_EXECUTABLES and resolved is not None and not (faked or _is_under(resolved, repo_root)):
+        return CostClass.HOST
     return CostClass.MEDIUM
 
 

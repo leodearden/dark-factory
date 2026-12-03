@@ -104,6 +104,23 @@ class TestClassifySpawn:
         assert _spawn([name, 'run', 'x'], roots) is CostClass.LARGE
         assert _spawn([f'/opt/somewhere/bin/{name}'], roots) is CostClass.LARGE
 
+    @pytest.mark.parametrize('name', ['uv', 'pytest', 'cargo'])
+    def test_a_toolchain_name_resolving_to_a_fake_under_temp_is_medium(
+        self, name: str, roots: dict[str, Path],
+    ) -> None:
+        fake = _executable(roots['temp'], name)
+        _executable(roots['host_bin'], name)
+        path_env = f'{roots["temp"]}:{roots["host_bin"]}'
+        assert _spawn([name, 'run'], roots, path_env=path_env) is CostClass.MEDIUM
+        assert _spawn([str(fake), 'run'], roots) is CostClass.MEDIUM
+        assert _spawn(['bash', '-c', f'{name} run x'], roots, path_env=path_env) is CostClass.MEDIUM
+
+    @pytest.mark.parametrize('where', ['host_bin', 'repo'])
+    def test_a_toolchain_name_resolving_outside_temp_is_large(self, where: str, roots: dict[str, Path]) -> None:
+        real = _executable(roots[where], 'uv')
+        assert _spawn(['uv', 'run'], roots, path_env=str(roots[where])) is CostClass.LARGE
+        assert _spawn([str(real), 'run'], roots) is CostClass.LARGE
+
     @pytest.mark.parametrize('module', ['pytest', 'pyright'])
     def test_python_dash_m_of_a_toolchain_module_is_large(self, module: str, roots: dict[str, Path]) -> None:
         assert _spawn(['/repo/.venv/bin/python3.13', '-m', module, 'tests/'], roots) is CostClass.LARGE

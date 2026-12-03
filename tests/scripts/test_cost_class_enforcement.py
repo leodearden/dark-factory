@@ -166,12 +166,17 @@ class TestHigherClasses:
             assert subprocess.run([sys.executable, '-c', 'pass'], check=False).returncode == 0
         assert scope.violations == []
 
-    def test_a_medium_scope_refuses_a_toolchain_spawn(self, fake_uv_path: str) -> None:
+    def test_a_medium_scope_refuses_a_toolchain_spawn(self) -> None:
         with _raising(MEDIUM), pytest.raises(CostClassViolation, match='requires large'):
-            subprocess.run(['uv', 'run'], env={'PATH': fake_uv_path}, check=False)
+            subprocess.run([sys.executable, '-m', 'pytest', '--version'], check=False)
 
-    def test_a_large_scope_runs_the_toolchain(self, fake_uv_path: str) -> None:
+    def test_a_large_scope_runs_the_toolchain(self) -> None:
         with _raising(LARGE) as scope:
+            assert subprocess.run([sys.executable, '-m', 'pytest', '--version'], check=False).returncode == 0
+        assert scope.violations == []
+
+    def test_a_medium_scope_runs_a_faked_toolchain(self, fake_uv_path: str) -> None:
+        with _raising(MEDIUM) as scope:
             assert subprocess.run(['uv', 'run'], env={'PATH': fake_uv_path}, check=False).returncode == 0
         assert scope.violations == []
 
