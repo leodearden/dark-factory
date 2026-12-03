@@ -1069,6 +1069,14 @@ _BRANCH_FINAL_MERGE_OUTCOMES: frozenset[WorkflowOutcome] = frozenset({
     WorkflowOutcome.DONE,
 })
 
+def _suggestion_batch(suggestions: list[dict]) -> ReviewAggregation:
+    """A suggestions-only aggregation, the shape the suggestion routers take."""
+    return ReviewAggregation(
+        has_blocking_issues=False, blocking_issues=[], suggestions=suggestions,
+        reviews={}, reviewer_errors=[],
+    )
+
+
 # The most follow-up sessions one workflow run starts, each only to brief a
 # contested scope request no writer received
 # (TaskWorkflow._brief_contested_scope_drift).
@@ -4309,13 +4317,30 @@ class TaskWorkflow:
         return ReviewedTip(head, fork_point)
 
     async def _flush_deferred_suggestions(self, reviewed: ReviewedTip) -> None:
-        """Route the deferred review suggestions, never blocking the DONE tail or the train hand-off."""
+        """Route the deferred review suggestions, never blocking the DONE tail or the train hand-off.
+
+        Nothing retries the flush, so one that raises files what the queue
+        holds for steward triage and leaves the queue on disk.
+        """
         try:
             await self._route_deferred_review_suggestions(reviewed)
         except Exception:
             logger.warning(
                 'Task %s: flushing the deferred review suggestions failed; the '
-                'queue stays on disk',
+                'queue stays on disk and is filed for steward triage',
+                self.task_id, exc_info=True,
+            )
+            await self._escalate_unflushed_suggestions()
+
+    async def _escalate_unflushed_suggestions(self) -> None:
+        """File the deferred queue's latest raises for steward triage; a failure is only logged."""
+        try:
+            queued = latest_raises(self._read_deferred_queue())
+            await self._escalate_suggestions(_suggestion_batch([e.suggestion for e in queued]))
+        except Exception:
+            logger.warning(
+                'Task %s: filing the unflushed review suggestions for steward '
+                'triage failed too',
                 self.task_id, exc_info=True,
             )
 
@@ -19457,13 +19482,9 @@ class TaskWorkflow:
             await self._note_unfiled_suggestions(rewritten)
         disposition = SuggestionDisposition.NOT_FILED
         if fileable:
-            disposition = await self._route_review_suggestions_to_curator(ReviewAggregation(
-                has_blocking_issues=False,
-                blocking_issues=[],
-                suggestions=[e.suggestion for e in fileable],
-                reviews={},
-                reviewer_errors=[],
-            ))
+            disposition = await self._route_review_suggestions_to_curator(
+                _suggestion_batch([e.suggestion for e in fileable]),
+            )
         self.artifacts.clear_deferred_suggestions()
         logger.info(
             'Task %s: flushed %d deferred review suggestion(s) at %s: %d filed, '
@@ -19500,8 +19521,9 @@ class TaskWorkflow:
         the whole batch is bounded by
         ``orchestrator.curator_submit.BATCH_DEADLINE_SECS``.
         The in-instance hash is recorded only after full delivery, so DEDUPED
-        means "already delivered" and a re-entry retries a batch that did not
-        land.
+        means "already delivered".  Nothing retries the merge-time flush, so
+        the suggestions that hold no ticket are filed for steward triage
+        through ``_escalate_suggestions``.
 
         Cross-submission dedup is handled by the curator R4 gate
         ``_check_escalation_idempotency`` which matches
@@ -19574,11 +19596,17 @@ class TaskWorkflow:
             for suggestion in suggestions
         ])
         if not result.all_delivered:
+            undelivered = [
+                suggestion
+                for suggestion, outcome in zip(suggestions, result.outcomes, strict=True)
+                if outcome.failure is not None
+            ]
             logger.warning(
                 'Task %s: %d of %d review suggestion(s) hold no curator ticket '
-                '(hash=%s)',
-                task_id, len(result.failures), len(suggestions), content_hash,
+                '(hash=%s); filing them for steward triage',
+                task_id, len(undelivered), len(suggestions), content_hash,
             )
+            await self._escalate_suggestions(_suggestion_batch(undelivered))
             return SuggestionDisposition.UNDELIVERED
         self._last_routed_suggestion_hash = content_hash
         logger.info(
@@ -19591,8 +19619,8 @@ class TaskWorkflow:
     async def _escalate_suggestions(self, reviews) -> None:
         """Submit review suggestions as an info escalation for steward triage.
 
-        Retained as the steward-escalation fallback even though the primary
-        call site now routes via ``_route_review_suggestions_to_curator``.
+        The fallback for suggestions the curator intake did not take: no MCP
+        transport, no curator ticket, or a merge-time flush that raised.
         The dedup helpers are shared with the curator path — both sites import
         from ``orchestrator.review_suggestions.dedup``.
         """

@@ -392,18 +392,18 @@ class TestRouteReviewSuggestionsToCurator:
 
     @pytest.mark.asyncio
     async def test_escalation_queue_never_touched(self):
-        """escalation_queue.submit must never be called by the curator path."""
+        """A batch the curator took in full never reaches escalation_queue.submit."""
         suggestions = self._suggestions()
         queue = MagicMock()
         wf = _make_workflow(escalation_queue=queue)
 
         with patch('httpx.AsyncClient.post', new_callable=AsyncMock) as mock_post:
-            mock_post.return_value = MagicMock(
-                status_code=200,
-                json=lambda: {'result': {'ticket': 'tkt-1'}},
+            mock_post.return_value = _ticket_response()
+            disposition = await wf._route_review_suggestions_to_curator(
+                _fake_reviews(suggestions),
             )
-            await wf._route_review_suggestions_to_curator(_fake_reviews(suggestions))
 
+        assert disposition == SuggestionDisposition.CURATOR
         queue.submit.assert_not_called()
 
     @pytest.mark.asyncio
@@ -787,6 +787,27 @@ class TestRouteReviewSuggestionsDisposition:
             and wf.task_id in r.args
             for r in caplog.records
         )
+
+    @pytest.mark.asyncio
+    async def test_only_the_suggestions_without_a_ticket_go_to_steward_triage(self):
+        queue = MagicMock()
+        queue.make_id.return_value = 'esc-42-0'
+        queue.get_by_task.return_value = []
+        wf = _make_workflow(escalation_queue=queue)
+        landed, refused = review_issue('landed'), review_issue('refused')
+        post = AsyncMock(return_value=_batch_result(delivered=1, failed=1))
+
+        with patch.object(wf, '_post_submit_tasks', post):
+            disposition = await wf._route_review_suggestions_to_curator(
+                review_aggregation([], [landed, refused])
+            )
+
+        assert disposition == SuggestionDisposition.UNDELIVERED
+        queue.submit.assert_called_once()
+        [filed] = queue.submit.call_args.args
+        assert (filed.category, filed.severity) == ('review_suggestions', 'info')
+        assert refused['description'] in filed.detail
+        assert landed['description'] not in filed.detail
 
     @pytest.mark.asyncio
     async def test_identical_reentry_after_undelivered_is_resubmitted(self):

@@ -191,7 +191,8 @@ async def test_esc_4223_1_shape_one_blocking_eight_suggestions(tmp_path: Path):
 
 
 async def test_refused_submissions_at_the_flush_are_undelivered(tmp_path: Path):
-    """A submit_task the server refused holds no ticket, so the flush must not say curator."""
+    """A submit_task the server refused holds no ticket: the flush says undelivered and
+    files the refused suggestions for steward triage, since nothing retries the flush."""
     queue = EscalationQueue(tmp_path / 'esc')
     suggestions = [review_issue('s1'), review_issue('s2')]
     refusal = {'error': 'backlog full', 'error_type': 'BacklogFull'}
@@ -210,6 +211,10 @@ async def test_refused_submissions_at_the_flush_are_undelivered(tmp_path: Path):
     assert '[suggestions → deferred]' in esc.summary
     for suggestion in suggestions:
         assert suggestion['description'] in esc.detail
+    [miss] = [e for e in queue.get_by_task(TASK_ID) if e.category == 'review_suggestions']
+    assert (miss.severity, miss.status) == ('info', 'pending')
+    for suggestion in suggestions:
+        assert suggestion['description'] in miss.detail
 
 
 async def test_same_instance_identical_reentry_is_filed_once_at_the_flush(tmp_path: Path):

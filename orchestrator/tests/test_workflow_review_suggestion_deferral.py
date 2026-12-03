@@ -18,6 +18,7 @@ from _git_fixtures import seed_repo
 from _orch_helpers import pydantic_spec
 from _review_fixtures import review_aggregation, review_issue
 from _review_loop_harness import review_loop_workflow
+from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -488,6 +489,25 @@ class TestMergeAndFinaliseFlushesTheQueue:
 
         assert outcome is WorkflowOutcome.DONE
         merge.finalise.assert_awaited_once()
+
+    async def test_a_failing_flush_files_the_queue_for_steward_triage_and_keeps_it(
+        self, tmp_path,
+    ):
+        merge = _MergeScene(tmp_path, None)
+        merge.flush.side_effect = RuntimeError('curator down')
+        queue = EscalationQueue(tmp_path / 'esc')
+        merge.wf.escalation_queue = queue
+        queued = DeferredSuggestion(review_issue('alpha'), 'H').to_record()
+        assert merge.wf.artifacts is not None
+        merge.wf.artifacts.append_deferred_suggestions([queued])
+
+        outcome = await merge.run()
+
+        assert outcome is WorkflowOutcome.DONE
+        [filed] = [e for e in queue.get_by_task('42') if e.category == 'review_suggestions']
+        assert (filed.severity, filed.status) == ('info', 'pending')
+        assert review_issue('alpha')['description'] in filed.detail
+        assert _queue(merge.wf) == [queued]
 
 
 def _locked_module_suggestion(**overrides: str) -> dict:

@@ -18,7 +18,8 @@ class SuggestionDisposition(StrEnum):
     curator ticket.
     UNDELIVERED: ``submit_task`` was attempted but at least one suggestion
     got no curator ticket; a WARNING per suggestion names the reason, and the
-    ``review_issues`` detail carries the content.
+    ones without a ticket are filed as a ``review_suggestions`` info
+    escalation for steward triage.
     ESCALATION_QUEUE: no MCP transport, so the batch was filed as an info
     escalation for steward triage.
     DROPPED: no MCP transport and no escalation queue; only a WARNING log
