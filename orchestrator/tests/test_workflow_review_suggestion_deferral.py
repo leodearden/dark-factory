@@ -17,6 +17,7 @@ import pytest
 from _git_fixtures import seed_repo
 from _orch_helpers import pydantic_spec
 from _review_fixtures import review_aggregation, review_issue
+from _review_loop_harness import review_loop_workflow
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -438,3 +439,46 @@ class TestMergeAndFinaliseFlushesTheQueue:
 
         assert outcome is WorkflowOutcome.DONE
         merge.finalise.assert_awaited_once()
+
+
+def _locked_module_suggestion(**overrides: str) -> dict:
+    """A suggestion located in ``src/foo``, the module the review-loop task holds a lock for."""
+    return {**review_issue('bar'), 'location': 'src/foo/bar.py:3', **overrides}
+
+
+async def _review_loop_over(tmp_path: Path, suggestion: dict) -> TaskWorkflow:
+    wf = review_loop_workflow(tmp_path, modules=['src/foo'])
+    wf._review = AsyncMock(return_value=review_aggregation([], [suggestion]))
+    await wf._execute_verify_review_loop()
+    return wf
+
+
+def _deferred(wf: TaskWorkflow) -> list[dict]:
+    defer = wf._defer_review_suggestions
+    assert isinstance(defer, AsyncMock)
+    return [s for call in defer.await_args_list for s in call.args[0].suggestions]
+
+
+@pytest.mark.asyncio
+class TestTheAmenderIsOnlyHandedCode:
+    async def test_a_code_suggestion_in_a_locked_module_is_amended(self, tmp_path):
+        suggestion = _locked_module_suggestion()
+
+        wf = await _review_loop_over(tmp_path, suggestion)
+
+        amend = wf._amend
+        assert isinstance(amend, AsyncMock)
+        amend.assert_awaited()
+        assert amend.await_args is not None
+        in_scope, _round = amend.await_args.args
+        assert suggestion in in_scope
+
+    async def test_a_commit_message_suggestion_is_deferred_not_amended(self, tmp_path):
+        suggestion = _locked_module_suggestion(location_kind='commit_message')
+
+        wf = await _review_loop_over(tmp_path, suggestion)
+
+        amend = wf._amend
+        assert isinstance(amend, AsyncMock)
+        amend.assert_not_awaited()
+        assert _deferred(wf) == [suggestion]
