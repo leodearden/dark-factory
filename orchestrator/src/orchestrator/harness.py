@@ -19447,7 +19447,7 @@ class Harness:
                 pause_class, reason,
             )
             return False, 'class may not halt — halt not re-asserted'
-        return True, 'predicate still holds or is not re-checkable'
+        return True, 'class may halt — re-asserted'
 
     # ------------------------------------------------------------------ #
     # Digest + EWA trip (task 1327)                                       #

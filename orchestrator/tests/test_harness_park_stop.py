@@ -94,7 +94,7 @@ class TestHarnessPauseScheduler:
     async def test_non_ewa_pause_also_persists_ewa_value(self, tmp_path: Path) -> None:
         """Every pause class records the EWA — it is evidence, not a trip flag.
 
-        The restore-time predicate keys on the pause class, never on the
+        The restore-time decision keys on the pause class, never on the
         presence of a value.  So a park-stop pause records the EWA too: it is forensic context for the
         operator reading the row, and recording it uniformly is what makes the
         evidence-vs-halt split structural to pause_scheduler rather than
@@ -304,7 +304,9 @@ class TestHarnessRestartPersistence:
         return cls._harness_over(tmp_path, seeder, threshold), seeder
 
     @pytest.mark.asyncio
-    async def test_non_ewa_pause_never_consults_predicate(self, tmp_path: Path) -> None:
+    async def test_park_stop_pause_is_reasserted_whatever_the_stored_ewa(
+        self, tmp_path: Path,
+    ) -> None:
         """A park-stop pause is restored blind even with a low stored EWA.
 
         Honours task 3328's 'Non-5xx park-stop pauses NEVER auto-resume': the
@@ -320,6 +322,11 @@ class TestHarnessRestartPersistence:
         assert harness.scheduler.is_paused is True, (
             'A park-stop halt must be restored blind regardless of the stored EWA'
         )
+        assert harness.event_store is not None
+        [restored] = _query_events(harness.event_store, 'scheduler_pause_restored')
+        payload = json.loads(restored['data'])
+        assert payload['reasserted'] is True
+        assert payload['disposition'] == 'class may halt — re-asserted'
         assert seeder.load_scheduler_pause('dark_factory') is not None
         assert harness._restored_pause_reason == 'park-stop: 5 blocked'
         assert harness.scheduler.pause_class is PauseClass.PARK_STOP
