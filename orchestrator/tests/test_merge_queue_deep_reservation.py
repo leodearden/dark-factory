@@ -29,6 +29,7 @@ from _merge_lane_fakes import (
     FakeClock,
     FakeRemoteRunner,
     FakeVerifier,
+    LaneRun,
     VerifyScript,
     fails,
     hangs_until,
@@ -711,6 +712,7 @@ class _Lane:
     lane: MergeLane
     queue: asyncio.Queue[Any]
     clock: FakeClock
+    lane_run: LaneRun
 
     def put(self, *requests: MergeRequest) -> None:
         for request in requests:
@@ -729,8 +731,8 @@ async def _running(
         speculation_depth=speculation_depth, remote_runners=remotes,
         event_store=scene.events,
     )
-    async with running_lane(lane, stop_timeout=stop_timeout):
-        yield _Lane(lane, queue, clock)
+    async with running_lane(lane, stop_timeout=stop_timeout) as lane_run:
+        yield _Lane(lane, queue, clock, lane_run)
 
 
 async def _requests(scene: _Scene, *names: str) -> dict[str, MergeRequest]:
@@ -771,9 +773,9 @@ class TestDTheLookAheadWaitsForTheChainDecision:
             scene, verifier=verifier, remotes=remotes, speculation_depth=3,
         ) as run:
             run.put(reqs['H'])
-            await wait_responsive(head_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='H verify under way on head-host')
+            await run.lane_run.reaches(head_entered, label='H verify under way on head-host', unresolved=(reqs['H'],))
             run.put(reqs['S'], reqs['S1'], reqs['S2'])
-            await wait_responsive(s_entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label="S's tip verify under way")
+            await run.lane_run.reaches(s_entered, label="S's tip verify under way", unresolved=tuple(reqs[n] for n in ('H', 'S', 'S1', 'S2')))
             rows = [(r['owner_task_id'], r['link_task_ids']) for r in _reservations(run.lane)]
             assert rows == [('S', ['S1', 'S2'])]
             assert run.lane.unfrozen_suffix() == (reqs['S1'].request_id, reqs['S2'].request_id)
