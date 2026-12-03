@@ -1,8 +1,8 @@
 """Tests for _lint_cli.py, the CLI, pragma and per-file debt-budget contract shared by the fused-memory/scripts/check_*.py lints.
 
 Drives only the public surface: ``Violation``, ``exemption_pattern``,
-``is_exempted``, ``discover_files``, ``run_cli``, ``DebtEntry``, ``DebtBaseline``
-and ``apply_debt_budget``.  ``run_cli`` is exercised with a stub
+``is_exempted``, ``discover_files``, ``run_cli``, ``DebtEntry``, ``DebtBaseline``,
+``apply_debt_budget`` and ``DebtAudit``.  ``run_cli`` is exercised with a stub
 ``find_violations``, and the budget with stub message builders, so these tests
 pin the shared machinery, not any one checker's rule.
 """
@@ -511,3 +511,170 @@ class TestApplyDebtBudget:
                 apply_debt_budget([], None, _builder, filename=_BUDGETED_FILE, **others)
         with pytest.raises(TypeError):
             apply_debt_budget([], None, _BUDGETED_FILE, _builder, _builder)
+
+
+def _stale_msg(entry) -> str:
+    return f'stub stale row {entry.key} with budget {entry.budget}'
+
+
+class TestRunCliDebtAudit:
+    """A DIRECTORY scan reports each debt row that resolves under it but names no file the scan read.
+
+    Rows are anchored at the audit's root, so a scan of a directory outside that
+    root sees no rows; explicit file arguments never know a directory's whole
+    population, so they are never audited.
+    """
+
+    _GONE = 'pkg/tests/test_gone.py'
+
+    @staticmethod
+    def _repo(tmp_path: Path) -> Path:
+        root = tmp_path / 'repo'
+        (root / 'pkg' / 'tests').mkdir(parents=True)
+        (root / 'pkg' / 'tests' / 'test_kept.py').write_text('fine\n')
+        return root
+
+    @staticmethod
+    def _audit(root: Path, debt: dict[str, int]):
+        return _lint_cli.DebtAudit(_baseline(debt), root, _stale_msg)
+
+    def test_a_row_naming_no_scanned_file_under_the_directory_is_reported_at_line_one(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys
+    ):
+        root = self._repo(tmp_path)
+        directory = root / 'pkg' / 'tests'
+        audit = self._audit(root, {self._GONE: 2})
+
+        assert _run([str(directory)], finder, debt_audits=(audit,)) == 1
+        assert capsys.readouterr().out.splitlines() == [
+            f'{directory}/test_gone.py:1:0: {_stale_msg(_lint_cli.DebtEntry(self._GONE, 2))}'
+        ]
+
+    def test_the_reported_path_is_spelled_from_the_directory_argument_as_given(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys, monkeypatch
+    ):
+        """A cwd-relative invocation, the package lint's own form, prints the repo-relative row path."""
+        root = self._repo(tmp_path)
+        monkeypatch.chdir(root)
+        audit = self._audit(root, {self._GONE: 2})
+
+        assert _run(['pkg/tests'], finder, debt_audits=(audit,)) == 1
+        assert capsys.readouterr().out.splitlines() == [
+            f'{self._GONE}:1:0: {_stale_msg(_lint_cli.DebtEntry(self._GONE, 2))}'
+        ]
+
+    def test_a_row_whose_file_is_scanned_leaves_the_exit_code_to_find_violations(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys
+    ):
+        root = self._repo(tmp_path)
+        audit = self._audit(root, {'pkg/tests/test_kept.py': 1})
+
+        assert _run([str(root / 'pkg' / 'tests')], finder, debt_audits=(audit,)) == 0
+        assert capsys.readouterr().out == ''
+
+    def test_a_row_outside_every_scanned_directory_is_silent(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys
+    ):
+        root = self._repo(tmp_path)
+        audit = self._audit(root, {'other/tests/test_elsewhere.py': 1})
+
+        assert _run([str(root / 'pkg' / 'tests')], finder, debt_audits=(audit,)) == 0
+        assert capsys.readouterr().out == ''
+
+    def test_a_directory_outside_the_audit_root_sees_no_rows(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys
+    ):
+        """A tmp-dir scan sharing a row's trailing components must not inherit the live baseline."""
+        root = self._repo(tmp_path)
+        foreign = tmp_path / 'scratch' / 'pkg' / 'tests'
+        foreign.mkdir(parents=True)
+        (foreign / 'test_kept.py').write_text('fine\n')
+        audit = self._audit(root, {self._GONE: 2})
+
+        assert _run([str(foreign)], finder, debt_audits=(audit,)) == 0
+        assert capsys.readouterr().out == ''
+
+    def test_explicit_file_arguments_are_never_audited(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys
+    ):
+        """The pre-commit hook hands over staged files, which cannot vouch for a directory's population."""
+        root = self._repo(tmp_path)
+        audit = self._audit(root, {self._GONE: 2})
+
+        assert _run([str(root / 'pkg' / 'tests' / 'test_kept.py')], finder, debt_audits=(audit,)) == 0
+        assert capsys.readouterr().out == ''
+
+    def test_an_existing_file_the_scan_does_not_read_is_stale_too(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys
+    ):
+        """A discovered file that *is_scannable* rejects is never read, so its row grandfathers nothing real."""
+        root = self._repo(tmp_path)
+        skipped = 'pkg/tests/test_skipped.py'
+        (root / skipped).write_text('fine\n')
+        audit = self._audit(root, {skipped: 1})
+
+        exit_code = _run(
+            [str(root / 'pkg' / 'tests')],
+            finder,
+            debt_audits=(audit,),
+            is_scannable=lambda f: Path(f).name != 'test_skipped.py',
+        )
+
+        assert exit_code == 1
+        assert capsys.readouterr().out.splitlines() == [
+            f'{root / skipped}:1:0: {_stale_msg(_lint_cli.DebtEntry(skipped, 1))}'
+        ]
+
+    @pytest.mark.parametrize(
+        'directory_args',
+        [['pkg', 'pkg/tests'], ['pkg/tests', 'pkg'], ['pkg/tests', 'pkg/tests']],
+        ids=['parent-then-child', 'child-then-parent', 'repeated'],
+    )
+    def test_a_row_under_several_directory_arguments_is_reported_once(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys, monkeypatch, directory_args: list[str]
+    ):
+        root = self._repo(tmp_path)
+        monkeypatch.chdir(root)
+        audit = self._audit(root, {self._GONE: 2})
+
+        assert _run(directory_args, finder, debt_audits=(audit,)) == 1
+        assert capsys.readouterr().out.splitlines() == [
+            f'{self._GONE}:1:0: {_stale_msg(_lint_cli.DebtEntry(self._GONE, 2))}'
+        ]
+
+    def test_a_row_under_several_directory_arguments_is_spelled_from_the_first(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys, monkeypatch
+    ):
+        root = self._repo(tmp_path)
+        monkeypatch.chdir(root)
+        audit = self._audit(root, {self._GONE: 2})
+
+        assert _run([str(root / 'pkg'), 'pkg/tests'], finder, debt_audits=(audit,)) == 1
+        assert capsys.readouterr().out.splitlines() == [
+            f'{root / self._GONE}:1:0: {_stale_msg(_lint_cli.DebtEntry(self._GONE, 2))}'
+        ]
+
+    def test_stale_lines_sort_among_the_scans_own_violations_and_every_audit_reports(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys
+    ):
+        root = self._repo(tmp_path)
+        directory = root / 'pkg' / 'tests'
+        (directory / 'test_kept.py').write_text('BAD\n')
+        nested = 'pkg/tests/sub/test_nested_gone.py'
+        audits = (self._audit(root, {self._GONE: 2}), self._audit(root, {nested: 3}))
+
+        assert _run([str(directory)], finder, debt_audits=audits) == 1
+        assert capsys.readouterr().out.splitlines() == [
+            f'{directory}/sub/test_nested_gone.py:1:0: {_stale_msg(_lint_cli.DebtEntry(nested, 3))}',
+            f'{directory}/test_gone.py:1:0: {_stale_msg(_lint_cli.DebtEntry(self._GONE, 2))}',
+            _ruff_line(directory / 'test_kept.py', 1, 0),
+        ]
+
+
+class TestDebtBaselineEntries:
+    def test_entries_enumerates_every_row_once(self):
+        debt = {_MERGE_QUEUE_KEY: 6, 'fused-memory/tests/test_merge_queue.py': 0, 'a/test_b.py': 2}
+
+        entries = _baseline(debt).entries()
+
+        assert sorted(entries) == sorted(_lint_cli.DebtEntry(key, budget) for key, budget in debt.items())
