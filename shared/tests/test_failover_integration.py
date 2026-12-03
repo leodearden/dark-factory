@@ -808,10 +808,10 @@ class TestCostTrackingIntegration:
 
         cost_store.save_account_event.assert_not_awaited()
 
-        cost_store.save_invocation.assert_awaited_once()
-        inv_kwargs = cost_store.save_invocation.call_args.kwargs
-        assert inv_kwargs['cost_usd'] == 0.5
-        assert inv_kwargs['capped'] is False
+        rows = [c.kwargs for c in cost_store.save_invocation.await_args_list]
+        assert [r['account_name'] for r in rows] == ['A', 'B']
+        assert rows[-1]['cost_usd'] == 0.5
+        assert rows[-1]['capped'] is False
 
     async def test_no_cap_hit_only_save_invocation(self):
         """No cap hit -> save_invocation called, save_account_event not called."""
