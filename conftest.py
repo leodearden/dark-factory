@@ -18,6 +18,7 @@ import pytest
 if str(_ROOT := Path(__file__).parent) not in sys.path:
     sys.path.append(str(_ROOT))
 
+from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_fleet_dir_isolation,
     arm_leaked_drain_process_guard,
@@ -52,6 +53,7 @@ def pytest_configure(config):
     """
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
 
