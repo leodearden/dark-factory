@@ -1303,6 +1303,7 @@ class WorkflowMetrics:
     # (task 2360, reify comprehensive review finding #1).
     progress_resume_total: int = 0
     verify_attempts: int = 0
+    # Replans completed in this dispatch only; task_results.review_cycles is the lifetime count read by harness.py::Harness._run_slot.
     review_cycles: int = 0
     amendment_rounds: int = 0
     pre_merge_rebase_attempts: int = 0

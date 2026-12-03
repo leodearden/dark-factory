@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 import sqlite3
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import pytest
@@ -244,6 +245,8 @@ class TestIncrementalPersistence:
 
         report = _sample_report()
         report.completed_at = '2026-04-10T01:00:00+00:00'
+        report.paused_for_cap = True
+        report.cap_pause_duration_secs = 42.5
         store.finish_run('run-abc', report)
 
         conn = sqlite3.connect(str(tmp_path / 'runs.db'))
@@ -255,6 +258,8 @@ class TestIncrementalPersistence:
         assert row['completed'] == 2
         assert row['blocked'] == 1
         assert row['total_cost_usd'] == pytest.approx(1.50)
+        assert row['paused_for_cap'] == 1
+        assert row['cap_pause_secs'] == pytest.approx(42.5)
 
     def test_full_incremental_lifecycle(self, tmp_path):
         """Simulate the real harness flow: start → task results → finish."""
@@ -876,6 +881,103 @@ class TestMainSweepColdVerdictLedger:
         )
 
         assert store.load_main_sweep_last_cold_verdict('proj-a') == verdict_at
+
+
+class _OffsetlessZone(tzinfo):
+    def utcoffset(self, dt):
+        return None
+
+    def dst(self, dt):
+        return None
+
+    def tzname(self, dt):
+        return 'offsetless'
+
+
+class TestDigestWindowLedger:
+    """task 8560: the end of the last digest window, restart-durable in runs.db."""
+
+    def test_load_returns_none_when_unset(self, tmp_path):
+        assert RunStore(tmp_path / 'runs.db').load_digest_window_end() is None
+
+    def test_save_then_load_round_trips_an_aware_utc_datetime(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        window_end = datetime(2026, 11, 30, 6, 0, tzinfo=UTC)
+
+        store.save_digest_window_end(window_end)
+
+        loaded = store.load_digest_window_end()
+        assert loaded == window_end
+        assert loaded is not None and loaded.tzinfo is not None
+
+    def test_an_aware_non_utc_input_loads_as_the_same_instant(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        window_end = datetime(2026, 11, 30, 8, 0, tzinfo=timezone(timedelta(hours=2)))
+
+        store.save_digest_window_end(window_end)
+
+        assert store.load_digest_window_end() == datetime(2026, 11, 30, 6, 0, tzinfo=UTC)
+
+    def test_save_is_last_wins_and_keeps_one_row(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        store = RunStore(db_path)
+        second = datetime(2026, 12, 1, 6, 0, tzinfo=UTC)
+
+        store.save_digest_window_end(datetime(2026, 11, 30, 6, 0, tzinfo=UTC))
+        store.save_digest_window_end(second)
+
+        assert store.load_digest_window_end() == second
+        conn = sqlite3.connect(str(db_path))
+        try:
+            (count,) = conn.execute('SELECT COUNT(*) FROM digest_window').fetchone()
+        finally:
+            conn.close()
+        assert count == 1
+
+    def test_a_naive_datetime_is_refused_and_nothing_is_written(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        naive = datetime(2026, 11, 30, 6, 0)
+
+        with pytest.raises(ValueError, match=re.escape(repr(naive))):
+            store.save_digest_window_end(naive)
+
+        assert store.load_digest_window_end() is None
+
+    def test_a_tzinfo_with_no_offset_is_refused_as_naive(self, tmp_path):
+        """A tzinfo whose utcoffset() is None names no instant; storing it would read host-local time."""
+        store = RunStore(tmp_path / 'runs.db')
+        offsetless = datetime(2026, 11, 30, 6, 0, tzinfo=_OffsetlessZone())
+
+        with pytest.raises(ValueError, match='timezone-aware'):
+            store.save_digest_window_end(offsetless)
+
+        assert store.load_digest_window_end() is None
+
+    def test_survives_reopen(self, tmp_path):
+        """The restart property: a NEW RunStore on the same file reads it back."""
+        db_path = tmp_path / 'runs.db'
+        window_end = datetime(2026, 11, 30, 6, 0, tzinfo=UTC)
+        RunStore(db_path).save_digest_window_end(window_end)
+
+        assert RunStore(db_path).load_digest_window_end() == window_end
+
+    def test_existing_runs_db_without_the_table_gains_it(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.execute(
+                'CREATE TABLE runs (run_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,'
+                ' started_at TEXT NOT NULL)'
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        store = RunStore(db_path)
+        window_end = datetime(2026, 11, 30, 6, 0, tzinfo=UTC)
+
+        store.save_digest_window_end(window_end)
+
+        assert store.load_digest_window_end() == window_end
 
 
 # ---------------------------------------------------------------------------

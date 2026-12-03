@@ -86,8 +86,11 @@ def mine_fn_candidates(
 ) -> list[FnCandidate]:
     """Mine FN candidates from a ``runs.db`` (``task_results`` + ``events``).
 
-    A task is a candidate when ``review_cycles >= 1`` (review phase ran)
-    AND at least one downstream bug signal is present:
+    A task is a candidate when ``review_cycles >= 1`` (the reviewer blocked
+    the task at least once: task-lifetime blocking rounds since task 8560;
+    before that, at least one replan in the row's dispatch; whether to keep
+    this predicate is the eval owner's call, plans/instruments-honesty-prd.md
+    open question 1) AND at least one downstream bug signal is present:
 
     - ``outcome`` in ``{'requeued', 'blocked'}``
     - ``verify_attempts >= min_verify_attempts``

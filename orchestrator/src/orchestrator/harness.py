@@ -2423,8 +2423,10 @@ class Harness:
             Current EWA state.  Persisted on the scheduler_state pause row and
             restored on startup (task 4559); otherwise process-local.
         _last_digest_window_end_iso:
-            ISO timestamp of the last digest window's end; set to start time
-            on first run.  Note: done_count comes from EventStore
+            ISO timestamp of the last digest window's end.  '' here; seeded at
+            startup from runs.db digest_window by _restore_digest_window_end
+            (task 8560).  '' means the first digest looks back 24 h (a store
+            with no row).  Note: done_count comes from EventStore
             (count_done_in_window) as the single source of truth — no
             scheduler-delta counter needed (task 1421).
         """
@@ -2434,6 +2436,31 @@ class Harness:
         self._last_digest_submit_count: int = 0
         self._ewa_value: float = 0.0
         self._last_digest_window_end_iso: str = ''
+
+    def _restore_digest_window_end(self) -> None:
+        """Seed the digest window start from runs.db so a restart does not reopen at 24 h ago (task 8560)."""
+        if not self._run_store:
+            return
+        try:
+            window_end = self._run_store.load_digest_window_end()
+        except Exception:
+            logger.warning(
+                'Failed to restore the last digest window end from runs.db; '
+                'the first digest falls back to the 24 h lookback',
+                exc_info=True,
+            )
+            return
+        if window_end is not None:
+            self._last_digest_window_end_iso = window_end.isoformat()
+
+    def _record_cap_pause(self) -> None:
+        """Copy the usage gate's pause seconds onto the report; run() calls it before finish_run (task 8560)."""
+        if not self.usage_gate:
+            return
+        total_pause_secs = self.usage_gate.total_pause_secs
+        if total_pause_secs > 0:
+            self.report.paused_for_cap = True
+            self.report.cap_pause_duration_secs = total_pause_secs
 
     def _build_lifecycle_registry(self) -> None:
         """Build ``self._lifecycle`` in the canonical service order.
@@ -2885,8 +2912,9 @@ class Harness:
                 db_path, run_id, exc_info=True,
             )
 
-        # 0a-post. Restore scheduler pause state from prior run (if any).
+        # 0a-post. Restore scheduler pause state and the digest window end from prior run (if any).
         await self._load_persisted_scheduler_pause()
+        self._restore_digest_window_end()
 
         # 0b. Create cost store (shares runs.db with EventStore/RunStore)
         try:
@@ -3258,6 +3286,7 @@ class Harness:
             # Finalize run metrics in SQLite (task_results were written
             # incrementally by _collect_slot_report; this updates the
             # runs row with final aggregates).
+            self._record_cap_pause()
             if self._run_store and self._run_id:
                 try:
                     self._run_store.finish_run(
@@ -3279,9 +3308,6 @@ class Harness:
                 self._save_harness_report()
 
             if self.usage_gate:
-                if self.usage_gate.total_pause_secs > 0:
-                    self.report.paused_for_cap = True
-                    self.report.cap_pause_duration_secs = self.usage_gate.total_pause_secs
                 try:
                     await self.usage_gate.shutdown()
                 except Exception as e:
@@ -10803,7 +10829,11 @@ class Harness:
                 agent_invocations=workflow.metrics.agent_invocations,
                 execute_iterations=workflow.metrics.execute_iterations,
                 verify_attempts=workflow.metrics.verify_attempts,
-                review_cycles=workflow.metrics.review_cycles,
+                review_cycles=(
+                    workflow.artifacts.get_review_cycles_total()
+                    if workflow.artifacts is not None
+                    else 0
+                ),
                 steward_cost_usd=steward_cost,
                 steward_invocations=steward_invocations,
                 completed_at=datetime.now(UTC).isoformat(),
@@ -19170,7 +19200,8 @@ class Harness:
         12. Write digest file (fail-open via write_digest_entry).
         13. Advance counters/state using the snapshot from step 2 (not the
             live counter), so that concurrent callbacks firing inside this
-            function do not silently skip counted events.
+            function do not silently skip counted events, and persist the
+            window end to runs.db digest_window (fail-open; task 8560).
         13b. If an ewa_rate hold is currently HELD, refresh the persisted
             ``scheduler_state.ewa_value`` so the stored scalar tracks the
             decaying live statistic instead of freezing at the trip-time
@@ -19231,11 +19262,12 @@ class Harness:
             submissions_in_step = submit_count_snapshot - self._last_digest_submit_count
 
             # (5) Compute window timestamps.
-            window_end = datetime.now(UTC).isoformat()
+            window_end_at = datetime.now(UTC)
+            window_end = window_end_at.isoformat()
             window_start = self._last_digest_window_end_iso
             if not window_start:
                 # First digest: use 24h ago as window start.
-                window_start = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
+                window_start = (window_end_at - timedelta(hours=24)).isoformat()
 
             # (6) Gather escalation stats (fail-open via aggregate_escalations).
             escalations_dir = escalation_queue_dir(self.config.project_root)
@@ -19374,6 +19406,15 @@ class Harness:
             self._last_digest_event_count = event_count_snapshot
             self._last_digest_submit_count = submit_count_snapshot
             self._last_digest_window_end_iso = window_end
+            if self._run_store:
+                try:
+                    self._run_store.save_digest_window_end(window_end_at)
+                except Exception:
+                    logger.warning(
+                        '_maybe_write_digest: failed to persist the digest window '
+                        'end (fail-open)',
+                        exc_info=True,
+                    )
 
             # (13b) While a hold whose stored EWA is its predicate is HELD
             # (STORED_EWA_PREDICATE_CLASSES), keep the persisted scalar

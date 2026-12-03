@@ -384,6 +384,7 @@ async def _dispatch_capture(
     sem.release = MagicMock()
     with patch('orchestrator.harness.build_workflow') as MockWorkflow:
         mock_wf = AsyncMock()
+        mock_wf.artifacts = None
         mock_wf.run.return_value = MagicMock(value='done')
         mock_wf.metrics = MagicMock(
             total_cost_usd=0.0, total_duration_ms=0, agent_invocations=0,

@@ -99,6 +99,7 @@ def _make_stub_workflow_class(outcome: WorkflowOutcome) -> type:
             )
 
         _steward = None
+        artifacts = None
         metrics = MagicMock(
             total_cost_usd=0.0,
             total_duration_ms=0,

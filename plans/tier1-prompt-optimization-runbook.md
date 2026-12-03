@@ -154,6 +154,20 @@ net-negative if it shifts cost into debugger/steward cycles downstream.
 | `mean_review_cycles` | mean `review_cycles` | `outcome=='done'` rows only |
 | `mean_verify_attempts` | mean `verify_attempts` | `outcome=='done'` rows only |
 
+**`review_cycles` changed meaning with task 8560**: from replans completed in
+the row's own dispatch to task-lifetime blocking review rounds, so
+`mean_review_cycles` shifts upward at the cutover. The cutover is per run, not
+per calendar date: a `task_results` row is post-cutover when its run's
+`runs.code_sha` (joined on `run_id`) contains the commit that landed task 8560
+on main, i.e. `git merge-base --is-ancestor <landing commit> <code_sha>`
+succeeds. Each orchestrator crosses it only when it restarts onto that build,
+which the fleet's 72 h deploy clock can put days after the merge, so
+2026-12-02 is only the earliest possible cutover and rows written after it can
+still carry the old meaning; a row whose `code_sha` is NULL cannot be placed. A
+canary whose baseline window holds pre-cutover rows and whose post window holds
+post-cutover rows reads a spurious rise: keep both windows on one side of the
+cutover, or discount that metric for such a comparison.
+
 **`requeue_rate` is a lower bound, not an absolute count** — `save_task_result`
 does `INSERT OR REPLACE` keyed on `(run_id, task_id)`, so a task that requeues
 and later completes ends up recorded as `'done'`; only the *latest-recorded*

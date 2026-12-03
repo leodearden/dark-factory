@@ -120,6 +120,7 @@ async def _drive_slot(
 
     with patch('orchestrator.harness.build_workflow') as MockWorkflow:
         mock_wf = AsyncMock()
+        mock_wf.artifacts = None
         if cancel:
             mock_wf.run.side_effect = asyncio.CancelledError()
         else:

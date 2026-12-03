@@ -574,6 +574,10 @@ CREATE TABLE IF NOT EXISTS runs (
     blocked        INTEGER DEFAULT 0,
     escalated      INTEGER DEFAULT 0,
     total_cost_usd REAL DEFAULT 0.0,
+    -- Task 8560: gate-level pause seconds (UsageGate.total_pause_secs), clean-exit
+    -- runs only: written by finish_run at shutdown, so a run killed before its
+    -- finally reads 0.  Every row before task 8560 landed reads 0 (the gate was
+    -- read after finish_run).
     paused_for_cap INTEGER DEFAULT 0,
     cap_pause_secs REAL DEFAULT 0.0,
     -- Task 6565: the commit the process's verify wire path was imported from
@@ -599,6 +603,12 @@ CREATE TABLE IF NOT EXISTS task_results (
     agent_invocations   INTEGER DEFAULT 0,
     execute_iterations  INTEGER DEFAULT 0,
     verify_attempts     INTEGER DEFAULT 0,
+    -- Since task 8560: task-lifetime blocking review rounds
+    -- (TaskArtifacts.get_review_cycles_total; reset only by a retired lineage
+    -- or an operator clear_review_counters).  Before it: replans completed in
+    -- the row's own dispatch.  Not backfilled.  The cutover is per run, not per
+    -- date (2026-12-02 at the earliest): a row is post-cutover when its run's
+    -- runs.code_sha contains task 8560's landing commit.
     review_cycles       INTEGER DEFAULT 0,
     steward_cost_usd    REAL DEFAULT 0.0,
     steward_invocations INTEGER DEFAULT 0,
@@ -648,6 +658,13 @@ CREATE TABLE IF NOT EXISTS main_sweep_cold_control (
     project_id  TEXT PRIMARY KEY,
     verdict_at  TEXT NOT NULL,
     swept_sha   TEXT NOT NULL
+);
+
+-- Task 8560: the end of the last digest window, so the first digest after a
+-- restart opens where the previous one closed (plans/instruments-honesty-prd.md decision 6).
+CREATE TABLE IF NOT EXISTS digest_window (
+    singleton      INTEGER PRIMARY KEY CHECK (singleton = 1),
+    window_end_iso TEXT NOT NULL
 );
 """ + _SHADOW_CELLS_SCHEMA
 
@@ -1259,6 +1276,40 @@ class RunStore:
         if verdict_at.tzinfo is None:
             return verdict_at.replace(tzinfo=UTC)
         return verdict_at
+
+    # ------------------------------------------------------------------ #
+    # Digest window (task 8560)                                           #
+    # ------------------------------------------------------------------ #
+
+    def save_digest_window_end(self, window_end: datetime) -> None:
+        """Persist (last wins) the end of the last digest window; written by harness.py::Harness._maybe_write_digest step 13.
+
+        Raises:
+            ValueError: *window_end* is naive; nothing is written.
+        """
+        window_end_iso = _utc_iso(window_end)
+        conn = self._connect()
+        try:
+            conn.execute(
+                'INSERT OR REPLACE INTO digest_window (singleton, window_end_iso) VALUES (1, ?)',
+                (window_end_iso,),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def load_digest_window_end(self) -> datetime | None:
+        """The aware end of the last digest window, or ``None``; read by harness.py::Harness._restore_digest_window_end."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                'SELECT window_end_iso FROM digest_window WHERE singleton = 1'
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return None
+        return datetime.fromisoformat(row[0])
 
     # ------------------------------------------------------------------ #
     # Shadow-eval cells (plans/live-shadow-eval-prd.md C1, task 5382)    #
