@@ -65,10 +65,12 @@ test:
 | sleep | `time.sleep`, `asyncio.sleep` | `medium` at 50 ms or more; nothing below |
 | walk | `os.walk`, `Path.walk`, `Path.rglob`, `Path.glob('**…')`, recursive `glob.glob`/`iglob` | nothing under the temp root or an interpreter prefix; `medium` in the repo; `host` anywhere else |
 
-A fake does not cost what it stands in for. A toolchain or host name that
-resolves, through the spawn's `PATH` or as given, to a file under the temp root
-is `medium`. A toolchain that resolves nowhere stays `large`, because another
-host may have it.
+A program that cannot run, a path that names no executable file, costs a
+spawn: `medium`. A toolchain or host name that resolves, through the spawn's
+`PATH` or as given, to a file under the temp root is a fake, and is `medium`
+too. A bare toolchain name that resolves nowhere is `large` only while its
+`PATH` reaches a directory outside the temp root, because another host may have
+it there; searched only under the temp root, it is `medium`.
 
 `DF_COST_CLASS_MODE` selects what a violation does: `raise` (the default) raises
 `CostClassViolation` at the call, `warn` emits a `CostClassWarning`, `off` only
