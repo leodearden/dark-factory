@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any, TypeVar
 
-from escalation.models import RESOLUTION_CLASSES
+from escalation.models import RESOLUTION_CLASSES, recut_action_conflict
 from orchestrator.decision_registry import (
     UNKNOWN_QUEUE,
     DecisionCloseRefused,
@@ -54,6 +54,22 @@ class ApplyPayload:
     args: dict[str, Any] | list[list[str]]
     supersedes: str = ''
     put_to_leo: bool = False
+
+
+@dataclass(frozen=True)
+class ResolveIntent:
+    """What applying a ruled option sends to ``resolve_issue``."""
+
+    action: str
+    recut: bool = False
+
+    def __post_init__(self) -> None:
+        if self.action not in RESOLVE_ACTIONS:
+            raise ValueError(f'unknown resolve action {self.action!r}; expected one of {list(RESOLVE_ACTIONS)}')
+        if type(self.recut) is not bool:
+            raise ValueError(f'recut must be a bool, got {self.recut!r}')
+        if (conflict := recut_action_conflict(self.action, self.recut)) is not None:
+            raise ValueError(conflict)
 
 
 @dataclass(frozen=True)
@@ -123,13 +139,12 @@ class AgreedMarker:
 
 
 def resolve_issue_payload(
-    escalation_id: str, resolution: str, action: str, *, resolved_by: str, resolution_turns: int,
-    resolution_class: str, ruled_by_human: bool,
+    escalation_id: str, resolution: str, action: str, *, recut: bool = False, resolved_by: str,
+    resolution_turns: int, resolution_class: str, ruled_by_human: bool,
 ) -> ApplyPayload:
     """The call's arguments only; the server may still refuse a legal action
     (``escalation/src/escalation/server.py::resolve_issue`` "Gate precedence")."""
-    if action not in RESOLVE_ACTIONS:
-        raise ValueError(f'unknown resolve action {action!r}; expected one of {list(RESOLVE_ACTIONS)}')
+    intent = ResolveIntent(action, recut)
     if resolution_class not in RESOLUTION_CLASSES:
         raise ValueError(
             f'unknown resolution_class {resolution_class!r}; expected one of {sorted(RESOLUTION_CLASSES)}',
@@ -140,7 +155,8 @@ def resolve_issue_payload(
     return ApplyPayload('resolve_issue', {
         'escalation_id': escalation_id,
         'resolution': resolution,
-        'action': action,
+        'action': intent.action,
+        'recut': intent.recut,
         'resolved_by': resolved_by,
         'resolution_turns': resolution_turns,
         'resolution_class': resolution_class,
