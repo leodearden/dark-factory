@@ -2,23 +2,37 @@
 
 ``docs_landing.land_docs_request`` is driven through a recording ``DocsLandingPorts``
 whose merge is a real merge worktree on a seeded repo, so the gate decision reads
-real git.
+real git. The last classes drive the same landing through a real running lane with
+two verify hosts, submitting through the intake chokepoint.
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
-from _narrow_gate_fixtures import REGISTERED_MODULE, SOURCE, scene_config_with_registry
+from _merge_lane_fakes import FakeVerifier, VerifyScript, delegates_to, passes
+from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
+from _narrow_gate_fixtures import (
+    REGISTERED_MODULE,
+    SOURCE,
+    NarrowGateRecorder,
+    scene_config_with_registry,
+)
+from _orch_helpers import wait_responsive
 from _reverify_gate_fixtures import GIT_CONFIG, git, merge_request
+from test_merge_queue_concurrent_verify import _gated_runner, _inject_two_host_allocator
+from test_merge_speculation import _LateArrivalFakeEventStore
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import MergeDeepConfig, OrchestratorConfig
+from orchestrator.event_store import EventType
 from orchestrator.git_ops import AdvanceOutcome, GitOps
-from orchestrator.merge_lane import MergeOutcome
+from orchestrator.merge_lane import MergeLane, MergeOutcome, intake
 from orchestrator.merge_lane.docs_landing import (
     DocsAbandoned,
     DocsLanded,
@@ -151,12 +165,14 @@ class _Scene:
     repo: Path
     git_ops: GitOps
 
-    def config(self, *, enabled: bool = True) -> OrchestratorConfig:
+    def config(self, *, enabled: bool = True, **fields: Any) -> OrchestratorConfig:
         gate = NarrowMergeGateConfig(enabled=enabled, reverify_docs_delta=True, docs_paths=_DOCS_PATHS)
         config = scene_config_with_registry(
             self.tmp_path / 'dark-factory-orchestrator.yaml', self.repo, GIT_CONFIG, narrow_merge_gate=gate,
+            **fields,
         )
         assert config.narrow_merge_gate == gate
+        assert all(getattr(config, key) == value for key, value in fields.items())
         return config
 
     def request(self, *, enabled: bool = True) -> MergeRequest:
@@ -306,3 +322,174 @@ class TestItsOwnCasLoop:
         assert result == DocsAbandoned()
         assert 'advance' not in ports.names()
         assert 'discard' in ports.names() and ports.names()[-1] == 'release_host'
+
+
+# ── through the real worker ─────────────────────────────────────────────────
+
+_SETTLE_SECS = 30.0
+_CODE_CHANGE = {'pkg/src/pkg/added.py': 'added = 1\n'}
+
+
+async def _until(predicate: Callable[[], bool], *, what: str) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _SETTLE_SECS
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError(f'timed out after {_SETTLE_SECS}s waiting for {what}')
+        await asyncio.sleep(0.05)
+
+
+@dataclasses.dataclass
+class _Lane:
+    """A running lane on the scene's repo: local plus one remote host, every request submitted through the intake."""
+
+    lane: MergeLane
+    queue: asyncio.Queue[MergeRequest]
+    repo: Path
+    git_ops: GitOps
+    config: OrchestratorConfig
+    store: _LateArrivalFakeEventStore
+    recorder: NarrowGateRecorder
+
+    async def submit(self, task_id: str, files: dict[str, str]) -> MergeRequest:
+        worktree = (await self.git_ops.create_worktree(task_id)).path
+        _commit(worktree, files, f'task {task_id}')
+        req = merge_request(self.config, task_id, worktree)
+        await intake.enqueue_merge_request(self.queue, req, self.store)
+        return req
+
+    def rows(self, kind: EventType, req: MergeRequest) -> list[dict[str, Any]]:
+        return [e['data'] for e in self.store.events if e['type'] is kind and e['task_id'] == req.task_id]
+
+    def state_of(self, req: MergeRequest) -> str | None:
+        states = [e['state'] for e in self.lane.snapshot()['entries'] if e['request_id'] == req.request_id]
+        return states[0] if states else None
+
+    def chained_ids(self) -> list[str]:
+        return [req.request_id for req in self.lane.chain_snapshot()]
+
+    async def outcome(self, req: MergeRequest) -> MergeOutcome:
+        return await wait_responsive(req.result, timeout=_SETTLE_SECS, label=f'{req.task_id} outcome')
+
+
+@contextlib.asynccontextmanager
+async def _running_lane(
+    scene: _Scene, *, enabled: bool = True, held: dict[str, asyncio.Event] | None = None,
+) -> AsyncIterator[_Lane]:
+    """The lane running over *scene*'s repo; each task in *held* verifies only once its event is set."""
+    recorder = NarrowGateRecorder()
+    held = held or {}
+    verifier = FakeVerifier(delegates_to(recorder), scripts={
+        task_id: VerifyScript(result=passes().result, release=release, delegate=recorder)
+        for task_id, release in held.items()
+    })
+    remote_release = asyncio.Event()
+    remote = _gated_runner(remote_release, name='remote-docs-lane')
+    store = _LateArrivalFakeEventStore()
+    queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+    lane = MergeLane(scene.git_ops, queue, verifier=verifier, event_store=store)
+    _inject_two_host_allocator(lane, remote)
+    config = scene.config(
+        enabled=enabled, merge_deep=MergeDeepConfig(chain_cap=0), merge_verify_breadth='full',
+    )
+    running = asyncio.ensure_future(lane.run())
+    try:
+        yield _Lane(lane, queue, scene.repo, scene.git_ops, config, store, recorder)
+    finally:
+        remote_release.set()
+        for release in held.values():
+            release.set()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(lane.stop(), timeout=_SETTLE_SECS)
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestADocsLaneRequestLandsPastAVerifyingCodeRequest:
+
+    async def test_it_lands_first_and_the_code_request_clears_the_docs_delta_gate(self, scene: _Scene) -> None:
+        a_release = asyncio.Event()
+        async with _running_lane(scene, held={'dl-a': a_release}) as run:
+            req_a = await run.submit('dl-a', _CODE_CHANGE)
+            await _until(lambda: run.state_of(req_a) == 'verifying', what='A to verify')
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+
+            outcome_d = await run.outcome(req_d)
+
+            assert outcome_d.status == 'done', outcome_d
+            assert not req_a.result.done()
+            assert git(run.repo, 'rev-parse', 'main') == outcome_d.merge_sha
+            [gate] = run.rows(EventType.merge_gate_resolution, req_d)
+            assert (gate['resolution'], gate['decided'], gate['decided_by']) == ('docs_gate', 'docs_gate', 'docs_lane')
+
+            a_release.set()
+            outcome_a = await run.outcome(req_a)
+
+        assert outcome_a.status == 'done', outcome_a
+        [a_gate] = run.rows(EventType.merge_reverify_gate, req_a)
+        assert (a_gate['reason'], a_gate['full_gate']) == ('docs_delta', False), a_gate
+        assert [row['lane'] for row in run.rows(EventType.merge_dequeued, req_d)] == ['docs']
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestADocsLaneRequestWhoseMergeIsNotDocsOnlyIsReturned:
+
+    async def test_it_goes_back_to_the_normal_lane_at_its_age_and_lands_there(self, scene: _Scene) -> None:
+        async with _running_lane(scene) as run:
+            run.lane.halt_admission('hold the docs request until its branch gains code')
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'docs'
+            first_enqueued_at = req_d.first_enqueued_at
+            _commit(req_d.worktree, {SOURCE: '"""Module."""\nx = 2\n'}, 'code after intake')
+            run.lane.resume_admission()
+
+            outcome = await run.outcome(req_d)
+
+        assert outcome.status == 'done', outcome
+        [returned] = run.rows(EventType.merge_docs_lane_returned, req_d)
+        assert returned['request_id'] == req_d.request_id
+        assert returned['reason'] in {str(MissReason.NOT_ALLOWLISTED), str(MissReason.CODE_CHANGED)}
+        assert [row['lane'] for row in run.rows(EventType.merge_dequeued, req_d)] == ['docs', 'normal']
+        assert len(run.rows(EventType.merge_queued, req_d)) == 1
+        assert (req_d.lane, req_d.first_enqueued_at) == ('normal', first_enqueued_at)
+        assert 'docs_lane' not in [row['decided_by'] for row in run.rows(EventType.merge_gate_resolution, req_d)]
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestADocsLaneRequestIsNeverAChainLink:
+
+    async def test_it_is_never_chained_nor_stacked_on(self, scene: _Scene) -> None:
+        async with _running_lane(scene) as run:
+            run.lane.halt_admission('buffer both requests')
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            req_b = await run.submit('dl-b', _CODE_CHANGE)
+            await _until(lambda: req_b.request_id in run.chained_ids(), what='B to be buffered')
+            await _until(lambda: run.state_of(req_d) is not None, what='D to be buffered')
+
+            chained = run.chained_ids()
+            run.lane.resume_admission()
+            outcome_d = await run.outcome(req_d)
+            outcome_b = await run.outcome(req_b)
+
+        assert req_d.request_id not in chained
+        assert (outcome_d.status, outcome_b.status) == ('done', 'done')
+        stacked_on = [row['base_sha'] for row in run.rows(EventType.speculative_merge, req_b)]
+        assert outcome_d.merge_sha not in stacked_on
+
+
+@pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)
+class TestWithTheNarrowGateOffThereIsNoDocsLane:
+
+    async def test_a_docs_only_request_takes_the_normal_path(self, scene: _Scene) -> None:
+        async with _running_lane(scene, enabled=False) as run:
+            req_a = await run.submit('dl-a', _CODE_CHANGE)
+            req_d = await run.submit('dl-d', _DOCS_CHANGE)
+            assert req_d.lane == 'normal'
+            outcomes = [await run.outcome(req_a), await run.outcome(req_d)]
+
+        assert [outcome.status for outcome in outcomes] == ['done', 'done']
+        assert [row['lane'] for row in run.rows(EventType.merge_dequeued, req_d)] == ['normal']
+        assert run.rows(EventType.merge_docs_lane_returned, req_d) == []
+        assert run.rows(EventType.merge_gate_resolution, req_d) == []
