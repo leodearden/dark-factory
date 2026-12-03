@@ -3275,7 +3275,11 @@ class TaskWorkflow:
         ``set_task_status`` — so this refresh never re-triggers the
         status-FSM/reconciliation. ``claimant_run_id`` is intentionally NOT
         passed on each tick: this is a refresh of liveness, not a re-stamp of
-        identity. Runs until cancelled by :meth:`_stop_claimant_heartbeat`;
+        identity. Runs until cancelled by :meth:`_stop_claimant_heartbeat`, or
+        returns at its first tick after the workflow enters DONE, which every
+        path reaches only once the done row is confirmed (task 4667; why the
+        stop sits after, never before, that write:
+        ``docs/prds/claimant-invariant-enforcement.md`` §"Contract (B+H)").
         ``scheduler.set_task_claimant`` is itself best-effort, so a transient
         failure here just means the next tick tries again.
         """
@@ -3311,6 +3315,8 @@ class TaskWorkflow:
             return
         while True:
             await asyncio.sleep(interval)
+            if self.state is WorkflowState.DONE:
+                return
             await self.scheduler.set_task_claimant(
                 self.task_id, heartbeat_at=datetime.now(UTC).isoformat(),
             )
@@ -3319,9 +3325,10 @@ class TaskWorkflow:
         """Cancel and await the heartbeat loop task, if one was started.
 
         Called first from :meth:`_on_terminal_cleanups` (before the harness
-        clears the claimant at slot release) so the loop can never race a
-        post-clear re-stamp. A no-op when the loop was never started (e.g.
-        dispatch raised before reaching that point).
+        clears the claimant at slot release) so the loop can never race that
+        slot-release clear with a re-stamp; the earlier terminal-write clear
+        is covered by the loop's own DONE exit. A no-op when the loop was
+        never started (e.g. dispatch raised before reaching that point).
 
         W9-θ: this now runs as the first entry of the ordered ``on_terminal``
         list (moved out of ``_drive()``'s own ``finally``), so an unexpected
