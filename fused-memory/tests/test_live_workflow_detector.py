@@ -2229,6 +2229,23 @@ class TestReadCorroborationInputs:
         assert any('orchestrator_started_at' in message for message in warnings), warnings
 
 
+class TestCorroborationInputsInvariant:
+    """A complete read always carries a snapshot: None there would read as 'no holder or park'."""
+
+    def test_complete_without_a_snapshot_is_refused(self):
+        with pytest.raises(ValueError, match=r'complete=True.*scheduler_state=None'):
+            CorroborationInputs(
+                scheduler_state=None, orchestrator_started_at=None, complete=True,
+            )
+
+    def test_incomplete_without_a_snapshot_is_allowed(self):
+        inputs = CorroborationInputs(
+            scheduler_state=None, orchestrator_started_at=None, complete=False,
+        )
+
+        assert inputs.complete is False
+
+
 class TestIsCorroborationGated:
     """is_corroboration_gated: the task-2963 gate applies only to an in-progress task dict."""
 

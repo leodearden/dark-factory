@@ -724,10 +724,9 @@ def corroboration_for_task(
         (degrades to ``None`` on missing/invalid metadata — never raises);
 
     then delegates to :func:`has_live_workflow_corroboration`. The *scheduler_state*
-    and *orchestrator_started_at* inputs are hoisted once per render by the
-    caller (see
-    ``reconciliation/live_workflow_section.py::render_live_workflow_section``)
-    and threaded through.
+    and *orchestrator_started_at* inputs are read once per call site by
+    :func:`read_corroboration_inputs` and threaded through by
+    :func:`corroboration_verdict`, its one production caller.
 
     Returns True when any signal corroborates a live workflow for *task_id*.
     """
@@ -755,6 +754,13 @@ class CorroborationInputs:
     orchestrator_started_at: datetime | None
     complete: bool
 
+    def __post_init__(self) -> None:
+        if self.complete and self.scheduler_state is None:
+            raise ValueError(
+                f'complete={self.complete} with scheduler_state={self.scheduler_state}: '
+                'a complete read carries a snapshot, since None reads as no holder or park'
+            )
+
 
 def read_corroboration_inputs(project_root: str | Path) -> CorroborationInputs:
     """Read the scheduler state and the orchestrator start time from disk.
@@ -774,7 +780,7 @@ def read_corroboration_inputs(project_root: str | Path) -> CorroborationInputs:
             scheduler_state = SchedulerStateSnapshot.empty()
     except Exception:
         logger.warning(
-            'live_workflow_detector.corroboration_input_unreadable: read_scheduler_state '
+            'live_workflow_detector.corroboration_input_unreadable: read_scheduler_state_strict '
             'failed for %s; a negative corroboration this read could have changed is unknown',
             root, exc_info=True,
         )
