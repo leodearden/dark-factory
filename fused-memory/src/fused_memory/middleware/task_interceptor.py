@@ -201,7 +201,12 @@ from fused_memory.middleware.task_creation_journal import (
     creation_operation_for,
 )
 from fused_memory.middleware.task_curator import CorpusSearchError, TaskCurator, flatten_task_tree
-from fused_memory.middleware.ticket_store import OPEN_TICKET_STATUSES, ResolveReason, TicketStatus
+from fused_memory.middleware.ticket_store import (
+    OPEN_TICKET_STATUSES,
+    FailOpenMode,
+    ResolveReason,
+    TicketStatus,
+)
 from fused_memory.models.reconciliation import (
     EventSource,
     EventType,
@@ -670,6 +675,28 @@ def _model_verdict_landed(decision: CuratorDecision | None, status: str) -> bool
             return status == TicketStatus.COMBINED
         case _:
             return False
+
+
+def _fail_open_mode_landed(
+    decision: CuratorDecision | None, status: str, *, curator_unavailable: CuratorUnavailable | None,
+) -> FailOpenMode | None:
+    """How a ticket resolved to *status* came to be created with no curator verdict behind it, if it did.
+
+    A curator that config switched off is not failing, so its creates carry no mode.
+    """
+    if status != TicketStatus.CREATED:
+        return None
+    if decision is None:
+        if curator_unavailable is None:
+            return FailOpenMode.NO_CURATOR_DECISION
+        if curator_unavailable.cause is CuratorUnavailableCause.DISABLED:
+            return None
+        return FailOpenMode.CURATOR_UNAVAILABLE
+    if decision.degraded_by_zot:
+        return FailOpenMode.ZERO_OUTPUT_HANG
+    if decision.degraded:
+        return FailOpenMode.DEGRADED_DECISION
+    return None
 
 
 def _with_declared_scope_stamp(metadata: Any, kwargs: dict[str, Any]) -> Any:
@@ -5594,6 +5621,7 @@ class TaskInterceptor:
         caller: str,
         project_root: str | None,
         attribution: CreationAttribution,
+        curator_unavailable: CuratorUnavailable | None,
     ) -> bool:
         """Persist what the dispatch decided: park a deferral, otherwise write the terminal."""
         if status != TicketStatus.AWAITING_CURATION:
@@ -5601,6 +5629,9 @@ class TaskInterceptor:
                 ticket_id, status=status, task_id=task_id, reason=reason,
                 result_dict=result_dict, caller=caller, project_root=project_root,
                 attribution=attribution, model_verdict=_model_verdict_landed(decision, status),
+                fail_open_mode=_fail_open_mode_landed(
+                    decision, status, curator_unavailable=curator_unavailable,
+                ),
             )
         assert self._ticket_store is not None
         assert decision is not None and decision.defer_reason is not None, (
@@ -5626,6 +5657,7 @@ class TaskInterceptor:
         project_root: str | None = None,
         attribution: CreationAttribution = UNATTRIBUTED,
         model_verdict: bool = False,
+        fail_open_mode: FailOpenMode | None = None,
     ) -> bool:
         """Persist a worker's terminal status via asyncio.shield and warn on orphan-race.
 
@@ -5662,6 +5694,7 @@ class TaskInterceptor:
                 reason=reason,
                 result_json=json.dumps(result_dict) if result_dict is not None else None,
                 model_verdict=model_verdict,
+                fail_open_mode=fail_open_mode,
             )
         )
         if not resolved and status == TicketStatus.CREATED and task_id is not None:
@@ -5904,6 +5937,7 @@ class TaskInterceptor:
         # ── Curator + dispatch under a single curator_lock ─────────────────────
         async with self._curator_lock(project_id):
             curator = await self._get_curator()
+            curator_unavailable = self._curator_unavailable() if curator is None else None
 
             # ── R4 idempotency checks (per-ticket, before curator call) ──────
             # A ticket whose work a live task already carries resolves
@@ -6126,6 +6160,7 @@ class TaskInterceptor:
                         caller='add_tickets_batch',
                         project_root=t.project_root,
                         attribution=t.attribution,
+                        curator_unavailable=curator_unavailable,
                     )
 
                     # Emit journal event and schedule commit (create path only).
