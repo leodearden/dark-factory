@@ -80,7 +80,7 @@ class TestPartitionByTarget:
         )
 
     def test_a_leading_sha_on_this_branch_only_is_an_unfiled_commit_message(self):
-        suggestion = _at('git log f667cf1')
+        suggestion = _at('commit f667cf1')
 
         partition = partition_by_target([suggestion], {'f667cf1': CommitStanding.BRANCH_ONLY})
 
@@ -89,7 +89,7 @@ class TestPartitionByTarget:
         assert partition.dropped == ()
 
     def test_a_leading_sha_main_contains_is_dropped_without_a_note(self):
-        suggestion = _at('git log f667cf1')
+        suggestion = _at('commit f667cf1')
 
         partition = partition_by_target([suggestion], {'f667cf1': CommitStanding.ON_MAIN})
 
@@ -99,7 +99,7 @@ class TestPartitionByTarget:
 
     @pytest.mark.parametrize('standings', [{'f667cf1': CommitStanding.ELSEWHERE}, {}])
     def test_a_leading_sha_elsewhere_or_unresolved_is_fileable(self, standings):
-        suggestion = _at('git log f667cf1')
+        suggestion = _at('commit f667cf1')
 
         partition = partition_by_target([suggestion], standings)
 
@@ -125,7 +125,7 @@ class TestPartitionByTarget:
 
     def test_code_suggestions_stay_fileable_in_order_as_the_same_objects(self):
         first, second = _at('src/a.py:3', tag='a'), _at('src/b.py', tag='b')
-        held = _at('git log f667cf1', tag='c')
+        held = _at('commit f667cf1', tag='c')
 
         partition = partition_by_target(
             [first, held, second], {'f667cf1': CommitStanding.BRANCH_ONLY},

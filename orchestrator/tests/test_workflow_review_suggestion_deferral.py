@@ -68,6 +68,9 @@ class _Scene:
         self.c1 = _commit(self.repo, {'src/a.py': _numbered(20)}, 'add src/a.py')
         self.wf = _workflow(self.repo, tmp_path)
 
+    async def defer(self, *suggestions: dict) -> SuggestionDisposition:
+        return await self.wf._defer_review_suggestions(review_aggregation([], list(suggestions)))
+
     def merge_to_main(self) -> None:
         _git(self.repo, 'checkout', '-q', 'main')
         _git(self.repo, 'merge', '-q', '--no-ff', '--no-edit', BRANCH)
@@ -132,20 +135,16 @@ class TestDeferReviewSuggestions:
     async def test_a_code_suggestion_is_queued_with_the_head_it_was_raised_at(self, scene):
         suggestion = review_issue('alpha')
 
-        disposition = await scene.wf._defer_review_suggestions(
-            review_aggregation([], [suggestion]),
-        )
+        disposition = await scene.defer(suggestion)
 
         assert disposition is SuggestionDisposition.DEFERRED
         scene.wf._post_submit_tasks.assert_not_awaited()
         assert _queue(scene.wf) == [DeferredSuggestion(suggestion, scene.c1).to_record()]
 
     async def test_a_suggestion_on_a_branch_commit_message_is_noted_not_queued(self, scene):
-        suggestion = _located(f'git log {scene.c1[:7]}')
+        suggestion = _located(f'commit {scene.c1[:7]}')
 
-        disposition = await scene.wf._defer_review_suggestions(
-            review_aggregation([], [suggestion]),
-        )
+        disposition = await scene.defer(suggestion)
 
         note = UnfiledSuggestion(suggestion, NotFiledReason.COMMIT_MESSAGE).note()
         assert disposition is SuggestionDisposition.NOT_FILED
@@ -158,9 +157,7 @@ class TestDeferReviewSuggestions:
     async def test_a_suggestion_on_a_commit_main_contains_is_dropped_outright(self, scene):
         suggestion = _located(f'commit {scene.seed[:7]} (message body)')
 
-        disposition = await scene.wf._defer_review_suggestions(
-            review_aggregation([], [suggestion]),
-        )
+        disposition = await scene.defer(suggestion)
 
         assert disposition is SuggestionDisposition.NOT_FILED
         scene.wf.scheduler.update_task.assert_not_awaited()
@@ -172,9 +169,7 @@ class TestDeferReviewSuggestions:
             'task 117 record (details, Tests bullet)', location_kind='edited_task_record',
         )
 
-        disposition = await scene.wf._defer_review_suggestions(
-            review_aggregation([], [suggestion]),
-        )
+        disposition = await scene.defer(suggestion)
 
         assert disposition is SuggestionDisposition.NOT_FILED
         assert [note['reason'] for note in _noted(scene.wf)] == ['edited_task_record']
@@ -182,11 +177,9 @@ class TestDeferReviewSuggestions:
 
     async def test_a_mixed_batch_queues_the_code_suggestion_and_notes_the_commit_one(self, scene):
         code = review_issue('code')
-        commit = _located(f'git log {scene.c1[:7]}', tag='commit')
+        commit = _located(f'commit {scene.c1[:7]}', tag='commit')
 
-        disposition = await scene.wf._defer_review_suggestions(
-            review_aggregation([], [code, commit]),
-        )
+        disposition = await scene.defer(code, commit)
 
         assert disposition is SuggestionDisposition.DEFERRED
         assert _queue(scene.wf) == [DeferredSuggestion(code, scene.c1).to_record()]
@@ -200,11 +193,9 @@ class TestDeferReviewSuggestions:
                 raise GitQueryFailed('git could not answer')
 
         scene.wf.git_ops = _Unanswering()
-        suggestion = _located(f'git log {scene.c1[:7]}')
+        suggestion = _located(f'commit {scene.c1[:7]}')
 
-        disposition = await scene.wf._defer_review_suggestions(
-            review_aggregation([], [suggestion]),
-        )
+        disposition = await scene.defer(suggestion)
 
         assert disposition is SuggestionDisposition.DEFERRED
         assert _queue(scene.wf) == [DeferredSuggestion(suggestion, scene.c1).to_record()]
@@ -212,7 +203,7 @@ class TestDeferReviewSuggestions:
         assert _noted(scene.wf) == []
 
     async def test_no_suggestions_is_none(self, scene):
-        disposition = await scene.wf._defer_review_suggestions(review_aggregation([], []))
+        disposition = await scene.defer()
 
         assert disposition is SuggestionDisposition.NONE
         assert _queue(scene.wf) == []
@@ -305,7 +296,7 @@ class TestRouteDeferredReviewSuggestions:
         self, flush_scene,
     ):
         flush_scene.queue(
-            DeferredSuggestion(_located(f'git log {flush_scene.c1[:7]}'), flush_scene.c1),
+            DeferredSuggestion(_located(f'commit {flush_scene.c1[:7]}'), flush_scene.c1),
         )
         flush_scene.scene.merge_to_main()
 

@@ -1,0 +1,12 @@
+{
+  "task_id": "8031",
+  "reason": "Net-additive tests for task 8031; no source measure rises. The new test_workflow_review_suggestion_deferral.py (21 private reads; the new test_review_suggestions_target.py row has 0) drives the TaskWorkflow seams the task adds, which have no public entry: _defer_review_suggestions once, through _Scene.defer, which every TestDeferReviewSuggestions case calls (1); _route_deferred_review_suggestions over a stubbed _route_review_suggestions_to_curator (2); and _merge_and_finalise with its nine collaborators stubbed plus the eval-mode _worktree_external flag, to pin when the queue is flushed (11). _post_submit_tasks is stubbed and asserted unawaited (2). TestTheAmenderIsOnlyHandedCode drives _execute_verify_review_loop over a stubbed _review and reads the review_loop_workflow harness's _amend and _defer_review_suggestions mocks (5).",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6127,
+      "current": 6148
+    }
+  ]
+}
