@@ -58,14 +58,13 @@ class CostClass(enum.IntEnum):
         return _LANES[self]
 
 
+_GATE_LANE = 'every verify (task, merge and the offline lane)'
+_OFF_GATE_LANE = "its module's cost-class-off-gate-<leg> offline-lane entry"
 _LANES = MappingProxyType({
-    CostClass.SMALL: 'every verify (task, merge and the offline lane)',
-    CostClass.MEDIUM: 'every verify (task, merge and the offline lane)',
-    CostClass.LARGE: (
-        'the offline lane (task role only when the diff touches its file; '
-        'merge once per tree-hash through the verify-result cache once that exists)'
-    ),
-    CostClass.HOST: 'the main-tip sweep or the offline lane, never in a gate',
+    CostClass.SMALL: _GATE_LANE,
+    CostClass.MEDIUM: _GATE_LANE,
+    CostClass.LARGE: _OFF_GATE_LANE,
+    CostClass.HOST: _OFF_GATE_LANE,
 })
 
 COST_CLASS_MARKERS = MappingProxyType({c.marker: c for c in CostClass if c.marker is not None})

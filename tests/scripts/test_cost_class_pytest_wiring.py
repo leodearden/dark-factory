@@ -222,9 +222,9 @@ class TestGateRefusal:
         result = inner.runpytest_inprocess()
         result.assert_outcomes(passed=1, errors=3)
         result.stdout.fnmatch_lines_random([
-            f'*{test_file.name}::test_large is large*offline lane*',
-            f'*{test_file.name}::test_host is host*main-tip sweep*',
-            f'*{test_file.name}::test_integration is host*main-tip sweep*',
+            f'*{test_file.name}::test_large is large*cost-class-off-gate-<leg> offline-lane entry*',
+            f'*{test_file.name}::test_host is host*cost-class-off-gate-<leg> offline-lane entry*',
+            f'*{test_file.name}::test_integration is host*cost-class-off-gate-<leg> offline-lane entry*',
         ])
         assert sorted(p.name for p in inner.path.glob('ran-*')) == ['ran-small']
 
