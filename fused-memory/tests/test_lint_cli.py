@@ -607,9 +607,9 @@ class TestRunCliDebtAudit:
     def test_an_existing_file_the_scan_does_not_read_is_stale_too(
         self, tmp_path: Path, finder: _RecordingFinder, capsys
     ):
-        """A row the lint can never enforce grandfathers nothing real, so it is dead."""
+        """A discovered file that *is_scannable* rejects is never read, so its row grandfathers nothing real."""
         root = self._repo(tmp_path)
-        skipped = 'pkg/tests/conftest.py'
+        skipped = 'pkg/tests/test_skipped.py'
         (root / skipped).write_text('fine\n')
         audit = self._audit(root, {skipped: 1})
 
@@ -617,12 +617,41 @@ class TestRunCliDebtAudit:
             [str(root / 'pkg' / 'tests')],
             finder,
             debt_audits=(audit,),
-            is_scannable=lambda f: Path(f).name != 'conftest.py',
+            is_scannable=lambda f: Path(f).name != 'test_skipped.py',
         )
 
         assert exit_code == 1
         assert capsys.readouterr().out.splitlines() == [
             f'{root / skipped}:1:0: {_stale_msg(_lint_cli.DebtEntry(skipped, 1))}'
+        ]
+
+    @pytest.mark.parametrize(
+        'directory_args',
+        [['pkg', 'pkg/tests'], ['pkg/tests', 'pkg'], ['pkg/tests', 'pkg/tests']],
+        ids=['parent-then-child', 'child-then-parent', 'repeated'],
+    )
+    def test_a_row_under_several_directory_arguments_is_reported_once(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys, monkeypatch, directory_args: list[str]
+    ):
+        root = self._repo(tmp_path)
+        monkeypatch.chdir(root)
+        audit = self._audit(root, {self._GONE: 2})
+
+        assert _run(directory_args, finder, debt_audits=(audit,)) == 1
+        assert capsys.readouterr().out.splitlines() == [
+            f'{self._GONE}:1:0: {_stale_msg(_lint_cli.DebtEntry(self._GONE, 2))}'
+        ]
+
+    def test_a_row_under_several_directory_arguments_is_spelled_from_the_first(
+        self, tmp_path: Path, finder: _RecordingFinder, capsys, monkeypatch
+    ):
+        root = self._repo(tmp_path)
+        monkeypatch.chdir(root)
+        audit = self._audit(root, {self._GONE: 2})
+
+        assert _run([str(root / 'pkg'), 'pkg/tests'], finder, debt_audits=(audit,)) == 1
+        assert capsys.readouterr().out.splitlines() == [
+            f'{root / self._GONE}:1:0: {_stale_msg(_lint_cli.DebtEntry(self._GONE, 2))}'
         ]
 
     def test_stale_lines_sort_among_the_scans_own_violations_and_every_audit_reports(
