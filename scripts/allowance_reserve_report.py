@@ -1073,15 +1073,29 @@ def render_week(report: Report, week: Week) -> list[str]:
     ]
 
 
+def render_store_state(report: Report, reading: StoreReading) -> str:
+    """What the store's process last reported about its reserve in the report period."""
+    label = reading.store.label
+    row = reading.reported_since(report.since)
+    if row is None:
+        return f'{label}: {NOT_ACTIVE}'
+    reported = f'(run {row.run_id}, reported {when(row.created_at)})'
+    if row.active:
+        return f'{label}: active {reported}'
+    return f'{label}: {row.state} {reported}: {row.reason}'
+
+
 def render_header(report: Report) -> list[str]:
     calendar = report.choice.calendar
-    lines = [
+    return [
         f'Allowance reserve report: {len(report.weeks)} week(s) to {when(report.now)}',
         f'Calendar: reserve {calendar.account}, weekly reset {calendar.weekly_reset_text()} UTC, '
         f'release {calendar.release_hours} h before it; {report.choice.source}',
+        f'Stores (the reserve each process reported since {when(report.since)}):',
+        *(f'  {render_store_state(report, reading)}' for reading in report.readings),
+        *(f'  {consumer}: not recorded (keeps no store)' for consumer in NOT_RECORDED),
+        *(f'Could not read {label}: {error}' for label, error in report.unreadable),
     ]
-    lines += [f'Could not read {label}: {error}' for label, error in report.unreadable]
-    return lines
 
 
 def run_report(stores: Sequence[Store], weeks: int) -> int:
