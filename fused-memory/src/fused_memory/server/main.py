@@ -2178,8 +2178,8 @@ def _dedup_outage_detector_config(
 ) -> DedupOutageDetectorConfig | None:
     """The janitor's dedup-outage detector config, or None with the curator disabled.
 
-    A deliberately disabled curator resolves every ticket as a fast create
-    with no combine, which is the outage signature; there is no dedup to lose.
+    A deliberately disabled curator has no dedup to lose, so there is no
+    outage to detect; its creates record no fail-open mode either.
     ``curator.enabled`` is restart-only, so deciding once at wiring is exact.
     """
     if not config.curator.enabled:
