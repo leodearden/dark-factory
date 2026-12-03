@@ -19,6 +19,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Insert this worktree's src directory at the front of sys.path so that
 # `import shared` loads the local (possibly modified) code rather than
@@ -52,6 +53,7 @@ def pytest_configure(config):
     """Refuse an unsafe --basetemp (esc-3072-3); arm the suite-wide defences and UsageGate sweep confinement."""
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
+    arm_verify_cache_plugin(config)
     arm_leaked_drain_process_guard(config)
     arm_usage_gate_sweep_confinement(config, usage_gate)
 
