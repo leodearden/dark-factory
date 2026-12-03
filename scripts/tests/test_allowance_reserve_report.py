@@ -217,6 +217,19 @@ def _header(stdout: str) -> str:
     return stdout.split('\n== Week ')[0]
 
 
+def _block(section: str, heading: str) -> list[str]:
+    """The indented lines under the one line of *section* that starts with *heading*."""
+    lines = section.splitlines()
+    starts = [i for i, line in enumerate(lines) if line.startswith(heading)]
+    assert len(starts) == 1, (heading, section)
+    block = []
+    for line in lines[starts[0] + 1 :]:
+        if not line.startswith('  '):
+            break
+        block.append(line.strip())
+    return block
+
+
 def _line_with(section: str, text: str) -> str:
     lines = [line for line in section.splitlines() if text in line]
     assert len(lines) == 1, (text, section)
@@ -266,3 +279,27 @@ class TestWeeklyReport:
         assert report.when(fleet.next_reset) in drift
         assert observed in drift
         assert str(fleet.alpha) in drift
+
+    def test_protected_window_calls_by_project_tier_kind_and_role(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        served = _block(current, 'Protected window on max-h')
+        assert 'alpha / high / task / implementer: 1 call, $1.25' in served
+        assert 'alpha / - / essential / steward: 1 call, $0.75' in served
+        assert 'dark_factory / - / essential / curator: 1 call, $0.50' in served
+
+    def test_a_served_call_with_no_cost_is_counted_and_said_so(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        served = _block(current, 'Protected window on max-h')
+        capped = [line for line in served if line.startswith('alpha / - / background / -:')]
+        assert len(capped) == 1, served
+        assert '1 call' in capped[0]
+        assert 'no recorded cost' in capped[0]
+
+    def test_release_window_calls_by_project(self, fleet_report):
+        previous = _weeks(fleet_report.stdout)[0]
+        assert _block(previous, 'Release window on max-h') == ['alpha: 1 call, $10.00']
+
+    def test_a_week_with_no_calls_prints_zero(self, fleet_report):
+        previous, current = _weeks(fleet_report.stdout)
+        assert _block(previous, 'Protected window on max-h') == ['0 calls']
+        assert _block(current, 'Release window on max-h') == ['0 calls']
