@@ -82,9 +82,14 @@ def _executable(directory: Path, name: str) -> Path:
     return path
 
 
-def _spawn(argv: list[str], roots: dict[str, Path], path_env: str | None = None) -> CostClass:
+def _spawn(
+    argv: list[str], roots: dict[str, Path], path_env: str | None = None, cwd: Path | None = None,
+) -> CostClass:
     searched = str(roots['elsewhere']) if path_env is None else path_env
-    return classify_spawn(argv, path_env=searched, repo_root=roots['repo'], temp_root=roots['temp'])
+    return classify_spawn(
+        argv, path_env=searched, repo_root=roots['repo'], temp_root=roots['temp'],
+        cwd=None if cwd is None else str(cwd),
+    )
 
 
 _TOOLCHAIN_NAMES = [
@@ -211,6 +216,35 @@ class TestClassifySpawn:
         _executable(roots['host_bin'], 'systemctl')
         argv = ['/bin/sh', '-c', 'systemctl --user status x | cat']
         assert _spawn(argv, roots, path_env=str(roots['host_bin'])) is CostClass.HOST
+
+    @pytest.mark.parametrize('argv', [
+        ['bash', '-lc', 'uv run pytest'],
+        ['sh', '-ec', 'npx pyright'],
+        ['bash', '-o', 'pipefail', '-c', 'uv run x | cat'],
+        ['bash', '-eo', 'pipefail', '-c', 'uv run x'],
+        ['bash', '--norc', '--rcfile', 'rc', '-c', 'uv run x'],
+        ['sh', '-e', '-c', 'pytest'],
+        ['sh', '-c', '--', 'pytest'],
+    ])
+    def test_a_shell_script_after_leading_options_is_still_read(self, argv: list[str], roots: dict[str, Path]) -> None:
+        assert _spawn(argv, roots) is CostClass.LARGE
+
+    @pytest.mark.parametrize('argv', [
+        ['bash', '-e', 'uv'],
+        ['bash', '-o', 'pipefail', 'pytest'],
+        ['bash', '--rcfile', 'uv', 'x.sh'],
+    ])
+    def test_a_shell_running_a_script_file_reads_no_script(self, argv: list[str], roots: dict[str, Path]) -> None:
+        assert _spawn(argv, roots) is CostClass.MEDIUM
+
+    def test_a_relative_program_path_resolves_against_the_spawn_cwd(self, roots: dict[str, Path]) -> None:
+        bin_dir = roots['repo'] / 'node_modules' / '.bin'
+        bin_dir.mkdir(parents=True)
+        _executable(bin_dir, 'pyright')
+        argv = ['./node_modules/.bin/pyright', '--outputjson']
+        assert _spawn(argv, roots, cwd=roots['repo']) is CostClass.LARGE
+        assert _spawn(argv, roots, cwd=roots['elsewhere']) is CostClass.MEDIUM
+        assert _spawn(['sh', '-c', './node_modules/.bin/pyright'], roots, cwd=roots['repo']) is CostClass.LARGE
 
     @pytest.mark.parametrize('argv', [
         ['/bin/sh', '-c', 'echo hi && git status'],

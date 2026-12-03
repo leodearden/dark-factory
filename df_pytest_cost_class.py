@@ -114,13 +114,15 @@ def _python_module(argv: Sequence[str]) -> str | None:
 
 
 def classify_spawn(
-    argv: Sequence[str], *, path_env: str, repo_root: Path, temp_root: Path,
+    argv: Sequence[str], *, path_env: str, repo_root: Path, temp_root: Path, cwd: str | None = None,
 ) -> CostClass:
-    """The class a spawn of *argv* requires; *path_env* resolves a bare executable name.
+    """The class a spawn of *argv* in *cwd* requires; *path_env* resolves a bare executable name.
 
-    A ``<shell> -c SCRIPT`` spawn requires the most any simple command in SCRIPT does.
+    A relative program path resolves against *cwd*, the spawn's working
+    directory (this process's own when None). A ``<shell> [options] -c SCRIPT``
+    spawn requires the most any simple command in SCRIPT does.
     """
-    roots = {'path_env': path_env, 'repo_root': repo_root, 'temp_root': temp_root}
+    roots = {'path_env': path_env, 'repo_root': repo_root, 'temp_root': temp_root, 'cwd': cwd}
     return max(
         (_classify_program(command, **roots) for command in [argv, *_shell_commands(argv)]),
         default=CostClass.MEDIUM,
@@ -128,15 +130,43 @@ def classify_spawn(
 
 
 _SHELLS = frozenset({'sh', 'bash', 'dash', 'zsh'})
+_SHELL_LONG_OPTIONS_WITH_A_VALUE = frozenset({'--rcfile', '--init-file'})
 _SHELL_OPERATORS = frozenset({'&&', '||', ';', '|', '&'})
 _COMMAND_PREFIXES = frozenset({'exec', 'env', 'command'})
 
 
+def _shell_script(argv: Sequence[str]) -> str | None:
+    """The SCRIPT a ``<shell> [options] -c SCRIPT`` argv runs; None for any other argv.
+
+    ``-c`` may sit in a short-option cluster (``-lc``, ``-ec``), and a cluster
+    ending in ``o`` or ``O`` takes the next argument as its value.
+    """
+    if os.path.basename(argv[0]) not in _SHELLS:
+        return None
+    command_mode = False
+    arguments = iter(argv[1:])
+    for argument in arguments:
+        if argument == '--':
+            return next(arguments, None) if command_mode else None
+        if argument in _SHELL_LONG_OPTIONS_WITH_A_VALUE:
+            next(arguments, None)
+        elif argument.startswith('--'):
+            continue
+        elif len(argument) > 1 and argument[0] in '-+':
+            command_mode = command_mode or (argument[0] == '-' and 'c' in argument[1:])
+            if argument[-1] in 'oO':
+                next(arguments, None)
+        else:
+            return argument if command_mode else None
+    return None
+
+
 def _shell_commands(argv: Sequence[str]) -> list[list[str]]:
-    """The simple commands a ``<shell> -c SCRIPT`` argv runs, best effort; none for any other argv."""
-    if os.path.basename(argv[0]) not in _SHELLS or len(argv) < 3 or argv[1] != '-c':
+    """The simple commands a ``<shell> [options] -c SCRIPT`` argv runs, best effort; none for any other argv."""
+    script = _shell_script(argv)
+    if script is None:
         return []
-    lexer = shlex.shlex(argv[2], posix=True, punctuation_chars=True)
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
         words = list(lexer)
@@ -156,14 +186,17 @@ def _is_assignment(word: str) -> bool:
     return bool(equals) and name.isidentifier()
 
 
-def _classify_program(argv: Sequence[str], *, path_env: str, repo_root: Path, temp_root: Path) -> CostClass:
+def _classify_program(
+    argv: Sequence[str], *, path_env: str, repo_root: Path, temp_root: Path, cwd: str | None,
+) -> CostClass:
     """What running *argv* costs, once it is settled which program runs.
 
     A program that cannot run costs a spawn, and so does a fake under *temp_root*. An
     unresolved bare toolchain is large only while its PATH reaches beyond *temp_root*.
     The full rule is in ``docs/test-cost-classes.md``.
     """
-    found = _which(argv[0], path=path_env)
+    program = os.path.join(cwd, argv[0]) if cwd is not None and _names_a_path(argv[0]) else argv[0]
+    found = _which(program, path=path_env)
     if found is not None:
         return _classify_resolved(argv, Path(found).resolve(), repo_root=repo_root, temp_root=temp_root)
     if _names_a_path(argv[0]) or not _is_toolchain(argv):
@@ -405,11 +438,14 @@ _SESSION_TEMP_ROOT = Path(tempfile.gettempdir())
 
 def _spawn_call(
     argv: Sequence[str], *, executable: str | bytes | os.PathLike[str] | None = None,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None, cwd: str | bytes | os.PathLike[str] | None = None,
 ) -> CostfulCall:
     classified = [os.fsdecode(executable) if executable is not None else argv[0], *argv[1:]]
     path_env = os.pathsep.join(os.get_exec_path(env))
-    required = classify_spawn(classified, path_env=path_env, repo_root=REPO_ROOT, temp_root=_SESSION_TEMP_ROOT)
+    required = classify_spawn(
+        classified, path_env=path_env, repo_root=REPO_ROOT, temp_root=_SESSION_TEMP_ROOT,
+        cwd=None if cwd is None else os.fsdecode(cwd),
+    )
     return CostfulCall(CallKind.SPAWN, shlex.join(argv), required)
 
 
@@ -419,7 +455,7 @@ def _popen_call(self: subprocess.Popen[Any], *args: Any) -> CostfulCall:
     argv = [os.fsdecode(given)] if isinstance(given, (str, bytes, os.PathLike)) else [os.fsdecode(a) for a in given]
     if bound['shell']:
         argv = ['/bin/sh', '-c', *argv]
-    return _spawn_call(argv, executable=bound['executable'], env=bound['env'])
+    return _spawn_call(argv, executable=bound['executable'], env=bound['env'], cwd=bound['cwd'])
 
 
 _EXECUTE_CHILD_SIGNATURE = inspect.signature(vars(subprocess.Popen)['_execute_child'])

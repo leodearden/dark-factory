@@ -60,7 +60,7 @@ test:
 
 | Call | Intercepted at | Class it requires |
 |---|---|---|
-| spawn | `subprocess.Popen._execute_child`, `os.system`, `os.posix_spawn[p]`, `os.fork` | `large` for a toolchain (`LARGE_EXECUTABLES`, `python -m pytest`/`pyright`, also inside a `sh -c` script); `host` for a host tool resolving outside the repo and temp root; `medium` otherwise |
+| spawn | `subprocess.Popen._execute_child`, `os.system`, `os.posix_spawn[p]`, `os.fork` | `large` for a toolchain (`LARGE_EXECUTABLES`, `python -m pytest`/`pyright`, also inside a `<shell> [options] -c` script); `host` for a host tool resolving outside the repo and temp root; `medium` otherwise |
 | connect | `socket.socket.connect`, `connect_ex` | `medium` for AF_UNIX and loopback; `host` for any other address |
 | sleep | `time.sleep`, `asyncio.sleep` | `medium` at 50 ms or more; nothing below |
 | walk | `os.walk`, `Path.walk`, `Path.rglob`, `Path.glob('**…')`, recursive `glob.glob`/`iglob` | nothing under the temp root or an interpreter prefix; `medium` in the repo; `host` anywhere else |
@@ -84,6 +84,8 @@ Stated residuals, which the raiser does not see:
 - names bound before arming, such as `from time import sleep` or
   `from asyncio import sleep`;
 - multiprocessing's spawn and forkserver contexts;
+- traversals built on `os.scandir`, such as `shutil.copytree`, `shutil.rmtree`,
+  `os.fwalk` and hand-written `iterdir` recursion;
 - `open()` and reads outside the worktree, which the verify-result cache's
   per-test observer ζ1 will own (its `repo_state` job) on the same
   interception layer.

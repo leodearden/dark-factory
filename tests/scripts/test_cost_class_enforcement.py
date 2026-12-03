@@ -177,6 +177,13 @@ class TestHigherClasses:
             subprocess.run(['uv', 'run'], env={'PATH': str(REPO_DIR)}, check=False)
         assert scope.violations == []
 
+    def test_a_relative_toolchain_path_is_classified_in_the_popen_cwd(self) -> None:
+        bin_dir = Path(sys.executable).parent
+        if not (bin_dir / 'pytest').is_file():
+            pytest.skip(f'no pytest entry point beside {sys.executable}')
+        with _raising(MEDIUM), pytest.raises(CostClassViolation, match='requires large'):
+            subprocess.run(['./pytest', '--version'], cwd=bin_dir, check=False)
+
     def test_a_medium_scope_runs_a_faked_toolchain(self, fake_uv_path: str) -> None:
         with _raising(MEDIUM) as scope:
             assert subprocess.run(['uv', 'run'], env={'PATH': fake_uv_path}, check=False).returncode == 0
