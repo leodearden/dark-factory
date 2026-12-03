@@ -450,16 +450,19 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # MEASURED, 2026-09-18 at main 8ef4bd385d, serially under `-p no:randomly`, by
 # counting `asyncio.create_subprocess_exec`/`_shell` and summing
 # `asyncio.sleep` per test over the whole module (64 passed in 329.57s on a
-# loaded host).  Per-CLASS worst-test spawn counts:
-#     TestDeepLandingEndToEnd                      169 spawns
-#     TestAdoptedHeadLandsWithThePostVerifyWorktree 165 spawns
-#     TestHeadCancelOnAdoption                     163 spawns
-#     TestInOrderCasWalk                           139 spawns
-#     TestChainWalkConsumesNoPermits               135 spawns
-#     TestContendedLeaseDeferInheritance           115 spawns
-#     TestStaleCasAbortLeavesTheRestAlone          108 spawns
-#     TestHeadCancelLeavesTheLaneIdle               67 spawns
-#     TestTipPassAdoptionSignal                     39 spawns
+# loaded host).  RE-MEASURED 2026-12-03 (task 10996), when intake began
+# classifying every enqueue's docs lane with git: spawn counts only, through
+# this budget's own verdict with the budget dropped to 1 so every test
+# reported its count.  Per-CLASS worst-test spawn counts (2026-09-18 -> 2026-12-03):
+#     TestDeepLandingEndToEnd                      169 -> 191 spawns
+#     TestAdoptedHeadLandsWithThePostVerifyWorktree 165 -> 186 spawns
+#     TestHeadCancelOnAdoption                     163 -> 180 spawns
+#     TestInOrderCasWalk                           139 -> 154 spawns
+#     TestChainWalkConsumesNoPermits               135 -> 150 spawns
+#     TestContendedLeaseDeferInheritance           115 -> 130 spawns
+#     TestStaleCasAbortLeavesTheRestAlone          108 -> 149 spawns
+#     TestHeadCancelLeavesTheLaneIdle               67 ->  84 spawns
+#     TestTipPassAdoptionSignal                     39 ->  39 spawns
 # Summed `asyncio.sleep` is 0.00s for EVERY test in the module, which is the
 # load-bearing half: this module is ~100% SUBPROCESS-SPAWN-BOUND, so its wall
 # clock is spawn count multiplied by per-spawn latency -- and per-spawn
@@ -475,7 +478,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # genuinely heavier siblings on the tighter budget and moved the same failure
 # onto the next innocent branch.
 #
-# BUDGET = 169 + 21 (~12% headroom) = 190.  Headroom rather than a snug fit
+# BUDGET = 191 + 23 (~12% headroom) = 214.  Headroom rather than a snug fit
 # because an unrelated change adding a few spawns must not fail the run --
 # only a change that makes a scene materially heavier should.
 #
@@ -490,7 +493,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # approached -- so a 0.0 term here would have hidden the defect instead of
 # stating it: those 180s exactly equal the marker those classes carried, i.e.
 # that class's bounded waits ALONE consumed its whole budget, leaving zero
-# headroom for the 165 real-git spawns it also makes.  Priced at the CEILING
+# headroom for the 165 real-git spawns it also made then.  Priced at the CEILING
 # rather than at the 0.00s actually consumed, because a starved host is
 # precisely when a bounded wait IS approached.
 #
@@ -512,8 +515,8 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # which waits share a path, so a NEW bounded wait added to the adopted-head
 # path would still need a human to re-derive the term.
 #
-# TIMEOUT = 180 + 190 x 4.71 = 1074.9s, rounded UP the 60s pyproject grid to
-# 1080 (the same rounding rule the offline lane's `@pytest.mark.timeout(120)`
+# TIMEOUT = 180 + 214 x 4.71 = 1187.9s, rounded UP the 60s pyproject grid to
+# 1200 (the same rounding rule the offline lane's `@pytest.mark.timeout(120)`
 # comment works, and the same `required_timeout_secs` call Row 7 makes).
 #
 # DELIBERATELY NOT DERIVED FROM DEEP_GATE_SCENE_TEST_TIMEOUT despite both
@@ -524,11 +527,11 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
 # cites when it declines to borrow HEAVY_BARRIER_TEST_TIMEOUT.  The two
 # scenes are sized by different arithmetic anyway: Row 7 is 234 spawns with
-# zero bounded waits, this is 169 spawns plus a 180s bounded-wait path.
+# zero bounded waits, this is 191 spawns plus a 180s bounded-wait path.
 #
 # THREE CEILINGS it sits under, not two, all pinned by
 # TestDeepLandingSceneBudget:
-#   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- 1080 is far above it, so the
+#   * `>= VERIFY_CLI_PER_TEST_TIMEOUT` (300) -- 1200 is far above it, so the
 #     marker loosens under the budget verify's CLI passes and cannot invert;
 #   * `>= PYPROJECT_DEFAULT_TIMEOUT` (420) -- the never-narrow rule
 #     shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT
@@ -540,7 +543,7 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 #     300, so a value can now clear the verify edge while narrowing the
 #     ambient one.  That is not hypothetical -- the same commit recorded its
 #     own casualty, HEAVY_BARRIER_TEST_TIMEOUT, left at 300 below the default
-#     it used to equal until task 5572 re-derived it to 540.  1080 clears 420
+#     it used to equal until task 5572 re-derived it to 540.  1200 clears 420
 #     today, so this pin changes
 #     nothing now; it exists so a future re-derivation landing somewhere like
 #     360 cannot satisfy the verify edge and reproduce that gap in silence;
@@ -558,15 +561,15 @@ DEEP_GATE_SCENE_BUDGET = SpawnBudget(
 # cancel, the same kill at the marker.  The ENFORCED spawn budget below keeps
 # this pair honest either way, because it reports scene growth in-process.
 #
-# SIZED AGAINST THE BUDGET, NOT AGAINST THE RAW 169, for the reason the Row 7
+# SIZED AGAINST THE BUDGET, NOT AGAINST THE RAW 191, for the reason the Row 7
 # block argues at length and this one does not restate: the marker can only be
 # wrong if the budget is breached, and a breach fails loudly, in-process, on
 # the test that caused it.
 DEEP_LANDING_PARK_WAIT_SECS = 60
 DEEP_LANDING_ADOPT_WAIT_SECS = 120
-DEEP_LANDING_SCENE_SPAWN_BUDGET = 190
+DEEP_LANDING_SCENE_SPAWN_BUDGET = 214
 DEEP_LANDING_SCENE_BOUNDED_WAIT_SECS = DEEP_LANDING_PARK_WAIT_SECS + DEEP_LANDING_ADOPT_WAIT_SECS
-DEEP_LANDING_SCENE_TEST_TIMEOUT = 1080
+DEEP_LANDING_SCENE_TEST_TIMEOUT = 1200
 DEEP_LANDING_SCENE_BUDGET = SpawnBudget(
     DEEP_LANDING_SCENE_SPAWN_BUDGET,
     DEEP_LANDING_SCENE_TEST_TIMEOUT,
