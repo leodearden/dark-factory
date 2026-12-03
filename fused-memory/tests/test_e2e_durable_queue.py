@@ -1276,8 +1276,12 @@ def _filed_escalations(root):
 
 
 def _delete_sqlite_files(paths: Iterable[Path]) -> None:
+    """A listed -wal/-shm may already be gone: a sub-close cut at its budget
+    (fused-memory/src/fused_memory/services/memory_service.py::MemoryService._safe_close)
+    shuts its connection after close() returns
+    (shared/src/shared/async_sqlite_base.py::AtomicConnection.close), and SQLite removes them."""
     for path in paths:
-        path.unlink()
+        path.unlink(missing_ok=True)
 
 
 async def _poll_for_escalation(root):
@@ -1365,6 +1369,9 @@ class TestAddEpisodeDeadLetterIsObservable:
         await svc.close()
         await journal.close()
         _delete_sqlite_files(tmp_path.rglob('*.db*'))
+        assert list(tmp_path.rglob('*.db*')) == [], (
+            'every sqlite file must be gone before the escalation is read'
+        )
 
         record = _filed_escalations(tmp_path)[0]
         assert "operation='add_episode'" in record['detail'], record['detail']
