@@ -32,6 +32,7 @@ from _fm_helpers import LoopFreedomProbe, as_async_run_git
 from shared.task_metadata import _BLESSED_METADATA_KEYS, parse_metadata
 
 import fused_memory.services.live_workflow_detector as detector_module
+from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware import recon_write_policy
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.reconciliation.event_buffer import EventBuffer
@@ -821,6 +822,38 @@ class TestGate2CorroborationForwarding:
         )
 
         assert 'kwargs' not in captured
+
+
+class TestGate2ForwardsTheWorktreeAgeThreshold:
+    """check() forwards the stale-worktree threshold to the detector (task 4341)."""
+
+    pytestmark = pytest.mark.asyncio
+
+    @staticmethod
+    def _capture_detector_kwargs(monkeypatch) -> dict:
+        captured: dict = {}
+        monkeypatch.setattr(
+            recon_write_policy, 'is_workflow_live_for_task', _capturing_async_detector(captured),
+        )
+        return captured
+
+    @pytest.mark.parametrize('threshold', [12.0, None], ids=['tuned', 'disabled'])
+    async def test_an_explicit_threshold_is_forwarded(self, monkeypatch, threshold):
+        captured = self._capture_detector_kwargs(monkeypatch)
+
+        await _check('set_task_status', max_worktree_age_hours=threshold)
+
+        assert captured['kwargs']['max_worktree_age_hours'] == threshold
+
+    async def test_an_omitted_threshold_forwards_the_default(self, monkeypatch):
+        captured = self._capture_detector_kwargs(monkeypatch)
+
+        await _check('set_task_status')
+
+        assert (
+            captured['kwargs']['max_worktree_age_hours']
+            == detector_module.DEFAULT_MAX_WORKTREE_AGE_HOURS
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1793,6 +1826,44 @@ class TestInterceptorSetTaskStatusLiveWorkflowBoundary:
         await interceptor.set_task_status('1', 'in-progress', '/project', agent_id=None)
 
         taskmaster.set_task_status.assert_awaited_once()
+
+
+class TestInterceptorForwardsTheConfiguredWorktreeAge:
+    """A recon-stage set_task_status reads the threshold off the interceptor's live config."""
+
+    @staticmethod
+    def _capture_detector_kwargs(monkeypatch) -> dict:
+        captured: dict = {}
+        monkeypatch.setattr(
+            recon_write_policy, 'is_workflow_live_for_task', _capturing_async_detector(captured),
+        )
+        return captured
+
+    @pytest.mark.asyncio
+    async def test_a_threshold_set_after_construction_reaches_the_detector(
+        self, taskmaster, reconciler, event_buffer, monkeypatch,
+    ):
+        config = FusedMemoryConfig()
+        interceptor = TaskInterceptor(taskmaster, reconciler, event_buffer, config=config)
+        config.reconciliation.live_workflow_max_worktree_age_hours = None
+        captured = self._capture_detector_kwargs(monkeypatch)
+
+        await interceptor.set_task_status('1', 'in-progress', '/project', agent_id=AGENT_ID)
+
+        assert captured['kwargs']['max_worktree_age_hours'] is None
+
+    @pytest.mark.asyncio
+    async def test_a_config_less_interceptor_forwards_the_default(
+        self, interceptor, monkeypatch,
+    ):
+        captured = self._capture_detector_kwargs(monkeypatch)
+
+        await interceptor.set_task_status('1', 'in-progress', '/project', agent_id=AGENT_ID)
+
+        assert (
+            captured['kwargs']['max_worktree_age_hours']
+            == detector_module.DEFAULT_MAX_WORKTREE_AGE_HOURS
+        )
 
 
 # ---------------------------------------------------------------------------

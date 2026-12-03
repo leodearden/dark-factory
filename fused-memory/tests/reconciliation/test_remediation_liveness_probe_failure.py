@@ -302,3 +302,29 @@ class TestTheRoutedTargetGateFailsClosedToo:
         assert LIVENESS_UNKNOWN_DETAIL_KEY not in json.loads(record.detail)
         assert (filed.task_id, filed.liveness_unknown) == ('777', False)
         assert filed.levelno == logging.INFO
+
+
+class TestTheGateReadsTheConfiguredWorktreeAge:
+
+    @pytest.mark.asyncio
+    async def test_the_detector_receives_the_threshold_set_on_the_live_config(
+        self, drive, monkeypatch,
+    ):
+        """Set after construction, so only a per-pass read of the shared config can forward it."""
+        _stub_corroboration(monkeypatch)
+        received: dict[str, dict] = {}
+
+        async def _capturing(tid, _project_root, **kw):
+            received[str(tid)] = kw
+            return False
+
+        monkeypatch.setattr(harness_module, 'is_workflow_live_for_task', _capturing)
+
+        def _configure(harness):
+            harness.config.live_workflow_max_worktree_age_hours = 12.0
+
+        await drive(
+            [finding_citing('901')], [in_progress_task('901')], before_run=_configure,
+        )
+
+        assert received['901']['max_worktree_age_hours'] == 12.0
