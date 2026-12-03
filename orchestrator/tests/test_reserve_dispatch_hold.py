@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -40,7 +41,14 @@ from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
 from orchestrator.overrides import OverrideSource, OverrideStore
-from orchestrator.reserve_dispatch_hold import ReserveHoldTick, reserve_hold, reserve_refusal
+from orchestrator import reserve_dispatch_hold
+from orchestrator.reserve_dispatch_hold import (
+    QUERY_WARNING_INTERVAL_SECS,
+    QueryWarningThrottle,
+    ReserveHoldTick,
+    reserve_hold,
+    reserve_refusal,
+)
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.starvation_state import StarvationStateStore
@@ -214,6 +222,40 @@ class TestTheReserveQueryGuard:
 
     async def test_an_answer_that_is_not_a_refusal_refuses_nothing(self) -> None:
         assert reserve_refusal(MagicMock(return_value='refused'), _low_call('L')) is None
+
+    async def test_a_raising_query_warns_again_after_the_interval(
+        self, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        now = [0.0]
+        monkeypatch.setattr(
+            reserve_dispatch_hold, 'query_warnings',
+            QueryWarningThrottle(interval=QUERY_WARNING_INTERVAL_SECS, clock=lambda: now[0]),
+        )
+        caplog.set_level(logging.DEBUG, logger='orchestrator.reserve_dispatch_hold')
+
+        def raising(work_class: WorkClass) -> ReserveRefusal | None:
+            raise RuntimeError('reserve table unreadable')
+
+        def records_of_a_call_at(reading: float) -> list[logging.LogRecord]:
+            now[0] = reading
+            caplog.clear()
+            assert reserve_refusal(raising, _low_call('L')) is None
+            return [record for record in caplog.records if record.name == 'orchestrator.reserve_dispatch_hold']
+
+        def warnings(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+            return [record for record in records if record.levelno >= logging.WARNING]
+
+        first = records_of_a_call_at(1000.0)
+        assert len(warnings(first)) == 1
+        assert warnings(first)[0].exc_info
+
+        second = records_of_a_call_at(1001.0)
+        assert warnings(second) == []
+        assert [record.levelno for record in second] == [logging.DEBUG]
+
+        third = records_of_a_call_at(1000.0 + QUERY_WARNING_INTERVAL_SECS)
+        assert len(warnings(third)) == 1
+        assert warnings(third)[0].exc_info
 
 
 @dataclass
