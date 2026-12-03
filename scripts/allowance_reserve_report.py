@@ -680,10 +680,13 @@ class Period:
 
 
 def sweep(waits: Sequence[WaitRow]) -> Iterator[tuple[datetime, tuple[WaitRow, ...]]]:
-    """Each instant at which some wait began or ended, with the waits in progress from then on."""
+    """Each instant at which some wait began or ended, with the waits in progress from then on.
+
+    Only a wait that lasted some time held a slot: one that ended no later than it began is skipped.
+    """
+    lasted = [(index, wait) for index, wait in enumerate(waits) if wait.started_at < wait.ended_at]
     edges = sorted(
-        [(wait.started_at, 1, index) for index, wait in enumerate(waits)]
-        + [(wait.ended_at, 0, index) for index, wait in enumerate(waits)]
+        [(wait.started_at, 1, index) for index, wait in lasted] + [(wait.ended_at, 0, index) for index, wait in lasted]
     )
     active: dict[int, WaitRow] = {}
     for at, group in itertools.groupby(edges, key=lambda edge: edge[0]):
