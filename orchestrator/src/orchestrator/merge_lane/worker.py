@@ -10749,9 +10749,9 @@ class SpeculativeMergeWorker:
         """Land docs-lane *req* through :func:`land_docs_request`, outside the speculative pipeline.
 
         Under a halt it is requeued in the docs lane, before any git work or
-        when the landing is held. Landed or decided, its outcome rides the
-        verifier queue as a train's does; a merge that is not docs-only sends
-        it back to the normal lane.
+        when the landing is held. Once settled (landed, decided at the merge,
+        red or blocked), its outcome rides the verifier queue as a train's
+        does; a merge that is not docs-only sends it back to the normal lane.
         """
         self._speculation_controller.on_abort()
         if self._docs_landing_halted():

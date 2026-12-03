@@ -37,9 +37,9 @@ from orchestrator.merge_lane import MergeLane, MergeOutcome, intake
 from orchestrator.merge_lane.docs_landing import (
     DocsAbandoned,
     DocsHeld,
-    DocsLanded,
     DocsMerge,
     DocsReturned,
+    DocsSettled,
     land_docs_request,
 )
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
@@ -220,7 +220,7 @@ class TestADocsOnlyRequestLandsOnTheMainTip:
         result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
 
         [merge] = ports.merges
-        assert result == DocsLanded(MergeOutcome('done', merge_sha=merge.merge_sha))
+        assert result == DocsSettled(MergeOutcome('done', merge_sha=merge.merge_sha))
         assert ports.names() == [
             'lease_next_host', 'main_sha', 'merge_onto', 'verify', 'advance', 'settle', 'release_host',
         ]
@@ -231,21 +231,21 @@ class TestADocsOnlyRequestLandsOnTheMainTip:
         assert ports.calls[4] == ('advance', merge.merge_sha, main)
         assert ports.calls[-1] == ('release_host', _LEASE)
 
-    async def test_a_merge_the_queue_decides_lands_as_decided_with_no_verify(self, scene: _Scene) -> None:
+    async def test_a_merge_the_queue_decides_settles_as_decided_with_no_verify(self, scene: _Scene) -> None:
         ports = scene.ports(decided=Decided(MergeOutcome('already_merged')))
 
         result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
 
-        assert result == DocsLanded(MergeOutcome('already_merged'))
+        assert result == DocsSettled(MergeOutcome('already_merged'))
         assert ports.names() == ['lease_next_host', 'main_sha', 'merge_onto', 'release_host']
 
-    async def test_a_red_docs_verify_lands_as_that_outcome_with_no_advance(self, scene: _Scene) -> None:
+    async def test_a_red_docs_verify_settles_red_with_no_advance(self, scene: _Scene) -> None:
         red = MergeOutcome('blocked', reason='docs checks failed')
         ports = scene.ports(verdicts=[red])
 
         result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
 
-        assert result == DocsLanded(red)
+        assert result == DocsSettled(red)
         assert 'advance' not in ports.names()
         assert ports.names()[-1] == 'release_host'
 
@@ -296,7 +296,7 @@ class TestItsOwnCasLoop:
         verified = [call[1] for call in ports.calls if call[0] == 'verify']
         assert verified == [merge.merge_sha, rebased_sha]
         assert all(gate.decision.resolution is MergeGateResolution.DOCS for gate in _verified_gates(ports))
-        assert result == DocsLanded(MergeOutcome('done', merge_sha=rebased_sha))
+        assert result == DocsSettled(MergeOutcome('done', merge_sha=rebased_sha))
         assert first == ('advance', merge.merge_sha, merge.base_sha)
         assert _verified_gates(ports)[1].base_sha == rebased_onto
 
@@ -310,7 +310,7 @@ class TestItsOwnCasLoop:
         rebased_onto = git(scene.repo, 'rev-parse', 'main')
         first, second = [call for call in ports.calls if call[0] == 'advance']
         rebased_sha = second[1]
-        assert result == DocsLanded(MergeOutcome('done', merge_sha=rebased_sha))
+        assert result == DocsSettled(MergeOutcome('done', merge_sha=rebased_sha))
         assert [call[1] for call in ports.calls if call[0] == 'verify'] == [merge.merge_sha, rebased_sha]
         gates = _verified_gates(ports)
         assert [(gate.decision.resolution, gate.decided_by) for gate in gates] == [
@@ -341,7 +341,7 @@ class TestItsOwnCasLoop:
         advances = [call for call in ports.calls if call[0] == 'advance']
         assert [call[1] for call in advances] == [merge.merge_sha] * 3
         assert ports.names().count('main_sha') == 3
-        assert isinstance(result, DocsLanded) and result.outcome.status == 'blocked'
+        assert isinstance(result, DocsSettled) and result.outcome.status == 'blocked'
         assert 'cas_failed' in (result.outcome.reason or '')
         assert 'settle' not in ports.names()
 
@@ -351,7 +351,7 @@ class TestItsOwnCasLoop:
 
         result = await land_docs_request(ports, scene.request(), max_cas_retries=2)
 
-        assert isinstance(result, DocsLanded) and result.outcome.status == 'done'
+        assert isinstance(result, DocsSettled) and result.outcome.status == 'done'
         assert ports.names().count('advance') == 2
 
     async def test_an_abandoned_request_is_discarded_before_the_advance(self, scene: _Scene) -> None:

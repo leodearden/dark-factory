@@ -37,8 +37,8 @@ class DocsMerge:
 
 
 @dataclass(frozen=True)
-class DocsLanded:
-    """The landing ended in *outcome*: landed, decided at the merge, red, or blocked."""
+class DocsSettled:
+    """The request reached terminal *outcome*: landed on main, decided at the merge, red, or blocked."""
 
     outcome: MergeOutcome
 
@@ -60,7 +60,7 @@ class DocsHeld:
     """A halt arrived before main advanced; the request goes back to its lane unchanged."""
 
 
-DocsLandingResult = DocsLanded | DocsReturned | DocsAbandoned | DocsHeld
+DocsLandingResult = DocsSettled | DocsReturned | DocsAbandoned | DocsHeld
 _Ending = TypeVar('_Ending', bound=DocsLandingResult)
 
 
@@ -120,7 +120,7 @@ async def land_docs_request(
             return DocsHeld()
         merge = await ports.merge_onto(req, await ports.main_sha())
         if isinstance(merge, Decided):
-            return DocsLanded(merge.outcome)
+            return DocsSettled(merge.outcome)
         gate = await narrow_merge_gate_decision(
             merge.merge_wt, req.config, base_sha=merge.base_sha, merge_sha=merge.merge_sha,
         )
@@ -135,14 +135,14 @@ async def land_docs_request(
 async def _docs_verify(
     ports: DocsLandingPorts, req: MergeRequest, lease: HostLease, merge: DocsMerge,
     gate: NarrowGateDecision, *, base_sha: str,
-) -> DocsLanded | DocsReturned | DocsHeld | None:
+) -> DocsSettled | DocsReturned | DocsHeld | None:
     """The docs checks *gate* decided, run on *merge*: None when green, else how the landing ends."""
     if gate.resolution is not MergeGateResolution.DOCS:
         return DocsReturned(_docs_miss(gate, req.config.narrow_merge_gate.docs_paths))
     if ports.halted():
         return DocsHeld()
     red = await ports.verify(req, merge, lease, DecidedGate(gate, base_sha, decided_by='docs_lane'))
-    return None if red is None else DocsLanded(red)
+    return None if red is None else DocsSettled(red)
 
 
 async def _advance_until_settled(
@@ -156,7 +156,7 @@ async def _advance_until_settled(
             return await _discarded(ports, candidate, stopped)
         advance = await ports.advance(req, candidate, expected_main)
         if advance.result not in ('cas_failed', 'rebased_pending_reverify'):
-            return DocsLanded(await ports.settle(req, candidate, advance))
+            return DocsSettled(await ports.settle(req, candidate, advance))
         if retries >= max_cas_retries:
             return await _discarded(ports, candidate, _cas_exhausted(advance, retries))
         retries += 1
@@ -172,7 +172,7 @@ async def _advance_until_settled(
 
 async def _reverified_rebase(
     ports: DocsLandingPorts, req: MergeRequest, lease: HostLease, verified: DocsMerge, advance: AdvanceOutcome,
-) -> DocsMerge | DocsLanded | DocsReturned | DocsHeld:
+) -> DocsMerge | DocsSettled | DocsReturned | DocsHeld:
     """The tree *advance* rebased onto a moved main, once its docs gate against the new tip passes."""
     if advance.advanced_sha is None or advance.rebased_onto is None:
         raise AssertionError(f'advance_main returned rebased_pending_reverify without SHA fields (task {req.task_id})')
@@ -201,8 +201,8 @@ def _docs_miss(gate: NarrowGateDecision, docs_paths: Sequence[str]) -> GateMiss:
     return GateMiss(MissReason.NOT_ALLOWLISTED, path)
 
 
-def _cas_exhausted(advance: AdvanceOutcome, retries: int) -> DocsLanded:
-    return DocsLanded(MergeOutcome(
+def _cas_exhausted(advance: AdvanceOutcome, retries: int) -> DocsSettled:
+    return DocsSettled(MergeOutcome(
         'blocked', reason=f'Docs-lane advance failed: cas_failed ({advance.result} after {retries} retries)',
     ))
 
