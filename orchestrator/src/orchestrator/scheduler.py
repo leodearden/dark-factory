@@ -72,7 +72,12 @@ from shared.task_read import (
     parse_get_task_result,
 )
 from shared.task_statuses import TaskStatus
-from shared.task_submit import SubmitFailed, SubmitOutcome, parse_submit_task_result
+from shared.task_submit import (
+    SubmitFailed,
+    SubmitOutcome,
+    looks_like_task_id,
+    parse_submit_task_result,
+)
 
 from orchestrator import git_ops
 from orchestrator.age_anchors import AgeAnchor, AgeAnchors
@@ -2936,8 +2941,12 @@ class Scheduler:
         Replaces the old client-side status cache. Each call is a fresh MCP
         round-trip; fused-memory's warm get_task is ~30 ms, so this is cheap
         at the handful of decision points that actually need the truth
-        (post-steward terminal check).
+        (post-steward terminal check). A non-task id is answered locally
+        with ``None``, without a round trip.
         """
+        if not looks_like_task_id(task_id):
+            logger.debug('get_status(%r): not a task id, not dispatched', task_id)
+            return None
         try:
             result = await self.dispatch_tool(
                 'get_task',
@@ -2957,9 +2966,10 @@ class Scheduler:
         """Return the task dict with metadata normalised, or ``None`` on failure or absence.
 
         A fused-memory error reply (``{'error', 'error_type'}``:
-        TaskNotFoundError for a deleted task, INVALID_TASK_ID for a
-        non-numeric id, server faults) is never a task row. Callers that must
-        tell absence from failure call :meth:`read_task`.
+        TaskNotFoundError for a deleted task, server faults) is never a task
+        row. A non-task id, such as a synthetic escalation anchor, is answered
+        locally without a round trip. Callers that must tell absence from
+        failure call :meth:`read_task`.
         """
         read = await self.read_task(task_id)
         return read.task if isinstance(read, TaskFound) else None
@@ -2967,8 +2977,12 @@ class Scheduler:
     async def read_task(self, task_id: str) -> TaskRead:
         """Read one task for a caller that must tell absence from failure.  Never raises.
 
-        The outcome taxonomy lives in ``shared/src/shared/task_read.py``.
+        The outcome taxonomy lives in ``shared/src/shared/task_read.py``. A
+        non-task id is a failed read answered locally, never dispatched.
         """
+        if not looks_like_task_id(task_id):
+            logger.debug('get_task(%r): not a task id, not dispatched', task_id)
+            return TaskReadFailed(f'not a task id: {task_id!r}')
         try:
             result = await self.dispatch_tool(
                 'get_task',
