@@ -215,8 +215,11 @@ Driven through `gate_for(tmp_path)` and the real flock — no patching of privat
    legs and tail would then run alongside the next module, which breaks the per-worktree
    bound that `orchestrator/src/orchestrator/verify.py::_module_fanout_semaphore` exists for.
    The cost is bounded: an unarrived leg can be passed only by turns that free during its
-   plan's tail-plus-head gap, and once it is queued it again ranks ahead of every later
-   plan's waiters. Both halves are pinned at the gate by
+   plan's tail-plus-head gap. Once it is queued, under `arrival` it again ranks ahead of every
+   later plan's waiters of its role class. Under `priority` the gate compares role class and
+   `orchestrator/src/orchestrator/task_priority.py::order_key` before plan arrival (Delta
+   note), so a later plan's waiter whose role class or order key sorts ahead of the leg's still
+   goes first. Both halves are pinned at the gate by
    `orchestrator/tests/test_verify_admission_gate.py::TestArrivalOrder`; the queued half is
    pinned end to end by
    `orchestrator/tests/test_verify_admission_order_integration.py::TestPlanEvent::test_a_plans_later_legs_keep_its_place_ahead_of_a_later_plan`.
