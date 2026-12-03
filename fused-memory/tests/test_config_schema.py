@@ -4697,7 +4697,13 @@ class TestDedupOutageDetectorConfig:
         assert cfg.window_seconds == 21600.0
         assert cfg.min_samples == 10
         assert cfg.min_fail_open_share == 0.5
-        assert 'max_median_resolve_seconds' not in DedupOutageDetectorConfig.model_fields
+
+    def test_a_deployed_retired_latency_bound_still_validates(self):
+        from fused_memory.config.schema import DedupOutageDetectorConfig
+
+        cfg = DedupOutageDetectorConfig.model_validate({'max_median_resolve_seconds': 15.0})
+
+        assert cfg == DedupOutageDetectorConfig()
 
     @pytest.mark.parametrize(
         'field',
