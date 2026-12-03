@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -555,7 +556,7 @@ class TestAFullRunFilesSuggestionsOnceTheBranchLands:
         main_held_the_task_when_filed: list[bool] = []
         task_commit = f'Complete {PLAN["steps"][-1]["id"]}'
 
-        def curator(name: str, arguments: dict) -> dict:
+        def curator(name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
             if name != 'submit_task':
                 return {'success': True}
             main_held_the_task_when_filed.append(_main_holds_commit(repo, task_commit))
