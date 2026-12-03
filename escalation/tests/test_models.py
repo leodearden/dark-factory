@@ -673,6 +673,22 @@ _EWA_RATE_TRIP: EwaRateTripFacts = {
     'window_secs': 3600.0,
     'dones_in_window': 1,
     'submissions_in_step': 82,
+    'dominant_category': {
+        'category': 'retry_cap_exhausted',
+        'count': 22,
+        'total': 29,
+        'top_cause': {'cause': 'warm_lane_steal_failed', 'count': 22},
+    },
+}
+
+_EWA_RATE_TRIP_EMPTY_WINDOW: EwaRateTripFacts = {
+    'ewa': 30.5,
+    'threshold': 24.6,
+    'ratio': 30.0,
+    'window_secs': 600.0,
+    'dones_in_window': 0,
+    'submissions_in_step': 30,
+    'dominant_category': None,
 }
 
 _PARK_STOP_TRIP: ParkStopTripFacts = {
@@ -721,6 +737,15 @@ class TestEscalationTripFactsFields:
         assert type(restored.ewa_rate_trip['submissions_in_step']) is int
         assert type(restored.ewa_rate_trip['window_secs']) is float
         assert type(restored.ewa_rate_trip['ewa']) is float
+
+    @pytest.mark.parametrize(
+        'facts', [_EWA_RATE_TRIP, _EWA_RATE_TRIP_EMPTY_WINDOW],
+        ids=['dominant-category', 'empty-window'],
+    )
+    def test_ewa_rate_trip_round_trips_its_dominant_category(self, facts):
+        esc = self._make_base_esc(ewa_rate_trip=facts)
+
+        assert Escalation.from_json(esc.to_json()).ewa_rate_trip == facts
 
     def test_park_stop_trip_round_trips_with_numeric_types(self):
         esc = self._make_base_esc(park_stop_trip=_PARK_STOP_TRIP)

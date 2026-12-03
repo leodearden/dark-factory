@@ -1532,3 +1532,82 @@ class TestCountsTowardEwaNumerator:
     def test_every_other_role_counts(self, role: str) -> None:
         assert digest.counts_toward_ewa_numerator(_escalation_by(role, 0)) is True
 
+
+    @pytest.mark.parametrize('level', [0, 1])
+    def test_the_ewa_detectors_own_trip_report_is_an_observation_not_a_fault(
+        self, level: int,
+    ) -> None:
+        esc = _escalation_by(digest.EWA_RATE_TRIP_ROLE, level)
+        assert digest.counts_toward_ewa_numerator(esc) is False
+
+
+# ---------------------------------------------------------------------------
+# The structured facts an EWA trip escalation carries (task 4687)
+# ---------------------------------------------------------------------------
+
+
+def _tripping_inputs(**changes: object) -> digest.DigestInputs:
+    inputs = _make_digest_inputs(tripped=True, submissions_in_step=60)
+    return dataclasses.replace(inputs, ewa_value=30.5, ewa_threshold=24.6, **changes)
+
+
+class TestEwaRateTripFacts:
+    def test_the_facts_are_the_numbers_the_digest_renders(self) -> None:
+        assert digest.ewa_rate_trip_facts(_tripping_inputs()) == {
+            'ewa': 30.5,
+            'threshold': 24.6,
+            'ratio': 12.0,
+            'window_secs': 86399.0,
+            'dones_in_window': 5,
+            'submissions_in_step': 60,
+            'dominant_category': {
+                'category': 'infra_issue', 'count': 3, 'total': 6, 'top_cause': None,
+            },
+        }
+
+    def test_the_dominant_categorys_top_cause_is_carried(self) -> None:
+        stats = dataclasses.replace(
+            _make_digest_inputs().escalation_stats,
+            category_cause_counts={('infra_issue', 'warm_lane_steal_failed'): 2},
+        )
+
+        facts = digest.ewa_rate_trip_facts(_tripping_inputs(escalation_stats=stats))
+
+        assert facts['dominant_category'] is not None
+        assert facts['dominant_category']['top_cause'] == {
+            'cause': 'warm_lane_steal_failed', 'count': 2,
+        }
+
+    def test_a_window_without_dones_divides_by_one(self) -> None:
+        assert digest.ewa_rate_trip_facts(_tripping_inputs(done_count=0))['ratio'] == 60.0
+
+    def test_an_empty_window_has_no_dominant_category(self) -> None:
+        facts = digest.ewa_rate_trip_facts(
+            _tripping_inputs(escalation_stats=digest.EscalationStats()),
+        )
+        assert facts['dominant_category'] is None
+
+    def test_the_ratio_is_the_statistics_own_step_ratio(self) -> None:
+        facts = digest.ewa_rate_trip_facts(_tripping_inputs())
+        assert digest.update_ewa(
+            prev_ewa=0.0, escalations_in_step=60, done_in_step=5, alpha=1.0,
+        ) == facts['ratio']
+
+
+class TestCategoryShareFacts:
+    @pytest.mark.parametrize('share', [
+        digest.CategoryShare(category='infra_issue', count=3, total=6),
+        digest.CategoryShare(
+            category='retry_cap_exhausted', count=3, total=4,
+            top_cause=digest.CauseShare(cause='warm_lane_steal_failed', count=3),
+        ),
+        digest.CategoryShare(
+            category='retry_cap_exhausted', count=3, total=4,
+            top_cause=digest.CauseShare(cause='warm_lane_steal_failed', count=2),
+        ),
+    ], ids=['no-cause', 'unanimous-cause', 'partial-cause'])
+    def test_a_share_round_trips_through_its_facts(self, share: digest.CategoryShare) -> None:
+        restored = digest.CategoryShare.from_facts(share.to_facts())
+
+        assert restored == share
+        assert str(restored) == str(share)
