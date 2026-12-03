@@ -81,7 +81,7 @@ DIST_VALUE = 'loadgroup'
 # `test_pytest_workspace_collection.py::_FLAT_DESELECT_RE` claims to
 # understand, and a richer expression there is REJECTED at parse time rather
 # than approximated.
-COCKPIT_MARKER_EXPRESSION = 'not smoke'
+COCKPIT_MARKER_EXPRESSION = 'not smoke and not large and not host'
 
 
 def _pyproject(member: str) -> dict:

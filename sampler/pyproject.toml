@@ -54,13 +54,14 @@ markers = [
     "large: test cost class large; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
     "host: test cost class host; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
 ]
+addopts = "-m 'not large and not host'"
 asyncio_mode = "auto"
 # Default per-test timeout. This entry CLOSES A TOTAL-ABSENCE GAP rather than
 # updating a stale value: until task 5442 this config declared neither key, so
 # this suite ran uncapped even though pytest-timeout was already a dev
 # dependency — the plugin was installed and inert.
-# `signal` — but NOT because this suite is serial, which it is not. It declares
-# no addopts and so no `-n` of its own, and that used to be given as the reason;
+# `signal` — but NOT because this suite is serial, which it is not. Its addopts
+# carry no `-n` of their own, and that used to be given as the reason;
 # verify.py::_with_pytest_numprocesses_str falsifies it by appending
 # `-n <verify_admission_pytest_n>` ("8") to every pytest leg at the gated roles.
 # dark-factory-orchestrator.yaml records the MEASURED render of THIS module's

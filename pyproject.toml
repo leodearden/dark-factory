@@ -81,7 +81,7 @@ markers = [
 # ONE combined -m expression, never two -m flags: -m is a single argparse
 # option, so a second one would silently REPLACE the first and drop that
 # deselect.
-addopts = "--import-mode=importlib -m 'not smoke and not integration and not warm_lane_bash'"
+addopts = "--import-mode=importlib -m 'not smoke and not integration and not warm_lane_bash and not large and not host'"
 asyncio_mode = "auto"
 # Default per-test timeout. This entry CLOSES A TOTAL-ABSENCE GAP rather than
 # updating a stale value: until task 5442 this file declared neither key, so a

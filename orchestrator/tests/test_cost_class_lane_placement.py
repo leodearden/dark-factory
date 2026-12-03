@@ -116,7 +116,7 @@ def test_every_merge_gate_history_clause_deselects_every_off_gate_class(monkeypa
     command = _load_committed_config(monkeypatch).merge_gate_history_test_command
     assert command, 'merge_gate_history_test_command is not set'
     tokens = shlex.split(command)
-    clauses = [' '.join(clause) for clause in _split_on(tokens, '&&') if 'pytest' in clause]
+    clauses = [shlex.join(clause) for clause in _split_on(tokens, '&&') if 'pytest' in clause]
     assert clauses, f'no pytest clause in {command!r}'
     offenders = [c for c in clauses if not _deselects_every_off_gate_class(resolve_marker_expression(None, c))]
     assert offenders == [], f'these merge_gate_history_test_command clauses run large/host tests: {offenders}'

@@ -242,7 +242,7 @@ faulthandler_timeout = 240
 # point covers merge-verify AND a bare local ``pytest`` with no risk of the two
 # spellings drifting apart. COUPLED to the lane entry — see the marker note
 # below and test_warm_lane_bash_bucket_placement.py.
-addopts = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not warm_lane_bash'"
+addopts = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not warm_lane_bash and not large and not host'"
 # Every marker APPLIED under orchestrator/tests/ must appear in this list, or
 # be registered via `config.addinivalue_line('markers', ...)` in
 # tests/conftest.py (e.g. real_psi_reader) — pinned by
