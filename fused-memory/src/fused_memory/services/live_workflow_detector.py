@@ -216,6 +216,7 @@ from shared.task_fields import dependency_ids as task_dependency_ids
 from shared.task_metadata import RoutingState
 from shared.task_statuses import ACTIVE, TaskStatus
 
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.mcp_tools.scheduler_state import read_scheduler_state_strict
 from fused_memory.services.orchestrator_detector import (
     is_orchestrator_live_for,
@@ -227,15 +228,6 @@ logger = logging.getLogger(__name__)
 # Default age threshold for the recent-commit signal.  A commit newer than this
 # value (relative to ``now``) counts as evidence of an active workflow.
 DEFAULT_MAX_COMMIT_AGE_HOURS: float = 6.0
-
-# Default age threshold for the worktree-staleness signal (task 3947) — 28x
-# the 6 h recent-commit threshold above.  This is the DEFAULT, not merely a
-# suggested value: no production caller overrides it, so it must default ON
-# for a lingering worktree registration to ever resolve into a stale verdict
-# without caller wiring.  ``None`` or any non-positive value disables the
-# staleness check entirely (fail-safe toward live — see
-# `_worktree_age_exceeded`).
-DEFAULT_MAX_WORKTREE_AGE_HOURS: float = 168.0  # 7 days
 
 # Orchestrator branch naming convention: ``task/<id>``.
 DEFAULT_BRANCH_PREFIX: str = 'task/'

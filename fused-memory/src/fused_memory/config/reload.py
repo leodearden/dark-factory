@@ -76,6 +76,13 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # LOAD-BEARING, not cosmetic: anything absent from this frozenset silently
     # degrades to restart-only.
     'reconciliation.topic_anchored_recall_enabled',
+    # Read per call off the shared object by its three readers: the Stage 1/2
+    # renderer (stage self.config, the same ReconciliationConfig instance as
+    # harness.config, stages built per cycle), the harness integrity gate
+    # (harness self.config) and Gate 2 (TaskInterceptor
+    # self._config.reconciliation), so a reload is observed on the next render,
+    # pass or recon write (task 4341).
+    'reconciliation.live_workflow_max_worktree_age_hours',
     # PRD C5's caller bar for `deterministic-*` done provenance (task 5237,
     # consumed by task epsilon). Green tier because the value an operator
     # reaches for during an incident is the EMPTY list -- deny every caller --

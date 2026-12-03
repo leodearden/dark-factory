@@ -3,7 +3,7 @@
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -25,6 +25,7 @@ from fused_memory.config.overlay import (
 )
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
 # The ONE topic-slug namespace (task 3198, PRD D4). Imported from the
@@ -2452,6 +2453,19 @@ class ReconciliationConfig(BaseModel):
             '1070.27 tokens/query against a 1181.29 baseline, dropping no ranked '
             'records. False disables the transform entirely, so every search skips '
             'the extra backend round-trip.'
+        ),
+    )
+
+    live_workflow_max_worktree_age_hours: Annotated[float, Field(gt=0)] | None = Field(
+        default=DEFAULT_MAX_WORKTREE_AGE_HOURS,
+        description=(
+            'Age (hours) past which a registered worktree whose branch has no recent '
+            'own commit counts as stale, for the live_workflow_detector worktree_stale '
+            'signal and its is_live downgrade gate (task 3947). Read live, per call, '
+            'by the Stage 1/2 Live-Workflow Signals renderer, recon_write_policy '
+            'Gate 2 and the harness integrity-escalation gate. null disables the '
+            'gate; a non-positive value is rejected. Green-tier hot-reloadable via '
+            'the reload_config MCP tool.'
         ),
     )
 
