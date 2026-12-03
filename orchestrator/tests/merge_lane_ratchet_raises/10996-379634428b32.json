@@ -1,0 +1,48 @@
+{
+  "task_id": "10996",
+  "reason": "Review fixes to the docs lane are net-additive guards: the landing holds on an operator or admission halt at three checkpoints and logs when it waits for a host, and a rebase is re-decided on the request's own delta. Correction: entry 10996-9209c6bed65b's total:private_reads raise (6127->6128) is no longer taken; the append-only ledger keeps it.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/docs_landing.py",
+      "baseline": 22,
+      "current": 26
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/docs_landing.py::_docs_verify",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/docs_landing.py::land_docs_request",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1515,
+      "current": 1518
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_land_docs_lane_request",
+      "baseline": 4,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::_WorkerDocsLandingPorts::lease_next_host",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5691,
+      "current": 5698
+    }
+  ]
+}
