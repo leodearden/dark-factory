@@ -1060,9 +1060,10 @@ def classify_rebase_cohort(
 _AMENDMENT_DELTA_CONTEXT_LINES = 3
 
 # Merge-phase outcomes after which the branch is final although this workflow
-# does not run the finalise tail: a train member parked or absorbed by a
-# coalesced train (MERGE_DEFERRED), and a train tip whose group merge landed
-# (DONE, from TaskWorkflow._maybe_enqueue_group_merge).
+# does not run the finalise tail: MERGE_DEFERRED, a train member parked or
+# absorbed by a coalesced train; and every DONE out of the merge phase, be it a
+# train tip's landed group merge, a recovery or found-on-main close, or a
+# steward's done.
 _BRANCH_FINAL_MERGE_OUTCOMES: frozenset[WorkflowOutcome] = frozenset({
     WorkflowOutcome.MERGE_DEFERRED,
     WorkflowOutcome.DONE,
