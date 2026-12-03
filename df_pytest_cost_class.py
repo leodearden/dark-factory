@@ -419,11 +419,25 @@ def _path_walk_call(self: Path, *_: Any, **__: Any) -> CostfulCall | None:
     return _walk_call_at(str(self))
 
 
-def _path_glob_call(self: Path, pattern: Any, *_: Any, **__: Any) -> CostfulCall | None:
+_RECURSIVE_WILDCARD = '**'
+
+
+def _path_rglob_call(self: Path, pattern: Any, *_: Any, **__: Any) -> CostfulCall | None:
     return _walk_call_at(os.path.join(self, _literal_root(pattern)))
 
 
-def _glob_call(pathname: Any, *_: Any, root_dir: Any = None, **__: Any) -> CostfulCall | None:
+def _path_glob_call(self: Path, pattern: Any, *_: Any, **__: Any) -> CostfulCall | None:
+    """Only a ``**`` pattern walks; any other lists one directory, which costs nothing here."""
+    if _RECURSIVE_WILDCARD not in os.fsdecode(pattern):
+        return None
+    return _path_rglob_call(self, pattern)
+
+
+def _glob_call(
+    pathname: Any, *_: Any, root_dir: Any = None, recursive: bool = False, **__: Any,
+) -> CostfulCall | None:
+    if not (recursive and _RECURSIVE_WILDCARD in os.fsdecode(pathname)):
+        return None
     base = os.fsdecode(root_dir) if root_dir is not None else os.getcwd()
     return _walk_call_at(os.path.join(base, _literal_root(pathname)))
 
@@ -443,7 +457,7 @@ def _interception_points() -> tuple[tuple[object, str, CallOf], ...]:
         (os, 'walk', _os_walk_call),
         (Path, 'walk', _path_walk_call),
         (Path, 'glob', _path_glob_call),
-        (Path, 'rglob', _path_glob_call),
+        (Path, 'rglob', _path_rglob_call),
         (glob, 'glob', _glob_call),
         (glob, 'iglob', _glob_call),
     )

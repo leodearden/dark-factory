@@ -133,9 +133,9 @@ class TestSmallScopeRaises:
     @pytest.mark.parametrize('walk', [
         lambda root: os.walk(root),
         lambda root: Path(root).rglob('*.md'),
-        lambda root: Path(root).glob('*.md'),
+        lambda root: Path(root).glob('**/*.md'),
         lambda root: Path(root).walk(),
-        lambda root: glob.glob(f'{root}/*.md'),
+        lambda root: glob.glob(f'{root}/**/*.md', recursive=True),
         lambda root: glob.iglob(f'{root}/**/*.md', recursive=True),
     ], ids=['os.walk', 'rglob', 'glob', 'Path.walk', 'glob.glob', 'glob.iglob'])
     def test_a_walk_over_the_repo_raises_and_over_tmp_path_does_not(self, walk, tmp_path: Path) -> None:
@@ -144,6 +144,16 @@ class TestSmallScopeRaises:
             with pytest.raises(CostClassViolation):
                 list(walk(REPO_DIR))
         assert [v.kind for v in scope.violations] == [CallKind.WALK]
+
+    @pytest.mark.parametrize('listing', [
+        lambda root: Path(root).glob('*.md'),
+        lambda root: glob.glob(f'{root}/*.md'),
+        lambda root: glob.glob(f'{root}/**/*.md'),
+    ], ids=['Path.glob', 'glob.glob', 'glob.glob-not-recursive'])
+    def test_a_one_directory_glob_is_a_listing_not_a_walk(self, listing) -> None:
+        with _raising() as scope:
+            list(listing(REPO_DIR))
+        assert scope.violations == []
 
 
 class TestHigherClasses:
