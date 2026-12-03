@@ -22,7 +22,7 @@ from _review_loop_harness import review_loop_workflow
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, GitQueryFailed
-from orchestrator.review_suggestions.deferral import DeferredSuggestion
+from orchestrator.review_suggestions.deferral import DeferredSuggestion, ReviewedTip
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.review_suggestions.not_filed import (
     NOT_FILED_METADATA_KEY,
@@ -75,6 +75,20 @@ class _Scene:
         _git(self.repo, 'checkout', '-q', 'main')
         _git(self.repo, 'merge', '-q', '--no-ff', '--no-edit', BRANCH)
         _git(self.repo, 'checkout', '-q', BRANCH)
+
+    def commit_on_main(self, files: dict[str, str], message: str) -> str:
+        _git(self.repo, 'checkout', '-q', 'main')
+        sha = _commit(self.repo, files, message)
+        _git(self.repo, 'checkout', '-q', BRANCH)
+        return sha
+
+    def merge_main_into_branch(self) -> str:
+        _git(self.repo, 'merge', '-q', '--no-edit', 'main')
+        return _git(self.repo, 'rev-parse', 'HEAD')
+
+    def rebase_onto_main(self) -> str:
+        _git(self.repo, 'rebase', '-q', 'main')
+        return _git(self.repo, 'rev-parse', 'HEAD')
 
 
 def _numbered(count: int, *, changed: int | None = None) -> str:
@@ -224,8 +238,10 @@ class _FlushScene:
         assert self.wf.artifacts is not None
         self.wf.artifacts.append_deferred_suggestions([e.to_record() for e in entries])
 
-    async def flush(self) -> SuggestionDisposition:
-        return await self.wf._route_deferred_review_suggestions(self.c2)
+    async def flush(self, reviewed: ReviewedTip | None = None) -> SuggestionDisposition:
+        return await self.wf._route_deferred_review_suggestions(
+            reviewed or ReviewedTip(self.c2, self.scene.seed),
+        )
 
     def routed(self) -> list[dict]:
         self.route.assert_awaited_once()
@@ -307,6 +323,27 @@ class TestRouteDeferredReviewSuggestions:
         flush_scene.wf.scheduler.update_task.assert_not_awaited()
         assert _noted(flush_scene.wf) == []
 
+    async def test_a_raise_from_before_main_was_merged_in_is_routed(self, flush_scene):
+        suggestion = _located('README.md:1')
+        flush_scene.queue(DeferredSuggestion(suggestion, flush_scene.c1))
+        m1 = flush_scene.scene.commit_on_main({'README.md': '# Test changed\n'}, 'change README')
+        mg = flush_scene.scene.merge_main_into_branch()
+
+        await flush_scene.flush(ReviewedTip(mg, m1))
+
+        assert flush_scene.routed() == [suggestion]
+        flush_scene.wf.scheduler.update_task.assert_not_awaited()
+
+    async def test_a_raise_from_before_a_rebase_onto_main_is_routed(self, flush_scene):
+        suggestion = _located('src/a.py:5')
+        flush_scene.queue(DeferredSuggestion(suggestion, flush_scene.c1))
+        m1 = flush_scene.scene.commit_on_main({'README.md': '# Test changed\n'}, 'change README')
+        head = flush_scene.scene.rebase_onto_main()
+
+        await flush_scene.flush(ReviewedTip(head, m1))
+
+        assert flush_scene.routed() == [suggestion]
+
     async def test_a_flush_empties_the_queue_so_a_second_flush_routes_nothing(self, flush_scene):
         flush_scene.queue(DeferredSuggestion(_located('src/a.py:18'), flush_scene.c1))
         await flush_scene.flush()
@@ -328,8 +365,9 @@ class TestRouteDeferredReviewSuggestions:
 class _MergeScene:
     """``_merge_and_finalise`` with every collaborator stubbed, recording the call order.
 
-    HEAD reads 'H' until the merge phase runs and 'REBASED' after, so a flush
-    called with 'H' proves the reviewed head was captured before the merge.
+    HEAD reads 'H' and the fork point 'BASE' until the merge phase runs; after
+    it HEAD reads 'REBASED' and main contains it. A flush called with
+    ReviewedTip('H', 'BASE') proves both were captured before the merge.
     """
 
     def __init__(self, tmp_path: Path, merge_result: WorkflowOutcome | None) -> None:
@@ -345,8 +383,11 @@ class _MergeScene:
             self.calls.append('merge')
             return merge_result
 
-        async def flush(reviewed_head: str):
-            self.calls.append(f'flush:{reviewed_head}')
+        async def fork_point(ref: str) -> str:
+            return ref if self._merged else 'BASE'
+
+        async def flush(reviewed: ReviewedTip):
+            self.calls.append(f'flush:{reviewed.head}')
             return SuggestionDisposition.CURATOR
 
         async def finalise() -> WorkflowOutcome:
@@ -356,6 +397,8 @@ class _MergeScene:
         self.flush = AsyncMock(side_effect=flush)
         self.finalise = AsyncMock(side_effect=finalise)
         wf = self.wf
+        wf.git_ops = MagicMock()
+        wf.git_ops.merge_base_with_main = AsyncMock(side_effect=fork_point)
         wf._get_head_commit = AsyncMock(side_effect=head)
         wf._run_merge_phase = AsyncMock(side_effect=merge)
         wf._clear_merge_retry_pending = AsyncMock()
@@ -378,7 +421,7 @@ class TestMergeAndFinaliseFlushesTheQueue:
         outcome = await merge.run()
 
         assert outcome is WorkflowOutcome.DONE
-        merge.flush.assert_awaited_once_with('H')
+        merge.flush.assert_awaited_once_with(ReviewedTip('H', 'BASE'))
         assert merge.calls == ['merge', 'flush:H', 'finalise']
 
     async def test_an_eval_mode_finish_flushes_without_a_merge(self, tmp_path):
@@ -396,7 +439,7 @@ class TestMergeAndFinaliseFlushesTheQueue:
         outcome = await merge.run()
 
         assert outcome is WorkflowOutcome.MERGE_DEFERRED
-        merge.flush.assert_awaited_once_with('H')
+        merge.flush.assert_awaited_once_with(ReviewedTip('H', 'BASE'))
         merge.finalise.assert_not_awaited()
 
     async def test_a_train_tip_whose_group_merge_landed_flushes_without_finalising(
@@ -407,7 +450,7 @@ class TestMergeAndFinaliseFlushesTheQueue:
         outcome = await merge.run()
 
         assert outcome is WorkflowOutcome.DONE
-        merge.flush.assert_awaited_once_with('H')
+        merge.flush.assert_awaited_once_with(ReviewedTip('H', 'BASE'))
         merge.finalise.assert_not_awaited()
 
     @pytest.mark.parametrize(
@@ -421,6 +464,21 @@ class TestMergeAndFinaliseFlushesTheQueue:
 
         assert await merge.run() is outcome
         merge.flush.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        'fork_point',
+        [AsyncMock(return_value=None), AsyncMock(side_effect=RuntimeError('git down'))],
+        ids=['no-merge-base', 'merge-base-raises'],
+    )
+    async def test_an_unknown_fork_point_flushes_with_it_unknown(self, tmp_path, fork_point):
+        merge = _MergeScene(tmp_path, None)
+        merge.wf.git_ops.merge_base_with_main = fork_point
+
+        outcome = await merge.run()
+
+        assert outcome is WorkflowOutcome.DONE
+        merge.flush.assert_awaited_once_with(ReviewedTip('H', ''))
+        merge.finalise.assert_awaited_once()
 
     async def test_a_failing_flush_never_blocks_the_done_tail(self, tmp_path):
         merge = _MergeScene(tmp_path, None)

@@ -23,6 +23,7 @@ from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.agents.triage import suggestion_hash
 from orchestrator.curator_submit import SubmitBatchResult, SubmitOutcome
+from orchestrator.review_suggestions.deferral import ReviewedTip
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -168,7 +169,7 @@ async def test_esc_4223_1_shape_one_blocking_eight_suggestions(tmp_path: Path):
         wf._review = AsyncMock(return_value=_blocking(suggestions))  # type: ignore[method-assign]
         outcome = await wf._execute_verify_review_loop()
         assert not server.tool_call_arguments('submit_task')
-        flushed = await wf._route_deferred_review_suggestions(_HEAD)
+        flushed = await wf._route_deferred_review_suggestions(ReviewedTip(_HEAD, ''))
 
     assert outcome == WorkflowOutcome.ESCALATED
     assert flushed == SuggestionDisposition.CURATOR
@@ -200,7 +201,7 @@ async def test_refused_submissions_at_the_flush_are_undelivered(tmp_path: Path):
         _spy_on_deferral(wf)
         with patch.object(wf, '_review', AsyncMock(return_value=_blocking(suggestions))):
             outcome = await wf._execute_verify_review_loop()
-        flushed = await wf._route_deferred_review_suggestions(_HEAD)
+        flushed = await wf._route_deferred_review_suggestions(ReviewedTip(_HEAD, ''))
 
     assert outcome == WorkflowOutcome.ESCALATED
     assert flushed == SuggestionDisposition.UNDELIVERED
@@ -224,7 +225,7 @@ async def test_same_instance_identical_reentry_is_filed_once_at_the_flush(tmp_pa
         first = await wf._execute_verify_review_loop()
         second = await wf._execute_verify_review_loop()
         post.assert_not_awaited()
-        flushed = await wf._route_deferred_review_suggestions(_HEAD)
+        flushed = await wf._route_deferred_review_suggestions(ReviewedTip(_HEAD, ''))
 
     assert first == second == WorkflowOutcome.ESCALATED
     assert dispositions == [SuggestionDisposition.DEFERRED, SuggestionDisposition.DEFERRED]
@@ -259,7 +260,7 @@ async def test_blocking_then_done_reentry_files_each_suggestion_once(tmp_path: P
         first = await wf._execute_verify_review_loop()
         second = await wf._execute_verify_review_loop()
         assert posted_bodies == []
-        await wf._route_deferred_review_suggestions(_HEAD)
+        await wf._route_deferred_review_suggestions(ReviewedTip(_HEAD, ''))
 
     def r4_key(body: dict) -> tuple[str, str]:
         meta = body['params']['arguments']['metadata']
