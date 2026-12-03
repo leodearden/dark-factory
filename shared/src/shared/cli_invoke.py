@@ -4502,9 +4502,14 @@ async def run_cli_subprocess(
     try:
         try:
             # ── Two-regime liveness watchdog ────────────────────────────────
-            # STARTUP regime (pre-turn-1): if no assistant turn appears within
-            # startup_grace_secs, kill fast — catches from-source-build / uv /
-            # MCP-startup wedges.
+            # STARTUP regime (pre-turn-1): kill once startup_grace_secs has
+            # passed on an explicit 0-turn read — the transcript exists (the
+            # CLI reached session init) but holds no assistant record yet.  A
+            # wrapper still building from source or resolving uv writes no
+            # transcript, so count_transcript_turns returns None and this kill
+            # can never fire: such a wedge runs to the per-role ceiling, and
+            # note_unreadable_transcript logs it once past the grace.  Ruling:
+            # docs/startup-completion-artifact-matrix.md §1 F2 (task 5287).
             # WORKING regime (≥1 turn seen): liveness proven; only the absolute
             # ceiling (timeout_seconds) triggers a kill.
             #
@@ -4754,7 +4759,9 @@ async def run_cli_subprocess(
                     seen_turn and working_idle_secs is not None and absolute_cap_secs is not None
                 )
 
-                # Startup-regime kill: explicit 0-turn read AND grace expired.
+                # Startup-regime kill: explicit 0-turn read AND grace expired —
+                # a run whose transcript materialised but shows no assistant
+                # turn.  A no-transcript (build/uv) wedge never reaches it.
                 # NEVER kill on None (unreadable transcript) — conservative degrade.
                 # That degrade is now LOGGED (note_unreadable_transcript, above)
                 # once the SAME startup_grace_secs bound this kill uses has
