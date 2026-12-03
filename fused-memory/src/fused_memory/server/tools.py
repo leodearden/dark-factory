@@ -5711,8 +5711,8 @@ def create_mcp_server(
         """Delete a specific memory from a store. IRREVERSIBLE.
 
         For Mem0: removes the vector entry directly.
-        For Graphiti: removes the edge (fact) found by search. Use delete_episode
-        to remove an episode and its exclusively-sourced entities/edges.
+        For Graphiti: removes the edge (fact) found by search. delete_episode
+        removes an episode node only; the edges extracted from it survive.
 
         The memory_id and store values come from search results — each result
         includes its id (edge UUID for Graphiti, memory UUID for Mem0) and
@@ -7186,16 +7186,19 @@ def create_mcp_server(
         metadata: dict | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
-        """Delete a Graphiti episode. IRREVERSIBLE.
+        """Delete a Graphiti episode's node. IRREVERSIBLE.
 
-        When cascade=true (default): also removes entities and edges that were
-        exclusively sourced from this episode. Entities/edges shared with other
-        episodes are preserved.
+        Removes the Episodic node and its MENTIONS links only. The entities
+        and RELATES_TO edges extracted from it SURVIVE, and keep citing its
+        uuid in ``r.episodes``, so their provenance is orphaned. No cascade is
+        performed for either value of ``cascade``; the response reports
+        ``cascade_requested`` and ``cascade_applied: false``. The cascade
+        policy awaits a human ruling: docs/dangling-episode-refs-sweep-2026-12/.
 
         Args:
             episode_id: Graphiti episode UUID
             project_id: Project scope (required)
-            cascade: Also delete exclusive entities/edges (default: true)
+            cascade: Recorded as requested; NOT applied (see above)
             agent_id: Which agent is deleting (optional, auto-derived from MCP context)
             session_id: Session context (optional, auto-derived from MCP context)
             metadata: Optional key-value pairs (may contain _causation_id for recon)
@@ -7235,10 +7238,9 @@ def create_mcp_server(
         The counterpart to delete_episode for an episode whose stored text is
         corrupted — most concretely, one carrying a leaked serialized
         tool-call fragment (task 3083). Use this INSTEAD of
-        ``delete_episode(cascade=True)``, which would also destroy the
-        entities and edges exclusively sourced from that episode: those were
-        extracted from the CLEAN portion of the text and are usually valid,
-        so cascading deletes real knowledge to fix appearance.
+        ``delete_episode``, which would orphan the provenance of every edge
+        extracted from that episode, leaving them citing a missing episode,
+        and lose its text.
 
         Only the ``content`` property is written. EpisodicNodes carry no
         embedding of their own, so nothing is left stale by an in-place set,

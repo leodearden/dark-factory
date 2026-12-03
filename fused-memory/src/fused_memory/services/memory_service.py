@@ -10472,7 +10472,12 @@ class MemoryService:
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
     ) -> dict:
-        """Delete a Graphiti episode."""
+        """Delete a Graphiti episode's node; no cascade is applied, whatever *cascade* asks.
+
+        The entities and RELATES_TO edges extracted from it survive and keep
+        citing its uuid in ``r.episodes``. The cascade policy is human-gated:
+        docs/dangling-episode-refs-sweep-2026-12/investigation.md.
+        """
         async with self._journaled_op(
             'delete_episode', {'episode_id': episode_id, 'cascade': cascade},
             source=_source, project_id=project_id, agent_id=agent_id,
@@ -10486,9 +10491,13 @@ class MemoryService:
                 payload={'episode_id': episode_id},
                 coro=self.graphiti.remove_episode(episode_id, group_id=project_id),
             )
-            op.result_summary = {'status': 'deleted'}
+            result = {
+                'status': 'deleted', 'episode_id': episode_id,
+                'cascade_requested': cascade, 'cascade_applied': False,
+            }
+            op.result_summary = result
 
-        return {'status': 'deleted', 'episode_id': episode_id, 'cascade': cascade}
+        return result
 
     async def redact_episode_content(
         self,
@@ -10504,10 +10513,8 @@ class MemoryService:
 
         The non-destructive counterpart to ``delete_episode`` for an episode
         whose text carries a leaked serialized tool-call fragment (task 3083).
-        ``delete_episode(cascade=True)`` would destroy the entities and edges
-        exclusively sourced from that episode — which for the known residual
-        ``d12b0eb4`` includes demonstrably-valid collateral — so the leak is
-        neutralised in the raw text and the extracted knowledge is left alone.
+        ``delete_episode`` would orphan its extracted edges' provenance, so the
+        leak is neutralised in the raw text and the extracted knowledge is left alone.
 
         See ``GraphitiBackend.redact_episode_content`` for the full rationale
         and for the loud refusals (blank replacement, or a replacement that

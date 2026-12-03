@@ -1939,14 +1939,10 @@ class GraphitiBackend:
         commitments, each of which is why this method exists at all rather
         than the caller reaching for an existing one:
 
-        1. **Redact, never cascade-delete.** ``delete_episode(cascade=True)``
-           would destroy the entities and edges exclusively sourced from this
-           episode — for the known residual
-           ``d12b0eb4-f027-4d0c-a26c-096ccd0e75c2`` that includes
-           demonstrably-VALID collateral such as edge ``ea4072dc``. Deleting
-           real knowledge to fix appearance is strictly worse than the leak.
-           So this issues exactly one scoped ``SET e.content`` and no removal
-           of any kind.
+        1. **Redact, never delete.** ``delete_episode`` would orphan the
+           provenance of every edge extracted from this episode and lose its
+           text. So this issues exactly one scoped ``SET e.content`` and no
+           removal of any kind.
         2. **No vector is invalidated.** EpisodicNodes carry no embedding
            property of their own (graphiti_core's episode save query writes
            none), so unlike the Mem0 sweep — which must delete and re-add so
