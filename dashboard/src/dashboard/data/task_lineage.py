@@ -43,10 +43,11 @@ LINEAGE_TTL_SECONDS = 300.0
 Lineage moves only when tasks are filed or relinked, so five minutes of lag
 costs a PRD view little, while one unpaged projected read puts ~4.9 MB on the
 wire (measured 2026-12-03 on dark-factory, ~12.5k tasks: the tools/call
-response carries the rows twice, as text and as structuredContent; the status
-field adds no measurable time) — not a read to repeat on every 3 s poll. A
-status that moves inside the TTL is corrected by the PRD population's
-confirmation read, not by reading lineage sooner.
+response carries the rows twice, as text and as structuredContent) — not a
+read to repeat on every 3 s poll. Carrying the status costs the read no
+measurable time (measured 2026-12-02). A status that moves inside the TTL is
+corrected by the PRD population's confirmation read, not by reading lineage
+sooner.
 """
 
 LINEAGE_FRESHNESS_BOUND_SECONDS = 900
@@ -69,13 +70,14 @@ so the read phase of the tools/call waits while the server builds the whole
 response: the bounded quantity is the time to the response headers. Measured
 2026-12-03 at 1-min load 116-206 on 32 cores, 30 reads per root: dark-factory
 median 1.99 s, max 3.64 s; reify median 1.98 s, max 5.36 s. At load ~240 a
-max of 8.43 s was seen. The production dashboard logged this read's
-ReadTimeout at the former 6.0 bound.
+max of 8.43 s was seen.
 
-Sized at 1.5x a 10.0 s ceiling on that time. Generosity costs no request
-latency: a request waits at most :data:`LINEAGE_REQUEST_WAIT_SECONDS`, and
-:data:`LINEAGE_READ_TIMEOUT` ends a hung read. A spurious timeout serves stale
-lineage and makes the server rebuild the response on the retry.
+Sized at 1.5x a 10.0 s ceiling on that time. The ceiling clears that 8.43 s
+max; a longer wait is a server stall to investigate, not build cost to absorb.
+Generosity costs no request latency: a request waits at most
+:data:`LINEAGE_REQUEST_WAIT_SECONDS`, and :data:`LINEAGE_READ_TIMEOUT` ends a
+hung read. A spurious timeout serves stale lineage and makes the server
+rebuild the response on the retry.
 """
 
 LINEAGE_READ_TIMEOUT = 50.0
