@@ -3276,10 +3276,11 @@ class TaskWorkflow:
         status-FSM/reconciliation. ``claimant_run_id`` is intentionally NOT
         passed on each tick: this is a refresh of liveness, not a re-stamp of
         identity. Runs until cancelled by :meth:`_stop_claimant_heartbeat`, or
-        returns at its first tick after the workflow enters DONE, which every
-        path reaches only once the done row is confirmed (task 4667; why the
-        stop sits after, never before, that write:
-        ``docs/prds/claimant-invariant-enforcement.md`` §"Contract (B+H)").
+        returns at its first tick after the workflow enters DONE. Every path
+        reaches DONE only once the done row is confirmed, eval mode (which
+        writes no row) aside. Task 4667; why the stop sits after, never
+        before, that write: ``docs/prds/claimant-invariant-enforcement.md``
+        §"Contract (B+H)".
         ``scheduler.set_task_claimant`` is itself best-effort, so a transient
         failure here just means the next tick tries again.
         """
@@ -3326,9 +3327,13 @@ class TaskWorkflow:
 
         Called first from :meth:`_on_terminal_cleanups` (before the harness
         clears the claimant at slot release) so the loop can never race that
-        slot-release clear with a re-stamp; the earlier terminal-write clear
-        is covered by the loop's own DONE exit. A no-op when the loop was
-        never started (e.g. dispatch raised before reaching that point).
+        slot-release clear with a re-stamp. The earlier terminal-write clear
+        has no such guarantee: the loop's DONE exit stops only ticks started
+        after DONE, and a tick already in flight at the done write can still
+        re-stamp ``heartbeat_at`` after it, which is why C4-E1 stays narrowed
+        to ``claimant_run_id`` (``docs/prds/claimant-invariant-enforcement.md``
+        §"Contract (B+H)"). A no-op when the loop was never started (e.g.
+        dispatch raised before reaching that point).
 
         W9-θ: this now runs as the first entry of the ordered ``on_terminal``
         list (moved out of ``_drive()``'s own ``finally``), so an unexpected
