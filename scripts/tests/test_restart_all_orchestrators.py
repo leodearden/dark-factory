@@ -2413,6 +2413,11 @@ def _drain_observations(state):
     ]
 
 
+# drain_check.py judges heartbeat freshness on the wall clock, so the window sits
+# where no sweep's wall-clock length can turn an idle unit stale.
+_REQUEST_SWEEP_FRESH_WINDOW_SECS = 3600
+
+
 def _assert_each_unit_holds_only_its_own_request_at_its_restart(
     tmp_path, *, spawn_latency_secs=None,
 ) -> int:
@@ -2440,6 +2445,7 @@ def _assert_each_unit_holds_only_its_own_request_at_its_restart(
             "RESTART_VERIFY_TIMEOUT": "5",
             "ORCH_FLEET_LEASE": str(lease_path),
             "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+            "ORCH_DRAIN_FRESH_WINDOW_SECS": str(_REQUEST_SWEEP_FRESH_WINDOW_SECS),
         },
     )
 
@@ -2494,6 +2500,9 @@ def test_a_units_request_is_written_only_when_the_sweep_reaches_it(tmp_path):
 _STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS = 2.5
 
 
+@pytest.mark.timing(
+    reason="the stall bound is under test: a progressing sweep with starved interpreter starts must not trip it",
+)
 def test_the_request_sweep_completes_when_every_interpreter_start_is_starved(tmp_path):
     """The offline-lane red of task 12612 (pass 20261203T122250-d41eba) made
     deterministic. The sweep is correct and keeps making progress, so it must
