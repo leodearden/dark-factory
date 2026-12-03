@@ -65,7 +65,7 @@ def _queue_for(harness: Harness, tmp_path: Path) -> EscalationQueue:
     return EscalationQueue(escalation_queue_dir(harness.config.project_root))
 
 
-PAUSE_REASON = 'ewa_trip_29.1818 · storm: 22/29 retry_cap_exhausted'
+PAUSE_REASON = 'watcher_crashloop: 5 exits in 600s'
 
 
 class _ResolutionRig(NamedTuple):
@@ -256,7 +256,7 @@ async def _pause_with_overdue_l1_and_repend(rig: _DigestRig) -> tuple[str, str]:
         rig.queue, Harness._SCHEDULER_PAUSE_SENTINEL,
         category='scheduler_paused', level=1, timestamp=_hours_ago(3),
     )
-    await rig.harness.pause_scheduler(PAUSE_REASON, PauseClass.EWA_RATE)
+    await rig.harness.pause_scheduler(PAUSE_REASON, PauseClass.WATCHER_GUARD)
     assert len(rig.queue.get_pending()) == 1
     repend_esc_id = await _resolve_stranded(rig.harness, rig.queue)
     return pause_esc_id, repend_esc_id
@@ -369,6 +369,21 @@ async def _pause_and_repend_in_first_process(
     await _resolve_stranded(rig.harness, rig.queue)
 
 
+def _relabel_as_a_legacy_ewa_rate_hold(rig: _DigestRig) -> None:
+    run_store = RunStore(_runs_db(rig.tmp_path))
+    project_id = rig.harness.config.fused_memory.project_id
+    row = run_store.load_scheduler_pause(project_id)
+    assert row is not None
+    run_store.save_scheduler_pause(
+        project_id,
+        reason=row['reason'],
+        pause_at_iso=row['pause_at'],
+        set_by_run_id=row['set_by_run_id'],
+        ewa_value=row['ewa_value'],
+        pause_class=PauseClass.EWA_RATE,
+    )
+
+
 async def _restart_second_process(rig: _DigestRig, cost_store: CostStore) -> _DigestRig:
     restarted, _, event_store = _make_harness_with_mocks(rig.tmp_path)
     restarted._run_store = RunStore(_runs_db(rig.tmp_path))
@@ -389,7 +404,10 @@ class TestPauseEndedByRestart:
     async def test_declined_restore_does_not_carry_repends_into_the_next_pause(
         self, digest_rig: _DigestRig, cost_store: CostStore,
     ) -> None:
-        await _pause_and_repend_in_first_process(digest_rig, PAUSE_REASON, PauseClass.EWA_RATE)
+        await _pause_and_repend_in_first_process(
+            digest_rig, PAUSE_REASON, PauseClass.WATCHER_GUARD,
+        )
+        _relabel_as_a_legacy_ewa_rate_hold(digest_rig)
 
         restarted = await _restart_second_process(digest_rig, cost_store)
         assert restarted.harness.scheduler.is_paused is False

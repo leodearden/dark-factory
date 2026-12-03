@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import re
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -23,8 +24,10 @@ from test_harness_park_stop import _make_harness_with_mocks, _query_events
 
 import orchestrator.digest as digest_mod
 from orchestrator.config import OrchestratorConfig
+from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.pause_policy import PauseClass
+from orchestrator.run_store import RunStore
 
 EWA_SENTINEL = '__ewa_rate__'
 EWA_STREAK_SENTINEL = '__ewa_rate_streak__'
@@ -276,3 +279,59 @@ class TestATripWhilePausedForAnotherClass:
         assert len(rig.pending_on(EWA_SENTINEL)) == 1
         assert rig.harness.scheduler.pause_class is PauseClass.COST_CEILING
         rig.run_store.save_scheduler_pause.assert_called_once()
+
+
+def _runs_db(tmp_path: Path) -> Path:
+    db_dir = tmp_path / 'data' / 'orchestrator'
+    db_dir.mkdir(parents=True, exist_ok=True)
+    return db_dir / 'runs.db'
+
+
+class TestTheStoredEwaIsEvidenceOnly:
+    @pytest.mark.asyncio
+    async def test_a_legacy_ewa_rate_hold_is_declined_and_cleared_on_restart(
+        self, tmp_path: Path,
+    ) -> None:
+        run_store = RunStore(_runs_db(tmp_path))
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+        project_id = harness.config.fused_memory.project_id
+        run_store.save_scheduler_pause(
+            project_id,
+            reason='ewa_trip_73.5900',
+            pause_at_iso='2026-05-13T22:00:00+00:00',
+            set_by_run_id='run-old',
+            ewa_value=73.59,
+            pause_class=PauseClass.EWA_RATE,
+        )
+        harness._run_store = run_store
+        harness._run_id = 'run-new'
+        event_store = EventStore(tmp_path / 'events.db', 'run-new')
+        harness.event_store = event_store
+
+        await harness._load_persisted_scheduler_pause()
+
+        assert harness.scheduler.is_paused is False
+        assert run_store.load_scheduler_pause(project_id) is None
+        assert harness._restored_pause_reason is None
+        assert harness._ewa_value == 0.0
+        [event] = _query_events(event_store, 'scheduler_pause_restored')
+        payload = json.loads(event['data'])
+        assert payload['reasserted'] is False
+        assert payload['ewa_value'] == pytest.approx(73.59)
+
+    @pytest.mark.asyncio
+    async def test_a_digest_step_never_rewrites_a_held_rows_ewa_value(self, rig: _Rig) -> None:
+        harness = rig.harness
+        run_store = RunStore(_runs_db(rig.tmp_path))
+        harness._run_store = run_store
+        harness._ewa_value = 5.0
+        await harness.pause_scheduler(
+            'watcher_crashloop: 5 exits in 600s', PauseClass.WATCHER_GUARD,
+        )
+
+        await _tripping_step(harness)
+
+        assert harness._ewa_value != 5.0
+        row = run_store.load_scheduler_pause(harness.config.fused_memory.project_id)
+        assert row is not None
+        assert row['ewa_value'] == 5.0

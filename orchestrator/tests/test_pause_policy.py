@@ -4,7 +4,6 @@ from __future__ import annotations
 import pytest
 
 from orchestrator.pause_policy import (
-    STORED_EWA_PREDICATE_CLASSES,
     Bound,
     HaltNotPermittedError,
     LiveRecovery,
@@ -56,15 +55,17 @@ def _policy(
     rehydration: Rehydration = Rehydration.REASSERT,
     live_recovery: LiveRecovery = LiveRecovery.NEVER,
     may_halt: bool = True,
+    persisted: bool = True,
+    bound: Bound = Bound.UNBOUNDED,
 ) -> PausePolicy:
     return PausePolicy(
         pause_class=pause_class,
         may_halt=may_halt,
         predicate_retestable=predicate_retestable,
-        persisted=True,
+        persisted=persisted,
         rehydration=rehydration,
         live_recovery=live_recovery,
-        bound=Bound.UNBOUNDED,
+        bound=bound,
     )
 
 
@@ -75,7 +76,11 @@ class TestPolicyTable:
             _policy(
                 PauseClass.EWA_RATE,
                 Retestability.NO,
-                rehydration=Rehydration.RETEST_STORED_EWA,
+                may_halt=False,
+                persisted=False,
+                rehydration=Rehydration.NOT_APPLICABLE,
+                live_recovery=LiveRecovery.NOT_APPLICABLE,
+                bound=Bound.NOT_APPLICABLE,
             ),
             _policy(PauseClass.PARK_STOP, Retestability.NO),
             _policy(PauseClass.COST_CEILING, Retestability.YES),
@@ -101,30 +106,9 @@ class TestPolicyTable:
             and policy_for(c).predicate_retestable is Retestability.NO
         }
         assert blind_halters == {
-            PauseClass.EWA_RATE,
             PauseClass.PARK_STOP,
             PauseClass.WATCHER_GUARD,
         }
-
-
-class TestStoredEwaIsPredicate:
-    def test_follows_the_rehydration_column(self):
-        assert _policy(
-            PauseClass.PARK_STOP,
-            Retestability.NO,
-            rehydration=Rehydration.RETEST_STORED_EWA,
-        ).stored_ewa_is_predicate
-        assert not _policy(
-            PauseClass.EWA_RATE, Retestability.NO,
-        ).stored_ewa_is_predicate
-
-    def test_class_set_is_the_tables_predicate_rows(self):
-        assert {
-            c for c in PauseClass if policy_for(c).stored_ewa_is_predicate
-        } == STORED_EWA_PREDICATE_CLASSES
-
-    def test_only_ewa_rate_holds_a_live_stored_ewa_today(self):
-        assert {PauseClass.EWA_RATE} == STORED_EWA_PREDICATE_CLASSES
 
 
 class TestRequireMayHalt:
@@ -139,6 +123,11 @@ class TestRequireMayHalt:
     def test_returns_none_for_a_class_that_may_halt(self):
         policy = _policy(PauseClass.COST_CEILING, Retestability.YES)
         assert policy.require_may_halt() is None
+
+    def test_ewa_rate_may_not_halt(self):
+        """PRD §6 invariant 1 at the table: the EWA escalates and never halts (task 4687)."""
+        with pytest.raises(HaltNotPermittedError, match='ewa_rate'):
+            policy_for(PauseClass.EWA_RATE).require_may_halt()
 
 
 class TestStoredPauseClass:
