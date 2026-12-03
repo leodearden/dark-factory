@@ -1,19 +1,23 @@
 """A review suggestion held until its reviewed task merges, and the merge-time check
 that drops one the task's own later commits rewrote (task 8031).
 
-Pure: the rewritten line ranges are passed in.
+The git reading is confined to lines_rewritten_since_raised, behind RewriteQueries.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Protocol
 
 from orchestrator.agents.triage import suggestion_hash
 from orchestrator.review_suggestions.amendment_scope import line_in_ranges
 from orchestrator.review_suggestions.location import file_and_line
 from orchestrator.review_suggestions.not_filed import NotFiledReason, UnfiledSuggestion
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,66 @@ def latest_raises(entries: Iterable[DeferredSuggestion]) -> list[DeferredSuggest
     return list(latest.values())
 
 
+@dataclass(frozen=True)
+class ReviewedTip:
+    """The head the final review passed and where it left main, both read before the merge; '' means unknown."""
+
+    head: str
+    fork_point: str
+
+
+class RewriteQueries(Protocol):
+    async def is_ancestor_checked(self, ancestor: str, descendant: str) -> bool | None: ...
+
+    async def get_new_side_changed_line_ranges(
+        self, worktree: Path, from_sha: str, to_sha: str = 'HEAD',
+    ) -> dict[str, list[tuple[int, int]]]: ...
+
+
+async def _followed_only_by_own_commits(
+    git: RewriteQueries, reviewed: ReviewedTip, raised_at: str,
+) -> bool:
+    return (
+        await git.is_ancestor_checked(raised_at, reviewed.head) is True
+        and await git.is_ancestor_checked(reviewed.fork_point, raised_at) is True
+    )
+
+
+async def lines_rewritten_since_raised(
+    git: RewriteQueries,
+    worktree: Path,
+    reviewed: ReviewedTip,
+    raised_ats: Iterable[str],
+) -> dict[str, dict[str, list[tuple[int, int]]]]:
+    """The raised-at tree's lines the task's later commits changed or removed, per raise.
+
+    A raise is judged only when it is an ancestor of the reviewed head (no rebase
+    rewrote the range) and descends from the fork point (main brought nothing into
+    the branch after it). With both ancestry facts, the new side of
+    ``head..raised_at`` is exactly the raised-at tree's lines the task's later
+    commits changed or removed; without them the tree diff also carries main's
+    changes, so such a raise is left out and its suggestions are filed.
+    """
+    if not reviewed.head or not reviewed.fork_point:
+        return {}
+    rewritten: dict[str, dict[str, list[tuple[int, int]]]] = {}
+    for raised_at in dict.fromkeys(raised_ats):
+        if not raised_at or raised_at == reviewed.head:
+            continue
+        try:
+            if not await _followed_only_by_own_commits(git, reviewed, raised_at):
+                continue
+            rewritten[raised_at] = await git.get_new_side_changed_line_ranges(
+                worktree, reviewed.head, raised_at,
+            )
+        except Exception:
+            logger.warning(
+                'could not read the lines rewritten since %s; its suggestions are filed',
+                raised_at, exc_info=True,
+            )
+    return rewritten
+
+
 def _rewritten(
     entry: DeferredSuggestion,
     reviewed_head: str,
@@ -71,10 +135,10 @@ def partition_rewritten(
 ) -> tuple[list[DeferredSuggestion], list[UnfiledSuggestion]]:
     """Split *entries* into those to file and those whose raised-at line was rewritten.
 
-    *rewritten_lines* maps a raised-at head to the lines of that head's tree the
-    task's later commits changed or removed, keyed by file. A suggestion is
-    rewritten only when its ``file:line`` falls in one of them (± *context_lines*);
-    a file-level or unreadable location, or a raise with no known ranges, is filed.
+    *rewritten_lines* is lines_rewritten_since_raised's answer: only raises followed
+    solely by the task's own commits appear in it, and any other raise is filed. A
+    suggestion is rewritten only when its ``file:line`` falls in one of that raise's
+    ranges (± *context_lines*); a file-level or unreadable location is filed.
     """
     fileable: list[DeferredSuggestion] = []
     rewritten: list[UnfiledSuggestion] = []
