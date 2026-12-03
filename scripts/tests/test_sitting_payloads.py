@@ -217,7 +217,9 @@ class TestResolveIntent:
     def test_a_legal_intent_constructs(self, intent):
         action, recut = intent
 
-        assert mod.ResolveIntent(action, recut=recut) == mod.ResolveIntent(action, recut)
+        built = mod.ResolveIntent(action, recut=recut)
+
+        assert (built.action, built.recut) == (action, recut)
 
     def test_recut_defaults_to_false(self):
         assert mod.ResolveIntent('resume').recut is False
