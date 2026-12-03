@@ -8,16 +8,22 @@ Fixtures are kept MODULE-LOCAL, as in test_verify_cache_audit_run.py: conftest's
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import json
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+import df_verify_cache_plugin as plugin
 import pytest
 import yaml
 from _git_fixtures import RepoSeed, build_repo
+from _orch_helpers import git_env_with_ceiling
+from click.testing import CliRunner
 
+from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.verify_cache import record_run, recording, registry
 
@@ -255,3 +261,83 @@ class TestRunRecord:
         _rc, lines = await _record(tree, capsys)
 
         assert lines[-1] == f'# recordings: {tree.root / "state" / "verify_cache.db"}', lines
+
+
+def _cli(*args: str) -> Any:
+    return CliRunner().invoke(main, ['verify-cache', *args])
+
+
+def _recorded_in(db_path: Path, module: str) -> set[str]:
+    return set(asyncio.run(registry.Registry(db_path).test_recordings(module)))
+
+
+class TestRecordRunCli:
+    def test_a_record_run_then_status_counts_the_recorded_tests(self, tree):
+        config = str(tree.config_path)
+
+        recorded = _cli('record-run', '--config', config, '--registry', str(registry.registry_db_path(tree.root)))
+        status = _cli('status', '--config', config)
+
+        assert recorded.exit_code == 0, recorded.output
+        assert status.exit_code == 0, status.output
+        assert 'recordings: 2 (alpha=1 beta=1)' in status.output.splitlines(), status.output
+
+    def test_a_linked_worktree_records_into_its_main_checkouts_registry(
+        self, tree, tmp_path_factory, monkeypatch,
+    ):
+        linked = tmp_path_factory.mktemp('linked') / 'wt'
+        subprocess.run(
+            ['git', 'worktree', 'add', '-q', '--detach', str(linked)], cwd=tree.root,
+            env=git_env_with_ceiling(tree.root), check=True, capture_output=True, text=True,
+        )
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(linked))
+
+        result = _cli('record-run', '--config', str(linked / 'dark-factory-orchestrator.yaml'))
+
+        assert result.exit_code == 0, result.output
+        assert _recorded_in(registry.registry_db_path(tree.root), 'alpha') == {f'{_TEST_FILES["alpha"]}::test_one'}
+        assert not registry.registry_db_path(linked).exists()
+
+    def test_the_lane_commands_project_root_never_reaches_a_child(self, tree, monkeypatch):
+        monkeypatch.setenv('PROJECT_ROOT', str(tree.root))
+
+        result = _cli('record-run', '--config', str(tree.config_path), '--registry', str(tree.registry.path))
+
+        assert result.exit_code == 0, result.output
+        assert 'PROJECT_ROOT' not in tree.env_of('alpha')
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DF_CONFIG_PATH = REPO_ROOT / 'dark-factory-orchestrator.yaml'
+
+
+def _committed_config(monkeypatch: pytest.MonkeyPatch) -> OrchestratorConfig:
+    """The COMMITTED yaml through the real model, as test_verify_cache_audit_run.py::_committed_config loads it."""
+    assert DF_CONFIG_PATH.exists(), DF_CONFIG_PATH
+    monkeypatch.setenv('ORCH_CONFIG_PATH', str(DF_CONFIG_PATH))
+    return OrchestratorConfig()
+
+
+class TestCommittedRecordLaneEntry:
+    def test_the_lane_records_uncached_against_the_heads_own_config(self, monkeypatch):
+        entries = [
+            entry for entry in _committed_config(monkeypatch).git.offline_lane_commands
+            if entry.enabled and entry.name == record_run.RECORD_COMMAND
+        ]
+
+        assert len(entries) == 1, entries
+        entry = entries[0]
+        assert entry.command.startswith('DF_VERIFY_CACHE=off '), entry.command
+        assert 'PROJECT_ROOT="$PWD"' in entry.command, entry.command
+        assert (
+            'uv run --project orchestrator orchestrator verify-cache record-run --config dark-factory-orchestrator.yaml'
+            in entry.command
+        ), entry.command
+        assert entry.cwd == '.'
+
+    def test_repo_state_enforcement_stays_off_until_the_markers_land(self, monkeypatch):
+        config = _committed_config(monkeypatch)
+        entry = next(entry for entry in config.git.offline_lane_commands if entry.name == record_run.RECORD_COMMAND)
+
+        assert plugin.ENFORCE_ENV not in entry.command
+        assert plugin.ENFORCE_ENV not in config.verify_env
