@@ -30,6 +30,7 @@ from escalation.grant_delivery import (
 )
 from escalation.models import DeliveredCheckOwner, Escalation, cascade_parent_id
 from escalation.pins import classify_pins
+from escalation.triage_ack import triage_ack_is_current
 from shared import delivered_check_polarity
 from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
@@ -411,6 +412,10 @@ _REBLOCK_GUARD_THRESHOLD: int = 3
 # the sole blocker 0 times ever, against 416/240 blocked pairs from
 # author-declared files.
 _MODULE_TAGGER_ENABLED: bool = False
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def _bumped_routing_dump(metadata: Any, by: int = 1) -> dict[str, Any]:
@@ -15737,17 +15742,27 @@ class Harness:
             strict_mcp_config=True,
         )
 
-    def _watcher_has_actionable_l1(self) -> bool:
+    def _watcher_has_actionable_l1(
+        self, *, wall_clock: Callable[[], datetime] = _utc_now,
+    ) -> bool:
         """Pre-boot precheck: does the L1 queue have any actionable work?
 
         "Actionable" means at least one pending level-1 escalation whose id
-        is NOT already a member of a pending level-2 cluster.  Promoted
-        member L1s remain ``status=='pending'`` at level 1 (SKILL.md), so a
-        naive ``level == 1 and pending`` check would relaunch a rotation
-        every poll interval for as long as any L2 cluster has unresolved
-        members — a common steady state while a human is slow to resolve
-        L2s — defeating the entire cost optimisation this precheck exists
-        for.
+        is NOT already a member of a pending level-2 cluster and whose triage
+        ack is not current.  Promoted member L1s remain
+        ``status=='pending'`` at level 1 (SKILL.md), so a naive
+        ``level == 1 and pending`` check would relaunch a rotation every poll
+        interval for as long as any L2 cluster has unresolved members — a
+        common steady state while a human is slow to resolve L2s — defeating
+        the entire cost optimisation this precheck exists for.
+
+        An L1 a rotation stamped with ``stamp_triage`` and left pending is
+        skipped by the next rotation's drain, so launching one for it only
+        feeds the ``watcher_misconfigured`` guard.  It is re-examined once
+        ``updated_at`` moves past ``triaged_at`` or the ack reaches
+        ``escalation.triage_ack.TRIAGE_ACK_STALENESS``
+        (``escalation/src/escalation/triage_ack.py::triage_ack_is_current``,
+        read against *wall_clock*).
 
         A pending member of a RESOLVED or DISMISSED (archived) L2 stays
         actionable: its L2's best-effort cascade missed it, and the rotation's
@@ -15759,36 +15774,45 @@ class Harness:
         skipping here does not starve that promotion path.
 
         FAIL-OPEN: returns True (launch the rotation) whenever the
-        escalation queue is unset/None or ``get_pending()`` raises — a bug
-        in this precheck must never silently stop L1 escalations from being
-        handled (loud-over-silent-degradation norm).  Accessed via
-        ``getattr`` so bare-Harness tests that never set
-        ``_escalation_queue`` also fail open.
+        escalation queue is unset/None or the precheck raises (a queue read,
+        the clock, the triage check) — a bug in this precheck must never
+        silently stop L1 escalations from being handled
+        (loud-over-silent-degradation norm).  Accessed via ``getattr`` so
+        bare-Harness tests that never set ``_escalation_queue`` also fail
+        open.  When it returns True it logs the actionable L1 ids, so each
+        rotation launch names what it was launched for.
         """
         queue = getattr(self, '_escalation_queue', None)
         if queue is None:
             return True
         try:
             pending = queue.get_pending()
+            now = wall_clock()
+            promoted: set[str] = set()
+            for esc in pending:
+                if esc.level == 2:
+                    promoted.update(esc.members or [])
+            actionable_ids = sorted(
+                esc.id for esc in pending
+                if esc.level == 1
+                and esc.id not in promoted
+                and not triage_ack_is_current(esc, now=now)
+            )
         except Exception:
             logger.warning(
                 'Escalation-watcher-auto: _watcher_has_actionable_l1 precheck '
-                'failed to read the escalation queue — failing open '
-                '(launching rotation anyway)',
+                'failed — failing open (launching rotation anyway)',
                 exc_info=True,
             )
             return True
 
-        l1_ids = [esc.id for esc in pending if esc.level == 1]
-        if not l1_ids:
+        if not actionable_ids:
             return False
-
-        promoted: set[str] = set()
-        for esc in pending:
-            if esc.level == 2:
-                promoted.update(esc.members or [])
-
-        return any(l1_id not in promoted for l1_id in l1_ids)
+        logger.info(
+            'Escalation-watcher-auto: actionable L1(s) %s; launching rotation',
+            ', '.join(actionable_ids),
+        )
+        return True
 
     async def _watcher_supervisor_loop(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         """Supervisor loop — restart watcher rotations until shutdown.
