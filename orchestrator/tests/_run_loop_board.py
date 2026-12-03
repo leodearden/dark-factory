@@ -1,6 +1,9 @@
 """A rig that drives the real ``Harness.run`` loop over a real ``Scheduler`` with gated fake slots.
 
-The scheduler is a REAL ``Scheduler`` over an in-test task list.  The slot
+The scheduler is a REAL ``Scheduler`` over an in-test task list; of the
+harness's scheduler callbacks, only its allowance-reserve question reaches it
+(``h.usage_gate`` is None unless a test sets one, which then holds nothing
+back unless it is in a reserve state).  The slot
 body is stubbed at its one seam, ``_run_slot``: each slot holds its run slot
 until the test opens its gate.  Startup collaborators are stubbed the way
 ``test_harness_parked_loop.py`` stubs them.
@@ -29,7 +32,7 @@ from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, ReviewCo
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.main_health_fix_owner import SIGNATURE_KEY
 from orchestrator.run_slots import DispatchScope
-from orchestrator.scheduler import Scheduler, TaskAssignment
+from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import WorkflowOutcome
 
@@ -214,12 +217,22 @@ def build_board_harness(
         review=ReviewConfig(full_review_on_complete=False),
         psi_admission=psi_admission,
     )
-    scheduler = Scheduler(config, mcp_session=HermeticMcpSession())
-    board = Board(scheduler, tasks, monkeypatch)
+
+    def scheduler_asking_the_reserve(
+        *_: object, callbacks: SchedulerCallbacks | None = None, **__: object,
+    ) -> Scheduler:
+        question = None if callbacks is None else callbacks.allowance_reserve_refusal
+        return Scheduler(
+            config, mcp_session=HermeticMcpSession(),
+            callbacks=SchedulerCallbacks(allowance_reserve_refusal=question),
+        )
+
     with patch('orchestrator.harness.McpLifecycle') as mcp_cls, \
-         patch('orchestrator.harness.Scheduler', return_value=scheduler), \
+         patch('orchestrator.harness.Scheduler', side_effect=scheduler_asking_the_reserve), \
          patch('orchestrator.harness.BriefingAssembler'):
         h = Harness(config)
+    scheduler = h.scheduler
+    board = Board(scheduler, tasks, monkeypatch)
     mcp_cls.return_value.start = AsyncMock()
     mcp_cls.return_value.stop = AsyncMock()
 

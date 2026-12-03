@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
+from _run_loop_board import Board, build_board_harness, fleet_dir_env, plain, run_driven
 from shared.testing_reserve import (
     DEFAULT_RESERVE_BLOCK,
     PROTECTED,
@@ -23,13 +24,16 @@ from shared.testing_reserve import (
     cap_all_but_reserve,
     reserve_gate,
 )
+from shared.usage_gate import UsageGate
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.harness import Harness
 from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.reserve_dispatch_hold import ReserveHoldTick
-from orchestrator.scheduler import Scheduler, SchedulerCallbacks
+from orchestrator.run_slots import DispatchScope
+from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.starvation_state import StarvationStateStore
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio]
@@ -167,3 +171,89 @@ class TestC3AndC4AtTheScheduler:
         assert set(started) == {'L', 'S', 'W'}
         assert len(scene.holds()) == holds_before
         assert scene.scheduler.last_tick_reserve_hold is None
+
+
+@dataclass
+class _Loop:
+    """The real Harness.run loop over a real Scheduler, one general run slot, and a real gate."""
+
+    h: Harness
+    board: Board
+    gate: UsageGate
+    clock: ReserveClock
+
+    def status_of(self, tid: str) -> list[str]:
+        return [task['status'] for task in self.board.tasks if task['id'] == tid]
+
+    def release(self) -> None:
+        self.clock.now = RELEASE_AT + timedelta(minutes=1)
+
+
+def _loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *tasks: dict) -> _Loop:
+    fleet_dir_env(monkeypatch, tmp_path, 'orchestrator-reserve-hold-test.service')
+    h, board = build_board_harness(tmp_path, monkeypatch, general_slots=1, reserve=0, tasks=list(tasks))
+    accounts = tmp_path / 'accounts'
+    accounts.mkdir()
+    clock = ReserveClock(PROTECTED)
+    gate = reserve_gate(accounts, clock=clock)
+    h.usage_gate = gate
+    return _Loop(h, board, gate, clock)
+
+
+class TestTheRunLoop:
+    async def test_c4b_a_loop_whose_every_task_is_held_does_not_drain(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        loop = _loop(tmp_path, monkeypatch, plain('L', 'low'))
+        cap_all_but_reserve(loop.gate)
+        drained = loop.h._reconcile_stranded_in_progress
+        assert isinstance(drained, AsyncMock)
+
+        async def drive() -> None:
+            await loop.board.settle()
+            assert not loop.board.started('L')
+            drained.assert_not_awaited()
+
+            loop.release()
+            await loop.board.until(lambda: loop.board.started('L'), 'L starts once the reserve releases')
+            loop.board.gates['L'].set()
+
+        await run_driven(loop.h, loop.board, drive)
+
+        assert loop.board.started('L')
+
+    async def test_c5_a_task_picked_just_before_the_reserve_refuses_it_is_put_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        loop = _loop(tmp_path, monkeypatch, plain('L', 'low'))
+        board = loop.board
+        recorded = board.scheduler.acquire_next
+
+        async def cap_once_l_is_picked(scope: DispatchScope = DispatchScope.ANY) -> TaskAssignment | None:
+            assignment = await recorded(scope)
+            if assignment is not None and assignment.task_id == 'L' and not picked:
+                picked.append(len(board.ticks))
+                cap_all_but_reserve(loop.gate)
+            return assignment
+
+        picked: list[int] = []
+        monkeypatch.setattr(board.scheduler, 'acquire_next', cap_once_l_is_picked)
+
+        async def drive() -> None:
+            await board.until(lambda: bool(picked), 'the loop picks L')
+            await board.settle()
+            assert not board.started('L')
+            assert loop.status_of('L') == ['pending']
+            assert not board.holds_locks('L')
+
+            epoch = board.file(plain('H', 'high'))
+            await board.until(lambda: board.started('H'), 'H starts on the freed slot')
+            await board.settle()
+            assert [tick.picked for tick in board.ticks_since(epoch) if tick.picked] == ['H']
+            assert not board.started('L')
+
+            board.gates['H'].set()
+            loop.release()
+            await board.until(lambda: board.started('L'), 'L starts once the reserve releases')
+
+        await run_driven(loop.h, board, drive)
