@@ -2390,3 +2390,133 @@ class TestAcquireStampsRunnerReason:
         assert remote is not None and remote.reason is None
         bare = HostLease(name='local', runner=_FakeLocalRunner(), is_local=True)
         assert bare.reason is None
+
+
+# ---------------------------------------------------------------------------
+# 10996: acquire_next_free hands a released slot straight to a waiting claimant
+# ---------------------------------------------------------------------------
+
+
+async def _parked(alloc, *, policy: str = 'prefer_local'):
+    """Start an acquire_next_free claimant and run the loop until it waits."""
+    import asyncio
+
+    claimant = asyncio.create_task(alloc.acquire_next_free(_local_factory, policy=policy))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert not claimant.done(), 'the claimant took a slot while every slot was busy'
+    return claimant
+
+
+@pytest.mark.asyncio
+class TestAcquireNextFree:
+    """A claimant waiting on ``acquire_next_free`` gets the next released slot first."""
+
+    async def test_a_free_slot_is_leased_at_once_by_the_policy(self):
+        from orchestrator.merge_verify_facts import RunnerReason
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([_FakeRemoteRunner('laptop')])
+
+        lease = await alloc.acquire_next_free(_local_factory, policy='prefer_remote')
+
+        assert lease.name == 'laptop'
+        assert lease.reason is RunnerReason.PREFER_REMOTE_FREE
+
+    async def test_a_released_slot_goes_to_the_waiter_and_never_reads_free(self):
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([_FakeRemoteRunner('laptop')])
+        local = alloc.acquire_local(_local_factory)
+        remote = alloc.acquire_remote()
+        assert local is not None and remote is not None
+        claimant = await _parked(alloc)
+
+        await alloc.release(remote)
+
+        assert alloc.free_host_count() == 0
+        assert await alloc.acquire(_local_factory, policy='prefer_remote') is None
+        lease = await claimant
+        assert (lease.name, lease.is_local) == ('laptop', False)
+        assert alloc.is_busy('laptop')
+
+    async def test_a_released_local_slot_is_built_by_the_waiter_s_factory(self):
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([])
+        held = alloc.acquire_local(_local_factory)
+        assert held is not None
+        claimant = await _parked(alloc)
+
+        await alloc.release(held)
+
+        lease = await claimant
+        assert lease.is_local and isinstance(lease.runner, _FakeLocalRunner)
+        assert alloc.free_host_count() == 0
+
+    async def test_a_cancelled_waiter_leaves_and_the_slot_frees_normally(self):
+        import asyncio
+
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([])
+        held = alloc.acquire_local(_local_factory)
+        assert held is not None
+        claimant = await _parked(alloc)
+
+        claimant.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await claimant
+        await alloc.release(held)
+
+        assert alloc.free_host_count() == 1
+
+    async def test_a_waiter_cancelled_after_the_handover_gives_the_slot_back(self):
+        import asyncio
+
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([])
+        held = alloc.acquire_local(_local_factory)
+        assert held is not None
+        claimant = await _parked(alloc)
+
+        await alloc.release(held)
+        claimant.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await claimant
+
+        assert alloc.free_host_count() == 1
+
+    async def test_two_waiters_are_served_in_arrival_order(self):
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([])
+        held = alloc.acquire_local(_local_factory)
+        assert held is not None
+        first = await _parked(alloc)
+        second = await _parked(alloc)
+
+        await alloc.release(held)
+        first_lease = await first
+        assert not second.done()
+        await alloc.release(first_lease)
+
+        assert (await second).is_local
+        assert alloc.free_host_count() == 0
+
+    async def test_a_quarantined_remote_is_not_handed_to_the_waiter(self):
+        from orchestrator.verify_runner import HostAllocator
+
+        alloc = HostAllocator([_FakeRemoteRunner('laptop')], quarantine=set())
+        local = alloc.acquire_local(_local_factory)
+        remote = alloc.acquire_remote()
+        assert local is not None and remote is not None
+        claimant = await _parked(alloc)
+
+        await alloc.quarantine_and_release(remote)
+
+        assert not claimant.done()
+        assert alloc.is_quarantined('laptop') and not alloc.is_busy('laptop')
+        await alloc.release(local)
+        assert (await claimant).is_local
