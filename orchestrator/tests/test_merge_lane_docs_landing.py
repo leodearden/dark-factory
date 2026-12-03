@@ -15,6 +15,10 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _narrow_gate_fixtures import REGISTERED_MODULE, SOURCE, scene_config_with_registry
 from _reverify_gate_fixtures import GIT_CONFIG, git, merge_request
+
+from orchestrator.config import OrchestratorConfig
+from orchestrator.git_ops import AdvanceOutcome, GitOps
+from orchestrator.merge_lane import MergeOutcome
 from orchestrator.merge_lane.docs_landing import (
     DocsAbandoned,
     DocsLanded,
@@ -22,10 +26,6 @@ from orchestrator.merge_lane.docs_landing import (
     DocsReturned,
     land_docs_request,
 )
-
-from orchestrator.config import OrchestratorConfig
-from orchestrator.git_ops import AdvanceOutcome, GitOps
-from orchestrator.merge_lane import MergeOutcome
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.types import Decided, MergeRequest
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
