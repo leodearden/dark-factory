@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 
 import pytest
-from cost_class_census import apply_edits, main, plan_marks, summarize
+from cost_class_census import apply_edits, main, plan_marks, read_rows, summarize
 from shared.pytest_mark_grammar import marker_name, pytestmark_elements
 
 from df_pytest_cost_class import CostClass
@@ -220,3 +220,18 @@ class TestIdempotenceAndReporting:
         assert main(['apply', str(census)]) == 1
         assert "@pytest.mark.large\n@pytest.mark.parametrize('x'" in test_file.read_text()
         assert _module_marks(test_file.read_text()) == ['medium']
+
+
+def test_an_xdist_group_suffix_names_the_same_item(tmp_path: Path) -> None:
+    test_file = tmp_path / 'repo' / 'shared' / 'tests' / 'test_g.py'
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text(_PLAIN)
+    census = tmp_path / 'census'
+    _write_census(census, 'shared', 'gw0', [
+        _row(test_file, 'tests/test_g.py::test_a@heavy_group', 'medium'),
+        _row(test_file, 'tests/test_g.py::test_b[x]@heavy_group', 'small'),
+    ])
+    _write_census(census, 'shared', 'main', [_row(test_file, 'tests/test_g.py::test_a', 'small')])
+    assert main(['apply', str(census)]) == 0
+    assert _module_marks(test_file.read_text()) == ['medium']
+    assert summarize(read_rows(census), repo_root=tmp_path / 'repo')['shared']['medium'] == {'items': 1, 'files': 1}

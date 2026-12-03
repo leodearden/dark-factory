@@ -52,10 +52,16 @@ def _item_classes(rows: Iterable[Row]) -> dict[tuple[Path, str], CostClass]:
     """Each item's class, the MAX of what it declared and required, over every row naming it."""
     classes: dict[tuple[Path, str], CostClass] = {}
     for row in rows:
-        key = (Path(str(row['path'])), str(row['nodeid']).split('::', 1)[-1])
+        key = (Path(str(row['path'])), _without_xdist_group(str(row['nodeid'])).split('::', 1)[-1])
         cost_class = max(_cost_class(row['declared']), _cost_class(row['required']))
         classes[key] = max(classes.get(key, CostClass.SMALL), cost_class)
     return classes
+
+
+def _without_xdist_group(nodeid: str) -> str:
+    """*nodeid* without the ``@<group>`` suffix ``--dist loadgroup`` appends to an xdist_group item."""
+    head, at, group = nodeid.rpartition('@')
+    return head if at and group and not any(char in group for char in '[]:/') else nodeid
 
 
 def package_of(path: Path, repo_root: Path) -> str:
