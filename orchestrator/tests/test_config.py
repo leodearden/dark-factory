@@ -3030,6 +3030,8 @@ class TestConfigReload:
         'digest_dir',
         'digest_ewa_alpha',
         'digest_ewa_threshold',
+        'digest_ewa_streak_threshold',
+        'digest_ewa_streak_window_secs',
     ])
     def test_digest_knobs_are_reloadable(self, path):
         """Task 4559: the EWA breaker's own knobs are green-tier.
