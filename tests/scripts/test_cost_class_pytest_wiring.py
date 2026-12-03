@@ -122,6 +122,23 @@ class TestRaiseMode:
         )
         inner.runpytest_inprocess(*order).assert_outcomes(passed=2)
 
+    def test_a_directory_conftest_fixture_charges_the_tests_under_that_directory_only(
+        self, inner: pytest.Pytester,
+    ) -> None:
+        for directory in ('costly', 'quiet'):
+            inner.mkpydir(directory)
+        (inner.path / 'costly' / 'conftest.py').write_text(
+            f"import subprocess\n\nimport pytest\n\n\n@pytest.fixture(scope='session')\ndef built():\n    {_SPAWN}\n"
+        )
+        (inner.path / 'quiet' / 'conftest.py').write_text(
+            "import pytest\n\n\n@pytest.fixture(scope='session')\ndef built():\n    return 'quiet'\n"
+        )
+        (inner.path / 'costly' / 'test_costly.py').write_text(_module('def test_costly(built):\n    pass'))
+        (inner.path / 'quiet' / 'test_quiet.py').write_text(_module('def test_quiet(built):\n    pass'))
+        result = inner.runpytest_inprocess('costly', 'quiet')
+        result.assert_outcomes(passed=1, errors=1)
+        result.stdout.fnmatch_lines(['*ERROR at setup of test_costly*'])
+
     def test_each_param_of_a_wide_fixture_charges_only_its_own_items(self, inner: pytest.Pytester) -> None:
         inner.makepyfile(test_inner=_module(
             "@pytest.fixture(scope='module', params=['spawns', 'quiet'])\n"
