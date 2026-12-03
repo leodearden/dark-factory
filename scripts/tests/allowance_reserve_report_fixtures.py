@@ -6,6 +6,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
@@ -168,6 +169,7 @@ class Fleet:
     home: Path
     now: datetime
     reset: datetime
+    log_sentinels: tuple[str, ...]
 
     @property
     def next_reset(self) -> datetime:
@@ -298,18 +300,58 @@ async def _write_curator(fleet: Fleet, tmp: Path) -> None:
         await store.written(CAP_HIT, OTHER_ACCOUNTS)
 
 
+PROXY_LOG = Path('.cli-proxy-api/auths/logs/main.log')
+
+
+def _selector_line(at: datetime, account: str, sentinel: str) -> str:
+    return (
+        f'[{at:%Y-%m-%d %H:%M:%S}] [{uuid.uuid4().hex[:8]}] [info ] [selector.go:1204] '
+        f'session-affinity: cache hit | session={sentinel} auth=claude-{account}.json '
+        'provider=mixed model=claude-opus-5-5'
+    )
+
+
+def _cooldown_line(at: datetime, account: str, sentinel: str) -> str:
+    return (
+        f'[{at:%Y-%m-%d %H:%M:%S}] [{uuid.uuid4().hex[:8]}] [warn ] [conductor_selection.go:88] '
+        f'cooldown session={sentinel} auth_file=claude-{account}.json for 60s'
+    )
+
+
+def write_proxy_log(home: Path, reset: datetime, now: datetime) -> tuple[str, ...]:
+    """The proxy's log as the interactive proxy writes it, stamps in UTC; one sentinel per line.
+
+    max-h is asked twice this week and once the week before; max-d once; one cooldown line names
+    max-h as an auth_file, which is not a request.
+    """
+    entries = [
+        (reset - timedelta(days=2), lambda at, sentinel: _selector_line(at, RESERVE_ACCOUNT, sentinel)),
+        (now - timedelta(minutes=30), lambda at, sentinel: _selector_line(at, RESERVE_ACCOUNT, sentinel)),
+        (now - timedelta(minutes=25), lambda at, sentinel: _selector_line(at, 'max-d', sentinel)),
+        (now - timedelta(minutes=24), lambda at, sentinel: _cooldown_line(at, RESERVE_ACCOUNT, sentinel)),
+        (now - timedelta(minutes=20), lambda at, sentinel: _selector_line(at, RESERVE_ACCOUNT, sentinel)),
+    ]
+    sentinels = tuple(f'SENTINEL-{uuid.uuid4().hex}' for _ in entries)
+    path = home / PROXY_LOG
+    path.parent.mkdir(parents=True)
+    path.write_text(''.join(f'{line(at, sentinel)}\n' for (at, line), sentinel in zip(entries, sentinels, strict=True)))
+    return sentinels
+
+
 async def build_fleet(tmp_path: Path) -> Fleet:
-    """alpha (active, waits, a cap on the reserve), beta (no reserve block) and a curator store."""
+    """alpha (active, waits, a cap on the reserve), beta (no reserve block), a curator store, a proxy log."""
     now = real_now()
+    home = tmp_path / 'home'
+    home.mkdir()
     fleet = Fleet(
         alpha=tmp_path / 'alpha',
         beta=tmp_path / 'beta',
         curator_store=tmp_path / 'curator_events.db',
-        home=tmp_path / 'home',
+        home=home,
         now=now,
         reset=current_reset(now),
+        log_sentinels=write_proxy_log(home, current_reset(now), now),
     )
-    fleet.home.mkdir()
     await _write_alpha(fleet, tmp_path)
     await _write_beta(fleet, tmp_path)
     await _write_curator(fleet, tmp_path)

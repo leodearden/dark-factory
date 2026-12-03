@@ -373,6 +373,37 @@ class TestWeeklyReport:
         beta = _store_line(_block(current, 'Scheduler signals per store'), fleet.beta)
         assert beta == f'{fleet.beta}: reserve not active in this process'
 
+    def test_interactive_proxy_requests_to_the_reserve_per_week(self, fleet_report):
+        previous, current = _weeks(fleet_report.stdout)
+        assert _line_with(current, 'Interactive proxy requests').startswith('Interactive proxy requests to max-h: 2 ')
+        previous_line = _line_with(previous, 'Interactive proxy requests')
+        assert previous_line.startswith('Interactive proxy requests to max-h: 1 ')
+        assert 'partial' in previous_line
+
+    def test_no_fragment_of_any_log_line_is_printed(self, fleet: Fleet, fleet_report):
+        printed = fleet_report.stdout + fleet_report.stderr
+        for sentinel in fleet.log_sentinels:
+            assert sentinel not in printed
+        for fragment in ('session-affinity', 'selector.go', 'conductor_selection', 'auth=', 'auth_file=', 'cooldown'):
+            assert fragment not in printed
+
+    def test_a_missing_proxy_log_is_named_and_not_counted(self, fleet: Fleet, tmp_path: Path):
+        result = run_report(fleet_args(fleet), {'HOME': str(tmp_path)})
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert 'proxy log' in _lines_with(_header(result.stdout), 'Could not read')
+        for week in _weeks(result.stdout):
+            line = _line_with(week, 'Interactive proxy requests')
+            assert 'not counted' in line
+            assert re.search(r'max-h: \d', line) is None
+
+    def test_a_week_before_the_log_starts_is_not_covered(self, fleet: Fleet):
+        result = run_report(fleet_args(fleet, weeks=3), {'HOME': str(fleet.home)})
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        oldest = _weeks(result.stdout)[0]
+        assert 'does not cover' in _line_with(oldest, 'Interactive proxy requests')
+
 
 def _lines_with(section: str, text: str) -> str:
     return '\n'.join(line for line in section.splitlines() if text in line)
