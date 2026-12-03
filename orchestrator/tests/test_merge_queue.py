@@ -20112,7 +20112,7 @@ class TestMergeRequestLane:
             req_high = _make_request('t2', 't2', git_repo, config, lane='high')
             assert req_high.lane == 'high'
 
-            assert MERGE_LANES == ('high', 'normal')
+            assert MERGE_LANES == ('high', 'docs', 'normal')
         finally:
             asyncio.set_event_loop(None)
             loop.close()
