@@ -8,6 +8,8 @@ ambiguous stamp reads as not current, so the record is re-examined.
 Two readers apply this one rule: skills/escalation-watcher-auto/SKILL.md
 "Triage-ack freshness contract" (drain step 5) and
 orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1.
+escalation/src/escalation/authority.py::CLAIM_TTL is this same window
+(plans/decision-stream-prd.md §3 decision 4), so executor claims expire with it.
 """
 
 from __future__ import annotations
@@ -44,4 +46,4 @@ def triage_ack_is_current(esc: Escalation, *, now: datetime) -> bool:
         )
         if not updated_ok or updated > triaged:
             return False
-    return now - triaged < TRIAGE_ACK_STALENESS
+    return timedelta(0) <= now - triaged < TRIAGE_ACK_STALENESS

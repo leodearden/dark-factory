@@ -72,6 +72,17 @@ def test_ack_exactly_window_old_is_stale() -> None:
     assert triage_ack_is_current(esc, now=T + TRIAGE_ACK_STALENESS) is False
 
 
+def test_triaged_after_now_is_not_current() -> None:
+    esc = _l1(triaged_at=(T + timedelta(days=365)).isoformat())
+    assert triage_ack_is_current(esc, now=T) is False
+    assert triage_ack_is_current(esc, now=T + timedelta(days=360)) is False
+
+
+def test_triaged_exactly_now_is_current() -> None:
+    esc = _l1(triaged_at=T.isoformat())
+    assert triage_ack_is_current(esc, now=T) is True
+
+
 def test_unparseable_triaged_at_is_not_current() -> None:
     esc = _l1(triaged_at='not-a-time')
     assert triage_ack_is_current(esc, now=T + timedelta(hours=1)) is False
