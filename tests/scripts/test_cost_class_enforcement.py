@@ -16,6 +16,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -238,3 +239,14 @@ def test_a_message_naming_undecodable_bytes_is_still_utf8() -> None:
     message = str(raised.value)
     assert message.encode('utf-8').decode('utf-8') == message
     assert '\\xff' in message or '\\udcff' in message
+
+
+def test_a_walk_of_tmp_path_stays_free_when_a_test_rebases_tempfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    private = tmp_path / 'private'
+    private.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(private))
+    with _raising() as scope:
+        os.walk(tmp_path / 'elsewhere-in-basetemp')
+    assert scope.violations == []

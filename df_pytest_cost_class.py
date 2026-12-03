@@ -344,8 +344,9 @@ def _intercepting(original: Callable[..., Any], call_of: CallOf) -> Callable[...
     return intercepted
 
 
-def _temp_root() -> Path:
-    return Path(tempfile.gettempdir())
+# Read once, at import: a test may re-base tempfile.tempdir onto a private dir
+# (scripts/tests/conftest.py::private_tempdir), leaving its own tmp_path outside it.
+_SESSION_TEMP_ROOT = Path(tempfile.gettempdir())
 
 
 def _spawn_call(
@@ -354,7 +355,7 @@ def _spawn_call(
 ) -> CostfulCall:
     classified = [os.fsdecode(executable) if executable is not None else argv[0], *argv[1:]]
     path_env = os.pathsep.join(os.get_exec_path(env))
-    required = classify_spawn(classified, path_env=path_env, repo_root=REPO_ROOT, temp_root=_temp_root())
+    required = classify_spawn(classified, path_env=path_env, repo_root=REPO_ROOT, temp_root=_SESSION_TEMP_ROOT)
     return CostfulCall(CallKind.SPAWN, shlex.join(argv), required)
 
 
@@ -398,7 +399,7 @@ _PREFIXES = tuple(Path(p) for p in {sys.prefix, sys.base_prefix, sys.exec_prefix
 
 def _walk_call_at(root: str) -> CostfulCall | None:
     required = classify_walk(
-        root, repo_root=REPO_ROOT, temp_root=_temp_root(), prefixes=_PREFIXES, cwd=Path.cwd(),
+        root, repo_root=REPO_ROOT, temp_root=_SESSION_TEMP_ROOT, prefixes=_PREFIXES, cwd=Path.cwd(),
     )
     return None if required is None else CostfulCall(CallKind.WALK, root, required)
 
