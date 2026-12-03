@@ -2372,7 +2372,10 @@ class LaneCommand(BaseModel):
             "Working directory for the command, relative to the reset "
             "``_offline-deep`` worktree root. Defaults to '.' (the worktree "
             'root == project_root inside the worktree); a static string, since '
-            'a pydantic default cannot reference the runtime project_root.'
+            'a pydantic default cannot reference the runtime project_root. '
+            "Must be relative with no '..' component, checked at load; "
+            '``offline_lane_runs.py::command_cwd`` additionally refuses one '
+            'whose resolution (symlinks followed) leaves the worktree.'
         ),
     )
     fix_task_priority: Literal['low', 'medium', 'high'] = Field(
@@ -2433,11 +2436,24 @@ class LaneCommand(BaseModel):
         if command_key(name) != name:
             raise ValueError(
                 f'LaneCommand.name {name!r} must be its own run-record key '
-                f'(lowercase [a-z0-9] runs joined by single hyphens), e.g. '
+                '(lowercase [a-z0-9] runs joined by single hyphens), e.g. '
                 f'{command_key(name)!r}; it keys the run-record directory, the '
-                f'episode record and the sentinel escalation id'
+                'episode record and the sentinel escalation id'
             )
         return name
+
+    @field_validator('cwd', mode='after')
+    @classmethod
+    def _cwd_stays_in_the_worktree(cls, cwd: str) -> str:
+        path = PurePosixPath(cwd)
+        if path.is_absolute() or '..' in path.parts:
+            raise ValueError(
+                f"LaneCommand.cwd {cwd!r} must be relative to the offline-deep "
+                "worktree root with no '..' component, so the command cannot "
+                'run outside the reset worktree (e.g. in the live project_root '
+                'checkout)'
+            )
+        return cwd
 
 
 class GitConfig(BaseModel):
