@@ -104,7 +104,7 @@ def test_a_preexisting_root_is_refused(tmp_path: Path) -> None:
     assert list(root.iterdir()) == []
 
 
-@pytest.mark.parametrize('relpath', ['pytest.ini', 'df_pytest_isolation.py'])
+@pytest.mark.parametrize('relpath', ['pytest.ini', 'df_pytest_isolation.py', 'df_pytest_cost_class.py'])
 def test_a_source_may_not_replace_the_harness_own_files(
     tmp_path: Path, relpath: str,
 ) -> None:

@@ -42,6 +42,8 @@ for pkg_name in ['cockpit', 'dashboard', 'escalation', 'orchestrator', 'sampler'
 with contextlib.suppress(ImportError):
     __import__('fused_memory')
 
+pytest_plugins = ('pytester',)
+
 
 def pytest_configure(config):
     """Refuse a --basetemp aimed inside a live task worktree (esc-3072-3), then arm the defences.

@@ -1,0 +1,266 @@
+"""The cost-class pytest wiring end to end, through in-process inner sessions.
+
+Each inner session arms ``df_pytest_cost_class`` from its own conftest, exactly
+as a test root does. In-process sessions spawn nothing, so this file stays a
+gate test; the one xdist case is a real nested pytest and is marked large.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from nested_pytest_session import run_nested_pytest
+
+from df_pytest_cost_class import CENSUS_ENV, MODE_ENV, VERIFY_ROLE_ENV
+
+_ARMING_CONFTEST = (
+    'import df_pytest_cost_class\n'
+    '\n'
+    '\n'
+    'def pytest_configure(config):\n'
+    '    df_pytest_cost_class.arm_cost_class_enforcement(config)\n'
+)
+_INI = (
+    '[pytest]\n'
+    'markers =\n'
+    '    medium: cost class\n'
+    '    large: cost class\n'
+    '    host: cost class\n'
+    '    integration: off-gate bucket\n'
+)
+_SPAWN = "subprocess.run(['true'], check=False)"
+
+
+@pytest.fixture
+def inner(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> pytest.Pytester:
+    for name in (MODE_ENV, VERIFY_ROLE_ENV, CENSUS_ENV):
+        monkeypatch.delenv(name, raising=False)
+    pytester.makeconftest(_ARMING_CONFTEST)
+    pytester.makeini(_INI)
+    return pytester
+
+
+def _module(*body: str) -> str:
+    return 'import subprocess\n\nimport pytest\n\nimport df_pytest_cost_class\n\n\n' + '\n\n'.join(body) + '\n'
+
+
+class TestRaiseMode:
+    @pytest.fixture(autouse=True)
+    def _raise(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(MODE_ENV, 'raise')
+
+    def test_an_unmarked_spawn_fails_with_the_violation_message(self, inner: pytest.Pytester) -> None:
+        inner.makepyfile(test_inner=_module(f'def test_spawns():\n    {_SPAWN}'))
+        result = inner.runpytest_inprocess()
+        result.assert_outcomes(failed=1)
+        result.stdout.fnmatch_lines(['*test_spawns*small*spawn `true` requires medium*'])
+
+    @pytest.mark.parametrize('marking', [
+        '@pytest.mark.medium\ndef test_spawns():',
+        'pytestmark = pytest.mark.medium\n\n\ndef test_spawns():',
+    ], ids=['decorator', 'module-pytestmark'])
+    def test_a_medium_mark_admits_the_spawn(self, inner: pytest.Pytester, marking: str) -> None:
+        inner.makepyfile(test_inner=_module(f'{marking}\n    {_SPAWN}'))
+        inner.runpytest_inprocess().assert_outcomes(passed=1)
+
+    def test_a_swallowed_violation_still_fails_the_test(self, inner: pytest.Pytester) -> None:
+        inner.makepyfile(test_inner=_module(
+            f'def test_swallows():\n    try:\n        {_SPAWN}\n    except Exception:\n        pass',
+        ))
+        result = inner.runpytest_inprocess()
+        result.assert_outcomes(failed=1)
+        result.stdout.fnmatch_lines(['*CostClassViolation*', '*spawn `true` requires medium*'])
+
+    def test_a_function_fixture_spawn_charges_its_requester_only(self, inner: pytest.Pytester) -> None:
+        inner.makepyfile(test_inner=_module(
+            f'@pytest.fixture\ndef spawned():\n    {_SPAWN}',
+            'def test_requests(spawned):\n    pass',
+            'def test_does_not():\n    pass',
+        ))
+        result = inner.runpytest_inprocess()
+        result.assert_outcomes(passed=1, errors=1)
+        result.stdout.fnmatch_lines(['*ERROR at setup of test_requests*'])
+
+    @pytest.mark.parametrize('order', [('test_one', 'test_two'), ('test_two', 'test_one')])
+    def test_a_session_fixture_spawn_charges_every_requester_whatever_the_order(
+        self, inner: pytest.Pytester, order: tuple[str, str],
+    ) -> None:
+        inner.makepyfile(test_inner=_module(
+            f"@pytest.fixture(scope='session')\ndef shared_tree():\n    {_SPAWN}\n    return 'built'",
+            *(f'def {name}(shared_tree):\n    pass' for name in order),
+            "@pytest.mark.medium\ndef test_marked(shared_tree):\n    assert shared_tree == 'built'",
+            'def test_unrelated():\n    pass',
+        ))
+        result = inner.runpytest_inprocess()
+        result.assert_outcomes(passed=2, errors=2)
+        result.stdout.fnmatch_lines_random([
+            '*ERROR at setup of test_one*', '*ERROR at setup of test_two*',
+        ])
+        assert result.stdout.str().count('fixture:shared_tree') >= 2
+
+    def test_a_session_amortised_autouse_fixture_charges_nobody(self, inner: pytest.Pytester) -> None:
+        inner.makepyfile(test_inner=_module(
+            "@pytest.fixture(scope='session', autouse=True)\ndef cache():\n"
+            f'    with df_pytest_cost_class.session_amortised():\n        {_SPAWN}',
+            'def test_one():\n    pass',
+            'def test_two():\n    pass',
+        ))
+        inner.runpytest_inprocess().assert_outcomes(passed=2)
+
+    def test_teardown_calls_are_not_charged(self, inner: pytest.Pytester) -> None:
+        inner.makepyfile(test_inner=_module(
+            f'@pytest.fixture\ndef tidies():\n    yield\n    {_SPAWN}',
+            'def test_tidied(tidies):\n    pass',
+        ))
+        inner.runpytest_inprocess().assert_outcomes(passed=1)
+
+    def test_a_collection_prebuild_charges_every_requester_of_its_fixture(
+        self, inner: pytest.Pytester,
+    ) -> None:
+        inner.makeconftest(
+            _ARMING_CONFTEST
+            + '\n\ndef pytest_collection_finish(session):\n'
+            "    with df_pytest_cost_class.charge_to_fixture(session.config, 'tree'):\n"
+            "        import subprocess\n"
+            f'        {_SPAWN}\n'
+            '\n\nimport pytest\n\n\n'
+            "@pytest.fixture(scope='session')\ndef tree():\n    return 'parsed'\n"
+        )
+        inner.makepyfile(test_inner=_module(
+            'def test_reads_tree(tree):\n    pass',
+            'def test_also_reads_tree(tree):\n    pass',
+            'def test_no_tree():\n    pass',
+        ))
+        result = inner.runpytest_inprocess()
+        result.assert_outcomes(passed=1, errors=2)
+        assert result.stdout.str().count('fixture:tree') >= 2
+
+    def test_arming_twice_in_one_session_is_a_no_op(self, inner: pytest.Pytester) -> None:
+        inner.mkpydir('sub')
+        (inner.path / 'sub' / 'conftest.py').write_text(_ARMING_CONFTEST)
+        (inner.path / 'sub' / 'test_sub.py').write_text(_module(
+            f'@pytest.mark.medium\ndef test_marked():\n    {_SPAWN}',
+            f'def test_unmarked():\n    {_SPAWN}',
+        ))
+        result = inner.runpytest_inprocess()
+        result.assert_outcomes(passed=1, failed=1)
+        assert 'already registered' not in result.stdout.str() + result.stderr.str()
+
+
+def test_warn_mode_passes_and_reports_the_warning(inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(MODE_ENV, 'warn')
+    inner.makepyfile(test_inner=_module(f'def test_spawns():\n    {_SPAWN}'))
+    result = inner.runpytest_inprocess()
+    result.assert_outcomes(passed=1)
+    result.stdout.fnmatch_lines(['*CostClassWarning*requires medium*'])
+
+
+def test_an_unknown_mode_is_a_usage_error_naming_the_variable(
+    inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(MODE_ENV, 'loud')
+    inner.makepyfile(test_inner=_module('def test_nothing():\n    pass'))
+    result = inner.runpytest_inprocess()
+    assert result.ret == pytest.ExitCode.USAGE_ERROR
+    assert MODE_ENV in result.stderr.str()
+
+
+@pytest.mark.parametrize('mode', ['off', 'warn', 'raise'])
+def test_the_census_writes_one_row_per_executed_item_under_every_mode(
+    inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str,
+) -> None:
+    census = tmp_path / 'census'
+    census.mkdir()
+    monkeypatch.setenv(MODE_ENV, mode)
+    monkeypatch.setenv(CENSUS_ENV, str(census))
+    test_file = inner.makepyfile(test_census=_module(
+        f"@pytest.fixture(scope='session')\ndef tree():\n    {_SPAWN}",
+        f'@pytest.fixture\ndef prepared():\n    {_SPAWN}',
+        f'@pytest.mark.medium\ndef test_costly(tree, prepared):\n    {_SPAWN}',
+        'def test_quiet():\n    pass',
+    ))
+    inner.runpytest_inprocess().assert_outcomes(passed=2)
+    rows = {
+        row['nodeid'].rsplit('::', 1)[-1]: row
+        for path in census.glob('*.jsonl')
+        for row in map(json.loads, path.read_text().splitlines())
+    }
+    assert set(rows) == {'test_costly', 'test_quiet'}
+    spawn = {'kind': 'spawn', 'detail': 'true', 'required': 'medium'}
+    assert rows['test_costly'] | {'calls': None} == {
+        'nodeid': f'{test_file.name}::test_costly', 'path': str(test_file),
+        'declared': 'medium', 'required': 'medium', 'calls': None,
+    }
+    assert sorted(rows['test_costly']['calls'], key=lambda call: call['via']) == [
+        spawn | {'via': 'call'}, spawn | {'via': 'fixture:tree'}, spawn | {'via': 'setup'},
+    ]
+    assert rows['test_quiet'] | {'nodeid': None} == {
+        'nodeid': None, 'path': str(test_file), 'declared': 'small', 'required': 'small', 'calls': [],
+    }
+
+
+_GATE_REFUSAL_MODULE = (
+    'from pathlib import Path\n\nimport pytest\n\n\n'
+    "def _ran(name):\n    Path(__file__).with_name(f'ran-{name}').touch()\n\n\n"
+    "@pytest.mark.large\ndef test_large():\n    _ran('large')\n\n\n"
+    "@pytest.mark.host\ndef test_host():\n    _ran('host')\n\n\n"
+    "@pytest.mark.integration\ndef test_integration():\n    _ran('integration')\n\n\n"
+    "def test_small():\n    _ran('small')\n"
+)
+
+
+class TestGateRefusal:
+    @pytest.mark.parametrize('role', ['merge', 'task'])
+    def test_a_gate_role_refuses_every_selected_large_or_host_item(
+        self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, role: str,
+    ) -> None:
+        monkeypatch.setenv(VERIFY_ROLE_ENV, role)
+        test_file = inner.makepyfile(test_refusal=_GATE_REFUSAL_MODULE)
+        result = inner.runpytest_inprocess()
+        result.assert_outcomes(passed=1, errors=3)
+        result.stdout.fnmatch_lines_random([
+            f'*{test_file.name}::test_large is large*offline lane*',
+            f'*{test_file.name}::test_host is host*main-tip sweep*',
+            f'*{test_file.name}::test_integration is host*main-tip sweep*',
+        ])
+        assert sorted(p.name for p in inner.path.glob('ran-*')) == ['ran-small']
+
+    def test_a_gate_marker_expression_deselects_before_refusal(
+        self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(VERIFY_ROLE_ENV, 'merge')
+        inner.makepyfile(test_refusal=_GATE_REFUSAL_MODULE)
+        result = inner.runpytest_inprocess('-m', 'not large and not host and not integration')
+        result.assert_outcomes(passed=1, deselected=3)
+
+    @pytest.mark.parametrize('role', ['offline', 'background', None])
+    def test_an_off_gate_role_runs_large_and_host_items(
+        self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, role: str | None,
+    ) -> None:
+        if role is not None:
+            monkeypatch.setenv(VERIFY_ROLE_ENV, role)
+        inner.makepyfile(test_refusal=_GATE_REFUSAL_MODULE)
+        inner.runpytest_inprocess().assert_outcomes(passed=4)
+
+
+@pytest.mark.large
+def test_a_gate_role_refuses_off_gate_items_under_xdist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (MODE_ENV, CENSUS_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(VERIFY_ROLE_ENV, 'merge')
+    nested_conftest = (
+        'import sys\nfrom pathlib import Path\n\n'
+        'sys.path.insert(0, str(Path(__file__).resolve().parent))\n\n' + _ARMING_CONFTEST
+    )
+    result = run_nested_pytest(
+        tmp_path / 'root',
+        {'conftest.py': nested_conftest, 'test_refusal.py': _GATE_REFUSAL_MODULE},
+        targets=('-n', '2'),
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, output
+    for name, cls in (('large', 'large'), ('host', 'host'), ('integration', 'host')):
+        assert f'test_refusal.py::test_{name} is {cls}' in output, output
+    assert '1 passed' in output, output
