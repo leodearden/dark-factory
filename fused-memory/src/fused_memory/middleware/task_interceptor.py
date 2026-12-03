@@ -5219,10 +5219,15 @@ class TaskInterceptor:
         kwargs: dict,
         metadata: Any,
         curator: Any,  # TaskCurator | None
+        curator_unavailable: CuratorUnavailable | None = None,
     ) -> tuple[str, str | None, str | None, dict | None]:
         """Execute the refuse/defer/drop/combine/create dispatch for one curator decision.
 
         Returns (status, task_id, reason, result_dict).
+        *curator_unavailable* is why *curator* is None, as the batch saw it when
+        it fetched the curator, so a create's reason, its ``dedupe_skipped``
+        marker and its persisted fail-open mode all read one snapshot. Left
+        unset with no curator, it is read here.
         A ``defer`` returns ``TicketStatus.AWAITING_CURATION`` and creates nothing.
         Does NOT persist, signal, journal, or commit — the caller does, via
         :meth:`_persist_worker_outcome`. The one journal written here is the
@@ -5356,7 +5361,8 @@ class TaskInterceptor:
         reason: str | None = None
         result_dict: dict | None = None
 
-        curator_unavailable = self._curator_unavailable() if curator is None else None
+        if curator is None and curator_unavailable is None:
+            curator_unavailable = self._curator_unavailable()
         skipped_reason = _dedupe_skipped_reason(decision, curator_unavailable=curator_unavailable)
         if skipped_reason is not None:
             metadata = {
@@ -6126,6 +6132,7 @@ class TaskInterceptor:
                             kwargs=t.kwargs,
                             metadata=t.metadata,
                             curator=curator,
+                            curator_unavailable=curator_unavailable,
                         )
                     except asyncio.CancelledError:
                         raise
