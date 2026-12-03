@@ -5358,7 +5358,8 @@ too (ruling 2026-10-06: never disabled or commented out).
   starts; such a task is judged by its own tier.
 - **A held task** keeps its fairness parks. A held pinned task loses its pin
   reservation.
-- **Report.** `scripts/allowance_reserve_report.py` prints one section per
+- **Report** (delivered by task 10433).
+  `scripts/allowance_reserve_report.py` prints one section per
   reserve week (reset to reset). `--state --since TIME` prints only the state
   each store's process last reported, and exits non-zero if any store has no
   `active` row newer than `--since`: use it to see which processes have picked
@@ -5369,11 +5370,14 @@ too (ruling 2026-10-06: never disabled or commented out).
   `reserve_account_unavailable`. In the orchestrator's event store:
   `dispatch_reserve_hold` and `reserve_slot_wait`.
 
-Check what the live file says (prints the state and the next release time;
-from a Wednesday the release is a Sunday at 09:00 UTC):
+Check what the live file says, from the repo root. It prints the details the
+`reserve_config` event records (state, reason, next reset, release time), or
+`no reserve: block` when the block is absent or the file does not resolve.
+From a Wednesday the release is a Sunday at 09:00 UTC; a `release_at` in the
+past means the reserve is released now, until `next_reset`:
 
 ```bash
-uv run --project shared python -c "from datetime import UTC, datetime; from shared.config_models import UsageCapConfig; r = UsageCapConfig(accounts_file='config/usage-accounts.yaml').reserve; print(r.state.value, r.config.release_at(datetime.now(UTC)) if r.state.value == 'active' else r.reason)"
+uv run --project shared python -c "from datetime import UTC, datetime; from shared.config_models import UsageCapConfig; from shared.account_reserve import config_event_details; r = UsageCapConfig(accounts_file='config/usage-accounts.yaml').reserve; print(config_event_details(r, datetime.now(UTC)) if r else 'no reserve: block')"
 ```
 
 ### Per-write telemetry (duration + tokens)
