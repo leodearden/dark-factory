@@ -2221,7 +2221,7 @@
     "orchestrator/tests/test_workflow_agent_session_preserve.py": {"patch_targets": [], "private_reads": 9},
     "orchestrator/tests/test_workflow_branch_base_sha.py": {"patch_targets": [], "private_reads": 5},
     "orchestrator/tests/test_workflow_cancellation.py": {"patch_targets": [], "private_reads": 44},
-    "orchestrator/tests/test_workflow_claimant.py": {"patch_targets": [], "private_reads": 29},
+    "orchestrator/tests/test_workflow_claimant.py": {"patch_targets": [], "private_reads": 39},
     "orchestrator/tests/test_workflow_dispatch_base_settlement.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_workflow_dry_run_hook.py": {"patch_targets": [], "private_reads": 24},
     "orchestrator/tests/test_workflow_e2e.py": {"patch_targets": ["intake.enqueue_merge_request"], "private_reads": 187},

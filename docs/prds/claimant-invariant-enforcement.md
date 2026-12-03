@@ -469,7 +469,11 @@ systematically-false one, because it yields a flaky, hard-to-reproduce signal in
 reason about. The narrow form is true by construction; the wide form cannot be made true.
 
 Stopping the loop after a terminal write is still worthwhile **as hygiene of the heartbeat loop**
-(it stops writing freshness for a claim that no longer exists) and is filed separately. Note the
+(it stops writing freshness for a claim that no longer exists). It landed in task 4667:
+`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._claimant_heartbeat_loop` returns at its
+first tick after the workflow enters DONE, a state every path reaches only once the done row is
+confirmed, whether written by the workflow or observed from another writer (eval mode, which
+writes no row, aside). Note the
 placement: **after a confirmed-successful terminal write, never before it.** Stopping ahead of the
 write means a *failed* write leaves a live workflow holding a claim nobody is refreshing — it ages
 past the TTL, the reconcile sweep classifies the row stranded, and dispatch can re-enter a live
