@@ -91,18 +91,56 @@ def _executable(directory: Path, name: str) -> Path:
     return path
 
 
-def _spawn(argv: list[str], roots: dict[str, Path], path_env: str = '') -> CostClass:
-    return classify_spawn(argv, path_env=path_env, repo_root=roots['repo'], temp_root=roots['temp'])
+def _spawn(argv: list[str], roots: dict[str, Path], path_env: str | None = None) -> CostClass:
+    searched = str(roots['elsewhere']) if path_env is None else path_env
+    return classify_spawn(argv, path_env=searched, repo_root=roots['repo'], temp_root=roots['temp'])
+
+
+_TOOLCHAIN_NAMES = [
+    'uv', 'uvx', 'pyright', 'basedpyright', 'npx', 'npm', 'node', 'bwrap',
+    'cargo', 'docker', 'podman', 'playwright', 'chromium', 'pytest',
+]
 
 
 class TestClassifySpawn:
-    @pytest.mark.parametrize('name', [
-        'uv', 'uvx', 'pyright', 'basedpyright', 'npx', 'npm', 'node', 'bwrap',
-        'cargo', 'docker', 'podman', 'playwright', 'chromium', 'pytest',
-    ])
+    @pytest.mark.parametrize('name', _TOOLCHAIN_NAMES)
     def test_toolchain_executables_are_large_by_basename(self, name: str, roots: dict[str, Path]) -> None:
         assert _spawn([name, 'run', 'x'], roots) is CostClass.LARGE
-        assert _spawn([f'/opt/somewhere/bin/{name}'], roots) is CostClass.LARGE
+        real = _executable(roots['elsewhere'], name)
+        assert _spawn([str(real)], roots) is CostClass.LARGE
+
+    @pytest.mark.parametrize('name', _TOOLCHAIN_NAMES)
+    def test_a_toolchain_path_naming_no_file_is_medium(self, name: str, roots: dict[str, Path]) -> None:
+        assert _spawn([str(roots['elsewhere'] / 'hermetic-uv' / name), 'run'], roots) is CostClass.MEDIUM
+
+    def test_the_absent_hermetic_uv_is_medium_bare_and_in_a_script(self, roots: dict[str, Path]) -> None:
+        assert _spawn(['/nonexistent/hermetic-uv/uv', 'run'], roots) is CostClass.MEDIUM
+        argv = ['bash', '-c', '/nonexistent/hermetic-uv/uv run --project orchestrator x']
+        assert _spawn(argv, roots) is CostClass.MEDIUM
+
+    def test_a_toolchain_path_naming_a_non_executable_file_is_medium(self, roots: dict[str, Path]) -> None:
+        unrunnable = roots['elsewhere'] / 'uv'
+        unrunnable.write_text('#!/bin/sh\nexit 0\n')
+        assert _spawn([str(unrunnable), 'run'], roots) is CostClass.MEDIUM
+
+    def test_python_dash_m_through_a_missing_interpreter_is_medium(self, roots: dict[str, Path]) -> None:
+        missing = roots['repo'] / '.venv' / 'bin' / 'python3.13'
+        assert _spawn([str(missing), '-m', 'pytest', 'tests/'], roots) is CostClass.MEDIUM
+
+    def test_an_unresolved_toolchain_searched_only_under_temp_is_medium(self, roots: dict[str, Path]) -> None:
+        searched = [roots['temp'] / 'bin', roots['temp'] / 'tools']
+        for directory in searched:
+            directory.mkdir()
+        path_env = ':'.join(str(directory) for directory in searched)
+        assert _spawn(['uv', 'run'], roots, path_env=path_env) is CostClass.MEDIUM
+        assert _spawn(['uv', 'run'], roots, path_env=str(searched[0])) is CostClass.MEDIUM
+        assert _spawn(['sh', '-c', 'uv run x'], roots, path_env=path_env) is CostClass.MEDIUM
+
+    def test_an_unresolved_toolchain_is_large_while_its_path_reaches_outside_temp(
+        self, roots: dict[str, Path],
+    ) -> None:
+        assert _spawn(['uv', 'run'], roots, path_env=f'{roots["temp"]}/bin:{roots["elsewhere"]}') is CostClass.LARGE
+        assert _spawn(['uv', 'run'], roots, path_env=str(roots['elsewhere'])) is CostClass.LARGE
 
     @pytest.mark.parametrize('name', ['uv', 'pytest', 'cargo'])
     def test_a_toolchain_name_resolving_to_a_fake_under_temp_is_medium(
@@ -123,7 +161,10 @@ class TestClassifySpawn:
 
     @pytest.mark.parametrize('module', ['pytest', 'pyright'])
     def test_python_dash_m_of_a_toolchain_module_is_large(self, module: str, roots: dict[str, Path]) -> None:
-        assert _spawn(['/repo/.venv/bin/python3.13', '-m', module, 'tests/'], roots) is CostClass.LARGE
+        venv_bin = roots['repo'] / '.venv' / 'bin'
+        venv_bin.mkdir(parents=True)
+        interpreter = _executable(venv_bin, 'python3.13')
+        assert _spawn([str(interpreter), '-m', module, 'tests/'], roots) is CostClass.LARGE
         assert _spawn(['python', '-X', 'dev', '-m', module], roots) is CostClass.LARGE
 
     def test_python_running_another_module_is_medium(self, roots: dict[str, Path]) -> None:
