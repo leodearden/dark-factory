@@ -293,7 +293,7 @@ class Mem0Backend:
         self._read_timeout: float = config.queue.backend_read_timeout_seconds
         self._write_timeout: float = config.queue.backend_write_timeout_seconds
         self._async_qdrant_client = None  # Lazy async client for count/list ops
-        self._vector_store: RetiringClient[QdrantClient] | None = None
+        self._vector_store_client: RetiringClient[QdrantClient] | None = None
 
     def _build_config_dict(self, collection_name: str) -> dict[str, Any]:
         """Build a Mem0 config dict from the unified config."""
@@ -411,7 +411,7 @@ class Mem0Backend:
         collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
         config_dict = self._build_config_dict(collection_name)
         await self._ensure_collection(collection_name)
-        shared = self._shared_vector_store()
+        shared = self._shared_vector_store_client()
         with shared.held() as client:
             config_dict['vector_store']['config']['client'] = client
             instance = await self._timed_write(asyncio.to_thread(AsyncMemory.from_config, config_dict), 'create_instance')
@@ -787,15 +787,15 @@ class Mem0Backend:
             'delete',
         )
 
-    def _shared_vector_store(self) -> RetiringClient[QdrantClient]:
+    def _shared_vector_store_client(self) -> RetiringClient[QdrantClient]:
         """Get or create the sync Qdrant client every mem0 instance's vector store shares."""
-        if self._vector_store is None:
-            self._vector_store = RetiringClient(build_vector_store_client(
+        if self._vector_store_client is None:
+            self._vector_store_client = RetiringClient(build_vector_store_client(
                 self.config.mem0.qdrant_url,
                 read_budget_s=self._read_timeout,
                 write_budget_s=self._write_timeout,
             ))
-        return self._vector_store
+        return self._vector_store_client
 
     async def _get_async_qdrant(self):
         """Get or create a shared async Qdrant client for lightweight ops."""
@@ -1768,9 +1768,9 @@ class Mem0Backend:
         """
         import contextlib
         self._instances.clear()
-        if self._vector_store is not None:
-            self._vector_store.retire()
-            self._vector_store = None
+        if self._vector_store_client is not None:
+            self._vector_store_client.retire()
+            self._vector_store_client = None
         if self._async_qdrant_client is not None:
             with contextlib.suppress(Exception):
                 await self._async_qdrant_client.close()
