@@ -2520,3 +2520,23 @@ class TestAcquireNextFree:
         assert alloc.is_quarantined('laptop') and not alloc.is_busy('laptop')
         await alloc.release(local)
         assert (await claimant).is_local
+
+    async def test_a_repeated_release_of_the_previous_lease_leaves_the_claimant_s_slot_held(self):
+        from orchestrator.verify_runner import HostAllocator
+
+        laptop = _FakeRemoteRunnerCancellable('laptop', cancel_rc=0)
+        alloc = HostAllocator([laptop])
+        local = alloc.acquire_local(_local_factory)
+        previous = alloc.acquire_remote()
+        assert local is not None and previous is not None
+        claimant = await _parked(alloc)
+        await alloc.release(previous)
+        handed = await claimant
+
+        await alloc.release(previous)
+        assert await alloc.cancel_and_release(previous) is True
+
+        assert alloc.is_busy('laptop') and alloc.free_host_count() == 0
+        assert laptop.cancel_verify_called == 0, "a superseded lease cancelled the claimant's verify"
+        await alloc.release(handed)
+        assert alloc.free_host_count() == 1
