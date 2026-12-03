@@ -22,7 +22,6 @@ from uuid import uuid4
 
 from shared.cli_invoke import AllAccountsCappedException
 from shared.project_layout import escalation_queue_dir
-from shared.scheduler_state import SchedulerStateSnapshot
 from shared.storm_counter import StormCounter
 from shared.usage_gate import UsageGate
 
@@ -31,7 +30,6 @@ from fused_memory.backends.falkor_indices import (
     normalize_index_records,
 )
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig
-from fused_memory.mcp_tools.scheduler_state import read_scheduler_state
 from fused_memory.models.reconciliation import (
     AssembledPayload,
     ReconciliationEvent,
@@ -125,17 +123,16 @@ from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_inst
 from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer, embedded_uvicorn_config
 from fused_memory.services.id_resolver import IdResolver
 from fused_memory.services.live_workflow_detector import (
+    Corroboration,
     TaskLiveness,
-    corroboration_for_task,
+    corroboration_verdict,
     is_pure_gate_metadata,
     is_workflow_live_for_task,
+    read_corroboration_inputs,
     worktree_index_kwargs,
 )
 from fused_memory.services.memory_service import MemoryService
-from fused_memory.services.orchestrator_detector import (
-    is_orchestrator_lock_held,
-    orchestrator_started_at,
-)
+from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
 
 if TYPE_CHECKING:
     from shared.cost_store import CostStore
@@ -5391,7 +5388,7 @@ class ReconciliationHarness:
             #
             # Task 2964: `_tasks_snapshot_at` is the instant the per-task snapshot
             # below (task_by_id, and therefore every heartbeat_at it carries) was
-            # read. It is threaded into corroboration_for_task ONLY to age-check
+            # read. It is threaded into corroboration_verdict ONLY to age-check
             # that snapshot's own heartbeat_at against DEFAULT_CLAIMANT_HEARTBEAT_TTL, so it
             # must be the snapshot's clock, not the clock at the moment the gate
             # runs: the gate fires AFTER the focused S1→S2→S3 stages, i.e. after
@@ -5715,36 +5712,7 @@ class ReconciliationHarness:
                 # reconciliation/live_workflow_section.py) is safe at the top of
                 # its call only because its read-to-use gap is microseconds; this
                 # one's is not, so the read moves to the use.
-                #
-                # Both are constant for this project_root over the gate loop below.
-                # A read that raises leaves its signal unable to fire, so a False
-                # corroboration computed without it is not a confirmed one:
-                # `_corroboration_inputs_failed` makes `_task_liveness` report such
-                # a negative as UNKNOWN. read_scheduler_state already returns
-                # SchedulerStateSnapshot.empty() for an absent/invalid file;
-                # orchestrator_started_at returns None for an absent or
-                # unparseable lock.
-                _corroboration_inputs_failed = False
-                try:
-                    _sched_state: SchedulerStateSnapshot | None = read_scheduler_state(
-                        Path(project_root)
-                    )
-                except Exception:
-                    logger.warning(
-                        'read_scheduler_state failed for %s; negative liveness '
-                        'verdicts this pass are unknown', project_root, exc_info=True,
-                    )
-                    _sched_state = None
-                    _corroboration_inputs_failed = True
-                try:
-                    _orch_started: datetime | None = orchestrator_started_at(project_root)
-                except Exception:
-                    logger.warning(
-                        'orchestrator_started_at failed for %s; negative liveness '
-                        'verdicts this pass are unknown', project_root, exc_info=True,
-                    )
-                    _orch_started = None
-                    _corroboration_inputs_failed = True
+                _corroboration_inputs = read_corroboration_inputs(project_root)
 
                 # Task 3778: hoist the whole-repo `git worktree list --porcelain`
                 # out of the cited-task fan-out below, the same way
@@ -5769,48 +5737,26 @@ class ReconciliationHarness:
                     Shared (task 4821) by the cited-task gate and the
                     routed-target gate below, so both ask the same question of
                     the same pass-local, loop-constant inputs (`task_by_id`,
-                    `_tasks_snapshot_at`, `_sched_state`, `_orch_started`,
+                    `_tasks_snapshot_at`, `_corroboration_inputs`,
                     `_index_kwargs`).
 
                     LIVE suppresses an escalation here, so a probe that could
-                    not run must never answer LIVE (task 5370). A corroboration
-                    error reaches the detector as corroborated=False, which
-                    demands genuine per-task evidence; a negative verdict that
-                    rests on a failed corroboration or failed inputs is UNKNOWN,
-                    and so is a detector error.
+                    not run must never answer LIVE (task 5370): see
+                    live_workflow_detector.py::corroboration_verdict.
                     """
                     _task = task_by_id.get(tid)
                     _metadata = _task.get('metadata') if _task else None
                     _status = _task.get('status') if _task else None
-                    # In-progress-only, mirroring the renderer's
-                    # `task.get('status') == 'in-progress'` guard so all
-                    # three consumers gate corroboration identically.
-                    corroborated: bool | None = None
-                    corroboration_known = True
-                    if _status == 'in-progress' and _task is not None:
-                        try:
-                            corroborated = corroboration_for_task(
-                                _task, tid,
-                                # The snapshot's own clock, NOT now() — see
-                                # the _tasks_snapshot_at comment above: the
-                                # heartbeat being aged came from that same
-                                # read, and the 10-minute TTL is comparable
-                                # to a remediation pass.
-                                now=_tasks_snapshot_at,
-                                scheduler_state=_sched_state,
-                                orchestrator_started_at=_orch_started,
-                            )
-                            corroboration_known = (
-                                corroborated or not _corroboration_inputs_failed
-                            )
-                        except Exception:
-                            logger.warning(
-                                'corroboration_for_task failed for task %s; '
-                                'requiring per-task evidence of liveness',
-                                tid, exc_info=True,
-                            )
-                            corroborated = False
-                            corroboration_known = False
+                    verdict = corroboration_verdict(
+                        _task, tid,
+                        status=_status,
+                        # The snapshot's own clock, NOT now() — see the
+                        # _tasks_snapshot_at comment above: the heartbeat
+                        # being aged came from that same read, and the
+                        # 10-minute TTL is comparable to a remediation pass.
+                        now=_tasks_snapshot_at,
+                        inputs=_corroboration_inputs,
+                    )
                     try:
                         # Awaited (task 3778): the detector's three git
                         # probes are async now, so this gate no longer
@@ -5827,15 +5773,9 @@ class ReconciliationHarness:
                             # pure gate). is_pure_gate_metadata's own
                             # non-Mapping -> False contract is the guard,
                             # so an absent or malformed blob degrades
-                            # toward live with no extra check here. This
-                            # completes the input parity: this consumer,
-                            # recon_write_policy Gate 2 and
-                            # render_live_workflow_section now all pass
-                            # the identical status/task_kind/pure_gate/
-                            # corroborated tuple — the invariant task 2964
-                            # exists to establish.
+                            # toward live with no extra check here.
                             pure_gate=is_pure_gate_metadata(_metadata),
-                            corroborated=corroborated,
+                            corroborated=verdict.detector_input(live_is_protective=False),
                         )
                     except Exception:
                         logger.warning(
@@ -5845,10 +5785,12 @@ class ReconciliationHarness:
                         return TaskLiveness.UNKNOWN
                     if live:
                         return TaskLiveness.LIVE
-                    return TaskLiveness.NOT_LIVE if corroboration_known else TaskLiveness.UNKNOWN
+                    if verdict is Corroboration.UNKNOWN:
+                        return TaskLiveness.UNKNOWN
+                    return TaskLiveness.NOT_LIVE
 
                 # Task 5550: liveness is loop-constant per task id here, like
-                # `_sched_state` above, so each id's git probes run once per pass.
+                # `_corroboration_inputs` above, so each id's git probes run once per pass.
                 _liveness_by_task: dict[str, TaskLiveness] = {}
 
                 async def _task_liveness_memoised(tid: str) -> TaskLiveness:
