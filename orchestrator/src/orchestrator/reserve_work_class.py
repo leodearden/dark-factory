@@ -1,18 +1,25 @@
-"""The work class a task's agent calls declare to the usage gate's allowance reserve.
+"""The work class a task's agent calls declare to the usage gate's allowance reserve,
+and the tier names a reserve may admit.
 
 plans/allowance-reserve-by-account-prd.md §6.1 and D7, with the 2026-11-17
-amendment for the pin rule.
+amendment for the pin rule; §6.2 invariant 3 for the tier names.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
 
-from shared.account_reserve import WorkClass, WorkKind
+from shared.account_reserve import ReserveConfig, WorkClass, WorkKind
 
 from orchestrator.config import coerce_tier
-from orchestrator.task_priority import PINNED, TaskPriority, TaskPriorityLookup, read_task_priority
+from orchestrator.task_priority import (
+    GATE_RANK,
+    PINNED,
+    TaskPriority,
+    TaskPriorityLookup,
+    read_task_priority,
+)
 
-__all__ = ['task_work_class']
+__all__ = ['admit_tiers_problem', 'task_work_class']
 
 
 def task_work_class(
@@ -39,3 +46,22 @@ def _reserve_tier(priority: TaskPriority) -> str | None:
     if priority.tier == PINNED and priority.automatic_pin:
         return priority.base_tier
     return priority.tier
+
+
+def admit_tiers_problem(config: ReserveConfig) -> str | None:
+    """Why *config* admits a tier no task can have, or None when every name is known.
+
+    The known names are :data:`GATE_RANK`: every priority tier, plus pinned.
+    Equal blocks give equal reasons.
+    """
+    unknown = {
+        list_name: sorted(set(tiers) - set(GATE_RANK))
+        for list_name, tiers in config.admit_tiers.model_dump().items()
+    }
+    named = [f'{name}: {", ".join(tiers)}' for name, tiers in sorted(unknown.items()) if tiers]
+    if not named:
+        return None
+    return (
+        f'reserve.admit_tiers names unknown tiers ({"; ".join(named)}); '
+        f'known tiers: {", ".join(GATE_RANK)}'
+    )
