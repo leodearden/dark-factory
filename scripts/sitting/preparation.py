@@ -24,8 +24,8 @@ from typing import Any
 
 from shared.safe_io import atomic_write_text
 from sitting.gates import UNKNOWN, Fact
-from sitting.inventory import ESC_ID_RE, ItemKey, key_str, parse_key, parse_stamp
-from sitting.payloads import ResolveIntent
+from sitting.inventory import ESC_ID_RE, ESCALATION_KIND, ItemKey, key_str, parse_key, parse_stamp
+from sitting.payloads import CLOSING_ACTIONS, ResolveIntent
 
 DEFAULT_PREPARATION_PATH = Path('data', 'sitting', 'preparation.json')
 DEFAULT_INBOX_PATH = Path('data', 'sitting', 'inbox')
@@ -59,8 +59,13 @@ class Option:
         _require_text('option label', self.label)
         _require_text(f'option {self.label} text', self.text)
         _require_text(f'option {self.label} ramification', self.ramification)
-        if self.resolve is not None and not isinstance(self.resolve, ResolveIntent):
+        if self.resolve is None:
+            return
+        if not isinstance(self.resolve, ResolveIntent):
             raise ValueError(f'option {self.label} resolve must be a ResolveIntent or None')
+        if self.resolve.action not in CLOSING_ACTIONS:
+            raise ValueError(f'option {self.label} resolve action {self.resolve.action!r} leaves the record open, '
+                             f'so it is no answer to apply; expected one of {list(CLOSING_ACTIONS)}')
 
 
 @dataclass(frozen=True)
@@ -183,6 +188,10 @@ class Preparation:
         labels = [option.label for option in self.options]
         if not all(isinstance(option, Option) for option in self.options) or len(set(labels)) != len(labels):
             raise ValueError(f'options must be Options with distinct labels, got {labels}')
+        resolving = [option.label for option in self.options if option.resolve is not None]
+        if resolving and self.item_key[0] != ESCALATION_KIND:
+            raise ValueError(f'options {resolving} record a resolve, but a {self.item_key[0]} item acts on no '
+                             f'escalation; only an {ESCALATION_KIND} item may')
         if not labels and self.standing is None:
             raise ValueError('a question put to Leo offers at least one option')
         if not isinstance(self.recommendation, Recommended | NoLean):

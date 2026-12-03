@@ -57,6 +57,10 @@ class TestOption:
         with pytest.raises(ValueError, match='resolve'):
             mod.Option('A', 'restart', 'task re-plans', resolve=resolve)
 
+    def test_a_resolve_that_leaves_the_record_open_is_refused(self):
+        with pytest.raises(ValueError, match="'park'"):
+            mod.Option('A', 'park it', 'the record stays open', resolve=ResolveIntent('park'))
+
 
 class TestPreparationInvariants:
     def test_a_well_formed_preparation_constructs(self):
@@ -312,6 +316,26 @@ class TestRecord:
         payload['options'][0]['resolve'] = {'action': 'abandon', 'recut': True}
 
         with pytest.raises(ValueError):
+            mod.record(path, [payload])
+
+        assert not path.exists()
+
+    def test_an_option_recording_park_writes_nothing(self, tmp_path):
+        path = tmp_path / 'preparation.json'
+        payload = mod.to_json_payload(_prep())
+        payload['options'][0]['resolve'] = {'action': 'park'}
+
+        with pytest.raises(ValueError, match='leaves the record open'):
+            mod.record(path, [payload])
+
+        assert not path.exists()
+
+    def test_a_decision_items_option_recording_a_resolve_writes_nothing(self, tmp_path):
+        path = tmp_path / 'preparation.json'
+        payload = mod.to_json_payload(_prep(item_key=decision_key('df-esc-2683-1')))
+        payload['options'][0]['resolve'] = {'action': 'restart', 'recut': True}
+
+        with pytest.raises(ValueError, match='acts on no escalation'):
             mod.record(path, [payload])
 
         assert not path.exists()

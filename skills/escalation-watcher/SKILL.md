@@ -1915,8 +1915,10 @@ of `scripts/sitting/preparation.py::to_json_payload`, where `item` is the `key` 
   <resume|restart|abandon|close_only>, "recut": <bool>}` (shape:
   `scripts/sitting/preparation.py::to_json_payload`). "Restart and re-plan fresh from current main"
   is `{"action": "restart", "recut": true}`. `record` refuses `recut` with any other action
-  (`escalation/src/escalation/models.py::recut_action_conflict`). Never leave the action or `recut`
-  only in the option's prose: apply reads the field, not the words.
+  (`escalation/src/escalation/models.py::recut_action_conflict`), refuses `park` (it leaves the
+  record open), and refuses a `resolve` on any item but an escalation, since a decision item acts
+  on no escalation. Never leave the action or `recut` only in the option's prose: apply reads the
+  field, not the words.
 - Put every escalation and task id you mention in `cites`, so the brief glosses it.
 - The item's briefing disposition decides whether it is recorded now, after investigation, or as a
   direct ask (see "Disposition before briefing (H1–H6)").

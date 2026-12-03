@@ -39,6 +39,8 @@ SITTING_RULING_CLASS = 'actionable'
 
 RESOLVE_ACTIONS: tuple[str, ...] = ('resume', 'restart', 'park', 'abandon', 'close_only')
 """Mirrors ``escalation/src/escalation/server.py::RESOLVE_ACTIONS``; the test holds the two equal."""
+CLOSING_ACTIONS: tuple[str, ...] = tuple(action for action in RESOLVE_ACTIONS if action != 'park')
+"""The resolve actions that close a record; ``park`` leaves it open, so it is no answer to apply."""
 
 SESSION_REGISTRY_TOOL = 'cli:session_registry'
 FOLLOWUP_SOURCE = 'sitting-preparer'

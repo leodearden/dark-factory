@@ -480,16 +480,6 @@ class TestRuledResolveIntent:
         assert any(str(alpha_n) in message and 'option A' in message and 'restart' in message
                    and 'recut' in message for message in report.messages), report.messages
 
-    def test_an_option_recording_park_is_refused_before_any_call(self, sitting, capsys):
-        s = sitting
-        alpha_n = self._prepare_option_a(s, capsys, {'action': 'park'})
-        before, fused, opened = _snapshot(s), _fused(), []
-
-        report = s.apply([s.answer(alpha_n, 'A')], {}, fused=fused, connect=self._recording_connect(opened))
-
-        self._assert_refused_before_any_call(s, report, before, fused, opened)
-        assert any('park' in message for message in report.messages), report.messages
-
     def test_an_option_without_a_recorded_intent_still_needs_its_action_flag(self, sitting):
         s = sitting
         alpha_n = s.number(s.alpha.queue_dir, 'esc-100-1')
@@ -615,6 +605,22 @@ class TestPreflightRefusals:
         assert refused['number'] == alpha_n
         assert refused['refusal']['code'] == 'not_pending'
         assert refused['refusal']['status'] == 'dismissed'
+        assert _snapshot(s) == before
+        assert fused.calls == []
+
+    def test_a_record_gone_since_the_brief_needs_no_action_to_be_refused_by_its_cause(self, sitting):
+        s = sitting
+        alpha_n = s.number(s.alpha.queue_dir, 'esc-100-1')
+        _rewrite(s.alpha, 'esc-100-1', status='dismissed', resolved_by=EXECUTOR_IDENTITY,
+                 resolved_at=(s.now - timedelta(minutes=1)).isoformat(), resolution='closed by the executor')
+        before = _snapshot(s)
+        fused = _fused()
+
+        report = s.apply([s.answer(alpha_n, 'A')], {}, fused=fused)
+
+        assert report.exit_code == mod.EXIT_REFUSED, report.messages
+        (refused,) = [row for row in report.json_rows() if row.get('refusal')]
+        assert (refused['number'], refused['refusal']['code']) == (alpha_n, 'not_pending')
         assert _snapshot(s) == before
         assert fused.calls == []
 

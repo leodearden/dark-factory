@@ -80,7 +80,14 @@ from shared.mcp_session import McpCallError, SyncMcpSession
 from sitting import audits, brief, payloads, ports
 from sitting import ledger as ledgers
 from sitting.inventory import AUDIT_KIND, ESCALATION_KIND, index_queue, key_str, parse_key
-from sitting.payloads import AgreedMarker, ApplyPayload, PreparedMarker, ResolveIntent, Ruling
+from sitting.payloads import (
+    CLOSING_ACTIONS,
+    AgreedMarker,
+    ApplyPayload,
+    PreparedMarker,
+    ResolveIntent,
+    Ruling,
+)
 from sitting.ports import PortUnknown, QueuePort
 from sitting.preparation import (
     NIGHTLY_CONFINEMENT_ENV,
@@ -106,8 +113,6 @@ IDENTITY_HEADER = 'X-Escalation-Identity'
 CLIENT_NAME = 'sitting-apply'
 MEMORY_AGENT_ID = 'sitting-apply'
 REGISTRY_TIMEOUT_SECS = 120
-CLOSING_ACTIONS: tuple[str, ...] = tuple(action for action in payloads.RESOLVE_ACTIONS if action != 'park')
-"""The resolve actions that close a record; ``park`` leaves it open, so it is no answer to apply."""
 
 ESCALATION_TOOLS = frozenset({'stamp_triage', 'resolve_issue', 'get_escalation'})
 FUSED_MEMORY_TOOLS = frozenset({'get_task', 'update_task', 'add_memory'})
@@ -399,18 +404,19 @@ def _target(number: int, queue_dir: str, escalation_id: str, *, still_open: bool
 def _resolve_intents(
     turn: AnswerTurn, targets: Sequence[_Target], actions: Mapping[str, str],
 ) -> tuple[dict[int, ResolveIntent], list[str]]:
-    """Each escalation item's resolve intent, its answered option's ``resolve`` else its ``--action``, and every problem refusing the batch."""
+    """Each still-open escalation item's resolve intent, its answered option's ``resolve`` else its ``--action``, and every problem refusing the batch.
+
+    A gone target needs none: pre-flight refuses it with the code naming why.
+    """
     problems = _action_flag_problems(turn, targets, actions)
     rows = {row.number: row for row in turn.resolved.rows}
     intents: dict[int, ResolveIntent] = {}
-    for target in targets:
-        row = rows[target.number] if target.still_open else None
-        label = row.option_label if row is not None else ''
-        recorded = None if row is None else _ruled_intent(_entry(turn, row.key).preparation, label)
-        outcome = _item_intent(target.number, label, recorded, actions.get(str(target.number)))
+    for row in (rows[target.number] for target in targets if target.still_open):
+        recorded = _ruled_intent(_entry(turn, row.key).preparation, row.option_label)
+        outcome = _item_intent(row.number, row.option_label, recorded, actions.get(str(row.number)))
         if isinstance(outcome, ResolveIntent):
-            intents[target.number] = outcome
-        elif outcome is not None:
+            intents[row.number] = outcome
+        else:
             problems.append(outcome)
     return intents, problems
 
@@ -424,20 +430,20 @@ def _action_flag_problems(turn: AnswerTurn, targets: Sequence[_Target], actions:
                  for ref, action in actions.items() if not ref.isdigit() or int(ref) not in answered]
     problems += [f'--action {ref}={action}: item {ref} is a decision, not an escalation; it takes no action'
                  for ref, action in actions.items() if ref.isdigit() and int(ref) in set(answered) - needing]
-    problems += [f'--action {ref}={action}: {action!r} is not one of {list(CLOSING_ACTIONS)}'
-                 for ref, action in actions.items() if action not in CLOSING_ACTIONS]
     return problems
 
 
 def _item_intent(
     number: int, option_label: str, recorded: ResolveIntent | None, given: str | None,
-) -> ResolveIntent | str | None:
-    """Item *number*'s intent, a problem refusing the batch, or None when *given* is already refused as a flag."""
+) -> ResolveIntent | str:
+    """Item *number*'s intent, or the problem refusing the batch."""
+    if given is not None and given not in CLOSING_ACTIONS:
+        return f'--action {number}={given}: {given!r} is not one of {list(CLOSING_ACTIONS)}'
     if recorded is None:
         if given is None:
             return (f'item {number} is an escalation; give its resolve action with --action {number}=ACTION '
                     f'(one of {list(CLOSING_ACTIONS)}) or record it as the option\'s resolve')
-        return ResolveIntent(given) if given in CLOSING_ACTIONS else None
+        return ResolveIntent(given)
     if given is not None and given != recorded.action:
         recut = ' with recut=True' if recorded.recut else ''
         return (f'--action {number}={given}: item {number}\'s answered option {option_label} records resolve '
