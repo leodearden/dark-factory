@@ -9,6 +9,8 @@ under 50 ms: INV-8 (``docs/legibility/design-invariants.md``) bounds event-loop
 wall time, and merge_status's cross-run reads run synchronously inside its
 async resolver.  The PRD's B10 row records why these bounds replaced a p99
 bound.  Git is deliberately not touched: B10 is scoped to the cross-run read.
+The seed writes the store once, without fsync; every replayed read then runs
+on it reopened by EventStore in WAL mode with production pragmas.
 """
 from __future__ import annotations
 
@@ -137,16 +139,16 @@ def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededS
     db = tmp_path_factory.mktemp('merge_status_boundary_b10') / 'runs.db'
     before = _bytes_this_process_wrote()
     EventStore(db, 'run-seed')
-    conn = sqlite3.connect(db)
-    try:
+    with closing(sqlite3.connect(db)) as conn:
+        # A disposable test file: written once, unsynced (test_b10_seeding_writes_the_store_once).
+        conn.execute('PRAGMA journal_mode=OFF')
+        conn.execute('PRAGMA synchronous=OFF')
         with conn:
             conn.executemany(_INSERT, _rows(datetime(2026, 1, 1, tzinfo=UTC)))
         events, merge_finalized = conn.execute(
             'SELECT COUNT(*), SUM(event_type = ?) FROM events',
             (EventType.merge_finalized.value,),
         ).fetchone()
-    finally:
-        conn.close()
     assert events >= 300_000 and merge_finalized >= 2_500, (
         f'B10 needs >= 300,000 events and >= 2,500 merge_finalized rows; '
         f'seeded {events} and {merge_finalized}'
