@@ -36,12 +36,12 @@ from shared.testing_reserve import (
 )
 from shared.usage_gate import UsageGate
 
+from orchestrator import reserve_dispatch_hold
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
 from orchestrator.overrides import OverrideSource, OverrideStore
-from orchestrator import reserve_dispatch_hold
 from orchestrator.reserve_dispatch_hold import (
     QUERY_WARNING_INTERVAL_SECS,
     QueryWarningThrottle,

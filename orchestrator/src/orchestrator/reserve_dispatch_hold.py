@@ -9,6 +9,7 @@ admitted and an automatic pin is judged by its base tier.
 from __future__ import annotations
 
 import logging
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -22,10 +23,13 @@ from orchestrator.task_priority import TaskPriorityLookup
 
 __all__ = [
     'DISPATCH_ROLE',
+    'QUERY_WARNING_INTERVAL_SECS',
+    'QueryWarningThrottle',
     'ReserveHold',
     'ReserveHoldTick',
     'ReserveRefusalQuery',
     'dispatch_work_class',
+    'query_warnings',
     'reserve_hold',
     'reserve_refusal',
 ]
@@ -37,9 +41,27 @@ ReserveRefusalQuery: TypeAlias = Callable[[WorkClass], ReserveRefusal | None]
 
 DISPATCH_ROLE = 'dispatch'
 
-# Per-process: the first raising query is a WARNING with its traceback, every
-# later one DEBUG, so a broken gate cannot flood the log every tick.
-_query_raise_warned = False
+QUERY_WARNING_INTERVAL_SECS: float = 180.0
+"""Least time between two WARNINGs for a raising reserve query (harness.py::_PAUSED_IDLE_LOG_SECS)."""
+
+
+@dataclass
+class QueryWarningThrottle:
+    """Whether a raising reserve query is due a WARNING now: at most one per *interval*."""
+
+    interval: float = QUERY_WARNING_INTERVAL_SECS
+    clock: Callable[[], float] = time.monotonic
+    warned_at: float | None = None
+
+    def due(self) -> bool:
+        now = self.clock()
+        if self.warned_at is not None and now - self.warned_at < self.interval:
+            return False
+        self.warned_at = now
+        return True
+
+
+query_warnings = QueryWarningThrottle()
 
 
 def dispatch_work_class(
@@ -67,21 +89,25 @@ def reserve_refusal(query: ReserveRefusalQuery | None, work_class: WorkClass) ->
     The single guard that keeps the reserve question from raising into
     dispatch: a missing query, a raising one, or one answering anything but a
     :class:`ReserveRefusal` refuses nothing. That fails open, since the gate
-    still refuses the task's calls when they are made.
+    still refuses the task's calls when they are made. A raise is a WARNING
+    with its traceback at most once per :data:`query_warnings` interval, and
+    DEBUG in between, so a broken gate cannot flood the log every tick.
     """
-    global _query_raise_warned
     if query is None:
         return None
     try:
         refused = query(work_class)
     except Exception:
-        first = not _query_raise_warned
-        _query_raise_warned = True
-        logger.log(
-            logging.WARNING if first else logging.DEBUG,
-            'Allowance reserve query raised: dispatch holds nothing back; '
-            'the gate still refuses at call time', exc_info=first,
-        )
+        if query_warnings.due():
+            logger.warning(
+                'Allowance reserve query raised: dispatch holds nothing back; '
+                'the gate still refuses at call time', exc_info=True,
+            )
+        else:
+            logger.debug(
+                'Allowance reserve query raised again (WARNING throttled to one per %.0fs)',
+                query_warnings.interval,
+            )
         return None
     return refused if isinstance(refused, ReserveRefusal) else None
 
