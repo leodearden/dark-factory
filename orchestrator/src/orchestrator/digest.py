@@ -2,7 +2,8 @@
 
 Task 1327: Every N escalation events the harness writes an append-only markdown
 digest summarising recent activity, and tracks an EWA of escalations/done that
-pauses the scheduler when it trips.
+files an ``ewa_rate_exceeded`` escalation when it trips; it never halts
+dispatch (plans/scheduler-pause-halt-retirement-prd.md decision 1).
 
 The path-taking readers and writers in this module are fail-open: they return
 sentinels / zeros / None and log warnings rather than raising.  The digest is
@@ -23,10 +24,8 @@ Design decisions (see plan.json):
   tripped EWA forever.  Task 3821: ``counts_toward_ewa_numerator`` keeps the
   starvation watchdog's alarms out of the numerator; they are observations of
   the queue, not faults (they still advance the gate).
-- EWA state is process-local EXCEPT across an ewa_trip_ pause (task 4559): the
-  tripping value is persisted on the scheduler_state row and restored on
-  startup, where the trip predicate is RE-TESTED before the halt is
-  re-asserted.  Every other pause reason is restored blind (task 3328).
+- EWA state is process-local and starts at 0.0 on every process start.
+  scheduler_state.ewa_value is pause-time evidence, never restored.
 - write_digest_entry never raises; digest_dir is auto-created if missing.
 """
 
@@ -48,7 +47,7 @@ if TYPE_CHECKING:
 
     from shared.cost_store import CostStore
 
-from escalation.models import Escalation
+from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
 from escalation.queue import iter_all_escalation_paths
 from shared.quality_series.landings import landings, parse_utc
 
@@ -78,9 +77,21 @@ PER_DONE_RUN_LABEL = '$ per done run'
 # ---------------------------------------------------------------------------
 
 
+#: The agent_role the harness files EWA trips under.
+EWA_RATE_TRIP_ROLE: str = 'orchestrator-ewa-rate'
+
+# Roles whose escalations observe the queue rather than report a fault: the
+# starvation watchdog (task 3821) and the EWA detector's own trip report.
+_OBSERVATION_ROLES: frozenset[str] = frozenset({STARVATION_WATCHDOG_ROLE, EWA_RATE_TRIP_ROLE})
+
+
 def counts_toward_ewa_numerator(escalation: Escalation) -> bool:
     """Whether a submitted *escalation* is a fault the EWA breaker should weigh."""
-    return escalation.agent_role != STARVATION_WATCHDOG_ROLE
+    return escalation.agent_role not in _OBSERVATION_ROLES
+
+
+def _step_ratio(submissions: int, dones: int) -> float:
+    return submissions / max(dones, 1)
 
 
 def update_ewa(
@@ -122,7 +133,7 @@ def update_ewa(
             f'got {escalations_in_step} — counters only ever increase, so a '
             'negative step diff means a reset or a backwards snapshot'
         )
-    ratio = escalations_in_step / max(done_in_step, 1)
+    ratio = _step_ratio(escalations_in_step, done_in_step)
     return alpha * ratio + (1 - alpha) * prev_ewa
 
 
@@ -160,6 +171,31 @@ class CategoryShare:
         if self.top_cause.count == self.count:
             return f'{head}({self.top_cause.cause})'
         return f'{head}({self.top_cause.count}/{self.count} {self.top_cause.cause})'
+
+    def to_facts(self) -> CategoryShareFacts:
+        top_cause = self.top_cause
+        return {
+            'category': self.category,
+            'count': self.count,
+            'total': self.total,
+            'top_cause': (
+                None if top_cause is None
+                else {'cause': top_cause.cause, 'count': top_cause.count}
+            ),
+        }
+
+    @classmethod
+    def from_facts(cls, facts: CategoryShareFacts) -> CategoryShare:
+        top_cause = facts['top_cause']
+        return cls(
+            category=facts['category'],
+            count=facts['count'],
+            total=facts['total'],
+            top_cause=(
+                None if top_cause is None
+                else CauseShare(cause=top_cause['cause'], count=top_cause['count'])
+            ),
+        )
 
 
 def escalation_cause(esc: Escalation) -> str | None:
@@ -987,6 +1023,21 @@ class DigestInputs:
     lane_record_divergence: tuple[LaneDivergence, ...] | None = ()
     # Task 8563 ε; landings on main in the window, None = runs.db or git unreadable.
     landings_count: int | None = None
+
+
+def ewa_rate_trip_facts(inputs: DigestInputs) -> EwaRateTripFacts:
+    """The facts the trip escalation carries, derived from the same numbers the digest renders."""
+    share = inputs.escalation_stats.dominant_category()
+    window = parse_utc(inputs.window_end_iso) - parse_utc(inputs.window_start_iso)
+    return {
+        'ewa': inputs.ewa_value,
+        'threshold': inputs.ewa_threshold,
+        'ratio': _step_ratio(inputs.submissions_in_step, inputs.done_count),
+        'window_secs': window.total_seconds(),
+        'dones_in_window': inputs.done_count,
+        'submissions_in_step': inputs.submissions_in_step,
+        'dominant_category': None if share is None else share.to_facts(),
+    }
 
 
 def render_digest_markdown(inputs: DigestInputs) -> str:

@@ -9417,6 +9417,12 @@ class TestTripFactsPersistence:
             'window_secs': 3600.0,
             'dones_in_window': 1,
             'submissions_in_step': 82,
+            'dominant_category': {
+                'category': 'retry_cap_exhausted',
+                'count': 22,
+                'total': 29,
+                'top_cause': {'cause': 'warm_lane_steal_failed', 'count': 22},
+            },
         }
 
         esc_id = queue.submit(esc)
