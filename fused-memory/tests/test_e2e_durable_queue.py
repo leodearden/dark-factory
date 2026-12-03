@@ -12,6 +12,8 @@ import asyncio
 import collections
 import contextlib
 import json
+import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -31,6 +33,7 @@ from fused_memory.middleware.dead_letter_escalator import (
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import Mem0WriteState, render_add_memory_message
 from fused_memory.reconciliation.stage_stats import derive_stage_stats
+from fused_memory.services.overreach_shadow import SIDECAR_FILENAME
 from fused_memory.services.queued_writes import QueueOperation
 from fused_memory.services.write_journal import WriteJournal
 
@@ -1272,6 +1275,11 @@ def _filed_escalations(root):
     return [json.loads(p.read_text()) for p in sorted(queue_dir.glob('esc-*.json'))]
 
 
+def _delete_sqlite_files(paths: Iterable[Path]) -> None:
+    for path in paths:
+        path.unlink()
+
+
 async def _poll_for_escalation(root):
     """Wait for the alarm to land, reading ONLY the escalation queue."""
     return await poll_until(
@@ -1356,8 +1364,7 @@ class TestAddEpisodeDeadLetterIsObservable:
 
         await svc.close()
         await journal.close()
-        for db in tmp_path.rglob('*.db*'):
-            db.unlink()
+        _delete_sqlite_files(tmp_path.rglob('*.db*'))
 
         record = _filed_escalations(tmp_path)[0]
         assert "operation='add_episode'" in record['detail'], record['detail']
@@ -1366,6 +1373,45 @@ class TestAddEpisodeDeadLetterIsObservable:
         assert 'the only surviving copy of this content' in record['detail'], (
             'the content preview is the last trace of what was lost'
         )
+
+    @pytest.mark.asyncio
+    async def test_the_sqlite_files_can_be_deleted_under_a_close_cut_at_its_budget(
+        self, escalating_service, tmp_path,
+    ):
+        """Forces the interleaving behind this class's deletion flake: a listed -shm vanishes before its unlink."""
+        svc, journal = escalating_service
+        svc.graphiti.add_episode = AsyncMock(side_effect=RuntimeError('always fails'))
+
+        await svc.add_episode(
+            content='the only surviving copy of this content', project_id='main',
+        )
+        await _poll_for_escalation(tmp_path)
+
+        sidecar = Path(svc.config.queue.data_dir) / SIDECAR_FILENAME
+        sidecar_shm = sidecar.with_name(f'{sidecar.name}-shm')
+
+        # A held read snapshot makes the shadow's close-time TRUNCATE
+        # checkpoint wait in its busy handler, past MemoryService.close's budget.
+        with contextlib.closing(sqlite3.connect(sidecar, isolation_level=None)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT count(*) FROM judged_episodes').fetchone()
+            await svc.close()
+            await journal.close()
+            listed = sorted(tmp_path.rglob('*.db*'))
+
+        assert sidecar_shm in listed, (
+            f'the sidecar connection must still be open when the files are listed; got {listed}'
+        )
+        await poll_until(
+            lambda: not sidecar_shm.exists(),
+            message=f'SQLite never removed {sidecar_shm} when its last connection shut',
+        )
+
+        _delete_sqlite_files(listed)
+
+        assert list(tmp_path.rglob('*.db*')) == []
+        record = _filed_escalations(tmp_path)[0]
+        assert 'the only surviving copy of this content' in record['detail'], record['detail']
 
 
 class TestAddMemoryGraphitiLegDeadLetterIsObservable:
