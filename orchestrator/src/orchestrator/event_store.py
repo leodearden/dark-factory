@@ -1028,6 +1028,19 @@ class EventType(StrEnum):
     # instead of `sample`.
     dispatch_deferred = 'dispatch_deferred'
 
+    # The allowance reserve held back dispatch this tick (task 10431,
+    # plans/allowance-reserve-by-account-prd.md §6.4): every task that passed
+    # every other dispatch gate but whose agent calls the gate would refuse
+    # now, because the only open account is the reserve in its protected
+    # window.  Emitted at most once per ``acquire_next`` tick, and only when
+    # the tick held at least one task; scheduler-scoped, so task_id is None.
+    # data keys: {held, tiers, task_ids, release_at}
+    #   held:       the number of distinct tasks held (int)
+    #   tiers:      {tier: count} of the held tasks' reserve tiers
+    #   task_ids:   the held task ids, sorted
+    #   release_at: ISO instant of the earliest release among the holds
+    dispatch_reserve_hold = 'dispatch_reserve_hold'
+
     # Per-tick latency breakdown for Scheduler.acquire_next, emitted once at
     # the END of every tick (including the ones that dispatch nothing) from a
     # `finally`, so a tick that short-circuits out of the phase loop is
