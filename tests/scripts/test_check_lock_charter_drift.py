@@ -519,13 +519,17 @@ class TestCheckCorpus:
         extension; the actionable unit is the extension, and one witness is
         enough to prove it is real.
         """
-        repo = lock_charter_sibling.plant_tracked_repo(tmp_path / 'reify', ['a/one.proto', 'b/two.proto', 'c/three.sql'])
+        assert not is_file_path('c/three.graphql'), (
+            "this case needs a second extension the allowlist REJECTS; if 'graphql' has "
+            'since been allowlisted, pick another absent one'
+        )
+        repo = lock_charter_sibling.plant_tracked_repo(tmp_path / 'reify', ['a/one.proto', 'b/two.proto', 'c/three.graphql'])
 
         findings = drift.check_corpus(repo)['findings']
 
-        assert set(findings) == {'proto', 'sql'}
+        assert set(findings) == {'proto', 'graphql'}
         assert findings['proto'] in ('a/one.proto', 'b/two.proto')
-        assert findings['sql'] == 'c/three.sql'
+        assert findings['graphql'] == 'c/three.graphql'
 
 
 class TestCheckExtensionless:
