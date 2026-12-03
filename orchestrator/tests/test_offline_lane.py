@@ -55,10 +55,9 @@ from orchestrator.offline_lane_confirm import (
 )
 from orchestrator.offline_lane_episode_state import EPISODE_RETENTION, PassEffect, PassObservation
 from orchestrator.offline_lane_episodes import TickResult
+from orchestrator.offline_lane_names import LEGACY_INFRA_COMMAND, LEGACY_NUMERIC_COMMAND
 from orchestrator.offline_lane_pass import ConfirmSeam
 from orchestrator.offline_lane_records import (
-    LEGACY_INFRA_COMMAND,
-    LEGACY_NUMERIC_COMMAND,
     RECORD_RETENTION,
     Leg,
     PassRecord,

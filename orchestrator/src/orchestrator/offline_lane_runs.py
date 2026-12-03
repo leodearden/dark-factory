@@ -32,10 +32,9 @@ from shared.proc_group import (
 from shared.secret_env import without_account_pool
 from shared.verify_admission import nice_prefix
 
+from orchestrator.offline_lane_names import LEGACY_INFRA_COMMAND, LEGACY_NUMERIC_COMMAND
 from orchestrator.offline_lane_records import (
     FIRST_LINE_MAX_CHARS,
-    LEGACY_INFRA_COMMAND,
-    LEGACY_NUMERIC_COMMAND,
     EndedBy,
     FailureRecord,
     LanePass,
@@ -379,8 +378,18 @@ def _lane_env() -> dict[str, str]:
 
 
 def command_cwd(worktree: Path, command: LaneCommand) -> Path:
-    """Where *command*'s sub-runs and its outage probe run: ``<worktree>/<cwd>``."""
-    return worktree / command.cwd
+    """Where *command*'s sub-runs and its outage probe run: ``<worktree>/<cwd>``, refused if it resolves outside.
+
+    Resolving reads the filesystem, so an async caller runs it in a thread.
+    """
+    run_cwd = worktree / command.cwd
+    resolved, root = run_cwd.resolve(), worktree.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(
+            f'offline-lane: {command.name}: cwd {command.cwd!r} resolves to {resolved}, outside the '
+            f'offline-deep worktree {root}; LaneCommand.cwd must stay inside it'
+        )
+    return run_cwd
 
 
 def probe_result(returncode: int | None, stdout: str, duration: float) -> ProbeResult:
@@ -410,7 +419,7 @@ async def run_probe(command: LaneCommand, worktree: Path) -> ProbeResult:
     if command.outage_probe is None:
         raise ValueError(f'{command.name}: declares no outage_probe')
     started = time.monotonic()
-    cwd = command_cwd(worktree, command)
+    cwd = await asyncio.to_thread(command_cwd, worktree, command)
     try:
         proc = await spawn_group_leader(
             'sh', '-c', command.outage_probe,
@@ -552,7 +561,7 @@ def command_runner(store: RunRecordStore, run_bound: RunBound) -> CommandRunner:
         command, junit_path = _with_junit(cmd.command, lane_pass.junit_path(Phase.DETECT))
         launched = await launch(
             [*nice_prefix('background'), 'sh', '-c', command],
-            cwd=command_cwd(wt_path, cmd),
+            cwd=await asyncio.to_thread(command_cwd, wt_path, cmd),
             env=_lane_env(),
             store=store,
             lane_pass=lane_pass,

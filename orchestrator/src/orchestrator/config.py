@@ -59,6 +59,7 @@ from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+from orchestrator.offline_lane_names import LEGACY_COMMANDS, command_key, name_slug
 from orchestrator.routing import DEFAULT_ALLOWED_MODELS, DEFAULT_LADDER
 from orchestrator.shadow_types import ShadowShape
 from orchestrator.task_priority import PRIORITY_TIERS
@@ -2347,7 +2348,12 @@ class LaneCommand(BaseModel):
     name: str = Field(
         description=(
             'Short, stable identifier for this sub-run, used in the '
-            "``offline-lane: <name> sub-run ...`` log line. Required."
+            "``offline-lane: <name> sub-run ...`` log line. Required. It keys "
+            'the run-record directory, the episode record and the sentinel '
+            'escalation id, so it must be its own '
+            '``offline_lane_names.py::command_key`` (lowercase [a-z0-9] runs '
+            'joined by single hyphens), must not be a legacy leg name, and '
+            'must be unique within ``git.offline_lane_commands``. Checked at load.'
         ),
     )
     command: str = Field(
@@ -2366,7 +2372,10 @@ class LaneCommand(BaseModel):
             "Working directory for the command, relative to the reset "
             "``_offline-deep`` worktree root. Defaults to '.' (the worktree "
             'root == project_root inside the worktree); a static string, since '
-            'a pydantic default cannot reference the runtime project_root.'
+            'a pydantic default cannot reference the runtime project_root. '
+            "Must be relative with no '..' component, checked at load; "
+            '``offline_lane_runs.py::command_cwd`` additionally refuses one '
+            'whose resolution (symlinks followed) leaves the worktree.'
         ),
     )
     fix_task_priority: Literal['low', 'medium', 'high'] = Field(
@@ -2415,6 +2424,38 @@ class LaneCommand(BaseModel):
             'by ``reload_config``.'
         ),
     )
+
+    @field_validator('name', mode='after')
+    @classmethod
+    def _name_is_a_generic_record_key(cls, name: str) -> str:
+        if name in LEGACY_COMMANDS:
+            raise ValueError(
+                f'LaneCommand.name {name!r} is reserved for the legacy '
+                f'numeric/infra legs ({sorted(LEGACY_COMMANDS)!r})'
+            )
+        if command_key(name) != name:
+            slug = name_slug(name)
+            suggestion = f', e.g. {slug!r}' if slug else ''
+            raise ValueError(
+                f'LaneCommand.name {name!r} must be its own run-record key '
+                f'(lowercase [a-z0-9] runs joined by single hyphens){suggestion}; it '
+                'keys the run-record directory, the episode record and the sentinel '
+                'escalation id'
+            )
+        return name
+
+    @field_validator('cwd', mode='after')
+    @classmethod
+    def _cwd_stays_in_the_worktree(cls, cwd: str) -> str:
+        path = PurePosixPath(cwd)
+        if path.is_absolute() or '..' in path.parts:
+            raise ValueError(
+                f"LaneCommand.cwd {cwd!r} must be relative to the offline-deep "
+                "worktree root with no '..' component, so the command cannot "
+                'run outside the reset worktree (e.g. in the live project_root '
+                'checkout)'
+            )
+        return cwd
 
 
 class GitConfig(BaseModel):
@@ -2711,7 +2752,9 @@ class GitConfig(BaseModel):
             'head — that reuses the existing red path (confirm → per-test '
             'episodes → fix task filed on persistence); a declared '
             '``outage_probe`` can turn a red into an escalated outage. Generic commands run IN ADDITION to whichever '
-            'legacy seams (numeric / infra) are enabled. Defaults to [] '
+            'legacy seams (numeric / infra) are enabled. Entry names must be '
+            'unique, disabled entries included: each keys its own episodes, '
+            'run records and escalations; checked at load. Defaults to [] '
             '(opt-in, byte-identical no-op). Uses default_factory to avoid a '
             'shared mutable default across model instances.'
         ),
@@ -3039,6 +3082,18 @@ class GitConfig(BaseModel):
             '(5 000 000 inodes).'
         ),
     )
+
+    @field_validator('offline_lane_commands', mode='after')
+    @classmethod
+    def _reject_duplicate_lane_command_names(cls, commands: list[LaneCommand]) -> list[LaneCommand]:
+        duplicated = sorted(name for name, count in Counter(c.name for c in commands).items() if count > 1)
+        if duplicated:
+            raise ValueError(
+                'git.offline_lane_commands names must be unique: each keys its '
+                'own episodes, run records and escalations, and two entries '
+                f'sharing one merge them; duplicated: {duplicated!r}'
+            )
+        return commands
 
     @model_validator(mode='after')
     def _reject_soft_floor_at_or_below_hard_floor(self) -> 'GitConfig':
