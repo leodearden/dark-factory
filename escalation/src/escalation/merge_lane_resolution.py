@@ -24,8 +24,8 @@ restating the reason, on the same one-place rule that frozenset entry already
 applies to its carrier census.  Eight copies of an argument drift; one does
 not.
 
-Both halves key on the SAME vocabulary.  ``MERGE_LANES`` and
-``lane_for_task_metadata`` are imported from ``orchestrator.merge_lane.intake``
+Both halves key on the SAME vocabulary.  ``SUBMITTER_LANES``, ``MERGE_LANES``
+and ``lane_for_task_metadata`` are imported from ``orchestrator.merge_lane.intake``
 and ``orchestrator.merge_lane.worker``, never copied: ``lane_for_task_metadata`` is the same function the
 orchestrator's own submit path uses (``orchestrator/src/orchestrator/
 workflow.py::TaskWorkflow::_submit_to_merge_queue``), so the two submit paths
@@ -48,14 +48,19 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
-# The lane vocabulary spelled as a TYPE.  ``MERGE_LANES`` stays the single
-# runtime source of truth — every check in this module keys on it — but it is
-# ``tuple[str, ...]``, so it carries no static information.  Orchestrator
-# spells the same Literal inline at ``merge_types.py::MergeRequest.lane`` and
-# ``merge_queue.py::lane_for_task_metadata``; matching it here is what lets a
-# resolved lane reach ``MergeRequest(lane=...)`` without a cast at the call
-# site.
-MergeLane = Literal['normal', 'high']
+# The submitter lane vocabulary spelled as a TYPE.  ``SUBMITTER_LANES`` stays
+# the single runtime source of truth, but this package cannot import
+# orchestrator at module level, so the Literal is a copy of
+# ``orchestrator/src/orchestrator/merge_lane/types.py::SubmitterLane``, pinned
+# to the runtime tuple by ``escalation/tests/test_merge_lane_resolution.py``.
+# Matching it here is what lets a resolved lane reach ``MergeRequest(lane=...)``
+# without a cast at the call site.
+SubmitterLane = Literal['high', 'normal']
+
+# Every lane, the queue-assigned ones included: a copy of
+# ``orchestrator/src/orchestrator/merge_lane/types.py::MergeLaneName``, the type of
+# an operator's relane target.
+MergeLaneName = Literal['high', 'docs', 'normal']
 
 
 class InvalidMergeLane(ValueError):
@@ -78,6 +83,15 @@ class InvalidMergeLane(ValueError):
         )
 
 
+class QueueAssignedLane(InvalidMergeLane):
+    """A caller named a real lane that only the queue assigns, such as ``'docs'``.
+
+    The queue places a docs-only request in the docs lane at intake, so a
+    submitter names a submitter lane (or none) and lets the queue classify.
+    ``valid_lanes`` is the submitter vocabulary.
+    """
+
+
 @dataclass(frozen=True)
 class LaneChoice:
     """A resolved lane PLUS which source it came from.
@@ -97,17 +111,18 @@ class LaneChoice:
     trail for a ``'high'`` submission.
     """
 
-    lane: MergeLane
+    lane: SubmitterLane
     source: str
 
 
-def validate_requested_lane(requested: Any) -> MergeLane | None:
+def validate_requested_lane(requested: Any) -> SubmitterLane | None:
     """Check a CALLER-supplied lane, or pass ``None`` through unchanged.
 
     ``None`` means "no argument supplied" and is not an error — it is what
     hands the decision to :func:`resolve_merge_lane`'s metadata arm.  Any
-    other value must be a member of ``MERGE_LANES`` exactly; anything else
-    raises :class:`InvalidMergeLane`.
+    other value must be a member of ``SUBMITTER_LANES`` exactly.  A lane only
+    the queue assigns raises :class:`QueueAssignedLane`; anything else raises
+    :class:`InvalidMergeLane`.
 
     Pure and cheap by design, so ``merge_request`` can call it before paying
     for any git or task-metadata work: a typo costs the caller nothing but
@@ -117,19 +132,35 @@ def validate_requested_lane(requested: Any) -> MergeLane | None:
     """
     if requested is None:
         return None
+    from orchestrator.merge_lane.intake import MERGE_LANES, SUBMITTER_LANES
+
+    if isinstance(requested, str) and requested in SUBMITTER_LANES:
+        # A membership test against a tuple carrying no static information
+        # cannot narrow to the Literal, so the cast RECORDS the invariant the
+        # line above just established rather than asserting an unchecked one.
+        return cast(SubmitterLane, requested)
+    if isinstance(requested, str) and requested in MERGE_LANES:
+        raise QueueAssignedLane(requested, tuple(SUBMITTER_LANES))
+    raise InvalidMergeLane(requested, tuple(SUBMITTER_LANES))
+
+
+def validate_relane_target(requested: Any) -> MergeLaneName:
+    """Check an operator's ``merge_relane`` target: any member of ``MERGE_LANES``.
+
+    A relane may name a queue-assigned lane, because the worker refuses a move
+    into one the request does not qualify for; anything outside the vocabulary
+    raises :class:`InvalidMergeLane`.
+    """
     from orchestrator.merge_lane.intake import MERGE_LANES
 
     if not isinstance(requested, str) or requested not in MERGE_LANES:
         raise InvalidMergeLane(requested, tuple(MERGE_LANES))
-    # A membership test against a ``tuple[str, ...]`` cannot narrow to the
-    # Literal, so the cast RECORDS the invariant the line above just
-    # established rather than asserting an unchecked one.
-    return cast(MergeLane, requested)
+    return cast(MergeLaneName, requested)
 
 
 def resolve_merge_lane(
     *,
-    requested: MergeLane | None,
+    requested: SubmitterLane | None,
     task_metadata: dict | None,
     metadata_unavailable: bool = False,
 ) -> LaneChoice:

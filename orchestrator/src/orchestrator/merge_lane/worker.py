@@ -123,6 +123,7 @@ from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
+    SUBMITTER_LANES,
     enqueue_merge_request,
     normalize_lane,
 )
@@ -130,6 +131,7 @@ from orchestrator.merge_lane.intake_buffers import (
     MERGE_WORKER_SHUTDOWN_REASON,
     IntakeLifecycle,
     MergeIntake,
+    RelaneRefused,
     answers_to,
     resolved_with_shutdown,
 )
@@ -233,6 +235,7 @@ from orchestrator.merge_lane.types import (
     MergeCancelRefusal,
     MergeCancelVerdict,
     MergedOk,
+    MergeLaneName,
     MergeOutcome,
     MergeReadyPredicate,
     MergeRequest,
@@ -247,6 +250,7 @@ from orchestrator.merge_lane.types import (
     SoloVerifyResult,
     SpecPermit,
     SpeculativeItem,
+    SubmitterLane,
     TerminalOutcomeRetention,
     TrainCallbackFactory,
     VerifyBaseDivergence,
@@ -476,15 +480,22 @@ def is_auto_heal_eligible(
     return (category or '') in AUTO_HEAL_MECHANICAL_CATEGORIES
 
 
-def lane_for_task_metadata(metadata: dict | None) -> Literal['normal', 'high']:
-    """Return the merge lane to use based on task metadata.
+def lane_for_task_metadata(metadata: dict | None) -> SubmitterLane:
+    """Return the submitter lane named by ``metadata['merge_lane']``.
 
-    Reads ``metadata['merge_lane']`` and validates via :func:`normalize_lane`
-    (unknown/missing → 'normal').  Passing ``None`` or an empty dict returns
-    the default 'normal' lane.
+    Anything outside ``SUBMITTER_LANES`` (unknown, missing, ``None`` or an
+    empty dict) reads as 'normal'.  A queue-assigned lane such as 'docs' is
+    refused with a WARNING: intake classification is its only assigner.
     """
     value = (metadata or {}).get('merge_lane', '')
-    return normalize_lane(value or '')
+    if value in SUBMITTER_LANES:
+        return value
+    if value in MERGE_LANES:
+        logger.warning(
+            'merge_queue: metadata.merge_lane=%r refused: the queue assigns the '
+            '%s lane to docs-only requests; reading it as normal', value, value,
+        )
+    return 'normal'
 
 
 MAIN_HEALTH_AUTO_HEAL_MAX_ATTEMPTS: int = 1
@@ -6535,7 +6546,7 @@ class SpeculativeMergeWorker:
 
     def relane(
         self,
-        lane: Literal['normal', 'high'],
+        lane: MergeLaneName,
         *,
         request_id: str | None = None,
         task_id: str | None = None,
@@ -6559,8 +6570,10 @@ class SpeculativeMergeWorker:
         owner's: the intake re-buckets at the top of
         ``MergeIntake.pop_next_pickable``, and the merger is woken to reach
         it.  A request the merger has already taken is refused, since no lane
-        orders it any more and the frozen prefix is never reordered.  No
-        await: lookup and write are one atomic step on the loop.
+        orders it any more and the frozen prefix is never reordered.  A move
+        into the queue-assigned docs lane is refused (``'not_docs_only'``) for
+        a request the queue did not classify docs-only.  No await: lookup and
+        write are one atomic step on the loop.
         """
         if lane not in MERGE_LANES:
             raise ValueError(f'unknown merge lane {lane!r}; expected one of {list(MERGE_LANES)}')
@@ -6569,6 +6582,11 @@ class SpeculativeMergeWorker:
         found = self._intake.relane_waiting(lane, request_id, task_id)
         if found is None:
             return self._relane_refusal(lane, request_id, task_id)
+        if isinstance(found, RelaneRefused):
+            return RelaneOutcome(
+                relaned=False, lane=lane, request_id=found.request.request_id,
+                from_lane=found.request.lane, refusal=found.refusal,
+            )
         target, from_lane = found
         is_train = isinstance(target, GroupMergeRequest)
         via_train = target.train_id if is_train else None
@@ -6585,7 +6603,7 @@ class SpeculativeMergeWorker:
 
     def _relane_refusal(
         self,
-        lane: Literal['normal', 'high'],
+        lane: MergeLaneName,
         request_id: str | None,
         task_id: str | None,
     ) -> RelaneOutcome:

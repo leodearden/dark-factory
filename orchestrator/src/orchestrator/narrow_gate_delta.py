@@ -1,6 +1,6 @@
 """Read a commit range's tree delta from git and classify it for the narrow merge gate (rationale: docs/narrow-merge-gate.md).
 
-The docs lane's class-A entry point (task 10996) is classify_branch_change combined with classify_docs_change.
+The docs lane's class-A entry point (task 10996) is classify_branch_docs_change.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from orchestrator.narrow_gate_class import (
     GateClassification,
     MissReason,
     classify_change,
+    classify_docs_change,
     full_gate,
     has_comment_predicate,
     is_docs_path,
@@ -77,10 +78,21 @@ async def classify_branch_change(
     repo: Path, main_ref: str, branch_ref: str, docs_paths: Sequence[str],
 ) -> GateClassification:
     """The gate *branch_ref*'s own change qualifies for: merge-base(*main_ref*, *branch_ref*)..*branch_ref*."""
-    merge_base = await _git_stdout(repo, ['merge-base', main_ref, branch_ref])
-    if merge_base is None or _OBJECT_ID.fullmatch(merge_base) is None:
+    merge_base = await _merge_base(repo, main_ref, branch_ref)
+    if merge_base is None:
         return full_gate(MissReason.DELTA_UNREADABLE)
     return await classify_tree_delta(repo, merge_base, branch_ref, docs_paths)
+
+
+async def classify_branch_docs_change(
+    repo: Path, main_ref: str, branch_ref: str, docs_paths: Sequence[str],
+) -> GateClassification:
+    """Whether *branch_ref*'s own change is docs only (class A), reading no blob: DOCS, or FULL with the miss."""
+    merge_base = await _merge_base(repo, main_ref, branch_ref)
+    delta = None if merge_base is None else await read_tree_delta(repo, merge_base, branch_ref)
+    if delta is None:
+        return full_gate(MissReason.DELTA_UNREADABLE)
+    return classify_docs_change(delta, docs_paths)
 
 
 async def narrow_member_ids(
@@ -115,6 +127,11 @@ async def train_exclusions(
     if excluded:
         logger.info('narrow gate: %s stay off any merge train', sorted(excluded))
     return excluded
+
+
+async def _merge_base(repo: Path, main_ref: str, branch_ref: str) -> str | None:
+    merge_base = await _git_stdout(repo, ['merge-base', main_ref, branch_ref])
+    return merge_base if merge_base is not None and _OBJECT_ID.fullmatch(merge_base) else None
 
 
 async def _git_stdout(repo: Path, args: Sequence[str], *, input_text: str | None = None) -> str | None:
