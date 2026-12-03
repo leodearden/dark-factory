@@ -123,6 +123,17 @@ class TestPartitionByTarget:
         assert partition.dropped == (suggestion,)
         assert partition.unfiled == ()
 
+    def test_a_declared_commit_message_naming_a_branch_and_a_main_commit_is_unfiled(self):
+        suggestion = _at('f36eb05 (body; it reverts 1a2b3c4)', location_kind='commit_message')
+
+        partition = partition_by_target([suggestion], {
+            'f36eb05': CommitStanding.BRANCH_ONLY, '1a2b3c4': CommitStanding.ON_MAIN,
+        })
+
+        assert partition.unfiled == (UnfiledSuggestion(suggestion, NotFiledReason.COMMIT_MESSAGE),)
+        assert partition.dropped == ()
+        assert partition.fileable == ()
+
     def test_code_suggestions_stay_fileable_in_order_as_the_same_objects(self):
         first, second = _at('src/a.py:3', tag='a'), _at('src/b.py', tag='b')
         held = _at('commit f667cf1', tag='c')

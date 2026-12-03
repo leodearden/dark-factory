@@ -5,8 +5,10 @@ that task itself edited, cannot be delivered by a follow-up: the commit is the
 reviewed branch's, and the record edit leaves nothing on any branch. The
 reviewer declares the target in ``location_kind``. An undeclared suggestion is
 read as a commit-message one only when its location LEADS with a sha that git
-places on this branch; a suggestion naming a commit main already contains is
-moot and dropped. The partition is pure; resolve_commit_standings asks git.
+places on this branch. A suggestion is moot, and dropped, only when it names a
+commit main already contains and no commit on this branch alone; one naming
+any branch-only commit is noted. The partition is pure;
+resolve_commit_standings asks git.
 """
 
 from __future__ import annotations
@@ -100,6 +102,8 @@ def partition_by_target(
     """Split *suggestions* into fileable, unfiled-with-a-reason and dropped, keeping order.
 
     *standings* maps a token from named_commit_tokens to where git places it.
+    A suggestion naming any branch-only commit is unfiled, even beside one main
+    contains; it is dropped only when the commits it names are on main alone.
     """
     fileable: list[dict] = []
     unfiled: list[UnfiledSuggestion] = []
@@ -109,7 +113,7 @@ def partition_by_target(
         named = _standings_named(suggestion, standings)
         if kind is LocationKind.EDITED_TASK_RECORD:
             unfiled.append(UnfiledSuggestion(suggestion, NotFiledReason.EDITED_TASK_RECORD))
-        elif CommitStanding.ON_MAIN in named:
+        elif CommitStanding.ON_MAIN in named and CommitStanding.BRANCH_ONLY not in named:
             dropped.append(suggestion)
         elif CommitStanding.BRANCH_ONLY in named or kind is LocationKind.COMMIT_MESSAGE:
             unfiled.append(UnfiledSuggestion(suggestion, NotFiledReason.COMMIT_MESSAGE))
