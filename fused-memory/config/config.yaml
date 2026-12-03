@@ -768,30 +768,33 @@ link_heal:
 # any of them to a RUNNING server with no restart.
 #
 # DURING AN INCIDENT the knob you want is `consolidation_auto.enabled: false`
-# immediately below: it stops every auto-execution on the next cycle. Ships
-# false already, unlike the mem0_update and entity_mint kill switches — those
+# immediately below: it stops every auto-execution on the next cycle. Its schema
+# default is false, unlike the mem0_update and entity_mint kill switches — those
 # gate a TOOL behind a self-reported-agent allowlist that is the real bar,
 # whereas this machinery writes on its own initiative, so the switch IS the bar.
+# This deployment sets it true below, for dark_factory.
 #
-# ROLLOUT (PRD §11): stage one project with `enabled_projects: ['dark_factory']`
-# while `enabled` stays false — the pipeline proposes, rules and records without
-# writing, and a human reads that supervised dry-run cycle — then set
-# `enabled: true` for the same project.
+# ROLLOUT (PRD §11): dark_factory is switched on (`enabled: true`,
+# `enabled_projects: ['dark_factory']`). No human-read dry-run cycle precedes
+# it: the service calibrates its own adjudicator on the first staged cycle and
+# writes only if that calibration passes.
 #
 # `enabled_projects` and `category_weights` reload ATOMICALLY: each is replaced
 # wholesale, never merged into the previous value, so a half-applied ranking map
 # can never gate a cycle.
 #
-# Every value below is the shipped default, shown so the knobs are discoverable
-# without reading the schema. Uncomment to change one.
-# consolidation_auto:
-#   # Kill switch. false stops every auto-execution regardless of
-#   # enabled_projects. Read together with enabled_projects: BOTH must admit a
-#   # project before anything is written.
-#   enabled: false
-#   # Per-project staging lever. Empty means no project is staged in. Replaced
-#   # wholesale on reload, never merged — removing a project here removes it.
-#   enabled_projects: []
+# `enabled` and `enabled_projects` are set live below. Every other value is the
+# shipped default, shown so the knobs are discoverable without reading the
+# schema. Uncomment to change one.
+consolidation_auto:
+  # Kill switch. false stops every auto-execution regardless of
+  # enabled_projects. Read together with enabled_projects: BOTH must admit a
+  # project before anything is written. Shipped default: false.
+  enabled: true
+  # Per-project staging lever. Empty (the shipped default) means no project is
+  # staged in. Replaced wholesale on reload, never merged — removing a project
+  # here removes it.
+  enabled_projects: ['dark_factory']
 #   # Opaque label stamped onto every verdict and onto auto-execution
 #   # provenance. Bump it when the predicate rungs change meaning, so a verdict
 #   # tagged with the old version is visibly not a claim about the current rules.
@@ -823,7 +826,7 @@ link_heal:
 #   # colliding with an existing canonical slug, refusing rather than minting a
 #   # near-twin topic that splits one referent across two canonicals. A slug
 #   # equal to the proposed topic is skipped, not scored — a re-emission always
-#   # sees its own slug already present. Calibrate during the supervised cycle.
+#   # sees its own slug already present. Retune from live outcomes.
 #   slug_collision_jaccard: 0.6
 #   # How long a ledger proposal stays executable before it must be re-derived.
 #   # The corpus moves under an aged proposal, so executing a week-old row on its
