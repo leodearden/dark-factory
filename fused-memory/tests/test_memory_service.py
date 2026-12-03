@@ -5,7 +5,7 @@ import json
 import logging
 import types
 from datetime import UTC, datetime, timedelta, timezone
-from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -3281,7 +3281,7 @@ class TestDeleteEpisode:
         assert result['cascade_requested'] is cascade
         assert result['cascade_applied'] is False
         assert 'cascade' not in result
-        assert service.graphiti.mock_calls == [call.remove_episode('ep-uuid-123', group_id='test')]
+        assert service.graphiti.mock_calls == [('remove_episode', ('ep-uuid-123',), {'group_id': 'test'})]
         service.graphiti.remove_episode.assert_awaited_once()
 
     @pytest.mark.asyncio
