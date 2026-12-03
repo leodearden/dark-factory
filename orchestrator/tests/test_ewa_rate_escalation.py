@@ -10,17 +10,18 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import logging
 import re
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _harness_mock_rig import make_harness_with_mocks, query_events
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.project_layout import escalation_queue_dir
-from test_harness_park_stop import _make_harness_with_mocks, _query_events
 
 import orchestrator.digest as digest_mod
 from orchestrator.config import OrchestratorConfig
@@ -50,7 +51,7 @@ async def cost_store(tmp_path: Path):
 
 class _Rig:
     def __init__(self, tmp_path: Path, cost_store: CostStore, *, threshold: float) -> None:
-        harness, mock_run_store, event_store = _make_harness_with_mocks(tmp_path)
+        harness, mock_run_store, event_store = make_harness_with_mocks(tmp_path)
         harness.config = OrchestratorConfig(
             project_root=tmp_path,
             digest_every_n_escalations=1,
@@ -123,7 +124,7 @@ class TestATripEscalatesAndNeverHalts:
         assert rig.harness.scheduler.is_paused is False
         assert rig.harness.scheduler.get_state_snapshot().is_paused is False
         rig.run_store.save_scheduler_pause.assert_not_called()
-        assert _query_events(rig.event_store, 'scheduler_paused') == []
+        assert query_events(rig.event_store, 'scheduler_paused') == []
         assert rig.pending_on(SCHEDULER_SENTINEL) == []
 
         record = _the_ewa_record(rig)
@@ -163,6 +164,24 @@ class TestATripEscalatesAndNeverHalts:
         await _tripping_step(rig.harness)
 
         assert '**TRIPPED**' in rig.digest_markdown()
+        assert rig.harness.scheduler.is_paused is False
+        rig.run_store.save_scheduler_pause.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_submit_is_logged_and_the_digest_step_completes(
+        self,
+        rig: _Rig,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        monkeypatch.setattr(rig.queue, 'submit', MagicMock(side_effect=OSError('disk full')))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+            await _tripping_step(rig.harness)
+
+        assert 'Failed to file the EWA rate escalation' in caplog.text
+        assert '**TRIPPED**' in rig.digest_markdown()
+        assert rig.ewa_records() == []
         assert rig.harness.scheduler.is_paused is False
         rig.run_store.save_scheduler_pause.assert_not_called()
 
@@ -215,11 +234,14 @@ class TestRepeatedTripsAreCapped:
         for _ in range(5):
             await _tripping_step(rig.harness)
 
-        assert len(rig.pending_on(EWA_SENTINEL)) == 1
+        [trip] = rig.pending_on(EWA_SENTINEL)
         [streak] = rig.pending_on(EWA_STREAK_SENTINEL)
         assert streak.category == EWA_CATEGORY
         assert streak.level == 1
         assert streak.ewa_rate_trip is not None
+        assert streak.summary == f'streak: {trip.summary}'
+        assert '3 further trips inside the streak window were suppressed' in streak.detail
+        assert 'were suppressed' not in trip.detail
         assert len(rig.ewa_records()) == 2
         assert rig.harness.scheduler.is_paused is False
         rig.run_store.save_scheduler_pause.assert_not_called()
@@ -314,7 +336,7 @@ class TestTheStoredEwaIsEvidenceOnly:
         assert run_store.load_scheduler_pause(project_id) is None
         assert harness._restored_pause_reason is None
         assert harness._ewa_value == 0.0
-        [event] = _query_events(event_store, 'scheduler_pause_restored')
+        [event] = query_events(event_store, 'scheduler_pause_restored')
         payload = json.loads(event['data'])
         assert payload['reasserted'] is False
         assert payload['ewa_value'] == pytest.approx(73.59)

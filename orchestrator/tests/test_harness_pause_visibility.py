@@ -19,12 +19,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from _harness_mock_rig import make_harness_with_mocks, query_events
 from _orch_helpers import claimant_row, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.project_layout import escalation_queue_dir
-from test_harness_park_stop import _make_harness_with_mocks, _query_events
 
 import orchestrator.harness as harness_mod
 from orchestrator.config import OrchestratorConfig
@@ -120,7 +120,7 @@ async def _resolve_stranded(
 
 
 def _repend_rows(event_store: EventStore) -> list[dict]:
-    return _query_events(event_store, 'repend_while_paused')
+    return query_events(event_store, 'repend_while_paused')
 
 
 def _resolution(queue: EscalationQueue, esc_id: str) -> str:
@@ -222,7 +222,7 @@ class _DigestRig(NamedTuple):
 def digest_rig(
     tmp_path: Path, cost_store: CostStore, monkeypatch: pytest.MonkeyPatch,
 ) -> _DigestRig:
-    harness, _, _ = _make_harness_with_mocks(tmp_path)
+    harness, _, _ = make_harness_with_mocks(tmp_path)
     harness.config = OrchestratorConfig(
         project_root=tmp_path,
         digest_every_n_escalations=1,
@@ -385,7 +385,7 @@ def _relabel_as_a_legacy_ewa_rate_hold(rig: _DigestRig) -> None:
 
 
 async def _restart_second_process(rig: _DigestRig, cost_store: CostStore) -> _DigestRig:
-    restarted, _, event_store = _make_harness_with_mocks(rig.tmp_path)
+    restarted, _, event_store = make_harness_with_mocks(rig.tmp_path)
     restarted._run_store = RunStore(_runs_db(rig.tmp_path))
     restarted.config = OrchestratorConfig(
         project_root=rig.tmp_path,

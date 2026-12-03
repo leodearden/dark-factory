@@ -17,6 +17,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _harness_mock_rig import make_harness_with_mocks as _make_harness_with_mocks
+from _harness_mock_rig import query_events as _query_events
 from _orch_helpers import HermeticMcpSession
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -40,44 +42,9 @@ def _iso(delta: timedelta) -> str:
     return (datetime.now(UTC) + delta).isoformat()
 
 
-def _make_harness_with_mocks(tmp_path: Path) -> tuple[Harness, MagicMock, EventStore]:
-    """Build a Harness with a real Scheduler, a MagicMock RunStore, and a real EventStore.
-
-    The Harness is constructed via __new__ to avoid the full startup sequence
-    (which requires a running MCP server), then the relevant attributes are
-    populated directly — matching the pattern in test_harness_terminal_status_watcher.py.
-    """
-    config = OrchestratorConfig(project_root=tmp_path)
-    harness = Harness(config)
-
-    # Inject a mock RunStore so we can spy on persistence calls.
-    mock_run_store = MagicMock(spec=RunStore)
-    harness._run_store = mock_run_store
-    harness._run_id = 'run-test-0001'
-
-    # Inject a real EventStore pointing at a tmp DB so we can query events.
-    db_path = tmp_path / 'events.db'
-    event_store = EventStore(db_path, 'run-test-0001')
-    harness.event_store = event_store
-
-    return harness, mock_run_store, event_store
-
-
 def _refusing_every_halt(pause_class: PauseClass) -> PausePolicy:
     """A pause-policy lookup under which no class may halt (PRD §6 invariant 1)."""
     return dataclasses.replace(policy_for(pause_class), may_halt=False)
-
-
-def _query_events(event_store: EventStore, event_type_str: str) -> list[dict]:
-    """Query all rows matching event_type_str from the EventStore's DB."""
-    conn = sqlite3.connect(str(event_store.db_path))
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute(
-        'SELECT * FROM events WHERE event_type = ? ORDER BY id',
-        (event_type_str,),
-    ).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
 
 
 class TestHarnessPauseScheduler:
@@ -2108,51 +2075,6 @@ class TestHarnessMaybeWriteDigest:
         assert harness.scheduler.is_paused is False, (
             'Scheduler must not be paused when write_digest_entry raises (fail-open)'
         )
-
-
-# ---------------------------------------------------------------------------
-# TestHarnessEwaTrip (step-21)
-# ---------------------------------------------------------------------------
-
-
-class TestHarnessEwaTrip:
-    """Tests for the EWA trip logic in Harness._maybe_write_digest (step-22 impl).
-
-    Task 1327 — AFK hardening.
-    """
-
-    @pytest.mark.asyncio
-    async def test_below_ewa_threshold_no_pause(
-        self, tmp_path: Path, _cost_store_factory
-    ) -> None:
-        """When EWA < threshold, digest file is written but scheduler is NOT paused."""
-        harness, mock_run_store, _ = _make_harness_with_mocks(tmp_path)
-        harness.config = OrchestratorConfig(
-            project_root=tmp_path,
-            digest_every_n_escalations=1,
-            digest_ewa_threshold=1_000_000_000.0,  # absurdly high — never trips
-            digest_ewa_alpha=0.3,
-        )
-        harness.cost_store = await _cost_store_factory()
-        harness._escalation_event_count = 1
-        harness._last_digest_event_count = 0
-        # Task 4559: the EWA numerator is the submissions counter, so a fixture
-        # modelling real escalations must set it alongside the gate counter.
-        harness._escalation_submit_count = 1
-        harness._last_digest_submit_count = 0
-
-        await harness._maybe_write_digest()
-
-        # File must exist.
-        digest_dir = tmp_path / 'data' / 'digests'
-        files = list(digest_dir.glob('digest-*.md'))
-        assert len(files) == 1, f'Expected 1 digest file; got {files}'
-
-        # Scheduler must NOT be paused.
-        assert harness.scheduler.is_paused is False, (
-            'Scheduler must not be paused when EWA is below threshold'
-        )
-        mock_run_store.save_scheduler_pause.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
