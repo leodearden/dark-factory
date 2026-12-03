@@ -741,7 +741,8 @@ async def test_checkpoint_after_close_answers_unavailable(tmp_path):
 
 class TestDedupHealthWindow:
     """``TicketStore.dedup_health`` summarises one project's curator verdicts
-    over a window: resolved/combined counts, raw wall-clock median resolve
+    over a window: resolved/combined counts, the fail-open creates and their
+    modes, the newest model-verdict combine, raw wall-clock median resolve
     latency, and the most common create reasons as opaque strings.
     """
 
@@ -765,13 +766,15 @@ class TestDedupHealthWindow:
             await seed_resolved_ticket(
                 store, db_path, 'proj', status='created',
                 latency_s=1.5 + i * (1.5 / 19), resolved_at=now - timedelta(minutes=i + 1),
-                reason=self._OUTAGE_REASON,
+                reason=self._OUTAGE_REASON, fail_open_mode=FailOpenMode.DEGRADED_DECISION,
             )
 
         health = await store.dedup_health('proj', since=since)
 
         assert health.resolved == 20
         assert health.combined == 0
+        assert health.fail_open == 20
+        assert health.fail_open_modes == frozenset({FailOpenMode.DEGRADED_DECISION})
         assert health.median_resolve_seconds == pytest.approx(2.25, abs=1e-3)
         assert health.top_create_reasons == ((self._OUTAGE_REASON, 20),)
 
@@ -792,6 +795,7 @@ class TestDedupHealthWindow:
 
         assert health.resolved == 20
         assert health.combined == 5
+        assert health.fail_open == 0
         assert health.median_resolve_seconds is not None
         assert 60 <= health.median_resolve_seconds <= 180
         assert health.top_create_reasons == (('create: new work', 15),)
@@ -878,8 +882,87 @@ class TestDedupHealthWindow:
 
         assert health.resolved == 0
         assert health.combined == 0
+        assert health.fail_open == 0
+        assert health.fail_open_modes == frozenset()
+        assert health.last_model_combine_at is None
         assert health.median_resolve_seconds is None
         assert health.top_create_reasons == ()
+
+    @pytest.mark.asyncio
+    async def test_a_window_mixing_modes_reports_their_distinct_set(
+        self, store, db_path, now, since,
+    ):
+        seeded = (
+            [FailOpenMode.DEGRADED_DECISION] * 3 + [FailOpenMode.ZERO_OUTPUT_HANG] * 2 + [None] * 4
+        )
+        for mode in seeded:
+            await seed_resolved_ticket(
+                store, db_path, 'proj', status='created', latency_s=5.0,
+                resolved_at=now - timedelta(minutes=5), reason='create: x', fail_open_mode=mode,
+            )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.resolved == 9
+        assert health.fail_open == 5
+        assert health.fail_open_modes == frozenset(
+            {FailOpenMode.DEGRADED_DECISION, FailOpenMode.ZERO_OUTPUT_HANG},
+        )
+
+    @pytest.mark.asyncio
+    async def test_last_model_combine_at_is_the_newest_model_verdict_combine(
+        self, store, db_path, now, since,
+    ):
+        newest = now - timedelta(minutes=10)
+        for resolved_at in (now - timedelta(minutes=50), newest, now - timedelta(minutes=30)):
+            await seed_resolved_ticket(
+                store, db_path, 'proj', status='combined', latency_s=90.0,
+                resolved_at=resolved_at, reason='combine: same as 12', model_verdict=True,
+            )
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='created', latency_s=90.0,
+            resolved_at=now - timedelta(minutes=1), reason='create: new', model_verdict=True,
+        )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.last_model_combine_at == newest
+        assert health.last_model_combine_at.utcoffset() == timedelta(0)
+
+    @pytest.mark.asyncio
+    async def test_a_deterministic_combine_counts_but_is_no_model_combine(
+        self, store, db_path, now, since,
+    ):
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='combined', latency_s=0.5,
+            resolved_at=now - timedelta(minutes=5), reason='idempotency_hit',
+        )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.combined == 1
+        assert health.last_model_combine_at is None
+
+    @pytest.mark.asyncio
+    async def test_rows_before_since_contribute_no_fail_open_and_no_combine_time(
+        self, store, db_path, now, since,
+    ):
+        before = since - timedelta(minutes=1)
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='created', latency_s=2.0, resolved_at=before,
+            reason=self._OUTAGE_REASON, fail_open_mode=FailOpenMode.ZERO_OUTPUT_HANG,
+        )
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='combined', latency_s=90.0, resolved_at=before,
+            reason='combine: same as 12', model_verdict=True,
+        )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.resolved == 0
+        assert health.fail_open == 0
+        assert health.fail_open_modes == frozenset()
+        assert health.last_model_combine_at is None
 
     @pytest.mark.asyncio
     async def test_null_reason_buckets_as_unrecorded(self, store, db_path, now, since):
