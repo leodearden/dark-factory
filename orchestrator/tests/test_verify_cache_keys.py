@@ -439,6 +439,56 @@ _RECORDED = keys.RecordedInputs(
 _CURRENT = {_TEST_FILE: 'f' * 40, 'conftest.py': 'c' * 40, _READ: 'a' * 40}
 
 
+class TestRecordedInputs:
+    def test_paths_are_the_test_file_then_each_conftest_then_each_read(self):
+        recorded = keys.RecordedInputs(
+            test_file=(_TEST_FILE, 'f' * 40),
+            conftest_chain=(('conftest.py', 'c' * 40), ('alpha/tests/conftest.py', 'd' * 40)),
+            reads=('alpha/data.json', _READ),
+        )
+
+        assert recorded.paths == (_TEST_FILE, 'conftest.py', 'alpha/tests/conftest.py', 'alpha/data.json', _READ)
+
+    def test_an_empty_reads_tuple_is_valid(self):
+        recorded = keys.RecordedInputs(test_file=(_TEST_FILE, 'f' * 40), conftest_chain=(), reads=())
+
+        assert recorded.paths == (_TEST_FILE,)
+
+    @pytest.mark.parametrize('bad', ['/abs/x.py', 'alpha/../x.py', 'alpha//x.py', 'alpha/x\ny.py'])
+    @pytest.mark.parametrize('where', ['test_file', 'conftest', 'read'])
+    def test_a_path_that_is_not_a_plain_tree_path_is_refused(self, bad, where):
+        fields = {
+            'test_file': (_TEST_FILE, 'f' * 40),
+            'conftest_chain': (('conftest.py', 'c' * 40),),
+            'reads': (_READ,),
+        }
+        if where == 'test_file':
+            fields['test_file'] = (bad, 'f' * 40)
+        elif where == 'conftest':
+            fields['conftest_chain'] = ((bad, 'c' * 40),)
+        else:
+            fields['reads'] = (bad,)
+
+        with pytest.raises(ValueError) as raised:
+            keys.RecordedInputs(**fields)
+
+        assert repr(bad) in str(raised.value)
+
+    @pytest.mark.parametrize('reads', [('b.py', 'a.py'), ('a.py', 'a.py')])
+    def test_reads_that_are_unsorted_or_repeat_are_refused(self, reads):
+        with pytest.raises(ValueError, match="'a.py'"):
+            keys.RecordedInputs(test_file=(_TEST_FILE, 'f' * 40), conftest_chain=(), reads=reads)
+
+    @pytest.mark.parametrize('pinned', [_TEST_FILE, 'conftest.py'])
+    def test_a_read_repeating_a_pinned_path_is_refused(self, pinned):
+        with pytest.raises(ValueError, match=repr(pinned)):
+            keys.RecordedInputs(
+                test_file=(_TEST_FILE, 'f' * 40),
+                conftest_chain=(('conftest.py', 'c' * 40),),
+                reads=tuple(sorted({pinned, _READ})),
+            )
+
+
 def _test_key(current: Mapping[str, str | None]) -> keys.UnitKey | None:
     return keys.test_unit_key(f'{_TEST_FILE}::test_a', _RECORDED, current, _ALPHA_TEST_RUN, _TOOLCHAIN)
 
@@ -469,6 +519,13 @@ class TestTreeAndTestKeys:
         assert unit is not None
         assert unit.unit_id == f'test:{_TEST_FILE}::test_a'
         assert unit.tier is UnitTier.TEST
+
+    def test_a_matching_recording_keys_every_recorded_path(self):
+        unit = _test_key({path: oid for path, oid in zip(_RECORDED.paths, ('f' * 40, 'c' * 40, 'a' * 40))})
+
+        assert unit is not None
+        names = {name for name, _value in unit.inputs}
+        assert {f'tree:{_TEST_FILE}', 'tree:conftest.py', f'read:{_READ}'} <= names
 
     @pytest.mark.parametrize('path', [_TEST_FILE, 'conftest.py'])
     def test_a_moved_test_file_or_conftest_is_no_key(self, path):
