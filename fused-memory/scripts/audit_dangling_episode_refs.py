@@ -26,10 +26,49 @@ nothing was emitted; 2 ``--fail-on-finding`` and findings exist.
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import json
+import logging
+import os
+import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Literal
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from fused_memory.backends.falkor_read_only import PagedQuery, ReadOnlyGraphReader
+from fused_memory.backends.paged_read import PagedRead
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _graph_script_cli import (
+    GRAPH_UNAVAILABLE,
+    ReaderFactory,
+    add_graph_arguments,
+    live_reader_factory,
+    write_files_atomically,
+)
+
+logger = logging.getLogger('audit_dangling_episode_refs')
+
+DEFAULT_GRAPH = 'dark_factory'
+
+EDGE_READ = PagedQuery(
+    match='MATCH ()-[r:RELATES_TO]->() WHERE r.invalid_at IS NULL AND r.expired_at IS NULL',
+    row='r',
+    returns=('r.uuid', 'r.episodes', 'r.fact'),
+)
+EPISODE_READ = PagedQuery(match='MATCH (e:Episodic)', row='e', returns=('e.uuid',))
+EPISODE_LOOKUP_CYPHER = 'MATCH (e:Episodic {uuid: $uuid}) RETURN count(e)'
+"""A property-map point lookup: OPERATIONS.md forbids IN-lists on an indexed Episodic property."""
+
+CAVEATS = (
+    'The population is LIVE RELATES_TO edges only (invalid_at and expired_at both null).',
+    '`absent` proves an episode is gone from every SWEPT graph now, not which path removed it.',
+    '`relocated` is limited to the graphs named by --graph.',
+)
 
 EdgeRow = tuple[str, Sequence[str] | None, str]
 """One live edge as read: (edge uuid, its ``r.episodes``, its fact)."""
@@ -139,3 +178,151 @@ def tally_graph(scan: GraphScan, located: Iterable[DanglingUuid]) -> GraphTally:
         partially_dangling_edges=len(scan.findings) - fully,
         edges_without_provenance=scan.edges_without_provenance,
     )
+
+
+class IncompleteRead(Exception):
+    """A paged read that could not prove it saw every row; a missed episode would look deleted."""
+
+
+@dataclass(frozen=True)
+class GraphSweep:
+    """One graph's confirmed scan, the episodes it holds, and what its reads saw."""
+
+    scan: GraphScan
+    existing: frozenset[str]
+    edges_read: PagedRead
+    episodes_read: PagedRead
+    raced: tuple[str, ...]
+
+
+async def _read_complete(graph: str, reader: ReadOnlyGraphReader, query: PagedQuery) -> PagedRead:
+    read = await reader.read_paged(query)
+    if not read.complete:
+        raise IncompleteRead(f'{graph}: {query.row} read incomplete ({read.incomplete_kind}): {read.reason}')
+    return read
+
+
+async def _episode_exists(reader: ReadOnlyGraphReader, uuid: str) -> bool:
+    rows = await reader.read_unpaged(EPISODE_LOOKUP_CYPHER, {'uuid': uuid})
+    return bool(rows and rows[0] and rows[0][0])
+
+
+def _edge_row(row: Sequence[Any]) -> EdgeRow:
+    edge_uuid, episodes, fact = row
+    return str(edge_uuid), [str(uuid) for uuid in episodes or ()], str(fact or '')
+
+
+async def sweep_graph(graph: str, reader: ReadOnlyGraphReader) -> GraphSweep:
+    """Edges first, then episodes: an edge seen first cites an episode the later read still holds."""
+    edges_read = await _read_complete(graph, reader, EDGE_READ)
+    episodes_read = await _read_complete(graph, reader, EPISODE_READ)
+    edges = [_edge_row(row) for row in edges_read.rows]
+    existing = frozenset(str(row[0]) for row in episodes_read.rows)
+    candidates = find_dangling_edges(graph, edges, existing)
+    candidate_uuids = sorted({uuid for finding in candidates.findings for uuid in finding.missing})
+    raced = tuple([uuid for uuid in candidate_uuids if await _episode_exists(reader, uuid)])
+    if not raced:
+        return GraphSweep(candidates, existing, edges_read, episodes_read, raced)
+    confirmed_existing = existing | frozenset(raced)
+    scan = find_dangling_edges(graph, edges, confirmed_existing)
+    return GraphSweep(scan, confirmed_existing, edges_read, episodes_read, raced)
+
+
+def _population(read: PagedRead) -> dict[str, Any]:
+    return {'rows_seen': read.rows_seen, 'complete': read.complete}
+
+
+def build_report(
+    *, swept_at: str, sweeps: Sequence[GraphSweep], located: Sequence[DanglingUuid], limit_listing: int | None,
+) -> dict[str, Any]:
+    findings = [finding for sweep in sweeps for finding in sweep.scan.findings]
+    listing = findings if limit_listing is None else findings[:limit_listing]
+    return {
+        'swept_at': swept_at,
+        'graphs': [sweep.scan.graph for sweep in sweeps],
+        'read_population': {
+            sweep.scan.graph: {'edges': _population(sweep.edges_read), 'episodes': _population(sweep.episodes_read)}
+            for sweep in sweeps
+        },
+        'summary': {
+            sweep.scan.graph: {**asdict(tally_graph(sweep.scan, located)), 'raced_uuids': len(sweep.raced)}
+            for sweep in sweeps
+        },
+        'caveats': list(CAVEATS),
+        'dangling_uuids': [asdict(record) for record in located],
+        'findings': [{**asdict(finding), 'fully_dangling': finding.fully_dangling} for finding in listing],
+        'findings_total': len(findings),
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--graph', action='append', default=None,
+                        help=f'Graph to sweep; repeatable. Default: {DEFAULT_GRAPH}.')
+    add_graph_arguments(parser)
+    parser.add_argument('--json', action='store_true', help='Print the report as JSON.')
+    parser.add_argument('--out-dir', default=None, help='Directory to write report.json into.')
+    parser.add_argument('--limit-listing', type=int, default=None,
+                        help='Cap the findings listing; counts are never capped.')
+    parser.add_argument('--fail-on-finding', action='store_true', help='Exit 2 when any finding exists.')
+    return parser
+
+
+def _print_summary(report: Mapping[str, Any]) -> None:
+    for graph, tally in report['summary'].items():
+        print(
+            f"{graph}: {tally['distinct_dangling_uuids']}/{tally['distinct_cited_uuids']} cited uuids dangling "
+            f"({tally['absent_uuids']} absent, {tally['relocated_uuids']} relocated); "
+            f"edges {tally['fully_dangling_edges']} fully, {tally['partially_dangling_edges']} partially dangling"
+        )
+
+
+async def _sweep_all(graphs: Sequence[str], reader_factory: ReaderFactory) -> list[GraphSweep]:
+    readers: list[ReadOnlyGraphReader] = []
+    try:
+        sweeps = []
+        for graph in graphs:
+            reader = reader_factory(graph)
+            readers.append(reader)
+            sweeps.append(await sweep_graph(graph, reader))
+        return sweeps
+    finally:
+        for reader in readers:
+            await reader.aclose()
+
+
+async def _run(args: argparse.Namespace, reader_factory: ReaderFactory) -> int:
+    graphs = args.graph or [DEFAULT_GRAPH]
+    swept_at = datetime.now(UTC).isoformat()
+    try:
+        sweeps = await _sweep_all(graphs, reader_factory)
+    except GRAPH_UNAVAILABLE as exc:
+        logger.error('graph unavailable; nothing emitted: %s', exc)
+        return 1
+    except IncompleteRead as exc:
+        logger.error('incomplete read; nothing emitted: %s', exc)
+        return 1
+    located = locate_dangling_uuids(
+        [sweep.scan for sweep in sweeps], {sweep.scan.graph: sweep.existing for sweep in sweeps},
+    )
+    report = build_report(swept_at=swept_at, sweeps=sweeps, located=located, limit_listing=args.limit_listing)
+    text = json.dumps(report, indent=2) + '\n'
+    if args.out_dir:
+        write_files_atomically({Path(args.out_dir) / 'report.json': text})
+    if args.json:
+        sys.stdout.write(text)
+    else:
+        _print_summary(report)
+    if args.fail_on_finding and report['findings_total']:
+        return 2
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format='%(levelname)s %(name)s: %(message)s')
+    args = _build_parser().parse_args(argv)
+    return asyncio.run(_run(args, live_reader_factory(args)))
+
+
+if __name__ == '__main__':
+    sys.exit(main())
