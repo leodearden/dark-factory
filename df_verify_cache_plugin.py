@@ -10,6 +10,7 @@ import importlib.util
 import inspect
 import io
 import ipaddress
+import json
 import os
 import pathlib
 import socket
@@ -17,14 +18,17 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
-from collections.abc import Callable, Collection, Generator, Mapping
+from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
 from pathlib import Path
-from types import FrameType
-from typing import Any
+from types import FrameType, ModuleType
+from typing import TYPE_CHECKING, Any
 
 import pytest
+
+if TYPE_CHECKING:
+    import coverage
 
 RECORD_ENV = 'DF_VERIFY_CACHE_RECORD'
 RECORD_DIR_ENV = 'DF_VERIFY_CACHE_RECORD_DIR'
@@ -219,6 +223,7 @@ class _VerifyCachePlugin:
         self._bound: set[int] = set()
         self._scope: ObservationScope | None = None
         self._observation: _ItemObservation | None = None
+        self._recorder = None if modes.record_dir is None else _Recorder(modes.record_dir, self._environment_roots)
 
     @pytest.fixture(scope='session', autouse=True)
     def _df_verify_cache_scope(self, tmp_path_factory: pytest.TempPathFactory) -> ObservationScope:
@@ -235,13 +240,17 @@ class _VerifyCachePlugin:
     def pytest_runtest_protocol(
         self, item: pytest.Item, nextitem: pytest.Item | None,
     ) -> Generator[None, object, object]:
-        self._observation = _ItemObservation()
+        observation = self._observation = _ItemObservation()
+        if self._recorder is not None:
+            self._recorder.enter(item)
         saved = _install_patches(self)
         try:
             return (yield)
         finally:
             _restore_patches(saved)
             self._observation = None
+            if self._recorder is not None:
+                self._recorder.leave(item, observation)
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_makereport(
@@ -249,9 +258,9 @@ class _VerifyCachePlugin:
     ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
         report = yield
         observation, scope = self._observation, self._scope
-        if observation is None or scope is None:
+        if observation is None:
             return report
-        unkeyable = [
+        unkeyable = [] if scope is None else [
             access for access in observation.close_phase(call.when, scope)
             if access.read_class is ReadClass.UNKEYABLE
         ]
@@ -260,6 +269,10 @@ class _VerifyCachePlugin:
             report.longrepr = _enforcement_message(item.nodeid, unkeyable)
         observation.outcomes[call.when] = report.outcome
         return report
+
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        if self._recorder is not None:
+            self._recorder.finish(session.config)
 
     def note_read(self, frame: FrameType | None, path: Any, *, base: str | None = None) -> None:
         if not self._watching(frame):
@@ -291,6 +304,190 @@ class _VerifyCachePlugin:
 
     def _enforced(self, item: pytest.Item, report: pytest.TestReport) -> bool:
         return self._modes.enforce and report.passed and item.get_closest_marker(REPO_STATE_MARKER) is None
+
+
+@dataclass(frozen=True)
+class _ItemRecord:
+    """What one item showed the observer: its files, reads, unkeyable accesses and outcome."""
+
+    nodeid: str
+    test_file: str
+    conftests: tuple[str, ...]
+    reads: tuple[str, ...]
+    unkeyable: tuple[str, ...]
+    repo_state: bool
+    outcome: str
+
+
+class _Recorder:
+    """Per-test coverage contexts and item records, written as this process's
+    shard when the session ends. Coverage starts at the first item, so an xdist
+    controller, which runs none, measures nothing and writes nothing."""
+
+    def __init__(self, record_dir: Path, environment_roots: tuple[Path, ...]) -> None:
+        if importlib.util.find_spec('coverage') is None:
+            raise pytest.UsageError(f'{RECORD_ENV}=1 needs the coverage package, which is not installed')
+        self._record_dir = record_dir
+        self._environment_roots = environment_roots
+        self._coverage: coverage.Coverage | None = None
+        self._conftests: tuple[tuple[str, str], ...] | None = None
+        self._records: list[_ItemRecord] = []
+
+    def enter(self, item: pytest.Item) -> None:
+        if self._coverage is None:
+            self._coverage = _started_coverage(self._environment_roots)
+        self._coverage.switch_context(repo_nodeid(item))
+
+    def leave(self, item: pytest.Item, observation: _ItemObservation) -> None:
+        if self._coverage is not None:
+            self._coverage.switch_context('')
+        test_file = _repo_relative(os.path.realpath(item.path))
+        if test_file is not None:
+            self._records.append(_item_record(item, test_file, self._conftest_chain(item), observation))
+
+    def finish(self, config: pytest.Config) -> None:
+        if self._coverage is None:
+            return
+        self._coverage.stop()
+        document = shard_document(self._records, _covered_by_context(self._coverage), _session_reads(config))
+        worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
+        _write_atomically(self._record_dir / f'shard-{worker}-{os.getpid()}.json', document)
+
+    def _conftest_chain(self, item: pytest.Item) -> tuple[str, ...]:
+        if self._conftests is None:
+            self._conftests = _loaded_conftests(item.config)
+        item_path = os.path.realpath(item.path)
+        return tuple(sorted(relpath for directory, relpath in self._conftests if _under_root(item_path, directory)))
+
+
+def repo_nodeid(item: pytest.Item) -> str:
+    """*item*'s node id as a path from the repository root, whatever pytest's rootdir."""
+    rootpath = _repo_relative(os.path.realpath(item.config.rootpath))
+    return item.nodeid if rootpath in (None, '.') else f'{rootpath}/{item.nodeid}'
+
+
+def shard_document(
+    records: Sequence[_ItemRecord], covered: Mapping[str, set[str]], session_reads: Sequence[str],
+) -> dict[str, Any]:
+    """The one shape of a shard; verify_cache/recording.py::read_shards parses it."""
+    return {
+        'format': SHARD_FORMAT,
+        'session_reads': list(session_reads),
+        'tests': [
+            {
+                'nodeid': record.nodeid,
+                'test_file': record.test_file,
+                'conftests': list(record.conftests),
+                'covered': sorted(covered.get(record.nodeid, ())),
+                'reads': list(record.reads),
+                'unkeyable': list(record.unkeyable),
+                'repo_state': record.repo_state,
+                'outcome': record.outcome,
+            }
+            for record in records
+        ],
+    }
+
+
+def _item_record(
+    item: pytest.Item, test_file: str, conftests: tuple[str, ...], observation: _ItemObservation,
+) -> _ItemRecord:
+    accesses = [access for phase in observation.accesses.values() for access in phase]
+    return _ItemRecord(
+        nodeid=repo_nodeid(item),
+        test_file=test_file,
+        conftests=conftests,
+        reads=tuple(sorted({access.repo_path for access in accesses if access.repo_path is not None})),
+        unkeyable=tuple(sorted({
+            access.describe() for access in accesses if access.read_class is ReadClass.UNKEYABLE
+        })),
+        repo_state=item.get_closest_marker(REPO_STATE_MARKER) is not None,
+        outcome=_outcome(observation.outcomes),
+    )
+
+
+def _outcome(outcomes: Mapping[str, str]) -> str:
+    """'failed' if any phase failed or none reported, else 'skipped' if any skipped, else 'passed'."""
+    if not outcomes or 'failed' in outcomes.values():
+        return 'failed'
+    return 'skipped' if 'skipped' in outcomes.values() else 'passed'
+
+
+def _started_coverage(environment_roots: tuple[Path, ...]) -> coverage.Coverage:
+    """Line coverage of the repository's own code, on the C tracer, which
+    supports per-test dynamic contexts."""
+    import coverage
+
+    root = os.fspath(REPO_ROOT)
+    measured = coverage.Coverage(
+        data_file=None,
+        config_file=False,
+        include=[f'{root}/*'],
+        omit=[f'{os.fspath(env_root)}/*' for env_root in environment_roots if _under(os.fspath(env_root), REPO_ROOT)],
+    )
+    measured.set_option('run:core', 'ctrace')
+    measured.start()
+    return measured
+
+
+def _covered_by_context(measured: coverage.Coverage) -> dict[str, set[str]]:
+    """The repository files each context executed a line of."""
+    data = measured.get_data()
+    covered: dict[str, set[str]] = {}
+    for filename in data.measured_files():
+        relpath = _repo_relative(os.path.normpath(filename))
+        if relpath is None:
+            continue
+        for contexts in data.contexts_by_lineno(filename).values():
+            for context in contexts:
+                if context:
+                    covered.setdefault(context, set()).add(relpath)
+    return covered
+
+
+def _loaded_conftests(config: pytest.Config) -> tuple[tuple[str, str], ...]:
+    """Each loaded repository conftest as (its directory, its repo-relative path)."""
+    found = []
+    for plugin in config.pluginmanager.get_plugins():
+        filename = getattr(plugin, '__file__', None) if isinstance(plugin, ModuleType) else None
+        if not filename or os.path.basename(filename) != 'conftest.py':
+            continue
+        path = os.path.realpath(filename)
+        relpath = _repo_relative(path)
+        if relpath is not None:
+            found.append((os.path.dirname(path), relpath))
+    return tuple(found)
+
+
+def _session_reads(config: pytest.Config) -> tuple[str, ...]:
+    """Files every test of the session depends on: the modules loaded straight
+    from the repository root (root plugins, the root conftest) and the ini file."""
+    root = os.fspath(REPO_ROOT)
+    module_files = {
+        os.path.realpath(filename)
+        for module in list(sys.modules.values())
+        if isinstance(module, ModuleType) and isinstance(filename := getattr(module, '__file__', None), str)
+    }
+    reads = {path for path in module_files if os.path.dirname(path) == root}
+    if config.inipath is not None:
+        reads.add(os.path.realpath(config.inipath))
+    return tuple(sorted(relpath for path in reads if (relpath := _repo_relative(path)) is not None))
+
+
+def _write_atomically(path: Path, document: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=f'.{path.name}.', suffix='.tmp')
+    with os.fdopen(handle, 'w', encoding='utf-8') as stream:
+        json.dump(document, stream, indent=1, sort_keys=True)
+    os.replace(temporary, path)
+
+
+def _repo_relative(path: str) -> str | None:
+    """*path* (absolute, normalized) relative to the repository root, or None outside it."""
+    root = os.fspath(REPO_ROOT)
+    if path == root:
+        return '.'
+    return path[len(root) + 1:] if _under_root(path, root) else None
 
 
 class _Origin(Enum):
