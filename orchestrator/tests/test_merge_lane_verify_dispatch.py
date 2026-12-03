@@ -1202,7 +1202,7 @@ class TestAReplacementIsRecheckedBeforeItLaunches:
         assert _stale_discards(scene.ports) == [*first_discards, 'not_on_live_tip']
         release_head.set()
         assert head.verify_task is not None
-        await asyncio.wait_for(head.verify_task, timeout=30.0)
+        await wait_responsive(head.verify_task, label="the head's verify finished")
 
 
 @contextlib.contextmanager
