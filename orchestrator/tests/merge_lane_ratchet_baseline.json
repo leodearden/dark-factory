@@ -98,7 +98,7 @@
     "complete": true
   },
   "files": {
-    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1574, "function_local_imports": 4, "lines": 17606, "prose_lines": 9835, "reexport_names": 1},
+    "orchestrator/src/orchestrator/git_ops.py": {"cognitive": 1574, "function_local_imports": 4, "lines": 17633, "prose_lines": 9844, "reexport_names": 1},
     "orchestrator/src/orchestrator/lane_lifecycle.py": {"cognitive": 58, "function_local_imports": 1, "lines": 868, "prose_lines": 359, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/__init__.py": {"cognitive": 1, "function_local_imports": 0, "lines": 228, "prose_lines": 22, "reexport_names": 0},
     "orchestrator/src/orchestrator/merge_lane/branch_landing.py": {"cognitive": 3, "function_local_imports": 0, "lines": 39, "prose_lines": 8, "reexport_names": 0},
@@ -438,6 +438,7 @@
     "orchestrator/src/orchestrator/git_ops.py::_merge_markers_by_branch": 3,
     "orchestrator/src/orchestrator/git_ops.py::_merge_worktree_remove_argv": 0,
     "orchestrator/src/orchestrator/git_ops.py::_none_if_query_failed": 1,
+    "orchestrator/src/orchestrator/git_ops.py::_one_advance_at_a_time": 0,
     "orchestrator/src/orchestrator/git_ops.py::_register_held_lane_lock": 1,
     "orchestrator/src/orchestrator/git_ops.py::_release_and_forget_held_lane_lock": 0,
     "orchestrator/src/orchestrator/git_ops.py::_require_warm_seed_site": 2,
