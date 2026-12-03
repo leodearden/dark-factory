@@ -65,8 +65,10 @@ try:
 finally:
     del sys.path[0]
 
+_CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
+
 # shared/src: shared/__init__.py is a PEP 562 lazy package, so this stays stdlib-only.
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'shared' / 'src'))
+sys.path.insert(0, str(_CHECKOUT_ROOT / 'shared' / 'src'))
 try:
     from shared.pytest_mark_grammar import marker_name, pytestmark_elements
 finally:
@@ -734,7 +736,7 @@ def _stale_msg(entry: DebtEntry) -> str:
     )
 
 
-TIMING_DEPENDENCE_AUDIT = DebtAudit(TIMING_DEPENDENCE_BUDGETS, Path(__file__).resolve().parents[2], _stale_msg)
+TIMING_DEPENDENCE_AUDIT = DebtAudit(TIMING_DEPENDENCE_BUDGETS, _CHECKOUT_ROOT, _stale_msg)
 
 
 def timing_violations(

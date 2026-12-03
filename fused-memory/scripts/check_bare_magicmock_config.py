@@ -852,7 +852,7 @@ def _wall_clock_stale_msg(entry: DebtEntry) -> str:
     )
 
 
-_WALL_CLOCK_DEADLINE_AUDIT = DebtAudit(_WALL_CLOCK_DEADLINE_BUDGETS, _REPO_ROOT, _wall_clock_stale_msg)
+WALL_CLOCK_DEADLINE_AUDIT = DebtAudit(_WALL_CLOCK_DEADLINE_BUDGETS, _REPO_ROOT, _wall_clock_stale_msg)
 
 # ---------------------------------------------------------------------------
 # Rule C — wall-clock-deadline
@@ -1720,7 +1720,7 @@ def discover_scan_targets(directory: Path) -> list[Path]:
     return discover_files(directory, _DISCOVERY_GLOBS)
 
 
-DEBT_AUDITS: tuple[DebtAudit, ...] = (_WALL_CLOCK_DEADLINE_AUDIT, TIMING_DEPENDENCE_AUDIT)
+DEBT_AUDITS: tuple[DebtAudit, ...] = (WALL_CLOCK_DEADLINE_AUDIT, TIMING_DEPENDENCE_AUDIT)
 
 
 def main(argv: list[str] | None = None) -> int:
