@@ -188,7 +188,7 @@ def render_report(runs: Sequence[ModuleRun], elapsed: float) -> list[str]:
     """
     lines = [_failure_line(run.module, failure) for run in runs for failure in run.failures]
     lines += [line for run in runs for failure in run.failures for line in _section_lines(run, failure)]
-    lines += [line for run in runs for line in _tail_lines(run)]
+    lines += [line for run in runs for line in tail_lines(run)]
     lines += [f'# {run.module}: rc={run.returncode} ended={run.ended} log={run.log_path}' for run in runs]
     if runs and all(run.completed for run in runs):
         kinds = [failure.kind for run in runs for failure in run.failures]
@@ -213,35 +213,50 @@ def _section_lines(run: ModuleRun, failure: PytestFailure) -> list[str]:
     hidden = len(body_lines) - len(shown)
     return [
         f'# {failure.kind} {AuditNode(run.module, failure.node_id)}:',
-        *(f'{_QUOTE}{_unlinked(line)}' for line in shown),
+        *(f'{_QUOTE}{unlinked(line)}' for line in shown),
         *([f'{_QUOTE}... {hidden} more lines in {run.log_path}'] if hidden else []),
     ]
 
 
-def _tail_lines(run: ModuleRun) -> list[str]:
+def tail_lines(run: ModuleRun) -> list[str]:
     """The end of *run*'s output if it reached no verdict, quoted so its cause outlives the tree."""
     if run.completed or not run.output_tail:
         return []
     return [
         f'# {run.module} reached no verdict; its output ended:',
-        *(f'{_QUOTE}{_unlinked(line)}' for line in run.output_tail),
+        *(f'{_QUOTE}{unlinked(line)}' for line in run.output_tail),
     ]
 
 
-def _unlinked(text: str) -> str:
+def unlinked(text: str) -> str:
     """*text* with no node separator, so no parser surface, anchored or not, can lift an unqualified id out of it."""
     return text.replace(_NODE_SEPARATOR, ':')
 
 
 def _inert(text: str) -> str:
     """*text* unlinked and on one line."""
-    return ' '.join(_unlinked(text).split())
+    return ' '.join(unlinked(text).split())
 
 
 def _run_log_dir(log_root: Path) -> Path:
     """A fresh directory under *log_root* for one run, so the lane's detect and confirm never share a log."""
     log_root.mkdir(parents=True, exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=f'{datetime.now(UTC):%Y%m%dT%H%M%SZ}-', dir=log_root))
+
+
+async def prepare_run(tree: Path, config: OrchestratorConfig, log_root: Path) -> Path | None:
+    """A fresh log directory under *log_root* for one run of *tree*, once the tree is provisioned
+    as the merge gate provisions its own (verify.py::_provision_main_tip_worktree); None, with
+    the failure printed, when the provision fails."""
+    log_dir = _run_log_dir(log_root)
+    if not await _provision_main_tip_worktree(tree, config, role='merge'):
+        print(
+            f'# verify_cold_preprovision_command failed in {tree}; no module ran '
+            '(see the orchestrator log for its output tail)',
+            flush=True,
+        )
+        return None
+    return log_dir
 
 
 async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path) -> int:
@@ -252,13 +267,8 @@ async def run_audit(tree: Path, config: OrchestratorConfig, log_root: Path) -> i
     no test, so the lane reads it as Unconfirmable. A tree with no module to audit is a
     failure, never a vacuous green. Each run's module logs go to a fresh directory under *log_root*.
     """
-    log_dir = _run_log_dir(log_root)
-    if not await _provision_main_tip_worktree(tree, config, role='merge'):
-        print(
-            f'# verify_cold_preprovision_command failed in {tree}; no module ran '
-            '(see the orchestrator log for its output tail)',
-            flush=True,
-        )
+    log_dir = await prepare_run(tree, config, log_root)
+    if log_dir is None:
         return 1
     started = time.monotonic()
     runs = [

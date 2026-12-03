@@ -272,6 +272,10 @@ class Registry:
         self._busy_timeout_ms = busy_timeout_ms
         self._clock = clock
 
+    @property
+    def path(self) -> Path:
+        return self._db_path
+
     async def view(self, keys: Iterable[UnitKey]) -> RegistryView:
         return await self.view_of((key.unit_id, key.key) for key in keys)
 
