@@ -29,7 +29,7 @@ import threading
 import time
 import warnings
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -295,11 +295,16 @@ class CallKind(enum.Enum):
 
 @dataclass(frozen=True)
 class CostfulCall:
-    """One intercepted call: what it was (*detail*) and the class it *required*."""
+    """One intercepted call: what it was (*detail*), the class it *required*, and where it came from.
+
+    *task* is the qualified name of the coroutine of the asyncio task that made
+    the call, or None outside any task.
+    """
 
     kind: CallKind
     detail: str
     required: CostClass
+    task: str | None = None
 
 
 class CostClassViolation(Exception):
@@ -401,10 +406,20 @@ def _charging_scope() -> _Scope | None:
     return stack[-1] if stack and stack[-1].observers else None
 
 
+def _calling_task() -> str | None:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return None
+    coroutine = None if task is None else task.get_coro()
+    return None if coroutine is None else getattr(coroutine, '__qualname__', type(coroutine).__qualname__)
+
+
 def _charge(scope: _Scope, call: CostfulCall | None) -> None:
     if call is not None:
+        located = replace(call, task=_calling_task())
         for observer in scope.observers:
-            observer(call)
+            observer(located)
 
 
 CallOf = Callable[..., CostfulCall | None]
@@ -753,21 +768,44 @@ class _CostClassPlugin:
 
 @dataclass
 class _CensusRecord:
+    """One item's census row: who it is, what it declared, how it ended, and every call charged to it.
+
+    The outcome is the first report that did not pass, with its phase; an item
+    that skipped measured nothing past the skip.
+    """
+
     item: pytest.Item
     calls: list[tuple[str, CostfulCall]] = field(default_factory=list)
+    outcome: str = 'passed'
+    outcome_phase: str | None = None
 
     def observe(self, call: CostfulCall, via: str) -> None:
         self.calls.append((via, call))
 
+    def settle(self, report: pytest.TestReport) -> None:
+        if self.outcome_phase is None and not report.passed:
+            self.outcome = 'xfailed' if report.skipped and hasattr(report, 'wasxfail') else report.outcome
+            self.outcome_phase = report.when
+
     def row(self) -> dict[str, object]:
+        item = self.item
+        callspec = getattr(item, 'callspec', None)
         required = max((call.required for _, call in self.calls), default=CostClass.SMALL)
         return {
-            'nodeid': self.item.nodeid,
-            'path': str(self.item.path),
-            'declared': item_cost_class(self.item).label,
+            'nodeid': item.nodeid,
+            'path': str(item.path),
+            'classes': [node.name for node in item.listchain() if isinstance(node, pytest.Class)],
+            'function': item.originalname if isinstance(item, pytest.Function) else item.name,
+            'callspec': None if callspec is None else callspec.id,
+            'declared': item_cost_class(item).label,
             'required': required.label,
+            'outcome': self.outcome,
+            'outcome_phase': self.outcome_phase,
             'calls': [
-                {'kind': call.kind.value, 'detail': call.detail, 'required': call.required.label, 'via': via}
+                {
+                    'kind': call.kind.value, 'detail': call.detail, 'required': call.required.label,
+                    'via': via, 'task': call.task,
+                }
                 for via, call in self.calls
             ],
         }
@@ -791,6 +829,8 @@ class _Census:
     def pytest_runtest_makereport(self, item: pytest.Item) -> Generator[None, pytest.TestReport, pytest.TestReport]:
         report = yield
         record = item.stash.get(_CENSUS_RECORD, None)
+        if record is not None:
+            record.settle(report)
         if record is not None and report.when == 'teardown':
             worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
             with (self.census_dir / f'{worker}-{os.getpid()}.jsonl').open('a', encoding='utf-8') as sink:

@@ -15,6 +15,7 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import _repo_root as _repo_root
 from shared.pytest_mark_grammar import (
@@ -27,8 +28,45 @@ from df_pytest_cost_class import CostClass, declared_cost_class
 
 REPO_ROOT = _repo_root.REPO_ROOT
 _TWO_PART_PACKAGES = frozenset({'tests/scripts', 'tests/repo_guards', 'scripts/tests'})
-Row = Mapping[str, object]
+UNMEASURED = 'unmeasured'
+Row = Mapping[str, Any]
 Summary = dict[str, dict[str, dict[str, int]]]
+
+
+@dataclass(frozen=True, order=True)
+class FunctionRef:
+    """A test function in its file: the classes enclosing it, outermost first, and its name."""
+
+    classes: tuple[str, ...]
+    name: str
+
+    def __str__(self) -> str:
+        return '::'.join((*self.classes, self.name))
+
+
+@dataclass(frozen=True)
+class ItemRef:
+    """One censused item: its file, its function, and its parametrize id when it has one."""
+
+    path: Path
+    function: FunctionRef
+    callspec: str | None
+
+    @classmethod
+    def of(cls, row: Row) -> ItemRef:
+        return cls(Path(row['path']), FunctionRef(tuple(row['classes']), row['function']), row['callspec'])
+
+    def __str__(self) -> str:
+        suffix = '' if self.callspec is None else f'[{self.callspec}]'
+        return f'{self.path}::{self.function}{suffix}'
+
+
+@dataclass(frozen=True)
+class Seen:
+    """What the census saw of one item over every row naming it: its class, and whether any run measured it."""
+
+    cost_class: CostClass
+    measured: bool
 
 
 def read_rows(census_dir: Path) -> list[Row]:
@@ -44,20 +82,17 @@ def _cost_class(label: object) -> CostClass:
     return CostClass[str(label).upper()]
 
 
-def _item_classes(rows: Iterable[Row]) -> dict[tuple[Path, str], CostClass]:
-    """Each item's class, the MAX of what it declared and required, over every row naming it."""
-    classes: dict[tuple[Path, str], CostClass] = {}
+def seen_items(rows: Iterable[Row]) -> dict[ItemRef, Seen]:
+    """Each item's class (the MAX of what it declared and required) and whether a run that did not skip it saw it."""
+    items: dict[ItemRef, Seen] = {}
     for row in rows:
-        key = (Path(str(row['path'])), _without_xdist_group(str(row['nodeid'])).split('::', 1)[-1])
-        cost_class = max(_cost_class(row['declared']), _cost_class(row['required']))
-        classes[key] = max(classes.get(key, CostClass.SMALL), cost_class)
-    return classes
-
-
-def _without_xdist_group(nodeid: str) -> str:
-    """*nodeid* without the ``@<group>`` suffix ``--dist loadgroup`` appends to an xdist_group item."""
-    head, at, group = nodeid.rpartition('@')
-    return head if at and group and not any(char in group for char in '[]:/') else nodeid
+        item = ItemRef.of(row)
+        now = Seen(max(_cost_class(row['declared']), _cost_class(row['required'])), row['outcome'] != 'skipped')
+        before = items.get(item)
+        items[item] = now if before is None else Seen(
+            max(before.cost_class, now.cost_class), before.measured or now.measured,
+        )
+    return items
 
 
 def package_of(path: Path, repo_root: Path) -> str:
@@ -67,26 +102,39 @@ def package_of(path: Path, repo_root: Path) -> str:
 
 
 def summarize(rows: Iterable[Row], *, repo_root: Path = REPO_ROOT) -> Summary:
-    """Per package, how many items and files fall in each class (a file's class is its items' MAX)."""
-    items = _item_classes(rows)
-    files: dict[Path, CostClass] = {}
-    for (path, _), cost_class in items.items():
-        files[path] = max(files.get(path, CostClass.SMALL), cost_class)
+    """Per package, how many items and files fall in each class, and how many skipped in every run.
+
+    A skipped item measured nothing, so it counts as unmeasured, never as small.
+    A file's class is the MAX over its measured items; a file with none is unmeasured.
+    """
+    items = seen_items(rows)
+    files: dict[Path, CostClass | None] = {}
+    for item, seen in items.items():
+        before = files.get(item.path)
+        if seen.measured:
+            files[item.path] = seen.cost_class if before is None else max(before, seen.cost_class)
+        else:
+            files.setdefault(item.path, None)
     summary: Summary = {}
-    for unit, counted in (('items', [path for path, _ in items]), ('files', list(files))):
-        classes = list(items.values()) if unit == 'items' else list(files.values())
-        for path, cost_class in zip(counted, classes, strict=True):
-            package = summary.setdefault(package_of(path, repo_root), _empty_counts())
-            package[cost_class.label][unit] += 1
+    for item, seen in items.items():
+        column = seen.cost_class.label if seen.measured else UNMEASURED
+        summary.setdefault(package_of(item.path, repo_root), _empty_counts())[column]['items'] += 1
+    for path, cost_class in files.items():
+        column = UNMEASURED if cost_class is None else cost_class.label
+        summary.setdefault(package_of(path, repo_root), _empty_counts())[column]['files'] += 1
     return summary
 
 
+def _columns() -> list[str]:
+    return [*(cost_class.label for cost_class in CostClass), UNMEASURED]
+
+
 def _empty_counts() -> dict[str, dict[str, int]]:
-    return {cost_class.label: {'items': 0, 'files': 0} for cost_class in CostClass}
+    return {column: {'items': 0, 'files': 0} for column in _columns()}
 
 
 def render_table(summary: Summary) -> str:
-    labels = [cost_class.label for cost_class in CostClass]
+    labels = _columns()
     lines = ['package'.ljust(20) + ''.join(f'{label} items/files'.rjust(22) for label in labels)]
     for package in sorted(summary):
         cells = (f"{summary[package][label]['items']}/{summary[package][label]['files']}" for label in labels)
@@ -94,13 +142,12 @@ def render_table(summary: Summary) -> str:
     return '\n'.join(lines)
 
 
-def needs_by_file(rows: Iterable[Row]) -> dict[Path, dict[str, CostClass]]:
+def needs_by_file(items: Mapping[ItemRef, Seen]) -> dict[Path, dict[FunctionRef, CostClass]]:
     """Per file, the class each test function needs: parametrized cases fold into their function."""
-    needs: dict[Path, dict[str, CostClass]] = {}
-    for (path, name), cost_class in _item_classes(rows).items():
-        function = name.split('[', 1)[0]
-        file_needs = needs.setdefault(path, {})
-        file_needs[function] = max(file_needs.get(function, CostClass.SMALL), cost_class)
+    needs: dict[Path, dict[FunctionRef, CostClass]] = {}
+    for item, seen in items.items():
+        file_needs = needs.setdefault(item.path, {})
+        file_needs[item.function] = max(file_needs.get(item.function, CostClass.SMALL), seen.cost_class)
     return needs
 
 
@@ -116,7 +163,7 @@ class Edit:
 @dataclass(frozen=True)
 class MarkPlan:
     edits: tuple[Edit, ...]
-    unlocated: tuple[str, ...]
+    unlocated: tuple[FunctionRef, ...]
 
 
 def apply_edits(source: str, edits: Iterable[Edit]) -> str:
@@ -160,18 +207,17 @@ Owner = ast.ClassDef
 Function = ast.FunctionDef | ast.AsyncFunctionDef
 
 
-def _locate(tree: ast.Module, name: str) -> tuple[list[Owner], Function] | None:
-    *class_names, function_name = name.split('::')
+def _locate(tree: ast.Module, function_ref: FunctionRef) -> tuple[list[Owner], Function] | None:
     body: list[ast.stmt] = tree.body
     owners: list[Owner] = []
-    for class_name in class_names:
+    for class_name in function_ref.classes:
         owner = next((n for n in body if isinstance(n, ast.ClassDef) and n.name == class_name), None)
         if owner is None:
             return None
         owners.append(owner)
         body = owner.body
     function = next(
-        (n for n in body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name == function_name),
+        (n for n in body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) and n.name == function_ref.name),
         None,
     )
     return None if function is None else (owners, function)
@@ -182,7 +228,7 @@ def _item_marks(owners: list[Owner], function: Function) -> list[str]:
     return names + _mark_names(function.decorator_list)
 
 
-def _module_class(needs: Mapping[str, CostClass]) -> CostClass:
+def _module_class(needs: Mapping[FunctionRef, CostClass]) -> CostClass:
     """Off-gate at module level only when EVERY item is; otherwise medium when any item needs exactly medium."""
     lowest = min(needs.values(), default=CostClass.SMALL)
     if lowest >= CostClass.LARGE:
@@ -190,7 +236,7 @@ def _module_class(needs: Mapping[str, CostClass]) -> CostClass:
     return CostClass.MEDIUM if CostClass.MEDIUM in needs.values() else CostClass.SMALL
 
 
-def plan_marks(text: str, needs: Mapping[str, CostClass]) -> MarkPlan:
+def plan_marks(text: str, needs: Mapping[FunctionRef, CostClass]) -> MarkPlan:
     """The edits that give each test function in *text* at least the class *needs* names for it."""
     source = _Source(text)
     module_declared = declared_cost_class(_mark_names(pytestmark_elements(source.tree.body)))
@@ -270,8 +316,12 @@ def _import_insertion_offset(source: _Source) -> int:
 
 
 def _apply_census(census_dir: Path, *, dry_run: bool) -> int:
+    """Mark every censused file; list each item no run measured, and fail on any test it cannot find."""
+    items = seen_items(read_rows(census_dir))
+    for item in sorted((item for item, seen in items.items() if not seen.measured), key=str):
+        print(f'unmeasured: {item} skipped in every census run, so its class is unknown')
     unlocated = 0
-    for path, needs in sorted(needs_by_file(read_rows(census_dir)).items()):
+    for path, needs in sorted(needs_by_file(items).items()):
         if not path.is_file():
             print(f'missing: {path}')
             unlocated += 1

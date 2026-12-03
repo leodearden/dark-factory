@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from nested_pytest_session import run_nested_pytest
@@ -241,23 +242,82 @@ def test_the_census_writes_one_row_per_executed_item_under_every_mode(
         'def test_quiet():\n    pass',
     ))
     inner.runpytest_inprocess().assert_outcomes(passed=2)
-    rows = {
-        row['nodeid'].rsplit('::', 1)[-1]: row
-        for path in census.glob('*.jsonl')
-        for row in map(json.loads, path.read_text().splitlines())
-    }
+    rows = _census_rows(census)
     assert set(rows) == {'test_costly', 'test_quiet'}
-    spawn = {'kind': 'spawn', 'detail': 'true', 'required': 'medium'}
-    assert rows['test_costly'] | {'calls': None} == {
-        'nodeid': f'{test_file.name}::test_costly', 'path': str(test_file),
+    spawn = {'kind': 'spawn', 'detail': 'true', 'required': 'medium', 'task': None}
+    identity = {'classes': [], 'callspec': None, 'outcome': 'passed', 'outcome_phase': None}
+    assert rows['test_costly'] | {'calls': None} == identity | {
+        'nodeid': f'{test_file.name}::test_costly', 'path': str(test_file), 'function': 'test_costly',
         'declared': 'medium', 'required': 'medium', 'calls': None,
     }
     assert sorted(rows['test_costly']['calls'], key=lambda call: call['via']) == [
         spawn | {'via': 'call'}, spawn | {'via': 'fixture:tree'}, spawn | {'via': 'setup'},
     ]
-    assert rows['test_quiet'] | {'nodeid': None} == {
-        'nodeid': None, 'path': str(test_file), 'declared': 'small', 'required': 'small', 'calls': [],
+    assert rows['test_quiet'] == identity | {
+        'nodeid': f'{test_file.name}::test_quiet', 'path': str(test_file), 'function': 'test_quiet',
+        'declared': 'small', 'required': 'small', 'calls': [],
     }
+
+
+def _census_rows(census: Path) -> dict[str, dict[str, Any]]:
+    """Each census row keyed by its function name and parametrize id, read from structured fields."""
+    rows = (row for path in census.glob('*.jsonl') for row in map(json.loads, path.read_text().splitlines()))
+    return {row['function'] + (f"[{row['callspec']}]" if row['callspec'] else ''): row for row in rows}
+
+
+@pytest.fixture
+def census(inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    directory = tmp_path / 'census'
+    monkeypatch.setenv(MODE_ENV, 'off')
+    monkeypatch.setenv(CENSUS_ENV, str(directory))
+    return directory
+
+
+def test_the_census_records_how_each_item_ended_and_in_which_phase(inner: pytest.Pytester, census: Path) -> None:
+    inner.makepyfile(test_census=_module(
+        "@pytest.mark.skip(reason='not here')\ndef test_skipped_at_setup():\n    pass",
+        f"def test_skipped_mid_call():\n    {_SPAWN}\n    pytest.skip('not here')",
+        'def test_failed():\n    assert False',
+        "@pytest.mark.xfail(reason='known')\ndef test_xfailed():\n    assert False",
+        'def test_passed():\n    pass',
+    ))
+    inner.runpytest_inprocess().assert_outcomes(passed=1, failed=1, skipped=2, xfailed=1)
+    ended = {name: (row['outcome'], row['outcome_phase']) for name, row in _census_rows(census).items()}
+    assert ended == {
+        'test_skipped_at_setup': ('skipped', 'setup'),
+        'test_skipped_mid_call': ('skipped', 'call'),
+        'test_failed': ('failed', 'call'),
+        'test_xfailed': ('xfailed', 'call'),
+        'test_passed': ('passed', None),
+    }
+
+
+def test_the_census_names_each_item_by_class_chain_function_and_callspec(
+    inner: pytest.Pytester, census: Path,
+) -> None:
+    inner.makepyfile(test_census=_module(
+        "class TestOuter:\n    class TestInner:\n"
+        "        @pytest.mark.parametrize('x', ['a', 'b'])\n        def test_m(self, x):\n            pass",
+    ))
+    inner.runpytest_inprocess().assert_outcomes(passed=2)
+    rows = _census_rows(census)
+    assert {name: (row['classes'], row['function']) for name, row in rows.items()} == {
+        'test_m[a]': (['TestOuter', 'TestInner'], 'test_m'),
+        'test_m[b]': (['TestOuter', 'TestInner'], 'test_m'),
+    }
+
+
+def test_the_census_names_the_asyncio_task_each_call_came_from(inner: pytest.Pytester, census: Path) -> None:
+    inner.makepyfile(test_census=_module(
+        'import asyncio',
+        f'async def helper():\n    {_SPAWN}',
+        f'@pytest.mark.asyncio\nasync def test_tasks():\n    {_SPAWN}\n    await asyncio.create_task(helper())',
+        f'def test_sync():\n    {_SPAWN}',
+    ))
+    inner.runpytest_inprocess().assert_outcomes(passed=2)
+    rows = _census_rows(census)
+    assert [call['task'] for call in rows['test_tasks']['calls']] == ['test_tasks', 'helper']
+    assert [call['task'] for call in rows['test_sync']['calls']] == [None]
 
 
 _OBSERVING_CONFTEST = _ARMING_CONFTEST + (

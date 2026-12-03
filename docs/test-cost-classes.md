@@ -79,8 +79,14 @@ afterwards: code under test often wraps spawns in `except Exception`.
 
 Stated residuals, which the raiser does not see:
 
-- calls made on threads other than the test's own (thread locality keeps the
-  charge deterministic: a session poller is never billed to whichever test runs);
+- calls made on threads other than the test's own, so a session poller is never
+  billed to whichever test happens to run;
+- calls that an asyncio task other than the test's own makes on the test's
+  thread, unless the event loop happens to run them inside the test's setup or
+  call. A background task the test never awaits is charged by scheduling, not
+  deterministically, so stub its side effect in the test. The census names the
+  coroutine of the task behind each call (`task`), which makes such a charge
+  visible;
 - names bound before arming, such as `from time import sleep` or
   `from asyncio import sleep`;
 - multiprocessing's spawn and forkserver contexts;
@@ -153,6 +159,14 @@ uv run --project shared python scripts/cost_class_census.py apply /tmp/census --
 `summarize` prints the per-package item and file counts by class (`--json` for
 JSON). `apply` marks each test with the class it needs, never lowering a
 declared class, and reports any test it could not locate.
+
+Each row names its test by structured fields (`path`, `classes`, `function`,
+`callspec`) and records how it ended (`outcome`, `outcome_phase`). Each call
+carries the phase or fixture it came through (`via`) and the asyncio task
+behind it (`task`). A test that skipped measured nothing. `summarize` counts it
+as `unmeasured`, never as small, and `apply` lists it. Read what each one spawns
+before leaving it unmarked: an environment skip, such as a sandbox with no
+writable `/var/tmp`, hides a cost the gate host will see.
 
 ## Not built yet
 
