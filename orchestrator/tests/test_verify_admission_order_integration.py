@@ -572,6 +572,8 @@ class TestPlanEvent:
         assert p_result.admission_legs is not None and q_result.admission_legs is not None
         assert len(p_result.admission_legs) == 6
         [q_leg] = q_result.admission_legs
+        p_leg_of = {leg.module: leg for leg in p_result.admission_legs}
+        assert _at(q_leg.arrived_at) < min(_at(p_leg_of['p5'].arrived_at), _at(p_leg_of['p6'].arrived_at))
         assert max(_at(leg.granted_at) for leg in p_result.admission_legs) < _at(q_leg.granted_at)
 
     async def test_a_file_scoped_leg_records_its_scope_kind(self, tmp_path):
