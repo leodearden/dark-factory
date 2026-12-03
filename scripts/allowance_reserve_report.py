@@ -133,6 +133,11 @@ def _text(details: Mapping[str, object], key: str) -> str | None:
     return None if value is None else str(value)
 
 
+def _number(details: Mapping[str, object], key: str) -> float | None:
+    value = details.get(key)
+    return float(value) if isinstance(value, int | float) and not isinstance(value, bool) else None
+
+
 def _instant(details: Mapping[str, object], key: str) -> datetime | None:
     value = details.get(key)
     if not isinstance(value, str):
@@ -245,6 +250,37 @@ class DriftRow:
 
 
 @dataclass(frozen=True)
+class ServedRow:
+    """One call on the reserve that settled in its protected window (reserve_served)."""
+
+    store: str
+    project_id: str
+    tier: str | None
+    kind: str | None
+    role: str | None
+    task_id: str | None
+    cost_usd: float | None
+    created_at: datetime
+
+    @classmethod
+    def of(cls, row: EventRow) -> ServedRow:
+        return cls(
+            store=row.store,
+            project_id=_text(row.details, 'project_id') or row.project_id or row.store,
+            tier=_text(row.details, 'tier'),
+            kind=_text(row.details, 'kind'),
+            role=_text(row.details, 'role'),
+            task_id=_text(row.details, 'task_id'),
+            cost_usd=_number(row.details, 'cost_usd'),
+            created_at=row.created_at,
+        )
+
+    @property
+    def group(self) -> str:
+        return ' / '.join(part or '-' for part in (self.project_id, self.tier, self.kind, self.role))
+
+
+@dataclass(frozen=True)
 class InvocationRow:
     """One call on the reserve account, from the invocations table."""
 
@@ -295,6 +331,7 @@ class StoreReading:
     configs: tuple[ConfigRow, ...]
     caps: tuple[CapRow, ...]
     drifts: tuple[DriftRow, ...]
+    served: tuple[ServedRow, ...]
     invocations: tuple[InvocationRow, ...]
 
 
@@ -313,6 +350,7 @@ def read_store(store: Store, configs: Sequence[ConfigRow], account: str, lower: 
         configs=tuple(configs),
         caps=tuple(CapRow.of(row) for row in reserve if row.event_type == CAP_HIT),
         drifts=tuple(DriftRow.of(row) for row in reserve if row.event_type == AccountEvent.SCHEDULE_DRIFT),
+        served=tuple(ServedRow.of(row) for row in reserve if row.event_type == AccountEvent.SERVED),
         invocations=tuple(invocations),
     )
 
@@ -446,6 +484,9 @@ class Report:
             row for reading in self.readings for row in reading.invocations if week.holds(row.completed_at)
         ]
 
+    def served(self, week: Week) -> list[ServedRow]:
+        return [row for reading in self.readings for row in reading.served if week.holds(row.created_at)]
+
 
 def build_report(stores: Sequence[Store], weeks: int, now: datetime) -> Report:
     configs: dict[Store, list[ConfigRow]] = {}
@@ -467,13 +508,36 @@ def build_report(stores: Sequence[Store], weeks: int, now: datetime) -> Report:
     return Report(now, choice, reported, tuple(readings), tuple(unreadable))
 
 
-def _grouped(rows: Iterable[Row], key: Callable[[Row], str], amount: Callable[[Row], float]) -> dict[str, tuple[int, float]]:
-    """Calls and total amount per key, sorted by key."""
-    totals: dict[str, tuple[int, float]] = defaultdict(lambda: (0, 0.0))
+@dataclass(frozen=True)
+class Tally:
+    """Calls, their recorded dollars, and how many recorded no cost."""
+
+    calls: int = 0
+    usd: float = 0.0
+    unknown: int = 0
+
+    def add(self, cost_usd: float | None) -> Tally:
+        if cost_usd is None:
+            return Tally(self.calls + 1, self.usd, self.unknown + 1)
+        return Tally(self.calls + 1, self.usd + cost_usd, self.unknown)
+
+    def __str__(self) -> str:
+        unknown = f' ({self.unknown} with no recorded cost)' if self.unknown else ''
+        return f'{calls(self.calls)}, {usd(self.usd)}{unknown}'
+
+
+def tally_by(rows: Iterable[Row], key: Callable[[Row], str], cost: Callable[[Row], float | None]) -> dict[str, Tally]:
+    """A tally per key, sorted by key."""
+    tallies: dict[str, Tally] = defaultdict(Tally)
     for row in rows:
-        count, total = totals[key(row)]
-        totals[key(row)] = (count + 1, total + amount(row))
-    return dict(sorted(totals.items()))
+        tallies[key(row)] = tallies[key(row)].add(cost(row))
+    return dict(sorted(tallies.items()))
+
+
+def render_tallies(heading: str, tallies: Mapping[str, Tally]) -> list[str]:
+    if not tallies:
+        return [heading, f'  {calls(0)}']
+    return [heading, *(f'  {key}: {tally}' for key, tally in tallies.items())]
 
 
 def render_limit(report: Report, week: Week) -> str:
@@ -497,10 +561,23 @@ def render_limit(report: Report, week: Week) -> str:
 
 
 def render_spend_by_project(report: Report, week: Week) -> list[str]:
-    totals = _grouped(report.invocations(week), key=lambda row: row.project_id, amount=lambda row: row.cost_usd)
-    lines = [f'Recorded spend on {report.account} by project (dollars as billed):']
-    lines += [f'  {project}: {calls(count)}, {usd(total)}' for project, (count, total) in totals.items()]
-    return lines if totals else [*lines, '  none']
+    tallies = tally_by(report.invocations(week), key=lambda row: row.project_id, cost=lambda row: row.cost_usd)
+    return render_tallies(f'Recorded spend on {report.account} by project (dollars as billed):', tallies)
+
+
+def render_spend_by_window(report: Report, week: Week) -> list[str]:
+    served = tally_by(report.served(week), key=lambda row: row.group, cost=lambda row: row.cost_usd)
+    released = tally_by(
+        (row for row in report.invocations(week) if row.completed_at >= week.release_at),
+        key=lambda row: row.project_id,
+        cost=lambda row: row.cost_usd,
+    )
+    return [
+        *render_tallies(
+            f'Protected window on {report.account} (reserve_served, by project / tier / kind / role):', served
+        ),
+        *render_tallies(f'Release window on {report.account} (invocations, by project):', released),
+    ]
 
 
 def render_banners(report: Report, week: Week) -> list[str]:
@@ -523,6 +600,7 @@ def render_week(report: Report, week: Week) -> list[str]:
         render_limit(report, week),
         *render_spend_by_project(report, week),
         *render_banners(report, week),
+        *render_spend_by_window(report, week),
     ]
 
 
