@@ -36,7 +36,8 @@ class _CountingBuild:
 
 def _session(*items: object, collectonly: bool = False) -> pytest.Session:
     options = {'collectonly': collectonly}
-    config = SimpleNamespace(getoption=lambda name: options[name])
+    unarmed = SimpleNamespace(get_plugin=lambda name: None)
+    config = SimpleNamespace(getoption=lambda name: options[name], pluginmanager=unarmed)
     return cast(
         pytest.Session,
         SimpleNamespace(items=list(items), config=config, stash=pytest.Stash()),

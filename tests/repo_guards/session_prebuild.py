@@ -20,6 +20,8 @@ from typing import Generic, NoReturn, TypeVar
 
 import pytest
 
+from df_pytest_cost_class import charge_to_fixture
+
 T = TypeVar('T')
 
 
@@ -66,7 +68,8 @@ class SessionPrebuild(Generic[T]):
         Nothing is built under ``--collect-only``, where no item will run. A
         build that raises is captured for :meth:`result` to re-raise, so every
         consumer sees the setup error the lazy fixture used to raise and the
-        build is never retried.
+        build is never retried. Its cost is charged to every item requesting
+        the fixture, as a lazily built session fixture's would be.
         """
         if session.config.getoption('collectonly'):
             return
@@ -76,7 +79,8 @@ class SessionPrebuild(Generic[T]):
         ):
             return
         try:
-            outcome: _Built[T] | _Failed = _Built(self._build())
+            with charge_to_fixture(session.config, self.fixture_name):
+                outcome: _Built[T] | _Failed = _Built(self._build())
         except Exception as exc:
             outcome = _Failed(exc, exc.__traceback__)
         session.stash[self._key] = outcome
