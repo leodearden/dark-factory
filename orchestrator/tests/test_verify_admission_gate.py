@@ -418,6 +418,44 @@ class TestArrivalOrder:
 
         assert legs.granted == ['H', 'A', 'B', 'C']
 
+    async def test_a_plans_later_leg_queued_before_a_turn_frees_is_granted_ahead_of_a_later_plan(
+        self, tmp_path,
+    ):
+        legs = _Legs(tmp_path, _policy())
+        plan_p = AdmissionPlan.begin(role='task', task_id='P')
+        p1 = plan_p.request(module='p1', scope_kind=None)
+        p2 = plan_p.request(module='p2', scope_kind=None)
+        q = _request('q')
+        await legs.hold('p1', p1)
+        await legs.queue('q', q)
+        await legs.queue('p2', p2)
+
+        legs.release('p1')
+        await legs.finish()
+
+        assert legs.granted == ['p1', 'p2', 'q']
+
+    async def test_a_turn_that_frees_before_a_plans_next_leg_arrives_goes_to_a_later_plan(
+        self, tmp_path,
+    ):
+        legs = _Legs(tmp_path, _policy())
+        plan_p = AdmissionPlan.begin(role='task', task_id='P')
+        p1 = plan_p.request(module='p1', scope_kind=None)
+        p2 = plan_p.request(module='p2', scope_kind=None)
+        q = _request('q')
+        await legs.hold('p1', p1)
+        await legs.queue('q', q, hold=True)
+
+        legs.release('p1')
+        await _until(lambda: 'q' in legs.granted, watching=legs.tasks['q'])
+        await legs.queue('p2', p2)
+
+        assert _queued_modules(legs) == ['p2']
+        legs.release('q')
+        await legs.finish()
+
+        assert legs.granted == ['p1', 'q', 'p2']
+
     async def test_unordered_grants_every_permutation(self, tmp_path):
         seen: set[tuple[str, ...]] = set()
         all_orders = set(itertools.permutations('ABC'))
