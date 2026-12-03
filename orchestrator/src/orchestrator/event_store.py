@@ -1028,6 +1028,34 @@ class EventType(StrEnum):
     # instead of `sample`.
     dispatch_deferred = 'dispatch_deferred'
 
+    # The allowance reserve held back dispatch this tick (task 10431,
+    # plans/allowance-reserve-by-account-prd.md §6.4): every task that passed
+    # every eligibility gate but whose agent calls the gate would refuse now,
+    # because the only open account is the reserve in its protected window.
+    # A held task the landed consults gate is driven to done instead, and is
+    # not counted.  Emitted at most once per ``acquire_next`` tick, and only when
+    # the tick held at least one task; scheduler-scoped, so task_id is None.
+    # data keys: {held, tiers, task_ids, release_at}
+    #   held:       the number of distinct tasks held (int)
+    #   tiers:      {tier: count} of the held tasks' reserve tiers
+    #   task_ids:   the held task ids, sorted
+    #   release_at: ISO instant of the earliest release among the holds
+    dispatch_reserve_hold = 'dispatch_reserve_hold'
+
+    # The run loop waited for a general run slot while agent calls waited on
+    # the allowance reserve, each holding its task's slot (task 10431,
+    # reserve_slot_wait.py).  Emitted once per wait, when the first tick with a
+    # general slot free ends it, and only for a wait of more than a minute in
+    # which at least one call was seen waiting on the reserve.  task_id is the
+    # task that tick picked, or None.
+    # data keys: {waited_secs, reserve_waiters, slots, tier, outcome}
+    #   waited_secs:     how long no general slot was free (int seconds)
+    #   reserve_waiters: the most calls seen waiting on the reserve meanwhile
+    #   slots:           config.max_concurrent_tasks
+    #   tier:            the picked task's reserve tier, or None
+    #   outcome:         started | put_back | nothing_picked
+    reserve_slot_wait = 'reserve_slot_wait'
+
     # Per-tick latency breakdown for Scheduler.acquire_next, emitted once at
     # the END of every tick (including the ones that dispatch nothing) from a
     # `finally`, so a tick that short-circuits out of the phase loop is

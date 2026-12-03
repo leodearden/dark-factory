@@ -31,7 +31,7 @@ from escalation.grant_delivery import (
 from escalation.models import DeliveredCheckOwner, Escalation, cascade_parent_id
 from escalation.pins import classify_pins
 from shared import delivered_check_polarity
-from shared.account_reserve import WorkClass, WorkKind
+from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
 from shared.cli_invoke import (
     AllAccountsCappedException,
@@ -240,6 +240,22 @@ from orchestrator.recovery_emission import (
 )
 from orchestrator.recovery_pins import records_pin_recovery
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick, reserve_refusal
+from orchestrator.reserve_slot_wait import (
+    SLOT_WAIT_SENTINEL,
+    SlotWait,
+    SlotWaitOutcome,
+    slot_wait_escalation,
+    slot_wait_event_data,
+    slot_wait_root_cause,
+)
+from orchestrator.reserve_work_class import (
+    RESERVE_TIER_GUARD_ROLE,
+    RESERVE_TIER_NAMES_SENTINEL,
+    admit_tiers_problem,
+    reserve_tier_names_escalation,
+    reserve_tier_names_root_cause,
+)
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
@@ -251,6 +267,7 @@ from orchestrator.scheduler import (
     SchedulerCallbacks,
     SetTaskStatusRejected,
     StaleEvidenceRejection,
+    TaskAssignment,
 )
 from orchestrator.sentinel_l1 import file_sentinel_l1, resolve_sentinel_l1
 from orchestrator.service_restart import (
@@ -1775,6 +1792,9 @@ class Harness:
         #   - read_pending_escalations_by_task (task 8073): one pending
         #     escalation-store read per consult, through the bound method so
         #     the late-wired self._escalation_queue is honoured.
+        #   - allowance_reserve_refusal (task 10431): the usage gate's reserve
+        #     refusal of a task's class, through the bound method so the gate
+        #     built below (and a test-replaced self.usage_gate) is honoured.
         self.scheduler = Scheduler(
             config,
             callbacks=SchedulerCallbacks(
@@ -1790,6 +1810,7 @@ class Harness:
                 suppress_blocked_write=self._is_action_teardown_task,
                 read_already_landed_tick_view=self._read_already_landed_tick_view,
                 read_pending_escalations_by_task=self._read_pending_escalations_by_task,
+                allowance_reserve_refusal=self._allowance_reserve_refusal,
             ),
             override_store=OverrideStore.from_config(config),
             park_eviction_store=ParkEvictionRequestStore.from_config(config),
@@ -1986,8 +2007,10 @@ class Harness:
         # Slot and review-checkpoint tasks still running.  Each task removes
         # itself from its done-callback, so the set is never rebound.
         self._live_tasks: set[asyncio.Task] = set()
-        # True only while the run-forever idle branch sleeps between polls:
-        # the one quiet window a polite service restart may use.
+        # True only while the run loop idles with nothing to start: the
+        # run-forever idle branch between polls, or a poll in which the
+        # allowance reserve holds every task back.  The one quiet window a
+        # polite service restart may use.
         self._idle_poll_sleeping = False
         self._task_modules: dict[str, list[str]] = {}  # task_id -> modules
 
@@ -2042,6 +2065,14 @@ class Harness:
         # "Idle — polling" INFO emitted when a drained queue produced no work.
         self._until_idle: bool = False
         self._last_idle_poll_log: float = 0.0
+        # Allowance-reserve throttle (task 10431): the "dispatch held" INFO.
+        self._last_reserve_hold_log: float = float('-inf')
+        # The wall clock that times the loop's wait for a run slot behind
+        # reserve waiters (reserve_slot_wait.py); tests set the reserve's clock.
+        self.slot_wait_clock: Callable[[], datetime] = functools.partial(datetime.now, UTC)
+        # Why this process made the gate's reserve inert at startup, or None
+        # (set in run(), filed by the '1c0-reserve-tiers' startup step).
+        self._reserve_tier_problem: str | None = None
         # Reason captured by _load_persisted_scheduler_pause() at run() startup,
         # filed as a (deduped) L1 escalation once the escalation queue exists.
         self._restored_pause_reason: str | None = None
@@ -2764,9 +2795,10 @@ class Harness:
     async def _run_stale_service_restart_pass(self) -> None:
         """``pass_fn`` for the stale-service-restart service.
 
-        ``agents_idle`` is True only while the idle branch sleeps with nothing
-        live — never during startup recovery, a full review, a dispatch tick
-        or a mid-run reconcile.  An owed force-fire ignores it (see
+        ``agents_idle`` is True only while the loop idles with nothing live
+        (``_idle_poll_sleeping``) — never during startup recovery, a full
+        review, a dispatch tick or a mid-run reconcile.  An owed force-fire
+        ignores it (see
         ``StaleServiceRestartCoordinator.maybe_restart``).  Nothing fires once
         shutdown has begun.
         """
@@ -2923,6 +2955,9 @@ class Harness:
         except Exception:
             logger.warning('Failed to create cost store', exc_info=True)
 
+        # Before the reserve_config row is written, so it records the state.
+        self._reserve_tier_problem = self._invalidate_reserve_on_unknown_tiers()
+
         # Wire cost store into usage gate for cap/failover/resume events
         if self.usage_gate and self.cost_store:
             self.usage_gate._project_id = self.config.fused_memory.project_id
@@ -2970,6 +3005,7 @@ class Harness:
                     functools.partial(self._file_dirty_tree_escalation, force_dirty_start),
                 ),
                 StartupStep('1c0-config-keys', self._file_config_unknown_keys_escalation),
+                StartupStep('1c0-reserve-tiers', self._file_reserve_tier_names_escalation),
                 StartupStep('1c0', self._rehydrate_merge_halt),
                 StartupStep('1c0a', recover_pending_merges),
                 StartupStep(
@@ -3115,10 +3151,13 @@ class Harness:
                 self.config.main_health_fix_reserved_slots,
             )
 
+            slot_wait: SlotWait | None = None
             while True:
                 # A slot is taken before a task is picked, so no picked task
                 # holds its module locks while waiting for one (task 8480).
                 scope = slots.free_scope()
+                if scope is not DispatchScope.ANY:
+                    slot_wait = self._observe_slot_wait(slot_wait)
                 if scope is None:
                     await self._wait_for_slot_turnover()
                     continue
@@ -3130,8 +3169,12 @@ class Harness:
                 await self._enforce_cost_ceilings()
 
                 assignment = await self.scheduler.acquire_next(scope)
+                ended_wait = None
+                if scope is DispatchScope.ANY:
+                    ended_wait, slot_wait = slot_wait, None
 
                 if assignment is None:
+                    self._end_slot_wait(ended_wait, None, SlotWaitOutcome.NOTHING_PICKED)
                     if not self._live_tasks:
                         if self.scheduler.is_paused:
                             # Paused ≠ done.  acquire_next() returns None while
@@ -3156,6 +3199,8 @@ class Harness:
                                 )
                                 self._last_paused_idle_log = now
                             await asyncio.sleep(_PAUSED_IDLE_POLL_SECS)
+                            continue
+                        if await self._idle_while_reserve_holds():
                             continue
                         # Before treating as "all done", sweep stranded
                         # in-progress.  Tasks stranded by transient backend
@@ -3229,16 +3274,23 @@ class Harness:
                         await self._wait_for_slot_turnover()
                     continue
 
-                sem = await slots.claim(scope, assignment.task)
+                lease = SlotLease(
+                    assignment.task_id, self.scheduler, await slots.claim(scope, assignment.task),
+                )
+                put_back = self._put_back_if_reserve_holds(assignment, lease)
+                self._end_slot_wait(
+                    ended_wait, assignment,
+                    SlotWaitOutcome.PUT_BACK if put_back else SlotWaitOutcome.STARTED,
+                )
+                if put_back:
+                    continue
                 if scope is DispatchScope.MAIN_HEALTH_FIX:
                     logger.info(
                         'Task %s dispatched on the main-health-fix reserved run '
                         'slot: every general run slot is held',
                         assignment.task_id,
                     )
-                self._launch_slot(
-                    assignment, SlotLease(assignment.task_id, self.scheduler, sem), task_reports,
-                )
+                self._launch_slot(assignment, lease, task_reports)
 
             self._compute_tallies(task_reports)
 
@@ -10192,11 +10244,6 @@ class Harness:
             project_id = self.config.fused_memory.project_id
             signature = config_unknown_keys_signature(census)
             root_cause = f'config_unknown_keys:{project_id}:{signature}'
-            if queue.find_pending_l2_by_root_cause(root_cause) is not None:
-                return  # dedup: one open L2 per unknown-key-set (same-set escape)
-
-            from escalation.models import Escalation
-
             key_lines = '\n'.join(
                 f'  {uk.path}'
                 + (f'  → did you mean {uk.shadow_hint}?' if uk.shadow_hint else '')
@@ -10233,43 +10280,23 @@ class Harness:
                 'auto-resolves.  Excused keys stay listed by check-config at '
                 'exit 0, so the opt-out remains auditable.'
             )
-            esc = Escalation(
-                id=queue.make_id(_CONFIG_UNKNOWN_KEYS_SENTINEL),
-                task_id=_CONFIG_UNKNOWN_KEYS_SENTINEL,
-                agent_role='orchestrator-config-key-guard',
-                severity='critical',
-                level=2,
-                category='infra_issue',
-                root_cause=root_cause,
-                summary=summary,
-                detail=detail,
-                suggested_action='fix_unknown_config_keys',
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-            queue.submit(esc)
-            try:
-                if self.event_store:
-                    self.event_store.emit(
-                        EventType.escalation_created,
-                        task_id=_CONFIG_UNKNOWN_KEYS_SENTINEL,
-                        data={
-                            'escalation_id': esc.id,
-                            'category': esc.category,
-                            'severity': esc.severity,
-                            'level': esc.level,
-                            'reason': 'config-unknown-keys',
-                        },
-                    )
-            except Exception:
-                # Isolated: the L2 is already filed, so an emit failure is an
-                # observability-only miss, never a "failed to file L2".
-                logger.warning(
-                    'config-unknown-keys: L2 %s filed but escalation_created '
-                    'emit failed', esc.id, exc_info=True,
-                )
-            logger.warning(
-                'config-unknown-keys: filed born-at-L2 %s for %d unknown key(s): %s',
-                esc.id, len(census), ', '.join(uk.path for uk in census),
+            self._submit_keyed_l2(
+                _CONFIG_UNKNOWN_KEYS_SENTINEL,
+                root_cause,
+                lambda escalation_id: Escalation(
+                    id=escalation_id,
+                    task_id=_CONFIG_UNKNOWN_KEYS_SENTINEL,
+                    agent_role='orchestrator-config-key-guard',
+                    severity='critical',
+                    level=2,
+                    category='infra_issue',
+                    root_cause=root_cause,
+                    summary=summary,
+                    detail=detail,
+                    suggested_action='fix_unknown_config_keys',
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                ),
+                reason='config-unknown-keys',
             )
         except Exception:
             # Fail-open (RCA 2026-07-08): a startup guard fault must never abort
@@ -10279,6 +10306,99 @@ class Harness:
                 'config-unknown-keys: failed to file/heal escalation (non-fatal)',
                 exc_info=True,
             )
+
+    def _invalidate_reserve_on_unknown_tiers(self) -> str | None:
+        """Make the gate's reserve inert for this process when it admits a tier this orchestrator does not know; why, or None.
+
+        PRD §6.2 invariant 3 (task 10431): the vocabulary is the orchestrator's
+        (reserve_work_class.py::admit_tiers_problem). Fail-open: a gate that
+        cannot answer is left as it is.
+        """
+        gate = self.usage_gate
+        if gate is None:
+            return None
+        try:
+            problem = gate.invalidate_reserve_if(admit_tiers_problem)
+        except Exception:
+            logger.warning('reserve-admit-tiers: the tier-name check raised (non-fatal)', exc_info=True)
+            return None
+        return problem if isinstance(problem, str) else None
+
+    async def _file_reserve_tier_names_escalation(self) -> None:
+        """File (or self-heal) a born-at-L2 escalation for a reserve admitting unknown tiers (task 10431).
+
+        Mirrors ``_file_config_unknown_keys_escalation``: None-safe on a missing
+        queue; a clean block resolves any pending L2 under
+        ``RESERVE_TIER_NAMES_SENTINEL``; fail-open, so the process always
+        starts. The escalation is reserve_work_class.py::reserve_tier_names_escalation.
+        """
+        queue = getattr(self, '_escalation_queue', None)
+        if queue is None:
+            return
+        problem = self._reserve_tier_problem
+        try:
+            if problem is None:
+                for esc in queue.get_by_task(RESERVE_TIER_NAMES_SENTINEL, status='pending', level=2):
+                    queue.resolve(
+                        esc.id,
+                        'the reserve admits only known tiers at startup',
+                        resolved_by=RESERVE_TIER_GUARD_ROLE,
+                        resolution_class='benign',
+                    )
+                return
+            project_id = self.config.fused_memory.project_id
+            self._submit_keyed_l2(
+                RESERVE_TIER_NAMES_SENTINEL,
+                reserve_tier_names_root_cause(project_id, problem),
+                lambda escalation_id: reserve_tier_names_escalation(
+                    escalation_id=escalation_id, project_id=project_id, problem=problem,
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                ),
+                reason='reserve-admit-tiers',
+            )
+        except Exception:
+            logger.warning('reserve-admit-tiers: failed to file/heal escalation (non-fatal)', exc_info=True)
+
+    def _submit_keyed_l2(
+        self, sentinel: str, root_cause: str, build: Callable[[str], Escalation], *, reason: str,
+    ) -> None:
+        """File the born-at-L2 escalation *build* makes under *sentinel*'s ids, unless one with *root_cause* is pending.
+
+        The shared tail of the keyed startup and run-loop filers: dedup on
+        ``find_pending_l2_by_root_cause`` before an id is minted, submit, an
+        ``escalation_created`` event carrying *reason*, and a WARNING.
+        *build* is called only to file, and its escalation carries *root_cause*.
+        None-safe on a missing queue, and fail-open.
+        """
+        queue = getattr(self, '_escalation_queue', None)
+        if queue is None:
+            return
+        try:
+            if queue.find_pending_l2_by_root_cause(root_cause) is not None:
+                return
+            esc = build(queue.make_id(sentinel))
+            queue.submit(esc)
+        except Exception:
+            logger.warning('%s: failed to file the born-at-L2 escalation (non-fatal)', reason, exc_info=True)
+            return
+        try:
+            if self.event_store:
+                self.event_store.emit(
+                    EventType.escalation_created,
+                    task_id=esc.task_id,
+                    data={
+                        'escalation_id': esc.id,
+                        'category': esc.category,
+                        'severity': esc.severity,
+                        'level': esc.level,
+                        'reason': reason,
+                    },
+                )
+        except Exception:
+            # Isolated: the L2 is already filed, so an emit failure is an
+            # observability-only miss, never a "failed to file L2".
+            logger.warning('%s: L2 %s filed but escalation_created emit failed', reason, esc.id, exc_info=True)
+        logger.warning('%s: filed born-at-L2 %s: %s', reason, esc.id, esc.summary)
 
     async def _run_slot(
         self, assignment, lease: SlotLease
@@ -14076,6 +14196,15 @@ class Harness:
     async def _read_already_landed_tick_view(self) -> AlreadyLandedTickView:
         return await read_already_landed_tick_view(self.git_ops)
 
+    def _allowance_reserve_refusal(self, work_class: WorkClass) -> ReserveRefusal | None:
+        """The usage gate's reserve refusal of *work_class* now: the scheduler's dispatch hold (task 10431).
+
+        Read through reserve_dispatch_hold.py::reserve_refusal, the guard that
+        keeps a raising gate from reaching dispatch.
+        """
+        gate = self.usage_gate
+        return None if gate is None else gate.reserve_refusal(work_class)
+
     async def _read_pending_escalations_by_task(self) -> PendingEscalationsByTask | None:
         if self._escalation_queue is None:
             return None
@@ -15014,6 +15143,102 @@ class Harness:
             causes = {}
             self._workflow_cancel_causes = causes
         return causes
+
+    async def _idle_while_reserve_holds(self) -> bool:
+        """Wait one poll when the last tick held every candidate back for the allowance reserve (task 10431).
+
+        Held work is not a drained queue: no stranded sweep, summary, full
+        review or --until-idle exit. A scheduler that reports no
+        :class:`ReserveHoldTick` (a mocked one included) keeps the drained path.
+        """
+        hold = self.scheduler.last_tick_reserve_hold
+        if not isinstance(hold, ReserveHoldTick):
+            return False
+        now = time.monotonic()
+        if now - self._last_reserve_hold_log >= _PAUSED_IDLE_LOG_SECS:
+            self._last_reserve_hold_log = now
+            logger.info(
+                'Dispatch held by the allowance reserve: %d task(s) until %s',
+                len(hold.holds), hold.release_at.isoformat(),
+            )
+        # Nothing is live (the caller's precondition), so a restart is as safe
+        # here as in the drained idle branch.
+        self._idle_poll_sleeping = True
+        try:
+            await self._wait_for_slot_turnover()
+        finally:
+            self._idle_poll_sleeping = False
+        return True
+
+    def _put_back_if_reserve_holds(self, assignment: TaskAssignment, lease: SlotLease) -> bool:
+        """Release *lease* when the allowance reserve now refuses *assignment*'s task (task 10431).
+
+        The second check, with the run slot in hand: the gate can reach its
+        reserve state while the tick runs. The task's locks go first, then the
+        permit, with no requeue cooldown, so it is picked again as soon as the
+        reserve admits it.
+        """
+        hold = self.scheduler.reserve_hold(assignment.task_id, assignment.task)
+        if not isinstance(hold, ReserveHold):
+            return False
+        lease.release(requeued=False)
+        logger.info(
+            'Task %s (tier %s) put back: the allowance reserve refuses it until %s',
+            hold.task_id, hold.tier, hold.release_at.isoformat(),
+        )
+        return True
+
+    def _reserve_waiters(self) -> int:
+        """Calls waiting on the allowance reserve now; 0 without a gate that says."""
+        waiters = getattr(self.usage_gate, 'reserve_waiters', 0)
+        return waiters if isinstance(waiters, int) else 0
+
+    def _observe_slot_wait(self, wait: SlotWait | None) -> SlotWait:
+        """Begin or sample the loop's wait for a general run slot, escalating it once when due (task 10431)."""
+        now = self.slot_wait_clock()
+        wait = (wait or SlotWait(started_at=now, reserve_waiters=0)).observed(self._reserve_waiters())
+        if not wait.escalation_due(now):
+            return wait
+        refused = reserve_refusal(self._allowance_reserve_refusal, WorkClass(kind=WorkKind.BACKGROUND))
+        if refused is None:
+            return wait
+        project_id = self.config.fused_memory.project_id
+        self._submit_keyed_l2(
+            SLOT_WAIT_SENTINEL,
+            slot_wait_root_cause(project_id, refused.release_at),
+            lambda escalation_id: slot_wait_escalation(
+                escalation_id=escalation_id, project_id=project_id,
+                waiting=wait.reserve_waiters, slots=self.config.max_concurrent_tasks,
+                waited=wait.waited(now), release_at=refused.release_at,
+                filing_claimant_run_id=self._filing_claimant_run_id,
+            ),
+            reason='reserve-slot-wait',
+        )
+        return wait.escalated_now()
+
+    def _end_slot_wait(
+        self, wait: SlotWait | None, assignment: TaskAssignment | None, outcome: SlotWaitOutcome,
+    ) -> None:
+        """Record *wait*, ended by the first tick with a general slot free, when it is long enough to count."""
+        if wait is None or self.event_store is None:
+            return
+        now = self.slot_wait_clock()
+        if not wait.recordable(now):
+            return
+        work_class = None if assignment is None else self.scheduler.dispatch_work_class(
+            assignment.task_id, assignment.task,
+        )
+        tier = work_class.tier if isinstance(work_class, WorkClass) else None
+        try:
+            self.event_store.emit(
+                EventType.reserve_slot_wait,
+                task_id=None if assignment is None else assignment.task_id,
+                data=slot_wait_event_data(
+                    wait, now, slots=self.config.max_concurrent_tasks, tier=tier, outcome=outcome,
+                ),
+            )
+        except Exception:
+            logger.warning('reserve_slot_wait emit failed', exc_info=True)
 
     async def _wait_for_slot_turnover(self) -> None:
         """Wait for a live slot to end, at most idle_poll_secs, so newly filed work is still seen every poll."""

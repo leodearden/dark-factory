@@ -48,6 +48,7 @@ class TestSchedulerCallbacksDataclass:
         assert callbacks.suppress_blocked_write is None
         assert callbacks.read_already_landed_tick_view is None
         assert callbacks.read_pending_escalations_by_task is None
+        assert callbacks.allowance_reserve_refusal is None
 
     def test_field_set_is_exact(self):
         field_names = {f.name for f in dataclasses.fields(SchedulerCallbacks)}
@@ -64,6 +65,7 @@ class TestSchedulerCallbacksDataclass:
             'suppress_blocked_write',
             'read_already_landed_tick_view',
             'read_pending_escalations_by_task',
+            'allowance_reserve_refusal',
         }
 
     def test_is_frozen(self):

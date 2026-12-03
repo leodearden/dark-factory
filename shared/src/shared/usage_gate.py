@@ -31,6 +31,8 @@ from dotenv import load_dotenv
 
 from shared.account_reserve import (
     ActiveReserve,
+    InvalidReserve,
+    Reserve,
     ReserveConfig,
     ReserveEvent,
     ReserveRefusal,
@@ -926,6 +928,9 @@ class UsageGate:
     # created on first use, so a gate without a reserve never allocates it.
     _reserve_wait_count: int = 0
     _reserve_wake: asyncio.Event | None = None
+    # The reserve this process uses in place of the accounts file's, set only by
+    # invalidate_reserve_if; read through _reserve().
+    _reserve_override: Reserve | None = None
 
     def __init__(
         self,
@@ -1571,10 +1576,37 @@ class UsageGate:
         clock = self._reserve_clock
         return clock() if clock is not None else datetime.now(UTC)
 
+    def _reserve(self) -> Reserve | None:
+        """The reserve this process uses: the accounts file's, unless this process made it inert."""
+        override = self._reserve_override
+        return override if override is not None else self._config.reserve
+
     def _active_reserve_config(self) -> ReserveConfig | None:
         """The reserve rule in force, or None: the one gate-side test of "the rule applies"."""
-        reserve = self._config.reserve
+        reserve = self._reserve()
         return reserve.config if isinstance(reserve, ActiveReserve) else None
+
+    def invalidate_reserve_if(
+        self, problem: Callable[[ReserveConfig], str | None]
+    ) -> str | None:
+        """Make the active reserve inert for this process when *problem* names a reason.
+
+        PRD §6.2 invariant 3: a check the gate cannot make itself, such as the
+        caller's tier vocabulary, lives with the caller; the gate only goes inert,
+        exactly as for an invalid block. Returns the reason, or None when there is
+        no active reserve or *problem* found nothing. Call it before
+        :meth:`attach_cost_store`, so the one ``reserve_config`` row records the
+        invalid state.
+        """
+        rule = self._active_reserve_config()
+        if rule is None:
+            return None
+        reason = problem(rule)
+        if not reason:
+            return None
+        self._reserve_override = InvalidReserve(reason)
+        logger.warning('Allowance reserve %r is inert for this process: %s', rule.account, reason)
+        return reason
 
     def _reserve_view(self, work_class: WorkClassSource | None) -> _ReserveView | None:
         rule = self._active_reserve_config()
@@ -1601,8 +1633,8 @@ class UsageGate:
 
     @property
     def reserve_state(self) -> ReserveState | None:
-        """Whether the accounts file's reserve is active or invalid; None without a block."""
-        reserve = self._config.reserve
+        """Whether the reserve this process uses (the accounts file's, unless made inert) is active or invalid; None without a block."""
+        reserve = self._reserve()
         return None if reserve is None else reserve.state
 
     def _pool_frozen(
@@ -2815,7 +2847,7 @@ class UsageGate:
         passed to the constructor records no ``reserve_config`` row.
         """
         self._cost_store = store
-        reserve = self._config.reserve
+        reserve = self._reserve()
         if reserve is None:
             return
         account_name = reserve.config.account if isinstance(reserve, ActiveReserve) else ''

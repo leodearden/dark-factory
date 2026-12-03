@@ -29,6 +29,7 @@ from typing import (
 )
 
 from shared import safe_io
+from shared.account_reserve import WorkClass
 from shared.capability_manifest import CHECK_SUBJECT_FIELD
 from shared.cli_invoke import is_server_error_status
 from shared.declared_checks import declared_checks
@@ -165,6 +166,13 @@ from orchestrator.recovery_emission import (
 )
 from orchestrator.recovery_pins import records_pin_blocked_recovery
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.reserve_dispatch_hold import (
+    ReserveHold,
+    ReserveHoldTick,
+    ReserveRefusalQuery,
+    dispatch_work_class,
+    reserve_hold,
+)
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler_priority_lookup import LookupPins, last_written_tiers
 from orchestrator.scheduler_reads import (
@@ -860,6 +868,10 @@ class SchedulerCallbacks:
     ``on_starvation_warn(task_id, *, summary, detail, level=0)`` files the
     watchdog's escalation at *level*: 0 for the pinning gates' info trail, 1
     for a ``park_blocked`` firing, which only a human or the holder can clear.
+
+    ``allowance_reserve_refusal(work_class)`` is the usage gate's answer to
+    "would a caller of this class be refused now" (task 10431); a task it
+    refuses is not started (:meth:`Scheduler.reserve_hold`).
     """
 
     on_park_stop_trip: Callable[[str, PauseClass], Any] | None = None
@@ -876,6 +888,7 @@ class SchedulerCallbacks:
     read_pending_escalations_by_task: (
         Callable[[], Awaitable[PendingEscalationsByTask | None]] | None
     ) = None
+    allowance_reserve_refusal: ReserveRefusalQuery | None = None
 
 
 _ConsultSnapshotT = TypeVar('_ConsultSnapshotT')
@@ -1251,6 +1264,10 @@ class TickContext:
     ``tasks_read_at`` is the wall-clock instant just before this tick's
     ``get_tasks`` read, which the claimant heartbeats in ``tasks`` are judged
     as of; it is None only for a context no tick read built.
+
+    ``reserve_holds`` names, by task id, the tasks the allowance reserve held
+    back this tick (:meth:`Scheduler._dispatch_eligibility`). Only dispatch is
+    held: the landed consults still see them (:meth:`landed_consult_tasks`).
     """
 
     tasks: list[dict]
@@ -1275,10 +1292,20 @@ class TickContext:
     scope: DispatchScope = DispatchScope.ANY
     dropped_at_confirmation: set[str] = field(default_factory=set)
     tasks_read_at: datetime | None = None
+    reserve_holds: dict[str, ReserveHold] = field(default_factory=dict)
 
     def tier_of(self, task_id: str, task: dict) -> str:
         """*task_id*'s tier this tick: its effective priority, else its own ``priority`` coerced."""
         return self.effective_priorities.get(task_id, coerce_tier(task.get('priority')))
+
+    def landed_consult_tasks(self) -> list[dict]:
+        """The tasks the landed consults ask about: the candidates, then the tasks the reserve held."""
+        held = [self.tasks_by_id[tid] for tid in self.reserve_holds if tid in self.tasks_by_id]
+        return [*self.candidates, *held]
+
+    def reserve_holds_not_landed(self) -> dict[str, ReserveHold]:
+        """This tick's reserve holds, less any task a landed consult is driving to done instead."""
+        return {tid: hold for tid, hold in self.reserve_holds.items() if tid not in self.gated_ids}
 
 
 # Sentinel a `_phase_*` method returns to mean "proceed to the next phase in
@@ -1299,6 +1326,15 @@ class TickOutcome:
     """
 
     assignment: TaskAssignment | None
+
+
+@dataclass(frozen=True)
+class DispatchEligibility:
+    """Whether a task is a dispatch candidate, its cooldown signal, and the reserve hold that alone refused it."""
+
+    eligible: bool
+    signal: str | None
+    reserve_hold: ReserveHold | None = None
 
 
 @dataclass(frozen=True)
@@ -2158,11 +2194,19 @@ class Scheduler:
         # is a static deployment condition, so one traceback per instance is
         # enough — callers are time-throttled by _write_snapshot_best_effort.
         self._override_store_warned: bool = False
+        # The last tick's allowance-reserve holds (task 10431): set on every
+        # tick, None on entry and whenever the tick held nothing.
+        self._last_tick_reserve_hold: ReserveHoldTick | None = None
 
     @property
     def callbacks(self) -> SchedulerCallbacks:
         """The immutable Harness callback bundle this scheduler was built with."""
         return self._callbacks
+
+    @property
+    def last_tick_reserve_hold(self) -> ReserveHoldTick | None:
+        """The tasks the allowance reserve held back in the last :meth:`acquire_next` tick, or None."""
+        return self._last_tick_reserve_hold
 
     # --- Park-and-stop pause API (task 1322) ---
 
@@ -4915,16 +4959,8 @@ class Scheduler:
         deferred_terminal_deps: Collection[str] = frozenset(),
         set_aside: str | None = None,
     ) -> tuple[bool, str | None]:
-        """Whether *task* is a dispatch candidate: not started, and through :meth:`_passes_dispatch_gates`.
-
-        Consolidates the duplicate gate logic that previously existed in both
-        the scored-candidate loop and the pin-dispatch loop.  A single source
-        of truth ensures that future gate additions (e.g. a new suppression
-        signal) apply to every dispatch path automatically.
-        """
-        if tid in self._dispatched:
-            return False, None
-        return self._passes_dispatch_gates(
+        """Whether *task* is a dispatch candidate, with its cooldown signal: :meth:`_dispatch_eligibility`."""
+        verdict = self._dispatch_eligibility(
             task, tid, status_map, tasks_by_id,
             external_status_cache=external_status_cache,
             external_resolver_failed=external_resolver_failed,
@@ -4932,6 +4968,69 @@ class Scheduler:
             terminal_dep_records=terminal_dep_records,
             deferred_terminal_deps=deferred_terminal_deps,
             set_aside=set_aside,
+        )
+        return verdict.eligible, verdict.signal
+
+    def _dispatch_eligibility(
+        self,
+        task: dict,
+        tid: str,
+        status_map: dict[str, str],
+        tasks_by_id: dict[str, dict] | None = None,
+        *,
+        external_status_cache: dict[str, str] | None = None,
+        external_resolver_failed: bool = False,
+        delivered_check_cache: dict[str, bool] | None = None,
+        terminal_dep_records: dict[str, dict] | None = None,
+        deferred_terminal_deps: Collection[str] = frozenset(),
+        set_aside: str | None = None,
+    ) -> DispatchEligibility:
+        """Whether *task* is a dispatch candidate: not started, through :meth:`_passes_dispatch_gates`, and not held by the allowance reserve.
+
+        Consolidates the duplicate gate logic that previously existed in both
+        the scored-candidate loop and the pin-dispatch loop.  A single source
+        of truth ensures that future gate additions (e.g. a new suppression
+        signal) apply to every dispatch path automatically.
+
+        The reserve hold (:meth:`reserve_hold`) is the last gate, asked only of
+        a task every other gate passed, so a hold names a task that would
+        otherwise have been a candidate. A pure predicate: the tick's callers
+        record the hold.
+        """
+        if tid in self._dispatched:
+            return DispatchEligibility(False, None)
+        eligible, signal = self._passes_dispatch_gates(
+            task, tid, status_map, tasks_by_id,
+            external_status_cache=external_status_cache,
+            external_resolver_failed=external_resolver_failed,
+            delivered_check_cache=delivered_check_cache,
+            terminal_dep_records=terminal_dep_records,
+            deferred_terminal_deps=deferred_terminal_deps,
+            set_aside=set_aside,
+        )
+        if not eligible:
+            return DispatchEligibility(False, signal)
+        hold = self.reserve_hold(tid, task)
+        if hold is not None:
+            return DispatchEligibility(False, None, hold)
+        return DispatchEligibility(True, signal)
+
+    def reserve_hold(self, task_id: str, task: dict) -> ReserveHold | None:
+        """The allowance reserve's hold on starting *task_id* now, or None (task 10431).
+
+        The task's class is :meth:`dispatch_work_class`; the harness asks
+        again with the run slot in hand.
+        """
+        query = self._callbacks.allowance_reserve_refusal
+        if query is None:
+            return None
+        return reserve_hold(query, self.dispatch_work_class(task_id, task))
+
+    def dispatch_work_class(self, task_id: str, task: dict) -> WorkClass:
+        """*task_id*'s class as the reserve judges starting it: at the tier this scheduler last computed (:meth:`task_priority`)."""
+        return dispatch_work_class(
+            project_id=self.config.fused_memory.project_id, task_id=task_id,
+            lookup=self.task_priority, own_priority=task.get('priority'),
         )
 
     def _passes_dispatch_gates(
@@ -7166,10 +7265,11 @@ class Scheduler:
         Reads: ``ctx.tasks``, ``ctx.status_map``, ``ctx.tasks_by_id``,
         ``ctx.external_cache``, ``ctx.external_resolver_failed``,
         ``ctx.delivered_check_cache``. Writes:
-        ``ctx.candidates``, ``ctx.candidate_signals``. Filters to pending
+        ``ctx.candidates``, ``ctx.candidate_signals``, ``ctx.reserve_holds``.
+        Filters to pending
         tasks whose deps are all done and that aren't dispatched or in
-        their post-requeue cooldown window. ``_eligible_for_dispatch``
-        (UNCHANGED) encapsulates all gates; the pin-dispatch loop calls it
+        their post-requeue cooldown window. ``_dispatch_eligibility``
+        encapsulates all gates; the pin-dispatch loop calls it
         too, and the timed-gate and scored loops read these candidates, so
         every dispatch path applies the same gates (single source of
         truth). A task ``ctx.scope``
@@ -7181,16 +7281,10 @@ class Scheduler:
             tid_str = str(t.get('id', ''))
             if not tid_str or not ctx.scope.admits(t):
                 continue
-            eligible, signal_label = self._eligible_for_dispatch(
-                t, tid_str, ctx.status_map, ctx.tasks_by_id,
-                external_status_cache=ctx.external_cache,
-                external_resolver_failed=ctx.external_resolver_failed,
-                delivered_check_cache=ctx.delivered_check_cache,
-                terminal_dep_records=ctx.terminal_dep_records,
-                deferred_terminal_deps=ctx.deferred_terminal_deps,
-            )
-            if not eligible:
+            verdict = self._tick_eligibility(ctx, t, tid_str)
+            if not verdict.eligible:
                 continue
+            signal_label = verdict.signal
             # signal_label is stashed and reused at the dispatch arm site so
             # _dispatch_cooldown_signal is not called a second time.
             # Note: cooldown-suppressed tasks intentionally bypass the fairness
@@ -7207,11 +7301,13 @@ class Scheduler:
     async def _phase_landed_outbox_gate(self, ctx: TickContext) -> object:
         """Landed-outbox consult-before-dispatch gate.
 
-        Reads: ``ctx.candidates``. Writes: ``ctx.gated_ids``. Consulted
-        once per candidate here, BEFORE the starvation watchdog and every
-        dispatch loop, so a single ``gated_ids`` set is honored by all of
-        them. A gated task's merge already landed on main and is
-        being driven to done inline by the injected hook.
+        Reads: ``ctx.candidates``, ``ctx.reserve_holds``. Writes:
+        ``ctx.gated_ids``. Consulted once per candidate, and per task the
+        allowance reserve held (which waits for dispatch only, never for its
+        landed merge to be driven to done), here, BEFORE the starvation
+        watchdog and every dispatch loop, so a single ``gated_ids`` set is
+        honored by all of them. A gated task's merge already landed on main
+        and is being driven to done inline by the injected hook.
         ``ctx.candidates`` is left unfiltered: ``_phase_already_landed_gate``
         consults the same list and then filters by the union.
         ``_consult_landed_outbox`` is a TOTAL function (fails open
@@ -7219,18 +7315,19 @@ class Scheduler:
         Always continues.
         """
         ctx.gated_ids = await self._consult_landed_outbox(
-            [str(t.get('id', '')) for t in ctx.candidates]
+            [str(t.get('id', '')) for t in ctx.landed_consult_tasks()]
         )
         return _CONTINUE
 
     async def _phase_already_landed_gate(self, ctx: TickContext) -> object:
         """Already-landed consult-before-dispatch gate, then the gated filter.
 
-        Reads: ``ctx.candidates``, ``ctx.gated_ids``. Writes:
-        ``ctx.gated_ids`` (unioned), ``ctx.candidates`` (filtered).
-        Consults the same candidate list ``_phase_landed_outbox_gate`` saw,
-        outbox-gated candidates included, so splitting the two consults
-        into separate phases changes only their timing visibility in
+        Reads: ``ctx.candidates``, ``ctx.reserve_holds``, ``ctx.gated_ids``.
+        Writes: ``ctx.gated_ids`` (unioned), ``ctx.candidates`` (filtered).
+        Consults the same task list ``_phase_landed_outbox_gate`` saw,
+        outbox-gated candidates and reserve-held tasks included, so
+        splitting the two consults into separate phases changes only their
+        timing visibility in
         ``scheduler_tick.phases``. ``_consult_already_landed`` is a TOTAL
         function — no outer try/except needed here. Always continues.
         """
@@ -7241,7 +7338,7 @@ class Scheduler:
         # / gated_ids pattern verbatim). Catches out-of-band landings
         # (ancestry / merge-marker / content-equivalence) that never passed
         # through this orchestrator's own merge queue.
-        ctx.gated_ids |= await self._consult_already_landed(ctx.candidates)
+        ctx.gated_ids |= await self._consult_already_landed(ctx.landed_consult_tasks())
         if ctx.gated_ids:
             ctx.candidates = [
                 t for t in ctx.candidates
@@ -7624,16 +7721,10 @@ class Scheduler:
         task = ctx.tasks_by_id.get(tid)
         if task is None:
             return False, None
-        eligible, signal = self._eligible_for_dispatch(
-            task, tid, ctx.status_map, ctx.tasks_by_id,
-            external_status_cache=ctx.external_cache,
-            external_resolver_failed=ctx.external_resolver_failed,
-            delivered_check_cache=ctx.delivered_check_cache,
-            terminal_dep_records=ctx.terminal_dep_records,
-            deferred_terminal_deps=ctx.deferred_terminal_deps,
-        )
-        if not eligible:
+        verdict = self._tick_eligibility(ctx, task, tid)
+        if not verdict.eligible:
             return False, None
+        signal = verdict.signal
         if tid in ctx.gated_ids:
             # Landed-outbox gate (task 2156, SD-1/B5): this task's merge
             # already landed on main and is being driven to done inline —
@@ -7641,6 +7732,20 @@ class Scheduler:
             # the one gated_ids source of truth.
             return False, None
         return True, signal
+
+    def _tick_eligibility(self, ctx: TickContext, task: dict, tid: str) -> DispatchEligibility:
+        """:meth:`_dispatch_eligibility` with this tick's caches; a reserve hold is recorded in ``ctx.reserve_holds``."""
+        verdict = self._dispatch_eligibility(
+            task, tid, ctx.status_map, ctx.tasks_by_id,
+            external_status_cache=ctx.external_cache,
+            external_resolver_failed=ctx.external_resolver_failed,
+            delivered_check_cache=ctx.delivered_check_cache,
+            terminal_dep_records=ctx.terminal_dep_records,
+            deferred_terminal_deps=ctx.deferred_terminal_deps,
+        )
+        if verdict.reserve_hold is not None:
+            ctx.reserve_holds[tid] = verdict.reserve_hold
+        return verdict
 
     def _pin_queue(self, ctx: TickContext) -> list[_PinCandidate]:
         """Pinned tasks that may dispatch this tick, in pin_order ASC.
@@ -8095,6 +8200,7 @@ class Scheduler:
             'reconcile sweeps must run before the first dispatch tick '
             '(task 2235)'
         )
+        self._last_tick_reserve_hold = None
         if self._paused:
             logger.debug(
                 'acquire_next() short-circuit: scheduler is paused (reason=%r)',
@@ -8211,9 +8317,26 @@ class Scheduler:
                     return assignment
             return None
         finally:
+            self._settle_reserve_hold(ctx)
             self._emit_tick_telemetry(
                 ctx, tick_started, phase_ms, terminal_phase, assignment, scope,
             )
+
+    def _settle_reserve_hold(self, ctx: TickContext) -> None:
+        """Keep the tick's reserve holds for :attr:`last_tick_reserve_hold`, and record any as one event.
+
+        A held task a landed consult gated is being driven to done, so it is
+        not a hold. Fail-open like the tick telemetry: recording can never
+        break dispatch.
+        """
+        hold = ReserveHoldTick.of(ctx.reserve_holds_not_landed())
+        self._last_tick_reserve_hold = hold
+        if hold is None or self.event_store is None:
+            return
+        try:
+            self.event_store.emit(EventType.dispatch_reserve_hold, task_id=None, data=hold.event_data())
+        except Exception:
+            logger.warning('dispatch_reserve_hold emit failed', exc_info=True)
 
     async def build_task_picture(self) -> TaskPicture | None:
         """What the ordinary pass's read parts see now, built without writing anything.

@@ -22,6 +22,7 @@ import pytest
 from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import make_task
 from shared.psi import PsiSample
+from shared.testing_reserve import PROTECTED, ReserveClock, cap_all_but_reserve, reserve_gate
 
 from orchestrator.config import (
     EarlyStartConfig,
@@ -898,6 +899,30 @@ class TestRow11SystemHolds:
         assert rig.events() == events_before
         assert rig.session.calls == calls_before
         rig.status.assert_not_awaited()
+
+
+class TestTheAllowanceReserve:
+    """Task 10431: a dependent the allowance reserve would refuse does not start early either."""
+
+    async def test_a_held_dependent_is_not_eligible_and_is_not_claimed(self, tmp_path, monkeypatch):
+        accounts = tmp_path / 'accounts'
+        accounts.mkdir()
+        gate = reserve_gate(accounts, clock=ReserveClock(PROTECTED))
+        rig = await _with_p_running(
+            tmp_path, monkeypatch,
+            callbacks=SchedulerCallbacks(allowance_reserve_refusal=gate.reserve_refusal),
+        )
+        picture = await rig.picture(p_running(), task('D', 'low', deps=('P',)))
+        assert [c.dependent for c in rig.shortlist(picture).candidates] == ['D']
+
+        cap_all_but_reserve(gate)
+
+        assert rig.shortlist(picture) == EarlyStartShortlist(
+            candidates=(), refusals=(_refusal(Reason.NOT_ELIGIBLE),),
+        )
+        selection = await rig.select(picture, reads_for(picture))
+        assert selection.claim is None
+        rig.assert_untouched('D')
 
 
 def _higher_tier_waiting(blocking_task: str = 'T', dependent: str = 'D') -> EarlyStartRefusal:
