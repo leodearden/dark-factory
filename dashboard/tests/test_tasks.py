@@ -11,7 +11,7 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from dashboard.data.tasks import _shape_task
+from dashboard.data.tasks import DEFAULT_PER_CALL_TIMEOUT, _shape_task
 
 # ---------------------------------------------------------------------------
 # updated_at preservation (step-1/step-2)
@@ -277,3 +277,100 @@ async def test_fetch_external_statuses_empty_deps_still_returns_empty_dict(dummy
             result = await fetch_external_statuses(client, dummy_config, [])
 
     assert result == {}, f'empty deps must return {{}}, got: {result}'
+
+
+# ---------------------------------------------------------------------------
+# fetch_status_counts: the census's count read (task 9310). The reply's shape
+# is checked HERE, at the boundary, so a malformed answer fails over to the
+# next url instead of reaching census_from_counts as data.
+# ---------------------------------------------------------------------------
+
+
+class TestFetchStatusCounts:
+    async def test_one_call_carries_the_root_and_the_timeout(self, dummy_config, tmp_path):
+        from dashboard.data.tasks import fetch_status_counts
+
+        calls: list[tuple[str, dict, dict]] = []
+
+        async def _fake(client, url, tool, args, **kwargs):
+            calls.append((tool, args, kwargs))
+            return {'counts': {'pending': 2, 'done': 3}, 'total': 5}
+
+        with patch('dashboard.data.tasks.mcp_tool_call', side_effect=_fake):
+            async with httpx.AsyncClient() as client:
+                result = await fetch_status_counts(
+                    client, dummy_config, tmp_path / 'proj', timeout=DEFAULT_PER_CALL_TIMEOUT,
+                )
+
+        assert calls == [
+            ('get_status_counts', {'project_root': str(tmp_path / 'proj')}, {'timeout': DEFAULT_PER_CALL_TIMEOUT}),
+        ]
+        assert dict(result) == {'pending': 2, 'done': 3}
+
+    async def test_the_answer_is_never_the_dict_offline_marker(self, dummy_config):
+        """task_snapshot._bounded tells success from failure by ``isinstance(dict)``."""
+        from dashboard.data.tasks import fetch_status_counts
+
+        async def _fake(client, url, tool, args, **kwargs):
+            return {'counts': {}, 'total': 0}
+
+        with patch('dashboard.data.tasks.mcp_tool_call', side_effect=_fake):
+            async with httpx.AsyncClient() as client:
+                result = await fetch_status_counts(
+                    client, dummy_config, '/p', timeout=DEFAULT_PER_CALL_TIMEOUT,
+                )
+
+        assert not isinstance(result, dict)
+        assert dict(result) == {}
+
+    @pytest.mark.parametrize('reply', [
+        pytest.param({'error': 'no such project'}, id='structured-error'),
+        pytest.param({'counts': {'done': -1}, 'total': -1}, id='negative-count'),
+        pytest.param({'counts': {'done': '3'}, 'total': 3}, id='string-count'),
+        pytest.param({'counts': {'done': True}, 'total': 1}, id='bool-count'),
+        pytest.param({'counts': {7: 3}, 'total': 3}, id='non-str-status'),
+        pytest.param({'counts': [['done', 3]], 'total': 3}, id='non-mapping-counts'),
+        pytest.param({'counts': {'done': 3, 'pending': 1}, 'total': 5}, id='total-mismatch'),
+        pytest.param({'counts': {'done': 3}}, id='no-total'),
+    ])
+    async def test_a_malformed_reply_fails_over_to_the_next_url(self, two_url_config, reply):
+        from dashboard.data.tasks import fetch_status_counts
+
+        good = {'counts': {'pending': 4}, 'total': 4}
+        calls: list[str] = []
+
+        async def _two_urls(client, url, tool, args, **kwargs):
+            calls.append(url)
+            return reply if url == two_url_config.fused_memory_urls[0] else good
+
+        with patch('dashboard.data.tasks.mcp_tool_call', side_effect=_two_urls):
+            async with httpx.AsyncClient() as client:
+                result = await fetch_status_counts(
+                    client, two_url_config, '/p', timeout=DEFAULT_PER_CALL_TIMEOUT,
+                )
+
+        assert dict(result) == {'pending': 4}
+        assert calls == list(two_url_config.fused_memory_urls)
+
+    async def test_every_url_failing_returns_the_offline_marker_naming_each(
+        self, two_url_config,
+    ):
+        from dashboard.data.tasks import fetch_status_counts
+
+        async def _broken(client, url, tool, args, **kwargs):
+            if url == two_url_config.fused_memory_urls[0]:
+                raise httpx.ConnectError('refused')
+            return {'error': 'database is locked'}
+
+        with patch('dashboard.data.tasks.mcp_tool_call', side_effect=_broken):
+            async with httpx.AsyncClient() as client:
+                result = await fetch_status_counts(
+                    client, two_url_config, '/p', timeout=DEFAULT_PER_CALL_TIMEOUT,
+                )
+
+        assert isinstance(result, dict)
+        assert result.get('offline') is True
+        error = result['error']
+        assert isinstance(error, str)
+        assert 'refused' in error
+        assert 'database is locked' in error

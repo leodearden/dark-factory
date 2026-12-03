@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import enum
 import json
+from collections import Counter
 from types import MappingProxyType
 
 import pytest
 from shared.task_statuses import TERMINAL, TaskStatus
 
 from dashboard.data.census import (
+    REPORTED_VALUES,
     SERIES_KEYS,
     SUB_VIEWS,
     TONES,
@@ -28,6 +30,7 @@ from dashboard.data.census import (
     CensusVocabularyError,
     TaskView,
     build_census,
+    census_from_counts,
 )
 
 
@@ -286,6 +289,67 @@ def test_build_census_accepts_an_immutable_mapping():
     """A MappingProxyType input is read, never written, so it is accepted."""
     census = build_census(MappingProxyType(dict(NINE_MEMBER_MAP)))
     assert census.total == 9
+
+
+# ---------------------------------------------------------------------------
+# census_from_counts — the same tally over fused-memory's get_status_counts
+# reply, {status: n}. A status nobody is in is ABSENT from that reply, and a
+# NULL status arrives as 'unknown', so both must be handled here.
+# ---------------------------------------------------------------------------
+
+
+class TestCensusFromCounts:
+    def test_a_partial_count_map_reports_every_member(self):
+        """Absent statuses are present at zero, and the views still sum to the total."""
+        census = census_from_counts({'pending': 3, 'done': 5, 'in-progress': 2})
+        assert set(census.counts) == set(TaskStatus)
+        assert census.counts[TaskStatus.PENDING] == 3
+        assert census.counts[TaskStatus.DONE] == 5
+        assert census.counts[TaskStatus.BLOCKED] == 0
+        assert census.total == 10
+        assert census.sub_views[TaskView.RUNNING] == census.counts[TaskStatus.IN_PROGRESS]
+        assert_views_sum_to_total(census)
+
+    @pytest.mark.parametrize(
+        'status_map',
+        [
+            NINE_MEMBER_MAP,
+            {1: 'pending', 2: 'pending', 3: 'done', 4: 'review', 5: 'in-progress'},
+            {},
+        ],
+        ids=['nine-members', 'unbalanced', 'empty'],
+    )
+    def test_agrees_with_build_census_over_the_same_population(self, status_map):
+        """The two entry points share one tally, so they cannot disagree."""
+        assert census_from_counts(Counter(status_map.values())) == build_census(status_map)
+
+    @pytest.mark.parametrize('value', ['unknown', 'archived'])
+    def test_an_off_vocabulary_status_names_the_value_and_its_count(self, value):
+        """'unknown' is what get_status_counts reports for a NULL status."""
+        with pytest.raises(CensusVocabularyError) as excinfo:
+            census_from_counts({'pending': 1, value: 7})
+        message = str(excinfo.value)
+        assert repr(value) in message
+        assert '7' in message
+        assert all(repr(member.value) in message for member in TaskStatus)
+
+    def test_many_off_vocabulary_statuses_give_a_bounded_message(self):
+        """The enumeration is capped at REPORTED_VALUES, the rest summarised."""
+        drifted = {f'unknown-{index}': index + 1 for index in range(50)}
+        with pytest.raises(CensusVocabularyError) as excinfo:
+            census_from_counts(drifted)
+        message = str(excinfo.value)
+        hidden = len(drifted) - REPORTED_VALUES
+        assert f'+{hidden} more' in message
+        assert repr(f'unknown-{REPORTED_VALUES}') not in message
+        assert len(message) < MESSAGE_CEILING
+
+    def test_an_empty_count_map_is_a_zero_census(self):
+        """A root with no tasks answers {} and tallies to total 0."""
+        census = census_from_counts({})
+        assert census.total == 0
+        assert set(census.counts) == set(TaskStatus)
+        assert_views_sum_to_total(census)
 
 
 # ---------------------------------------------------------------------------

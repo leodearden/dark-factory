@@ -65,7 +65,7 @@ import dashboard.data.task_snapshot as snapshot_mod
 from dashboard.app import app
 from dashboard.asset_build import app_asset_build
 from dashboard.config import DashboardConfig
-from dashboard.data import escalation_corpus
+from dashboard.data import escalation_corpus, task_lineage
 from dashboard.data.burndown import BURNDOWN_SCHEMA, collect_snapshot
 from dashboard.data.quality_marker_sampler import refresh_markers
 from dashboard.data.quality_markers import Marker, MarkerKind, MarkerSource, SourceType
@@ -257,9 +257,9 @@ def _substrate(counts: Mapping[TaskStatus, int], *, live_at: datetime | None = N
     return _stock(CannedMCP(status_page_size=2000), counts, live_at=live_at)
 
 
-def _fail_status_map(substrate: CannedMCP) -> None:
-    """Every later ``get_statuses`` on *substrate* raises ``httpx.ReadTimeout``."""
-    substrate.fail_when = lambda call: call['tool'] == 'get_statuses'
+def _fail_count_read(substrate: CannedMCP) -> None:
+    """Every later ``get_status_counts`` on *substrate* raises ``httpx.ReadTimeout``."""
+    substrate.fail_when = lambda call: call['tool'] == 'get_status_counts'
 
 
 def _heal(substrate: CannedMCP) -> None:
@@ -350,20 +350,20 @@ def _census_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         bodies['census_nine'] = render(T0)
 
     cold = {'dark-factory': _substrate(DARK_FACTORY_COUNTS), 'reify': _substrate(REIFY_COUNTS)}
-    _fail_status_map(cold['dark-factory'])
+    _fail_count_read(cold['dark-factory'])
     with _canned_roots(client, workdir / 'census_unknown', cold) as render:
         bodies['census_unknown'] = render(T0)
 
     aging = _substrate(DARK_FACTORY_COUNTS)
     with _canned_roots(client, workdir / 'census_stale_3h', {'dark-factory': aging}) as render:
         render(T0)
-        _fail_status_map(aging)
+        _fail_count_read(aging)
         bodies['census_stale_3h'] = render(T0 + timedelta(hours=3))
 
     transient = _substrate(DARK_FACTORY_COUNTS)
     with _canned_roots(client, workdir / 'census_transient', {'dark-factory': transient}) as render:
         bodies['census_transient_before'] = render(T0)
-        _fail_status_map(transient)
+        _fail_count_read(transient)
         bodies['census_transient_during'] = render(T0 + timedelta(seconds=20))
         _heal(transient)
         bodies['census_transient_after'] = render(T0 + timedelta(seconds=40))
@@ -427,7 +427,7 @@ def _burndown_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             at = ragged_day(index)
             _stock(a, ragged_a(index), live_at=at)
             if at == RAGGED_T2:
-                _fail_status_map(b)
+                _fail_count_read(b)
             else:
                 _stock(b, ragged_b(index), live_at=at)
             _sample(client, at)
@@ -731,9 +731,9 @@ def canned_prd_roots(
 def prd_view_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     """Boundary rows 8, 9 and 12: the PRD view over the census join.
 
-    ``prd_view_map_failed_tasks`` is the /tasks body served at the same
-    instant as ``prd_view_map_failed``, so its census reason is the one the
-    failed map half carried. Every /prds render is settled
+    ``prd_view_count_failed_tasks`` is the /tasks body served at the same
+    instant as ``prd_view_count_failed``, so its census reason is the one the
+    failed count read carried. Every /prds render is settled
     (:func:`render_prds_settled`): no body is shaped by a read that missed its
     request wait.
     """
@@ -756,14 +756,14 @@ def prd_view_family(client: TestClient, workdir: Path) -> dict[str, Any]:
 
     failing = prd_tree()
     with _canned_roots(
-        client, workdir / 'prd_view_map_failed', {'dark-factory': failing},
+        client, workdir / 'prd_view_count_failed', {'dark-factory': failing},
         furnish=_quietly(['dark-factory']),
     ) as render_tasks:
         render_prds_settled(client, T0)
-        _fail_status_map(failing)
+        _fail_count_read(failing)
         failed_at = T0 + timedelta(seconds=20)
-        bodies['prd_view_map_failed'] = render_prds_settled(client, failed_at)
-        bodies['prd_view_map_failed_tasks'] = render_tasks(failed_at)
+        bodies['prd_view_count_failed'] = render_prds_settled(client, failed_at)
+        bodies['prd_view_count_failed_tasks'] = render_tasks(failed_at)
 
     return bodies
 
@@ -893,7 +893,9 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     over the same substrate at the same instant as ``prd_lanes``.
     ``prd_lanes_scheduler_offline`` has an unreachable scheduler on
     :data:`LANES_ROOT`; ``prd_lanes_runs_db_unreadable`` a run ledger that is no
-    database; ``prd_lanes_lineage_failed`` a lineage read that fails;
+    database; ``prd_lanes_lineage_failed`` a lineage read that fails before
+    any succeeded; ``prd_lanes_lineage_lapsed`` one that fails after a first
+    success, served at the same instant so only the lineage read differs;
     ``prd_lanes_contended`` adds :data:`CONTENDED_IDS` under a scheduler whose
     lock :data:`CARRIER` holds; ``prd_lanes_queueless`` lays out no escalation
     queue, so its view is a lower bound that still draws every row. Every /prds
@@ -910,6 +912,7 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             schedulers: Mapping[str, Mapping[str, Any] | None] | None = None,
             ledger_readable: bool = True,
             lineage_fails: bool = False,
+            lineage_lapses: bool = False,
             contended: bool = False,
             tasks_body: str | None = None,
             queue: bool = True,
@@ -927,7 +930,13 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
             with _canned_roots(
                 client, workdir / name, substrates, schedulers=schedulers, furnish=furnish,
             ) as render_tasks:
-                bodies[name] = render_prds_settled(client, T0)
+                if lineage_lapses:
+                    render_prds_settled(client, T0)
+                    substrate.fail_when = _lineage_read
+                    with patch.object(task_lineage, 'LINEAGE_TTL_SECONDS', 0.0):
+                        bodies[name] = render_prds_settled(client, T0)
+                else:
+                    bodies[name] = render_prds_settled(client, T0)
                 if tasks_body is not None:
                     bodies[tasks_body] = render_tasks(T0)
 
@@ -935,6 +944,7 @@ def prd_lanes_family(client: TestClient, workdir: Path) -> dict[str, Any]:
         serve('prd_lanes_scheduler_offline', schedulers={LANES_ROOT: None})
         serve('prd_lanes_runs_db_unreadable', ledger_readable=False)
         serve('prd_lanes_lineage_failed', lineage_fails=True)
+        serve('prd_lanes_lineage_lapsed', lineage_lapses=True)
         serve(
             'prd_lanes_contended', contended=True,
             schedulers={LANES_ROOT: _CARRIER_HOLDS_LOCKED_MODULE},

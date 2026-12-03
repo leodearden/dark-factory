@@ -323,7 +323,7 @@ _PENDING_SINCE_KEY = 'pending_since'
 _PENDING_SINCE_BACKFILLED_KEY = 'pending_since_backfilled'
 _SECONDS_PER_DAY = 86_400
 _MOVING_WINDOW = timedelta(days=MOVING_WINDOW_DAYS)
-_EMPTY_MAP_REASON = 'the status map measured no tasks'
+_EMPTY_MAP_REASON = 'the task population holds no tasks'
 _LINEAGE_PENDING = Attribution(prd=None, hops=0, unresolved=UnresolvedReason.LINEAGE_PENDING)
 _STATE_SEVERITY: Mapping[DatumState, int] = MappingProxyType({
     DatumState.FRESH: 0,
@@ -758,16 +758,18 @@ class SignalCoverage:
 class PrdViewInputs:
     """What one root's view is built from.
 
-    ``census`` is the status-map half's provenance; ``status_map`` is the
-    population and the only source of each task's status. ``escalations``
-    maps a task to its pending human-level escalations; ``documents`` holds
-    a document for every PRD :func:`open_work_keys` names; ``liveness``
-    carries the active rows' provenance.
+    ``population`` is every task's status, composed from the lineage read,
+    the snapshot unit and one confirmation read
+    (``prd_population.py::acquire_population``), and the only source of each
+    task's status. Value and provenance travel as one ``Datum`` so they
+    cannot disagree. ``escalations`` maps a task to its pending human-level
+    escalations; ``documents`` holds a document for every PRD
+    :func:`open_work_keys` names; ``liveness`` carries the active rows'
+    provenance.
     """
 
     project_root: str
-    status_map: Mapping[int, str]
-    census: Datum[TaskCensus]
+    population: Datum[Mapping[int, str]]
     rows: Datum[list[dict]]
     lineage: Datum[Mapping[int, LineageEntry]]
     escalations: Datum[Mapping[int, tuple[str, ...]]]
@@ -784,14 +786,14 @@ class PrdViewInputs:
 def build_prd_view(inputs: PrdViewInputs, *, now: datetime) -> Datum[PrdView]:
     """One root's view at *now*, with the composite provenance of its inputs.
 
-    The view is ``unknown`` when the status map is empty or its census was
-    never measured (with the census's own reason), when the map carries a
-    status outside the vocabulary, or when any input is ``unknown``. Otherwise
+    The view is ``unknown`` when the population is empty or was never
+    composed (with its own reason), when it carries a status outside the
+    vocabulary, or when any input is ``unknown``. Otherwise
     its state is the worst input state, its ``as_of`` and bound the oldest
     input's. The value is checked by :func:`validate_prd_view` before return.
     """
     aged: dict[ViewInput, Datum[Any]] = {
-        ViewInput.STATUS_MAP: aged_at(inputs.census, now),
+        ViewInput.STATUS_MAP: aged_at(inputs.population, now),
         ViewInput.ACTIVE_ROWS: aged_at(inputs.rows, now),
         ViewInput.LINEAGE: aged_at(inputs.lineage, now),
         ViewInput.ESCALATIONS: aged_at(inputs.escalations, now),
@@ -799,22 +801,24 @@ def build_prd_view(inputs: PrdViewInputs, *, now: datetime) -> Datum[PrdView]:
         ViewInput.SIGNALS: aged_at(inputs.documents, now),
         ViewInput.LIVENESS: aged_at(inputs.liveness, now),
     }
-    census = aged[ViewInput.STATUS_MAP]
-    if census.value is None or not inputs.status_map:
-        return unknown_datum(census.reason or _EMPTY_MAP_REASON, census.freshness_bound_seconds)
+    population = aged[ViewInput.STATUS_MAP]
+    if not population.value:
+        return unknown_datum(
+            population.reason or _EMPTY_MAP_REASON, population.freshness_bound_seconds,
+        )
     try:
-        build_census(inputs.status_map)
+        build_census(population.value)
     except CensusVocabularyError as drift:
-        return unknown_datum(str(drift), census.freshness_bound_seconds)
+        return unknown_datum(str(drift), population.freshness_bound_seconds)
     unknown = [datum for datum in aged.values() if datum.state is DatumState.UNKNOWN]
     if unknown or any(datum.value is None for datum in aged.values()):
-        bound = (unknown[0] if unknown else census).freshness_bound_seconds
+        bound = (unknown[0] if unknown else population).freshness_bound_seconds
         return unknown_datum(degradation_reason(aged) or 'an input has no value', bound)
     states = tuple(
         InputState(name, datum.as_of, datum.state, datum.reason) for name, datum in aged.items()
     )
     view = _shape_view(inputs, aged, states, now)
-    validate_prd_view(view, inputs.status_map)
+    validate_prd_view(view, population.value)
     return composite(view, aged)
 
 
@@ -959,8 +963,9 @@ def _shape_view(
     attributed = _attributed_for(
         inputs.project_root, value(ViewInput.ACTIVE_ROWS), value(ViewInput.LINEAGE),
     )
+    population: Mapping[int, str] = value(ViewInput.STATUS_MAP)
     context = _RowContext(
-        status_map=inputs.status_map,
+        status_map=population,
         entries=attributed.entries,
         attributions=attributed.attributions,
         documents=value(ViewInput.SIGNALS),
@@ -972,9 +977,9 @@ def _shape_view(
     by_prd: dict[str, list[_Member]] = {}
     dark: dict[UnresolvedReason, list[_Member]] = {}
     unattributed_done = 0
-    for task_id, status in inputs.status_map.items():
+    for task_id, status in population.items():
         row = attributed.rows_by_id.get(task_id)
-        segment = segment_of(task_id, status, row, inputs.status_map, now=now)
+        segment = segment_of(task_id, status, row, population, now=now)
         if segment is None:
             continue
         attribution = attributed.attributions.get(task_id, _LINEAGE_PENDING)
@@ -991,7 +996,7 @@ def _shape_view(
         lanes=_lanes(prd_rows),
         closed=closed,
         unattributed_done=unattributed_done,
-        dark_matter=_dark_matter(dark, inputs.status_map, _hidden_high(prd_rows)),
+        dark_matter=_dark_matter(dark, population, _hidden_high(prd_rows)),
         multi_link=attributed.multi_link,
         signal_coverage=SignalCoverage(
             named=sum(_names_a_leaf(context.document(row.key)) for row in prd_rows),

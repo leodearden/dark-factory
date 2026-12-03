@@ -109,7 +109,7 @@ def _terminal_render(
     )
     unmeasured = {str(tmp_path / label) for label in count_unknown}
     canned.fail_when = lambda call: (
-        call['tool'] == 'get_statuses'
+        call['tool'] == 'get_status_counts'
         and call['args'].get('project_root') in unmeasured
     )
     with _over_the_substrate(monkeypatch, canned):
@@ -261,9 +261,9 @@ class TestTerminalWindow:
         assert read_roots == {named}, (
             f'only {named} may be read for its terminal answer, got {sorted(read_roots)}'
         )
-        assert [call for call in calls if call['tool'] == 'get_statuses'], (
+        assert [call for call in calls if call['tool'] == 'get_status_counts'], (
             'the window is positioned from the named root\'s own census, so its '
-            f'status map must be read: {calls}'
+            f'status counts must be read: {calls}'
         )
         assert body['TASKS_TERMINAL:dark-factory']['state'] == 'lower_bound'
 
@@ -273,7 +273,7 @@ class TestTerminalWindow:
         """Inside one TTL, the terminal answer reuses the unit the default render cached.
 
         The census the window is positioned from is the one the default render
-        just measured, not a second walk of the status map.
+        just measured, not a second count read.
         """
         rows = [_terminal_row(i) for i in range(100, 110)]
         canned = CannedMCP(
@@ -287,10 +287,10 @@ class TestTerminalWindow:
 
         assert default.status_code == 200, default.text
         assert answer.status_code == 200, answer.text
-        status_walks = canned.calls_to('get_statuses')
-        assert len(status_walks) == 1, (
-            'the terminal answer re-walked the status map instead of reading '
-            f'the cached unit: {status_walks}'
+        count_reads = canned.calls_to('get_status_counts')
+        assert len(count_reads) == 1, (
+            'the terminal answer re-read the status counts instead of reading '
+            f'the cached unit: {count_reads}'
         )
         assert answer.json()['TASKS_TERMINAL:dark-factory']['state'] == 'lower_bound'
 
@@ -445,21 +445,22 @@ class TestTerminalWindow:
             f'no parameter is the default render: {sorted(body)}'
         )
 
-    def test_the_terminal_fetch_spends_the_third_roster_slot(
+    def test_the_terminal_fetch_spends_the_last_roster_stage(
         self, client, monkeypatch, tmp_path
     ):
         """(g) The window is bounded by the budget the roster reserved for it.
 
-        The roster names three bounded OPERATIONS and the default render spends
-        two; this render spends the third. The arithmetic
-        ``PER_CALL_TIMEOUT * len(PER_PROJECT_MCP_CALLS) <=
+        The roster names three sequential STAGES and the default render spends
+        the unit's two; this render spends the last. The arithmetic
+        ``PER_CALL_TIMEOUT * len(PER_PROJECT_MCP_STAGES) <=
         TASKS_BUDGET.per_project`` is what makes that affordable, and the
         ``timeout=`` at the wire is what makes it true rather than aspirational.
         """
         from dashboard.data.active_tasks import TASKS_BUDGET
         from dashboard.data.task_snapshot import (
             PER_CALL_TIMEOUT,
-            PER_PROJECT_MCP_CALLS,
+            PER_PROJECT_MCP_STAGES,
+            UNIT_MCP_STAGES,
         )
 
         _body, calls = _terminal_render(
@@ -473,11 +474,12 @@ class TestTerminalWindow:
             'the terminal read must carry the per-operation budget its roster '
             f'slot reserves, got {page[0]["kwargs"]}'
         )
-        assert any('terminal' in slot for slot in PER_PROJECT_MCP_CALLS), (
-            'the roster must name the slot this read spends, or the budget '
-            f'arithmetic is not about it: {PER_PROJECT_MCP_CALLS}'
+        [terminal_stage] = PER_PROJECT_MCP_STAGES[len(UNIT_MCP_STAGES):]
+        assert any('terminal' in operation for operation in terminal_stage), (
+            'the roster must name the stage this read spends, or the budget '
+            f'arithmetic is not about it: {PER_PROJECT_MCP_STAGES}'
         )
-        assert PER_CALL_TIMEOUT * len(PER_PROJECT_MCP_CALLS) <= TASKS_BUDGET.per_project
+        assert PER_CALL_TIMEOUT * len(PER_PROJECT_MCP_STAGES) <= TASKS_BUDGET.per_project
 
     def test_the_real_client_applies_the_window_this_endpoint_serves(
         self, client, monkeypatch, tmp_path

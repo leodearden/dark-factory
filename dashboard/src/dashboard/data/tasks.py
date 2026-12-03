@@ -10,7 +10,7 @@ do not need to be re-keyed.
 Network errors are caught and surfaced as ``{'offline': True, 'error': ...}``;
 the caller turns that into a per-project skip plus a Tasks-tab banner.
 
-Note: the five failover loops below raise ``ValueError`` from within their
+Note: the six failover loops below raise ``ValueError`` from within their
 ``_call`` closures on a "soft failure" (malformed/errored MCP result), which
 ``mcp_fanout.first_success`` treats the same as a transport error — including
 invalidating that URL's cached session. Previously a soft failure here fell
@@ -19,9 +19,9 @@ through with a bare ``continue`` and no session teardown; see
 ``fetch_task_prose`` RETURNS one structured error instead of raising it: a
 missing task is a definitive answer, not a soft failure.
 
-Four of those five loops (``fetch_tasks``, ``fetch_statuses``,
-``fetch_task_prose``, ``fetch_metadata_projection``) are parameterized by
-``project_root``, so they compose
+Five of those six loops (``fetch_tasks``, ``fetch_statuses``,
+``fetch_status_counts``, ``fetch_task_prose``, ``fetch_metadata_projection``)
+are parameterized by ``project_root``, so they compose
 their ``log_label`` through ``mcp_fanout.fanout_label`` to keep each root's
 failure streak on its own throttle key — one fused-memory URL serves every
 root, so a fixed literal label would let a healthy root's success clear a
@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import functools
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -79,7 +79,7 @@ states that a cold session performs these three posts, which is why its
 *timeout* bounds each request and not the operation.
 
 A named tuple rather than a literal ``3``, for the same reason
-``task_snapshot.PER_PROJECT_MCP_CALLS`` is one: if the session handshake ever
+``task_snapshot.PER_PROJECT_MCP_STAGES`` is one: if the session handshake ever
 gains a fourth post, the structural invariant in
 ``tests/test_fetch_tasks_whole_operation_budget.py`` fails a test instead of
 silently overrunning in production.
@@ -444,9 +444,9 @@ async def fetch_tasks(
     20).  An offline marker is returned to the caller that met the failure and
     stored nowhere, so the very next call retries.  Every call shapes its rows
     afresh, so no caller shares a list with another through this read.  A
-    caller pairing this read with :func:`fetch_statuses` measures both halves
-    live, and ``task_snapshot``'s ``skew_seconds`` reports the gap between
-    them.
+    caller pairing this read with :func:`fetch_status_counts` measures both
+    halves live, and ``task_snapshot``'s ``skew_seconds`` reports the gap
+    between them.
 
     **Server-side narrowing.**  *statuses* is forwarded to the ``get_tasks``
     MCP tool and is added to the arguments dict only when actually requested,
@@ -536,49 +536,117 @@ async def fetch_external_statuses(
     )
 
 
+async def fetch_status_counts(
+    client: httpx.AsyncClient,
+    config: DashboardConfig,
+    project_root: str | bytes | os.PathLike[str],
+    *,
+    timeout: float,
+) -> Mapping[str, int] | dict[str, Any]:
+    """Read *project_root*'s ``{status: task count}`` in ONE ``get_status_counts``.
+
+    The census's source: fused-memory answers it from one ``GROUP BY``, so its
+    cost does not grow with the population the way a status walk does. A
+    status nobody is in is absent from the answer.
+
+    The reply's SHAPE is checked here, at the boundary: ``counts`` must map
+    each status string to a non-negative int and ``total`` must equal their
+    sum. A reply that breaks either is a soft failure of that url, so the
+    fan-out tries the next one. Vocabulary is NOT checked here; that belongs
+    to ``census.py::census_from_counts``, which names an off-vocabulary
+    status (fused-memory's ``'unknown'`` for a NULL status included).
+
+    Returns a read-only mapping, so success can never be mistaken for the
+    ``{'offline': True, 'error': ...}`` dict every url failing returns.
+    *timeout* bounds the one HTTP request; the caller bounds the operation.
+    """
+    root = str(project_root)
+
+    async def _call(url: str) -> Mapping[str, int]:
+        result = await mcp_tool_call(
+            client, url, 'get_status_counts', {'project_root': root}, timeout=timeout,
+        )
+        if 'error' in result and 'counts' not in result:
+            raise ValueError(str(result.get('error')))
+        return MappingProxyType(_checked_counts(result))
+
+    return await first_success(
+        config.fused_memory_urls,
+        _call,
+        log_label=fanout_label('fetch_status_counts', root, config.project_labels),
+        offline_result=lambda errs: {'offline': True, 'error': '; '.join(errs)},
+    )
+
+
+def _checked_counts(result: Mapping[str, Any]) -> dict[str, int]:
+    """The ``counts`` of a ``get_status_counts`` reply, or ``ValueError`` naming its fault."""
+    counts = result.get('counts')
+    if not isinstance(counts, Mapping):
+        raise ValueError(f'get_status_counts answered without a counts mapping: {counts!r:.200}')
+    malformed = {
+        status: count for status, count in counts.items()
+        if not isinstance(status, str)
+        or isinstance(count, bool) or not isinstance(count, int) or count < 0
+    }
+    if malformed:
+        raise ValueError(f'get_status_counts answered malformed counts: {malformed!r:.200}')
+    total = result.get('total')
+    if total != sum(counts.values()):
+        raise ValueError(
+            f'get_status_counts total {total!r} disagrees with its counts, '
+            f'which sum to {sum(counts.values())}'
+        )
+    return dict(counts)
+
+
 async def fetch_statuses(
     client: httpx.AsyncClient,
     config: DashboardConfig,
     project_root: str | bytes | os.PathLike[str],
     *,
+    ids: Collection[int],
     timeout: float = DEFAULT_PER_CALL_TIMEOUT,
 ) -> Mapping[Any, Any]:
-    """Fetch a compact ``{int(id): status}`` map for *project_root* via MCP.
+    """Fetch ``{int(id): status}`` for the *ids* of *project_root* via MCP.
 
-    ~95% smaller than ``fetch_tasks``, so it is the right seam for a
-    status-only caller.  The sole consumer is
-    ``task_snapshot.acquire_snapshot``, which tallies the map into a
-    ``TaskCensus`` and hands ``active_tasks`` the raw map as ``_resolve_deps``'
-    bounded fallback for a dependency outside the fetched rows.
+    Only those tasks' statuses are read, filtered server-side; an id the store
+    does not hold is absent from the answer, and an empty collection answers
+    ``{}`` without a call. *ids* is required: the read is bounded by its
+    caller's id set (``task_snapshot``'s referenced read and
+    ``prd_population``'s confirmation read), and nothing reads the whole
+    population this way.
 
     Returns ``{'offline': True, 'error': str}`` if every server fails, or if
-    any page of the walk does — a partial map is never served as a complete
+    any page of the read does — a partial map is never served as a complete
     one (see ``shared/src/shared/status_paging.py::walk_status_pages``).
 
-    **Paging.** The map is assembled by walking
-    ``shared/src/shared/status_paging.py::STATUSES_SAFE_PAGE_SIZE``-sized
-    pages, because an unpaginated read
-    of a large population is rejected wholesale by the MCP transport.  Each
-    page is one HTTP request; the WALK is one operation, and the caller bounds
-    it as one — see ``task_snapshot.PER_PROJECT_MCP_CALLS``.
+    **Paging.** An id set larger than
+    ``shared/src/shared/status_paging.py::STATUSES_SAFE_PAGE_SIZE`` is read in
+    pages of that size, because an oversized read is rejected wholesale by the
+    MCP transport; the ids are repeated on every page.  Each page is one HTTP
+    request; the READ is one operation, and the caller bounds it as one — see
+    ``task_snapshot.UNIT_MCP_STAGES``.
 
     **No cache.** Reads are live.  The consumer above owns a 15 s TTL over the
     whole snapshot unit, and a second TTL under it is the duplicated staleness
-    the one-datum-one-path PRD removes: it would let that unit serve a map
+    the one-datum-one-path PRD removes: it would let that unit serve statuses
     older than the ``as_of`` it stamps.  The returned mapping is freshly
-    built by the walk, so a caller may mutate it freely.
+    built, so a caller may mutate it freely.
 
     **Per-request budget.** *timeout* bounds ONE page request and is threaded
     into :func:`dashboard.data.memory.mcp_tool_call` exactly as ``fetch_tasks``
     threads its own, defaulting to the same shared
     ``DEFAULT_PER_CALL_TIMEOUT``.  Left on ``mcp_tool_call``'s 10 s default a
     single page could alone exceed the per-project budget its caller's
-    arithmetic claims to bound.  It is deliberately NOT a whole-walk bound:
-    that belongs to the caller, which wraps the walk in one
-    ``asyncio.wait_for`` (``task_snapshot``, design decision 2), and the two
-    layers are complementary rather than redundant.
+    arithmetic claims to bound.  It is deliberately NOT a whole-read bound:
+    that belongs to the caller, which wraps the read in one
+    ``asyncio.wait_for``, and the two layers are complementary rather than
+    redundant.
     """
+    if not ids:
+        return {}
     project_root_str = str(project_root)
+    asked = [str(task_id) for task_id in sorted(ids)]
 
     async def _page(url: str, offset: int) -> StatusPage[int]:
         """Read ONE page from *url*, shaped and with its envelope kept."""
@@ -586,6 +654,7 @@ async def fetch_statuses(
             client, url, 'get_statuses',
             {
                 'project_root': project_root_str,
+                'ids': asked,
                 'page_size': STATUSES_SAFE_PAGE_SIZE,
                 'offset': offset,
             },
@@ -604,7 +673,7 @@ async def fetch_statuses(
         return StatusPage(out, len(raw), result.get('pagination'))
 
     async def _call(url: str) -> dict[int, str]:
-        """Read the whole map from ONE url, pinned for the duration of the walk."""
+        """Read every page from ONE url, pinned for the duration of the read."""
         return await walk_status_pages(functools.partial(_page, url), project_root_str)
 
     return await first_success(
@@ -755,9 +824,10 @@ async def fetch_task(
 
 @dataclass(frozen=True, slots=True)
 class ProjectedTask:
-    """One task's id and the requested metadata keys present on it."""
+    """One task's id, its status, and the requested metadata keys present on it."""
 
     id: int
+    status: str | None
     metadata: Mapping[str, Any]
 
 
@@ -769,13 +839,14 @@ async def fetch_metadata_projection(
     metadata_keys: Sequence[str],
     timeout: float = DEFAULT_PER_CALL_TIMEOUT,
 ) -> tuple[ProjectedTask, ...] | TaskReadOffline:
-    """Read every task's id and *metadata_keys* in ONE unpaged projected ``get_tasks``.
+    """Read every task's id, status and *metadata_keys* in ONE unpaged projected ``get_tasks``.
 
     The wire ``fields`` list is built here from metadata KEYS, so the read
     cannot ask for a field :class:`ProjectedTask` does not carry. Rows are
     never passed through :func:`_shape_task`, which would fabricate a title
-    and a status the projection did not fetch. A row whose id is not an
-    integer is skipped; a row without dict metadata carries ``{}``.
+    the projection did not fetch. A row whose id is not an integer is
+    skipped; a row without dict metadata carries ``{}``, and one whose status
+    is not a string carries ``None``.
 
     Its one caller is ``dashboard.data.task_lineage`` (the access grant in
     ``tests/test_datum_access_paths.py``). *timeout* is per HTTP request; the
@@ -783,7 +854,7 @@ async def fetch_metadata_projection(
     :func:`fetch_tasks`.
     """
     root = str(project_root)
-    fields = ['id', *(f'metadata.{key}' for key in metadata_keys)]
+    fields = ['id', 'status', *(f'metadata.{key}' for key in metadata_keys)]
 
     async def _call(url: str) -> tuple[ProjectedTask, ...]:
         result = await mcp_tool_call(
@@ -812,8 +883,11 @@ def _projected(rows: list[Any]) -> list[ProjectedTask]:
         if task_id is None:
             continue
         metadata = row.get('metadata')
+        status = row.get('status')
         projected.append(ProjectedTask(
-            task_id, MappingProxyType(dict(metadata) if isinstance(metadata, dict) else {}),
+            task_id,
+            status if isinstance(status, str) else None,
+            MappingProxyType(dict(metadata) if isinstance(metadata, dict) else {}),
         ))
     return projected
 

@@ -16,7 +16,6 @@ from typing import Any
 import pytest
 from shared.scheduler_state import SchedulerStateSnapshot
 
-from dashboard.data.census import build_census
 from dashboard.data.datum import Datum, DatumState, unknown_datum
 from dashboard.data.prd_contention import (
     CONTENTION_RULES,
@@ -106,13 +105,13 @@ def _inputs(
     *,
     scheduler: Datum[SchedulerStateSnapshot] | None = None,
     activity: Datum[TaskActivity] | None = None,
+    population: Datum[Mapping[int, str]] | None = None,
 ) -> ContentionInputs:
     status_map = {task_id: task['status'] for task_id, task in tasks.items()}
     rows = [{'id': task_id, **task} for task_id, task in tasks.items()]
     return ContentionInputs(
         project_root=ROOT,
-        status_map=status_map,
-        census=_fresh(build_census(status_map)),
+        population=population or _fresh(MappingProxyType(status_map)),
         rows=_fresh(rows),
         activity=activity or _fresh(_activity()),
         scheduler=scheduler or _fresh(_snapshot()),
@@ -250,6 +249,30 @@ def test_never_started_on_an_empty_ledger_has_no_window_start():
 # ---------------------------------------------------------------------------
 # Degradation and provenance
 # ---------------------------------------------------------------------------
+
+
+def test_an_unknown_population_makes_contention_unknown_with_its_reason():
+    failed = unknown_datum('lineage index: lineage read raised OSError: down', 900)
+    datum = build_contention(_inputs(population=failed), now=NOW)
+    assert datum.state is DatumState.UNKNOWN
+    assert 'lineage read raised OSError: down' in (datum.reason or '')
+
+
+def test_ready_and_holder_statuses_are_read_from_the_population():
+    """A dependency outside the rows is satisfied only if the population says so."""
+    statuses = {task_id: task['status'] for task_id, task in TASKS.items()}
+    holders = sorted(
+        {holder for key in _built(_inputs()).top for holder in key.holders},
+        key=lambda holder: holder.task_id,
+    )
+    assert holders, 'the fixture must name at least one holder'
+    present = next(holder for holder in holders if holder.status is not None)
+    moved = {**statuses, int(present.task_id): 'review'}
+    contention = _built(_inputs(population=_fresh(MappingProxyType(moved))))
+    restated = {
+        holder.task_id: holder.status for key in contention.top for holder in key.holders
+    }
+    assert restated[present.task_id] == 'review'
 
 
 def test_an_unknown_scheduler_state_makes_contention_unknown_with_its_reason():

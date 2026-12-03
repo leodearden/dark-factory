@@ -429,15 +429,13 @@ test('prd lanes #20: an expanded row stays expanded when a poll moves it to anot
 });
 
 test('prd lanes #20: an unknown view renders its served reason in place of the lanes', t => {
-  for (const name of ['prd_lanes_lineage_failed', 'prd_view_map_failed']) {
-    const ctx = servedWindow(t, name);
-    const { root, view } = mountLanes(ctx);
-    assert.equal(view.state, 'unknown', name);
-    assert.ok(view.reason, name);
-    assert.equal(root.querySelector('.prd-unknown').textContent, view.reason, name);
-    assert.equal(root.querySelectorAll('.prd-lane').length, 0, name);
-    assert.equal(root.querySelector('.prd-legend'), null, name);
-  }
+  const ctx = servedWindow(t, 'prd_lanes_lineage_failed');
+  const { root, view } = mountLanes(ctx);
+  assert.equal(view.state, 'unknown');
+  assert.ok(view.reason);
+  assert.equal(root.querySelector('.prd-unknown').textContent, view.reason);
+  assert.equal(root.querySelectorAll('.prd-lane').length, 0);
+  assert.equal(root.querySelector('.prd-legend'), null);
 });
 
 // ── Row 21: the Tasks tab hosts the lanes page ──

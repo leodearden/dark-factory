@@ -22,6 +22,7 @@ RED — it drove a one-line data-side fix in ``_minutes_since``.
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -71,17 +72,18 @@ def _clear_the_snapshot_unit():
 
 
 def _register_fetch_tasks(monkeypatch, tasks: list[dict]) -> None:
-    """Monkeypatch the snapshot unit's two reads to a fixed shaped task list.
+    """Monkeypatch the snapshot unit's three reads to a fixed shaped task list.
 
     The reads live in ``dashboard.data.task_snapshot`` since task 5587, so
     that is where the fakes are registered; ``active_tasks`` holds no fetch
     name to patch.  Each fake honours its real contract — ``fetch_tasks``
     applies ``statuses`` as a server-side row filter and answers in ascending
-    id order, ``fetch_statuses`` answers over the WHOLE tree — because a fake
+    id order, ``fetch_status_counts`` tallies the WHOLE tree and
+    ``fetch_statuses`` answers only the ids it is asked about — because a fake
     laxer than the real signature is how a call-site regression passes.
 
     ``timeout`` is accepted-and-ignored: the unit threads its own per-call
-    budget into both reads, so a stub missing the keyword raises TypeError.
+    budget into every read, so a stub missing the keyword raises TypeError.
     ``fields`` is ignored too: *tasks* are already shaped.
     """
 
@@ -95,12 +97,19 @@ def _register_fetch_tasks(monkeypatch, tasks: list[dict]) -> None:
         rows.sort(key=lambda r: r.get('id') or 0)  # ORDER BY id ASC
         return rows
 
-    async def _fake_fetch_statuses(client, config, project_root, *, timeout=None):
+    async def _fake_fetch_status_counts(client, config, project_root, *, timeout):
+        return dict(Counter(r.get('status') for r in tasks if isinstance(r.get('id'), int)))
+
+    async def _fake_fetch_statuses(client, config, project_root, *, ids, timeout=None):
         return {
-            r['id']: r.get('status') for r in tasks if isinstance(r.get('id'), int)
+            r['id']: r.get('status') for r in tasks
+            if isinstance(r.get('id'), int) and r['id'] in ids
         }
 
     monkeypatch.setattr('dashboard.data.task_snapshot.fetch_tasks', _fake_fetch_tasks)
+    monkeypatch.setattr(
+        'dashboard.data.task_snapshot.fetch_status_counts', _fake_fetch_status_counts,
+    )
     monkeypatch.setattr(
         'dashboard.data.task_snapshot.fetch_statuses', _fake_fetch_statuses,
     )

@@ -208,7 +208,7 @@ window.DF_DATA = {
   // offline. Defaulted here (not just on the wire) because the first render
   // happens before any fetch completes.
   TASKS_DEGRADED_PROJECTS: [],
-  // Projects whose rows are current but whose compact status map failed, so
+  // Projects whose rows are current but whose status-count read failed, so
   // the done count was never measured — neither offline nor degraded. Without
   // this list they would render as healthy with a confident "0 done".
   TASKS_COUNT_UNKNOWN_PROJECTS: [],

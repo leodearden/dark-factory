@@ -6,7 +6,7 @@ this module only words them. The texts are
 
 A hold whose referent was not read is drawn UNKNOWN. Only an unread holder
 also needs a human, because only it has a shared-model reason
-(LIVENESS_UNKNOWN). An unread carrier has none, and an unmeasured status map
+(LIVENESS_UNKNOWN). An unread carrier has none, and unmeasured carrier statuses
 must not read as 'carrier missing', so it gets no verdict.
 """
 
@@ -45,6 +45,7 @@ __all__ = [
     'UNREAD',
     'HoldReads',
     'HoldState',
+    'carrier_ids',
     'deferral_row_fields',
     'read_liveness',
     'session_holders',
@@ -64,8 +65,9 @@ class HoldReads:
     """What the holds' referents read as when the rows were shaped.
 
     Attributes:
-        carrier_statuses: ``{id: status}`` over the whole tree, or ``None`` when
-            the map was not measured, so that no carrier reads as missing.
+        carrier_statuses: ``{id: status}`` covering every carrier the rows
+            name, or ``None`` when those statuses were not measured, so that
+            no carrier reads as missing.
         holder_liveness: Each held_by_session row's holder liveness, by row id.
             An absent id or ``None`` means the holder was not read.
     """
@@ -122,8 +124,8 @@ class _Referents:
     """``needs_human``'s two referent arguments for one hold; each kind ignores the other one.
 
     Attributes:
-        carrier_status: ``None`` when the carrier is absent from a measured
-            status map; ``_CARRIER_NOT_READ`` when the map was not measured.
+        carrier_status: ``None`` when the carrier is absent from measured
+            carrier statuses; ``_CARRIER_NOT_READ`` when they were not measured.
         liveness: ``None`` when the holder was not read, as the shared model
             spells it.
     """
@@ -138,6 +140,15 @@ def _is_deferred(task: Mapping[str, Any]) -> bool:
 
 def _record_of(task: Mapping[str, Any]) -> Deferral | InvalidRecord | None:
     return parse_record((task.get('metadata') or {}).get('deferral'))
+
+
+def carrier_ids(rows: Iterable[Mapping[str, Any]]) -> frozenset[int]:
+    """The carrier of every DEFERRED row carried by another task."""
+    return frozenset(
+        record.carrier_task_id
+        for record in (_record_of(row) for row in rows if _is_deferred(row))
+        if isinstance(record, CarriedByDeferral)
+    )
 
 
 def session_holders(rows: Iterable[Mapping[str, Any]]) -> dict[int, ProcessIdentity]:

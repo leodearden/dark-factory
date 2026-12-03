@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from types import MappingProxyType
 
-from dashboard.data.census import build_census
+from dashboard.data.census import census_from_counts
 from dashboard.data.datum import Datum, DatumState
 from dashboard.data.task_snapshot import (
     FRESHNESS_BOUND_SECONDS,
@@ -30,20 +30,20 @@ def measured_unit(
 ) -> TaskSnapshot:
     """A wholly measured unit carrying *rows*, which ``classify`` routes to OK.
 
-    Its census reports *done* done tasks, tallied from a real status map
-    through ``build_census`` rather than built field by field: a hand-built
-    census could break its own ``sum(counts) == total`` invariant and make a
-    passing test meaningless. Both halves were measured at *as_of*.
+    Its census reports *done* done tasks, tallied from real per-status counts
+    through ``census_from_counts`` rather than built field by field: a
+    hand-built census could break its own ``sum(counts) == total`` invariant
+    and make a passing test meaningless. Both halves were measured at *as_of*,
+    and its referenced read was measured and named nothing.
     """
-    status_map = {task_id: 'done' for task_id in range(1, done + 1)}
     return TaskSnapshot(
         census=Datum(
-            build_census(status_map), as_of, DatumState.FRESH, None,
-            FRESHNESS_BOUND_SECONDS,
+            census_from_counts({'done': done} if done else {}), as_of,
+            DatumState.FRESH, None, FRESHNESS_BOUND_SECONDS,
         ),
         rows=Datum(list(rows), as_of, DatumState.FRESH, None, FRESHNESS_BOUND_SECONDS),
         in_progress_live=0, in_progress_stranded=0, skew_seconds=0,
-        status_map=MappingProxyType(status_map), failure=SnapshotFailure.NONE,
+        referenced_statuses=MappingProxyType({}), failure=SnapshotFailure.NONE,
     )
 
 

@@ -49,6 +49,7 @@ from dashboard.data.orchestrator import (
 from dashboard.data.retention import SqlPredicate, apply_retention
 from dashboard.data.task_snapshot import (
     PER_CALL_TIMEOUT,
+    UNIT_MCP_STAGES,
     TaskSnapshot,
     acquire_snapshot,
     as_served,
@@ -58,11 +59,13 @@ from dashboard.data.utils import resolve_now
 logger = logging.getLogger(__name__)
 
 # The snapshot unit's own structural worst case for ONE acquisition: the unit
-# cache's bounded lock wait before a bypass, then one refresh whose two halves
-# run concurrently, each under wait_for(PER_CALL_TIMEOUT). The terminal-window
-# slot of task_snapshot.PER_PROJECT_MCP_CALLS is not counted, because
-# acquire_snapshot never spends it.
-_SNAPSHOT_UNIT_WORST_CASE_SECONDS = LOCK_ACQUIRE_TIMEOUT_SECONDS + PER_CALL_TIMEOUT
+# cache's bounded lock wait before a bypass, then one refresh whose stages run
+# one after another, each operation under wait_for(PER_CALL_TIMEOUT). The
+# terminal-window stage of task_snapshot.PER_PROJECT_MCP_STAGES is not counted,
+# because acquire_snapshot never spends it.
+_SNAPSHOT_UNIT_WORST_CASE_SECONDS = (
+    LOCK_ACQUIRE_TIMEOUT_SECONDS + PER_CALL_TIMEOUT * len(UNIT_MCP_STAGES)
+)
 
 # Wall-clock-aligned sampling tick for the burndown (and metrics) collectors.
 SAMPLE_INTERVAL_SECONDS = 600
@@ -80,7 +83,7 @@ SAMPLE_INTERVAL_SECONDS = 600
 # CEILING: half of SAMPLE_INTERVAL_SECONDS, so one collector cycle is
 # finished before the next begins.
 #
-# 60.0 is ~3x the floor. Both bounds pinned by TestCollectSnapshotPerRootBudget
+# 60.0 is ~2.5x the floor. Both bounds pinned by TestCollectSnapshotPerRootBudget
 # in dashboard/tests/test_burndown_data.py.
 _SNAPSHOT_PER_ROOT_BUDGET = 60.0
 

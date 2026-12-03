@@ -18,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _canned_mcp import CannedMCP, _raw_row
+from _canned_mcp import ByRoot, CannedMCP, _raw_row
 from shared.task_statuses import ACTIVE
 
 pytestmark = pytest.mark.usefixtures('fresh_task_snapshot_state')
@@ -185,16 +185,34 @@ class TestCollectCensusSnapshots:
             assert isinstance(rows_wire, dict), rows_wire
             assert rows_wire['value'] is None
 
-        assert {call['tool'] for call in canned.calls} == {'get_statuses', 'get_tasks'}, (
+        assert {call['tool'] for call in canned.calls} == {'get_status_counts', 'get_tasks'}, (
             [call['tool'] for call in canned.calls]
         )
-        assert len(canned.calls_to('get_statuses')) == 2, 'one map page per root'
+        assert len(canned.calls_to('get_status_counts')) == 2, 'one count read per root'
         row_reads = canned.calls_to('get_tasks')
         assert len(row_reads) == 2, 'exactly the unit\'s one row read per root'
         for call in row_reads:
             assert sorted(call['args'].get('statuses') or []) == sorted(ACTIVE), call
         probe.assert_not_awaited()
         external.assert_not_awaited()
+
+    async def test_only_a_root_whose_rows_reference_outside_ids_reads_them_by_id(
+        self, two_roots, dummy_client, no_runtime,
+    ):
+        from dashboard.data.active_tasks import collect_census_snapshots
+
+        referencing = _canned()
+        referencing.rows[1]['dependencies'] = [4]
+        quiet = _canned()
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=ByRoot({'alpha': referencing, 'beta': quiet})):
+            await collect_census_snapshots(dummy_client, two_roots, now=NOW)
+
+        for substrate in (referencing, quiet):
+            assert len(substrate.calls_to('get_status_counts')) == 1
+        [by_id] = referencing.calls_to('get_statuses')
+        assert by_id['args']['ids'] == ['4']
+        assert quiet.calls_to('get_statuses') == []
 
     async def test_it_is_served_the_unit_the_full_render_just_acquired(
         self, two_roots, dummy_client, no_runtime,

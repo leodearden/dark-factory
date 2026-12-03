@@ -426,7 +426,7 @@ def test_prd_lanes_20_the_served_view_fills_every_lane_in_display_order(served_b
     assert contention['state'] == 'fresh', contention['reason']
     assert contention['value']['top'], 'an empty top renders every served entry vacuously'
 
-    for scenario, key in (('prd_view_map_failed', 'PRD_VIEW'), ('prd_lanes_scheduler_offline', 'PRD_CONTENTION')):
+    for scenario, key in (('prd_lanes_lineage_failed', 'PRD_VIEW'), ('prd_lanes_scheduler_offline', 'PRD_CONTENTION')):
         degraded = served_bodies[scenario][key][LANES_ROOT]
         assert degraded['state'] == 'unknown', degraded
         assert (degraded['reason'] or '').strip(), f'{scenario}: an unknown {key} must say why'

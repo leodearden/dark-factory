@@ -104,9 +104,9 @@ _failure_streaks: KeyedStreaks[tuple[str, str]] = KeyedStreaks(threshold=1)
 #
 # The task-snapshot path has exactly ONE per-key lock: the unit's own
 # task_snapshot._snapshot_cache. Nothing beneath the unit has a
-# get_or_refresh at all — tasks.fetch_statuses and tasks.fetch_tasks are live
-# reads — so a wedged read can only ever be parked inside that
-# one refresh.
+# get_or_refresh at all — tasks.fetch_tasks, tasks.fetch_status_counts and
+# tasks.fetch_statuses are live reads — so a wedged read can only ever be
+# parked inside that one refresh.
 #
 # Whether this bound is reachable on that lock depends on the caller's
 # enclosing deadline. The Tasks tab and the census projection

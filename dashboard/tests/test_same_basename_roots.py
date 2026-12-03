@@ -55,8 +55,10 @@ def _substrate_with_one_task_per_root(titles: dict[Path, str]):
 
     async def _mcp(client, url, tool, args, **_kw):
         title = titles[Path(args['project_root'])]
+        if tool == 'get_status_counts':
+            return {'counts': {'in-progress': 1}, 'total': 1}
         if tool == 'get_statuses':
-            return {'statuses': {'1': 'in-progress'}}
+            return {'statuses': {k: 'in-progress' for k in args.get('ids', ['1']) if k == '1'}}
         if tool == 'get_tasks':
             return {'tasks': [{
                 'id': '1', 'title': title, 'status': 'in-progress',

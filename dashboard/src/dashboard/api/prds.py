@@ -8,15 +8,19 @@ ready set wants and who holds them.
 
 Each root ACQUIRES its inputs inside a budgeted fan-out: its snapshot unit,
 the same cache ``/tasks`` reads, its lineage index, its scheduler state and its
-run ledger's activity together, then the documents of the PRDs it draws. The
-escalation corpus and the run-ledger connections are acquired once per
+run ledger's activity together, then its task population
+(``prd_population.py::acquire_population``, composed from the lineage read and
+the unit with one confirmation read), then the documents of the PRDs it
+draws. The escalation corpus and the run-ledger connections are acquired once per
 request, each waited on at most ``REQUEST_READS_WAIT_SECONDS`` before the
 fan-out, and a read that fails or misses that wait degrades its own input,
 never the response. Each datum is then built
-at ``served_at`` and validated again here. The two degrade apart: a scheduler
-failure degrades only ``PRD_CONTENTION``, a lineage failure only
-``PRD_VIEW``, and any failure degrades that one root's datum to an explained
-``unknown``, so the endpoint always answers 200.
+at ``served_at`` and validated again here. A scheduler failure degrades only
+``PRD_CONTENTION``. A lineage failure degrades both, because both read their
+statuses from the one composed population: ``stale`` with the last good
+lineage read once one has succeeded, ``unknown`` before any has (rulings
+esc-9310-2, esc-9310-3). A failure degrades only its own root's datum, at
+worst to an explained ``unknown``, so the endpoint always answers 200.
 """
 
 from __future__ import annotations
@@ -57,6 +61,7 @@ from dashboard.data.prd_contention import (
     build_contention,
     validate_contention,
 )
+from dashboard.data.prd_population import acquire_population
 from dashboard.data.prd_signal import PRD_DOCUMENTS_REQUEST_WAIT_SECONDS, read_prd_documents
 from dashboard.data.prd_view import (
     PrdView,
@@ -86,12 +91,14 @@ T = TypeVar('T')
 PRDS_BUDGET = TasksBudget(per_project=18.0, total=20.0, root_concurrency=4)
 """The three bounds the /prds per-root fan-out runs under, read at each request.
 
-``per_project`` (18.0 s) holds a root's two sequential stages. The first is
-its snapshot unit's roster, ``task_snapshot.PER_CALL_TIMEOUT`` (4.4) x its
-three bounded operations = 13.2 s; the lineage index, scheduler state and
-activity run beside it and wait at most 5.0, 4.0 and 4.0 s. The second is its
-PRD documents, waiting at most ``prd_signal.PRD_DOCUMENTS_REQUEST_WAIT_SECONDS``
-(4.0): 13.2 + 4.0 = 17.2 s. ``total`` (20.0 s) is the request stage's
+``per_project`` (18.0 s) holds a root's three sequential stages. The first is
+its snapshot unit, ``task_snapshot.PER_CALL_TIMEOUT`` (4.4) x
+``len(task_snapshot.UNIT_MCP_STAGES)`` (2) = 8.8 s; the lineage index,
+scheduler state and activity run beside it and wait at most 5.0, 4.0 and
+4.0 s. The second is the population's confirmation read, at most
+``prd_population.CONFIRMATION_READ_TIMEOUT`` (4.4). The third is its PRD
+documents, waiting at most ``prd_signal.PRD_DOCUMENTS_REQUEST_WAIT_SECONDS``
+(4.0): 8.8 + 4.4 + 4.0 = 17.2 s. ``total`` (20.0 s) is the request stage's
 ``REQUEST_READS_WAIT_SECONDS`` (2.0) plus one root's share, and 10 s under
 ``data.js``'s 30 s fetch abort, so a degraded payload still renders.
 ``root_concurrency`` (4) keeps the walk parallel but bounded.
@@ -202,18 +209,21 @@ async def _acquire_inputs(
             absent_reason=reads.runs_db_absent_reason,
         ),
     )
+    population = await acquire_population(
+        client, config, root, lineage=lineage, snapshot=snapshot, now=now,
+    )
     keys = open_work_keys(
-        str(root), snapshot.status_map, snapshot.rows.value or [], lineage.value or {},
+        str(root), population.value or {}, snapshot.rows.value or [],
+        lineage.value.entries if lineage.value is not None else {},
     )
     documents = await read_prd_documents(
         root, keys, now=now, wait_seconds=PRD_DOCUMENTS_REQUEST_WAIT_SECONDS,
     )
     view = PrdViewInputs(
         project_root=str(root),
-        status_map=snapshot.status_map,
-        census=snapshot.census,
+        population=population,
         rows=snapshot.rows,
-        lineage=lineage,
+        lineage=map_datum(lineage, lambda value: value.entries),
         escalations=pending_level2_by_task(reads.corpus, str(root)),
         activity=activity,
         documents=documents,
@@ -221,8 +231,7 @@ async def _acquire_inputs(
     )
     contention = ContentionInputs(
         project_root=str(root),
-        status_map=snapshot.status_map,
-        census=snapshot.census,
+        population=population,
         rows=snapshot.rows,
         activity=activity,
         scheduler=scheduler_state,
@@ -344,7 +353,7 @@ def _served_view(
     return _served(
         f"project {label}'s PRD view",
         lambda: build_prd_view(view, now=served_at),
-        lambda value: validate_prd_view(value, view.status_map),
+        lambda value: validate_prd_view(value, view.population.value or {}),
         served_at,
     )
 

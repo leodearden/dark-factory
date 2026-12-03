@@ -10,8 +10,10 @@ and no private name is reached into.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import threading
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -19,7 +21,12 @@ import httpx
 import pytest
 from _canned_mcp import CannedMCP, _raw_row, is_metadata_projection
 from shared.process_identity import Liveness, ProcessIdentity, capture
-from shared.task_deferral import HeldBySessionDeferral, PlanningDeferral, record_to_json
+from shared.task_deferral import (
+    CarriedByDeferral,
+    HeldBySessionDeferral,
+    PlanningDeferral,
+    record_to_json,
+)
 
 NOW = datetime(2026, 9, 20, 12, 0, 0, tzinfo=UTC)
 """The one injected instant every test stamps against.
@@ -92,12 +99,66 @@ class TestCannedMCP:
 
         assert [row['id'] for row in page['tasks']] == ['3', '5']
 
-    def test_a_metadata_projection_names_only_id_and_metadata_keys(self):
+    def test_a_metadata_projection_names_only_id_status_and_metadata_keys(self):
         assert is_metadata_projection({'fields': ['id', 'metadata.prd_path']})
         assert is_metadata_projection({'fields': ['metadata.prd_path']})
+        assert is_metadata_projection({'fields': ['id', 'status', 'metadata.prd_path']})
         assert not is_metadata_projection({'fields': ['id', 'title', 'metadata.files']})
+        assert not is_metadata_projection(
+            {'fields': ['id', 'status', 'title', 'metadata.files']},
+        )
         assert not is_metadata_projection({'project_root': '/p'})
         assert not is_metadata_projection({'fields': None})
+
+    async def test_a_lineage_projection_carries_each_rows_status(self):
+        canned = CannedMCP(rows=[
+            _raw_row(1, 'pending', metadata={'prd_path': 'plans/a.md', 'files': ['x']}),
+            _raw_row(2, 'done'),
+        ])
+        answer = await canned(None, 'u', 'get_tasks', {
+            'project_root': '/p', 'fields': ['id', 'status', 'metadata.prd_path'],
+        })
+
+        assert answer['tasks'] == [
+            {'id': '1', 'status': 'pending', 'metadata': {'prd_path': 'plans/a.md'}},
+            {'id': '2', 'status': 'done', 'metadata': {}},
+        ]
+
+    async def test_status_counts_tally_the_status_map_as_fused_memory_does(self):
+        """``tools.py::get_status_counts``: a status nobody is in is absent."""
+        canned = CannedMCP(status_map={1: 'done', 2: 'done', 3: 'pending', 4: 'unknown'})
+        answer = await canned(None, 'u', 'get_status_counts', {'project_root': '/p'})
+
+        assert answer == {'counts': {'done': 2, 'pending': 1, 'unknown': 1}, 'total': 4}
+
+    async def test_an_injected_failure_can_target_the_count_read(self):
+        canned = CannedMCP(status_map={1: 'done'})
+        canned.fail_when = lambda call: call['tool'] == 'get_status_counts'
+
+        with pytest.raises(httpx.ReadTimeout):
+            await canned(None, 'u', 'get_status_counts', {'project_root': '/p'})
+        assert (await canned(None, 'u', 'get_statuses', {'project_root': '/p'}))['statuses']
+
+    async def test_statuses_by_ids_serve_only_named_ids_it_holds(self):
+        canned = CannedMCP(status_map={1: 'done', 2: 'pending', 3: 'review'})
+        answer = await canned(None, 'u', 'get_statuses',
+                              {'project_root': '/p', 'ids': ['3', '1', '99']})
+
+        assert answer == {'statuses': {'1': 'done', '3': 'review'}}
+
+    async def test_statuses_by_ids_page_the_filtered_map(self):
+        canned = CannedMCP(status_map={i: 'done' for i in range(1, 11)},
+                           status_page_size=2)
+        args = {'project_root': '/p', 'ids': ['2', '4', '6', '99'], 'page_size': 2}
+        first = await canned(None, 'u', 'get_statuses', {**args, 'offset': 0})
+        second = await canned(None, 'u', 'get_statuses', {**args, 'offset': 2})
+
+        assert first['statuses'] == {'2': 'done', '4': 'done'}
+        assert first['pagination'] == {
+            'total': 3, 'offset': 0, 'page_size': 2, 'returned': 2, 'has_more': True,
+        }
+        assert second['statuses'] == {'6': 'done'}
+        assert second['pagination']['has_more'] is False
 
     async def test_the_metadata_projection_delay_spares_a_row_projection(self):
         canned = CannedMCP(rows=[_raw_row(1, 'pending')], metadata_projection_delay=10.0)
@@ -269,7 +330,7 @@ class TestAcquireSnapshotHappyPath:
         self, project_root, dashboard_config, dummy_client
     ):
         """(a) A ``Datum[TaskCensus]``, tz-aware, at the caller's own instant."""
-        from dashboard.data.census import TaskView, build_census
+        from dashboard.data.census import TaskView, census_from_counts
         from dashboard.data.datum import DatumState
 
         rows, status_map = _tree()
@@ -281,7 +342,7 @@ class TestAcquireSnapshotHappyPath:
         assert census.state is DatumState.FRESH
         assert census.as_of == NOW and NOW.utcoffset() is not None
         tally = census.value
-        assert tally == build_census(status_map)
+        assert tally == census_from_counts(Counter(status_map.values()))
         assert tally is not None
         assert len(tally.counts) == 9, 'every bucket present, none absent'
         assert sum(tally.counts.values()) == tally.total
@@ -368,7 +429,7 @@ class TestAcquireSnapshotHappyPath:
             abs((census_at - rows_at).total_seconds())
         ) == 0, 'both halves share the one injected instant'
 
-        canned.fail_when = lambda call: call['tool'] == 'get_statuses'
+        canned.fail_when = lambda call: call['tool'] == 'get_status_counts'
         import dashboard.data.task_snapshot as snapshot_mod
         snapshot_mod.clear_snapshot_cache()
         degraded = await self._acquire(canned, dummy_client, dashboard_config, project_root,
@@ -450,11 +511,11 @@ class TestAcquireSnapshotHappyPath:
     async def test_to_wire_emits_the_contract_keys_and_not_the_raw_map(
         self, project_root, dashboard_config, dummy_client
     ):
-        """(f) The map is the unit's raw material, not part of its wire shape.
+        """(f) The referenced statuses are the unit's raw material, not part of its wire shape.
 
-        ``_resolve_deps`` needs it in-process as its only bounded fallback for
-        a dependency outside the fetched rows, so it lives on the record and
-        stops at the wire.
+        ``_resolve_deps`` needs them in-process as its only bounded source for
+        a dependency outside the fetched rows, so they live on the record and
+        stop at the wire.
         """
         rows, status_map = _tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
@@ -466,8 +527,8 @@ class TestAcquireSnapshotHappyPath:
             'census', 'rows', 'in_progress_live', 'in_progress_stranded',
             'skew_seconds',
         }
-        assert snapshot.status_map == status_map, 'still reachable in-process'
-        assert 'status_map' not in wire
+        assert snapshot.referenced_statuses == {}, 'measured, and reachable in-process'
+        assert not {'status_map', 'referenced_statuses'} & set(wire)
 
         census_wire = wire['census']
         assert isinstance(census_wire, dict)
@@ -536,7 +597,7 @@ class TestAcquireSnapshotHappyPath:
             'the row read must be uncached, so the unit never stamps an as_of '
             'newer than the rows it stamps'
         )
-        assert len(canned.calls_to('get_statuses')) == 2
+        assert len(canned.calls_to('get_status_counts')) == 2
 
     async def test_a_vocabulary_drift_degrades_the_census_and_spares_the_rows(
         self, project_root, dashboard_config, dummy_client
@@ -547,7 +608,7 @@ class TestAcquireSnapshotHappyPath:
         the row, and this layer is where that refusal becomes visible instead
         of fatal.
         """
-        from dashboard.data.census import build_census
+        from dashboard.data.census import CensusVocabularyError, census_from_counts
         from dashboard.data.datum import DatumState
         from dashboard.data.task_snapshot import SnapshotHealth, classify
 
@@ -558,8 +619,8 @@ class TestAcquireSnapshotHappyPath:
                                        now=NOW)
 
         assert snapshot.census.state is not DatumState.FRESH
-        with pytest.raises(Exception) as raised:
-            build_census(status_map)
+        with pytest.raises(CensusVocabularyError) as raised:
+            census_from_counts(Counter(status_map.values()))
         assert snapshot.census.reason == str(raised.value), (
             'the producer\'s message must cross verbatim, not be reworded: '
             f'{snapshot.census.reason!r}'
@@ -619,7 +680,7 @@ class TestSnapshotDegradation:
         assert snapshot.in_progress_live is None
         assert snapshot.in_progress_stranded is None
 
-    async def test_a_failed_map_serves_the_previous_census_as_stale(
+    async def test_a_failed_count_read_serves_the_previous_census_as_stale(
         self, project_root, dashboard_config, dummy_client, monkeypatch
     ):
         """(b) The badge ages, the rows do not, and the reason is verbatim."""
@@ -632,7 +693,7 @@ class TestSnapshotDegradation:
                                    project_root, now=NOW)
 
         self._expire_unit(monkeypatch)
-        canned.fail_when = lambda call: call['tool'] == 'get_statuses'
+        canned.fail_when = lambda call: call['tool'] == 'get_status_counts'
         later = NOW + timedelta(seconds=20)
         degraded = await self._acquire(canned, dummy_client, dashboard_config,
                                        project_root, now=later)
@@ -642,7 +703,7 @@ class TestSnapshotDegradation:
         assert degraded.census.as_of == NOW, (
             'a stale datum keeps the instant it was measured, so its badge ages'
         )
-        assert 'ReadTimeout' in (degraded.census.reason or ''), (
+        assert 'ReadTimeout: canned get_status_counts' in (degraded.census.reason or ''), (
             'the fan-out\'s own marker text must cross verbatim, not a reworded '
             f'copy: {degraded.census.reason!r}'
         )
@@ -666,7 +727,7 @@ class TestSnapshotDegradation:
                             project_root, now=NOW)
 
         self._expire_unit(monkeypatch)
-        canned.fail_when = lambda call: call['tool'] == 'get_statuses'
+        canned.fail_when = lambda call: call['tool'] == 'get_status_counts'
         await self._acquire(canned, dummy_client, dashboard_config,
                             project_root, now=NOW + timedelta(seconds=20))
 
@@ -760,7 +821,7 @@ class TestSnapshotDegradation:
                             project_root, now=NOW)
 
         self._expire_unit(monkeypatch)
-        canned.fail_when = lambda call: call['tool'] == 'get_statuses'
+        canned.fail_when = lambda call: call['tool'] == 'get_status_counts'
         past_retention = NOW + timedelta(seconds=_RETENTION_BOUND_SECONDS + 1)
         expired = await self._acquire(canned, dummy_client, dashboard_config,
                                       project_root, now=past_retention)
@@ -931,7 +992,7 @@ def _held_by_session(holder: ProcessIdentity) -> dict:
 class TestHoldReads:
     """Holder liveness is read from /proc once per unit and off the event loop.
 
-    The status map is offered as carrier statuses only when it was measured.
+    The referenced statuses are offered as carrier statuses only when they were measured.
     """
 
     @staticmethod
@@ -1011,27 +1072,298 @@ class TestHoldReads:
         assert liveness_reads == []
         assert snapshot.holder_liveness == {}
 
-    async def test_the_status_map_is_offered_only_when_it_was_measured(
-        self, project_root, dashboard_config, dummy_client, monkeypatch
+
+# ---------------------------------------------------------------------------
+# known_statuses — the statuses the unit itself measured (task 9310)
+# ---------------------------------------------------------------------------
+
+
+class TestKnownStatuses:
+    async def test_a_measured_unit_knows_its_rows_statuses(
+        self, project_root, dashboard_config, dummy_client,
     ):
+        from dashboard.data.task_snapshot import acquire_snapshot, known_statuses
+
+        rows, status_map = _tree(((4, 'pending'), (9, 'in-progress'), (12, 'blocked')))
+        canned = CannedMCP(rows=rows, status_map=status_map)
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            snapshot = await acquire_snapshot(
+                dummy_client, dashboard_config, project_root, now=NOW,
+            )
+
+        known = known_statuses(snapshot)
+        assert known is not None
+        assert dict(known) == {4: 'pending', 9: 'in-progress', 12: 'blocked'}
+
+    def test_a_unit_whose_rows_were_never_measured_knows_nothing(self, project_root):
+        from dashboard.data.task_snapshot import (
+            SnapshotFailure,
+            known_statuses,
+            unmeasured_snapshot,
+        )
+
+        snapshot = unmeasured_snapshot(
+            project_root, now=NOW, reason='budget', failure=SnapshotFailure.BUDGET,
+        )
+        assert known_statuses(snapshot) is None
+
+
+# ---------------------------------------------------------------------------
+# TestCountAndReferencedReads — the census from one count read, the bounded
+# statuses from one ids-filtered read, and no full walk (task 9310)
+# ---------------------------------------------------------------------------
+
+DEP_DONE = 20
+DEP_CANCELLED = 21
+CARRIER_DONE = 30
+NOT_A_CARRIER = 31
+"""Tasks outside the active rows that the referencing tree's rows name.
+
+:data:`NOT_A_CARRIER` is named by a carried_by record on a row that is not
+deferred, so the unit must not ask about it.
+"""
+
+
+def _carried_by(carrier: int) -> dict:
+    return {'deferral': record_to_json(CarriedByDeferral(
+        carrier_task_id=carrier, deferred_at=NOW, stamped_at=NOW,
+    ))}
+
+
+def _referencing_tree() -> tuple[list[dict], dict[int, str]]:
+    """Active rows naming outside dependencies and a carrier, beside rows naming only each other.
+
+    The outside tasks are terminal, so the active read never returns them and
+    only the status map holds them.
+    """
+    rows = [
+        _raw_row(1, 'pending', dependencies=[DEP_DONE, 6]),
+        _raw_row(2, 'blocked', dependencies=[DEP_CANCELLED]),
+        _raw_row(6, 'pending'),
+        _raw_row(7, 'deferred', metadata=_carried_by(CARRIER_DONE)),
+        _raw_row(8, 'deferred', metadata=_carried_by(6)),
+        _raw_row(9, 'pending', metadata=_carried_by(NOT_A_CARRIER)),
+        _raw_row(DEP_DONE, 'done'),
+        _raw_row(DEP_CANCELLED, 'cancelled'),
+        _raw_row(CARRIER_DONE, 'done'),
+        _raw_row(NOT_A_CARRIER, 'done'),
+    ]
+    return rows, {int(row['id']): row['status'] for row in rows}
+
+
+def _ids_reads(canned: CannedMCP) -> list[dict]:
+    return [call for call in canned.calls_to('get_statuses') if 'ids' in call['args']]
+
+
+def _asked_ids(call: dict) -> list[int]:
+    return sorted(int(task_id) for task_id in call['args']['ids'])
+
+
+class TestCountAndReferencedReads:
+    """The unit reads rows and counts together, then the statuses its rows reference.
+
+    No read walks the whole population: the census tallies one
+    ``get_status_counts`` answer, and the only ``get_statuses`` names its ids.
+    """
+
+    @staticmethod
+    async def _acquire(canned, client, config, root, *, now=NOW):
+        from dashboard.data.task_snapshot import acquire_snapshot
+
+        with patch('dashboard.data.tasks.mcp_tool_call', new=canned):
+            return await acquire_snapshot(client, config, root, now=now)
+
+    async def test_the_census_is_one_count_read_and_no_status_walk(
+        self, project_root, dashboard_config, dummy_client,
+    ):
+        """(a) Rows and counts are read; nothing walks the population."""
+        from dashboard.data.census import census_from_counts
+
+        rows, status_map = _referencing_tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+        snapshot = await self._acquire(canned, dummy_client, dashboard_config, project_root)
+
+        assert len(canned.calls_to('get_tasks')) == 1
+        assert len(canned.calls_to('get_status_counts')) == 1
+        assert [call for call in canned.calls_to('get_statuses') if 'ids' not in call['args']] == []
+        assert snapshot.census.value == census_from_counts(Counter(status_map.values()))
+
+    async def test_a_cold_count_failure_is_an_unknown_census_naming_the_count_read(
+        self, project_root, dashboard_config, dummy_client,
+    ):
+        """(b) The fan-out's marker crosses verbatim and names the count read; the rows stand."""
+        from dashboard.data.datum import DatumState
+        from dashboard.data.task_snapshot import SnapshotHealth, classify
+
+        rows, status_map = _referencing_tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+        canned.fail_when = lambda call: call['tool'] == 'get_status_counts'
+        snapshot = await self._acquire(canned, dummy_client, dashboard_config, project_root)
+
+        assert snapshot.census.state is DatumState.UNKNOWN
+        assert 'canned get_status_counts read timeout' in (snapshot.census.reason or '')
+        assert snapshot.rows.state is DatumState.FRESH
+        assert classify(snapshot) is SnapshotHealth.COUNT_UNKNOWN
+
+    @pytest.mark.timing(reason="the count read's budget expiry is the behaviour under test")
+    async def test_a_count_read_past_its_budget_is_worded_as_the_budget(
+        self, project_root, dashboard_config, dummy_client, monkeypatch,
+    ):
+        """(b) A timeout names the count read and its budget, and the last good is served stale."""
         import dashboard.data.task_snapshot as snapshot_mod
         from dashboard.data.datum import DatumState
-        from dashboard.data.task_snapshot import measured_status_map
+        from dashboard.data.task_snapshot import SnapshotHealth, classify
 
-        rows, status_map = _tree()
+        rows, status_map = _referencing_tree()
         canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
-        good = await self._acquire(canned, dummy_client, dashboard_config, project_root,
-                                   now=NOW)
-        measured = measured_status_map(good)
-        assert measured is not None and dict(measured) == status_map
+        good = await self._acquire(canned, dummy_client, dashboard_config, project_root)
 
         monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
-        canned.fail_when = lambda call: call['tool'] == 'get_statuses'
-        degraded = await self._acquire(canned, dummy_client, dashboard_config, project_root,
-                                       now=NOW + timedelta(seconds=20))
+        monkeypatch.setattr(snapshot_mod, 'PER_CALL_TIMEOUT', 0.05)
 
-        assert degraded.rows.state is DatumState.FRESH
+        async def _slow_counts(client, url, tool, args, **kwargs):
+            if tool == 'get_status_counts':
+                await asyncio.Event().wait()
+            return await canned(client, url, tool, args, **kwargs)
+
+        later = NOW + timedelta(seconds=20)
+        degraded = await self._acquire(_slow_counts, dummy_client, dashboard_config,
+                                       project_root, now=later)
+
         assert degraded.census.state is DatumState.STALE
-        assert measured_status_map(degraded) is None, (
+        assert degraded.census.value == good.census.value
+        assert degraded.census.as_of == NOW
+        assert degraded.census.reason == 'status counts read exceeded its 0.05s budget'
+        assert degraded.rows.state is DatumState.FRESH
+        assert classify(degraded) is SnapshotHealth.COUNT_STALE
+
+    async def test_one_referenced_read_names_the_outside_ids_the_rows_reference(
+        self, project_root, dashboard_config, dummy_client,
+    ):
+        """(d) Dependencies plus deferred rows' carriers, less the rows' own ids, after the rows."""
+        rows, status_map = _referencing_tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+        await self._acquire(canned, dummy_client, dashboard_config, project_root)
+
+        [referenced] = _ids_reads(canned)
+        assert _asked_ids(referenced) == [DEP_DONE, DEP_CANCELLED, CARRIER_DONE]
+        tools = [call['tool'] for call in canned.calls]
+        assert tools.index('get_tasks') < tools.index('get_statuses')
+
+    async def test_rows_referencing_nothing_outside_issue_no_referenced_read(
+        self, project_root, dashboard_config, dummy_client,
+    ):
+        """(e) An empty id set is answered without a call."""
+        rows, status_map = _tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+        snapshot = await self._acquire(canned, dummy_client, dashboard_config, project_root)
+
+        assert canned.calls_to('get_statuses') == []
+        assert snapshot.referenced_statuses == {}
+
+    async def test_known_statuses_overlay_the_rows_on_the_referenced_answer(
+        self, project_root, dashboard_config, dummy_client,
+    ):
+        """(f) The rows' own statuses, plus the outside tasks they name."""
+        from dashboard.data.task_snapshot import known_statuses, known_statuses_if_referenced_read
+
+        rows, status_map = _referencing_tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+        snapshot = await self._acquire(canned, dummy_client, dashboard_config, project_root)
+
+        expected = {
+            1: 'pending', 2: 'blocked', 6: 'pending', 7: 'deferred', 8: 'deferred',
+            9: 'pending', DEP_DONE: 'done', DEP_CANCELLED: 'cancelled', CARRIER_DONE: 'done',
+        }
+        known = known_statuses(snapshot)
+        assert known is not None and dict(known) == expected
+        measured = known_statuses_if_referenced_read(snapshot)
+        assert measured is not None and dict(measured) == expected
+
+    async def test_a_failed_referenced_read_is_unmeasured_and_spares_both_halves(
+        self, project_root, dashboard_config, dummy_client,
+    ):
+        """(f, g) Its failure offers no statuses, so no carrier reads as missing."""
+        from dashboard.data.datum import DatumState
+        from dashboard.data.task_snapshot import known_statuses, known_statuses_if_referenced_read
+
+        rows, status_map = _referencing_tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+        canned.fail_when = lambda call: call['tool'] == 'get_statuses'
+        snapshot = await self._acquire(canned, dummy_client, dashboard_config, project_root)
+
+        assert len(_ids_reads(canned)) == 1
+        assert snapshot.referenced_statuses is None
+        assert known_statuses_if_referenced_read(snapshot) is None, (
             'an unread map must not offer an empty one, or every carrier reads as missing'
         )
+        known = known_statuses(snapshot)
+        assert known is not None and DEP_DONE not in known and known[1] == 'pending'
+        assert snapshot.rows.state is DatumState.FRESH
+        assert snapshot.census.state is DatumState.FRESH
+
+    async def test_unmeasured_rows_issue_no_referenced_read(
+        self, project_root, dashboard_config, dummy_client,
+    ):
+        """(h) With no rows there is nothing to reference."""
+        from dashboard.data.datum import DatumState
+        from dashboard.data.task_snapshot import known_statuses_if_referenced_read
+
+        rows, status_map = _referencing_tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+        canned.fail_when = lambda call: call['tool'] == 'get_tasks'
+        snapshot = await self._acquire(canned, dummy_client, dashboard_config, project_root)
+
+        assert snapshot.rows.state is DatumState.UNKNOWN
+        assert canned.calls_to('get_statuses') == []
+        assert snapshot.referenced_statuses is None
+        assert known_statuses_if_referenced_read(snapshot) is None
+
+    async def test_last_good_rows_after_a_failed_rows_read_issue_no_referenced_read(
+        self, project_root, dashboard_config, dummy_client, monkeypatch,
+    ):
+        """(h) A refresh whose rows read failed does not ask the same store about its last good."""
+        import dashboard.data.task_snapshot as snapshot_mod
+        from dashboard.data.datum import DatumState
+
+        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        rows, status_map = _referencing_tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+        await self._acquire(canned, dummy_client, dashboard_config, project_root)
+        canned.fail_when = lambda call: call['tool'] == 'get_tasks'
+        snapshot = await self._acquire(
+            canned, dummy_client, dashboard_config, project_root, now=NOW + timedelta(seconds=20),
+        )
+
+        assert snapshot.rows.state is DatumState.STALE
+        assert len(_ids_reads(canned)) == 1, 'only the first, measured refresh read its references'
+        assert snapshot.referenced_statuses is None
+
+    async def test_a_run_of_failed_referenced_reads_warns_once(
+        self, project_root, dashboard_config, dummy_client, monkeypatch, caplog,
+    ):
+        """(g) WARNING when a root's run of failures opens, DEBUG while it lasts, re-armed by a success."""
+        import dashboard.data.task_snapshot as snapshot_mod
+
+        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        rows, status_map = _referencing_tree()
+        canned = CannedMCP(rows=rows, status_map=status_map, status_page_size=2000)
+
+        def warnings() -> int:
+            return sum(
+                1 for record in caplog.records
+                if record.name == snapshot_mod.__name__ and record.levelno == logging.WARNING
+                and 'referenced status read' in record.getMessage()
+            )
+
+        async def refresh(fails: bool) -> None:
+            canned.fail_when = lambda call: fails and call['tool'] == 'get_statuses'
+            await self._acquire(canned, dummy_client, dashboard_config, project_root)
+
+        with caplog.at_level(logging.DEBUG, logger=snapshot_mod.__name__):
+            for _ in range(3):
+                await refresh(fails=True)
+            assert warnings() == 1
+            await refresh(fails=False)
+            await refresh(fails=True)
+            assert warnings() == 2
