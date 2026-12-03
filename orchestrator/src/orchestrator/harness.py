@@ -7,6 +7,7 @@ import contextlib
 import errno
 import fcntl
 import functools
+import hashlib
 import itertools
 import json
 import logging
@@ -248,6 +249,7 @@ from orchestrator.reserve_slot_wait import (
     slot_wait_escalation,
     slot_wait_event_data,
 )
+from orchestrator.reserve_work_class import admit_tiers_problem
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
@@ -445,6 +447,11 @@ _DIRTY_TREE_SUMMARY = 'dirty project_root at startup - commit or stash WIP'
 # workflow waits on, giving get_by_task(..., level=2) a durable self-heal handle
 # and make_id a per-sentinel counter across restarts.
 _CONFIG_UNKNOWN_KEYS_SENTINEL: str = 'config-unknown-keys-startup'
+
+# Sentinel task_id and role for the reserve tier-name born-at-L2 filer (task
+# 10431), on the same pattern: a durable self-heal handle and id namespace.
+_RESERVE_TIER_NAMES_SENTINEL: str = 'reserve-admit-tiers-startup'
+_RESERVE_TIER_GUARD_ROLE: str = 'orchestrator-reserve-tier-guard'
 
 # The session_id component the harness embeds in the claimant identity it
 # stamps on every Escalation it files (task 3550, see
@@ -2062,6 +2069,9 @@ class Harness:
         # The wall clock that times the loop's wait for a run slot behind
         # reserve waiters (reserve_slot_wait.py); tests set the reserve's clock.
         self.slot_wait_clock: Callable[[], datetime] = functools.partial(datetime.now, UTC)
+        # Why this process made the gate's reserve inert at startup, or None
+        # (set in run(), filed by the '1c0-reserve-tiers' startup step).
+        self._reserve_tier_problem: str | None = None
         # Reason captured by _load_persisted_scheduler_pause() at run() startup,
         # filed as a (deduped) L1 escalation once the escalation queue exists.
         self._restored_pause_reason: str | None = None
@@ -2915,6 +2925,9 @@ class Harness:
         except Exception:
             logger.warning('Failed to create cost store', exc_info=True)
 
+        # Before the reserve_config row is written, so it records the state.
+        self._reserve_tier_problem = self._check_reserve_tier_names()
+
         # Wire cost store into usage gate for cap/failover/resume events
         if self.usage_gate and self.cost_store:
             self.usage_gate._project_id = self.config.fused_memory.project_id
@@ -2962,6 +2975,7 @@ class Harness:
                     functools.partial(self._file_dirty_tree_escalation, force_dirty_start),
                 ),
                 StartupStep('1c0-config-keys', self._file_config_unknown_keys_escalation),
+                StartupStep('1c0-reserve-tiers', self._file_reserve_tier_names_escalation),
                 StartupStep('1c0', self._rehydrate_merge_halt),
                 StartupStep('1c0a', recover_pending_merges),
                 StartupStep(
@@ -10263,6 +10277,78 @@ class Harness:
                 'config-unknown-keys: failed to file/heal escalation (non-fatal)',
                 exc_info=True,
             )
+
+    def _check_reserve_tier_names(self) -> str | None:
+        """Make the gate's reserve inert when it admits a tier this orchestrator does not know; why, or None.
+
+        PRD §6.2 invariant 3 (task 10431): the vocabulary is the orchestrator's
+        (reserve_work_class.py::admit_tiers_problem). Fail-open: a gate that
+        cannot answer is left as it is.
+        """
+        gate = self.usage_gate
+        if gate is None:
+            return None
+        try:
+            problem = gate.invalidate_reserve_if(admit_tiers_problem)
+        except Exception:
+            logger.warning('reserve-admit-tiers: the tier-name check raised (non-fatal)', exc_info=True)
+            return None
+        return problem if isinstance(problem, str) else None
+
+    async def _file_reserve_tier_names_escalation(self) -> None:
+        """File (or self-heal) a born-at-L2 escalation for a reserve admitting unknown tiers (task 10431).
+
+        Mirrors ``_file_config_unknown_keys_escalation``: None-safe on a missing
+        queue; a clean block resolves any pending L2 under
+        ``_RESERVE_TIER_NAMES_SENTINEL``; fail-open, so the process always
+        starts. The root cause is keyed on the reason, which the block's
+        content alone decides, so restarts with the same block file one L2.
+        """
+        queue = getattr(self, '_escalation_queue', None)
+        if queue is None:
+            return
+        problem = self._reserve_tier_problem
+        try:
+            if problem is None:
+                for esc in queue.get_by_task(_RESERVE_TIER_NAMES_SENTINEL, status='pending', level=2):
+                    queue.resolve(
+                        esc.id,
+                        'the reserve admits only known tiers at startup',
+                        resolved_by=_RESERVE_TIER_GUARD_ROLE,
+                        resolution_class='benign',
+                    )
+                return
+            project_id = self.config.fused_memory.project_id
+            digest = hashlib.sha256(problem.encode()).hexdigest()[:16]
+            self._submit_keyed_l2(
+                _RESERVE_TIER_NAMES_SENTINEL,
+                lambda escalation_id: Escalation(
+                    id=escalation_id,
+                    task_id=_RESERVE_TIER_NAMES_SENTINEL,
+                    agent_role=_RESERVE_TIER_GUARD_ROLE,
+                    severity='blocking',
+                    level=2,
+                    category=EscalationCategory.INFRA_ISSUE,
+                    root_cause=f'reserve_admit_tiers:{project_id}:{digest}',
+                    summary=(
+                        f'{project_id}: the allowance reserve is inert — reserve.admit_tiers '
+                        'names a tier the orchestrator does not know'
+                    )[:200],
+                    detail=(
+                        f"The accounts file's reserve: block is inert for this "
+                        f'orchestrator process ({project_id}): {problem}.\n\n'
+                        'While it is inert the reserve account serves every caller, '
+                        'so its protected window protects nothing. Fix '
+                        "reserve.admit_tiers in the accounts file and restart; a "
+                        'clean block auto-resolves this escalation.'
+                    ),
+                    suggested_action='fix_reserve_admit_tiers',
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                ),
+                reason='reserve-admit-tiers',
+            )
+        except Exception:
+            logger.warning('reserve-admit-tiers: failed to file/heal escalation (non-fatal)', exc_info=True)
 
     def _submit_keyed_l2(
         self, sentinel: str, build: Callable[[str], Escalation], *, reason: str,

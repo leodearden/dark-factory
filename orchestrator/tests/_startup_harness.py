@@ -27,6 +27,7 @@ STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('1c', '_dismiss_stale_escalations'),
     ('1c0-dirty', '_file_dirty_tree_escalation'),
     ('1c0-config-keys', '_file_config_unknown_keys_escalation'),
+    ('1c0-reserve-tiers', '_file_reserve_tier_names_escalation'),
     ('1c0', '_rehydrate_merge_halt'),
     ('1c0a', '_recover_pending_merges'),
     ('1c0a2', '_reap_orphaned_merge_worktrees'),
