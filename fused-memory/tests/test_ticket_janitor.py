@@ -43,7 +43,7 @@ from fused_memory.middleware.ticket_janitor import (
     TicketJanitor,
     curation_backlog_anchor,
 )
-from fused_memory.middleware.ticket_store import TicketStatus, TicketStore
+from fused_memory.middleware.ticket_store import FailOpenMode, TicketStatus, TicketStore
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
@@ -1180,9 +1180,9 @@ async def test_worker_dead_reap_no_signal_callback_is_safe(store, tmp_path):
 
 
 class TestDedupOutageDetector:
-    """The janitor escalates the dedup-outage signature: a window of curated
-    tickets with no combine at all, resolved faster than a real curator LLM
-    call can complete (task 4718).
+    """The janitor escalates the dedup-outage signature: a window in which
+    enough curated tickets resolved and at least ``min_fail_open_share`` of
+    them were created with no curator verdict behind them (tasks 4718, 11620).
 
     The detector walks the injected project registry, so an unresolvable
     project_root cannot arise for it; its routing bail-outs are the
@@ -1190,7 +1190,8 @@ class TestDedupOutageDetector:
     submit raising.
     """
 
-    _OUTAGE_REASON = 'create: llm-failed: FileNotFoundError: x'
+    _OUTAGE_REASON = 'create: parse-failed: x'
+    _REASONED_REASON = 'create: No pool task covers this; parent 990 is in progress, not combine-eligible'
 
     @pytest.fixture
     def pid(self, tmp_path):
@@ -1213,23 +1214,27 @@ class TestDedupOutageDetector:
             **kwargs,
         )
 
-    @staticmethod
-    async def _seed(store, tmp_path, pid, *, created, combined=0, latency_s=2.0,
-                    reason=_OUTAGE_REASON):
-        from datetime import UTC, datetime, timedelta
-
-        from _fm_helpers import seed_resolved_ticket
-
+    @classmethod
+    async def _seed(
+        cls, store, tmp_path, pid, *, fail_open=0, reasoned=0, combined=0, latency_s=2.0,
+        fail_open_mode=FailOpenMode.DEGRADED_DECISION, reason=None,
+    ):
+        """Seed *fail_open* creates of *fail_open_mode*, *reasoned* creates a verdict judged, and *combined* model combines."""
         resolved_at = datetime.now(UTC) - timedelta(minutes=5)
-        for _ in range(created):
+        for _ in range(fail_open):
             await seed_resolved_ticket(
-                store, tmp_path / 'tickets.db', pid, status='created',
-                latency_s=latency_s, resolved_at=resolved_at, reason=reason,
+                store, tmp_path / 'tickets.db', pid, status='created', latency_s=latency_s,
+                resolved_at=resolved_at, reason=reason or cls._OUTAGE_REASON, fail_open_mode=fail_open_mode,
+            )
+        for _ in range(reasoned):
+            await seed_resolved_ticket(
+                store, tmp_path / 'tickets.db', pid, status='created', latency_s=latency_s,
+                resolved_at=resolved_at, reason=cls._REASONED_REASON, model_verdict=True,
             )
         for _ in range(combined):
             await seed_resolved_ticket(
-                store, tmp_path / 'tickets.db', pid, status='combined',
-                latency_s=latency_s, resolved_at=resolved_at, reason='combine: x',
+                store, tmp_path / 'tickets.db', pid, status='combined', latency_s=latency_s,
+                resolved_at=resolved_at, reason='combine: x', model_verdict=True,
             )
 
     @staticmethod
@@ -1243,9 +1248,12 @@ class TestDedupOutageDetector:
     async def test_fires_one_blocking_infra_escalation_naming_the_reason(
         self, store, tmp_path, pid, lock,
     ):
-        await self._seed(store, tmp_path, pid, created=10)
+        await self._seed(store, tmp_path, pid, fail_open=10)
+        window_seconds = 21600.0
 
+        before = datetime.now(UTC)
         await self._janitor(store, tmp_path, pid).tick()
+        after = datetime.now(UTC)
 
         escalations = self._escalations(tmp_path)
         assert len(escalations) == 1, escalations
@@ -1259,40 +1267,81 @@ class TestDedupOutageDetector:
         )
         assert body['level'] == 1
         assert body['severity'] == 'blocking'
-        assert pid in body['summary']
-        assert '10 tickets resolved' in body['summary']
+        assert body['summary'].startswith(f'curator dedup outage signature for project {pid}')
+        assert '10 of 10 tickets created with no curator verdict' in body['summary']
+        assert FailOpenMode.DEGRADED_DECISION.value in body['summary']
         assert '0 combined' in body['summary']
-        assert 'median resolve 2.0s' in body['summary']
         detail = json.loads(body['detail'])
         assert detail['project_id'] == pid
-        assert detail['window_seconds'] == 21600.0
+        assert detail['window_seconds'] == window_seconds
         assert detail['resolved'] == 10
         assert detail['combined'] == 0
+        assert detail['fail_open'] == 10
+        assert detail['fail_open_modes'] == [FailOpenMode.DEGRADED_DECISION.value]
+        assert detail['min_fail_open_share'] == 0.5
+        evidence_since = datetime.fromisoformat(detail['evidence_since'])
+        window = timedelta(seconds=window_seconds)
+        assert before - window <= evidence_since <= after - window
         assert detail['median_resolve_seconds'] == pytest.approx(2.0, abs=1e-3)
         assert detail['top_create_reasons'] == [[self._OUTAGE_REASON, 10]]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ('created', 'combined', 'latency_s'),
-        [(10, 1, 2.0), (10, 0, 100.0), (9, 0, 2.0)],
-        ids=['one-combine', 'slow-median', 'too-few-samples'],
+        ('resolved', 'median_s'),
+        [(11, 8.4), (18, 9.2), (18, 10.7), (15, 11.4)],
+        ids=[
+            'scoping_intake-2026-11-26-low', 'scoping_intake-2026-11-26-high',
+            'reify-esc-task-curator-32', 'reify-esc-task-curator-33',
+        ],
     )
-    async def test_does_not_fire_without_the_full_signature(
-        self, store, tmp_path, pid, lock, created, combined, latency_s,
+    async def test_a_fast_burst_of_reasoned_creates_does_not_fire(
+        self, store, tmp_path, pid, lock, resolved, median_s,
     ):
-        await self._seed(
-            store, tmp_path, pid, created=created, combined=combined, latency_s=latency_s,
-        )
+        await self._seed(store, tmp_path, pid, reasoned=resolved, latency_s=median_s)
 
         await self._janitor(store, tmp_path, pid).tick()
 
         assert self._escalations(tmp_path) == []
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('fail_open', 'reasoned'), [(4, 6), (9, 0)], ids=['below-the-share', 'below-min-samples'],
+    )
+    async def test_does_not_fire_without_the_full_signature(
+        self, store, tmp_path, pid, lock, fail_open, reasoned,
+    ):
+        await self._seed(store, tmp_path, pid, fail_open=fail_open, reasoned=reasoned)
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        assert self._escalations(tmp_path) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('fail_open', 'reasoned', 'latency_s', 'reason'),
+        [
+            (5, 5, 2.0, None),
+            (10, 0, 100.0, None),
+            (10, 0, 2.0, 'create: llm-failed: FileNotFoundError: claude'),
+        ],
+        ids=['exactly-the-share', 'slow-fail-open-window', '2026-08-15-shape'],
+    )
+    async def test_fires_at_the_share_whatever_the_latency(
+        self, store, tmp_path, pid, lock, fail_open, reasoned, latency_s, reason,
+    ):
+        await self._seed(
+            store, tmp_path, pid, fail_open=fail_open, reasoned=reasoned, latency_s=latency_s, reason=reason,
+        )
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        assert len(self._escalations(tmp_path)) == 1
+
+    @pytest.mark.asyncio
     async def test_disabled_or_omitted_config_does_not_fire(self, store, tmp_path, pid, lock):
         from fused_memory.config.schema import DedupOutageDetectorConfig
 
-        await self._seed(store, tmp_path, pid, created=10)
+        await self._seed(store, tmp_path, pid, fail_open=10)
 
         await self._janitor(
             store, tmp_path, pid, cfg=DedupOutageDetectorConfig(enabled=False),
@@ -1311,7 +1360,7 @@ class TestDedupOutageDetector:
         monkeypatch.setattr(
             ticket_janitor, 'time', types.SimpleNamespace(monotonic=lambda: clock[0]),
         )
-        await self._seed(store, tmp_path, pid, created=10)
+        await self._seed(store, tmp_path, pid, fail_open=10)
         janitor = self._janitor(store, tmp_path, pid, cooldown_secs=3600.0)
 
         await janitor.tick()
@@ -1332,7 +1381,7 @@ class TestDedupOutageDetector:
     async def test_bail_out_records_no_rate_limit(
         self, store, tmp_path, pid, lock, monkeypatch, bail_out,
     ):
-        await self._seed(store, tmp_path, pid, created=10)
+        await self._seed(store, tmp_path, pid, fail_open=10)
         janitor = self._janitor(store, tmp_path, pid)
 
         def _raise(*_args, **_kwargs):
@@ -1352,7 +1401,7 @@ class TestDedupOutageDetector:
     @pytest.mark.asyncio
     async def test_orchestrator_not_running_records_no_rate_limit(self, store, tmp_path, pid):
         _make_orchestrator_layout(tmp_path, hold_lock=False)
-        await self._seed(store, tmp_path, pid, created=10)
+        await self._seed(store, tmp_path, pid, fail_open=10)
         janitor = self._janitor(store, tmp_path, pid)
 
         await janitor.tick()
@@ -1388,7 +1437,7 @@ class TestDedupOutageDetector:
     async def test_detector_and_failure_sweep_both_run_in_one_tick(
         self, store, tmp_path, pid, lock,
     ):
-        await self._seed(store, tmp_path, pid, created=10)
+        await self._seed(store, tmp_path, pid, fail_open=10)
         ticket_id = await store.submit(
             project_id=pid,
             candidate_json=_candidate_blob(task_id='task-7', escalation_id='esc-7-1'),
@@ -1406,8 +1455,8 @@ class TestDedupOutageDetector:
         roots = {name: tmp_path / name for name in ('alpha', 'beta')}
         handles = [_make_orchestrator_layout(root, hold_lock=True) for root in roots.values()]
         try:
-            await self._seed(store, tmp_path, 'alpha', created=10)
-            await self._seed(store, tmp_path, 'beta', created=10, combined=3, latency_s=90.0)
+            await self._seed(store, tmp_path, 'alpha', fail_open=10)
+            await self._seed(store, tmp_path, 'beta', reasoned=10)
             janitor = TicketJanitor(
                 store,
                 known_projects={pid: str(root) for pid, root in roots.items()},
