@@ -9,6 +9,7 @@ state B2: every account but the reserve capped, the clock protected.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -20,7 +21,9 @@ from _orch_helpers import HermeticMcpSession
 from _run_loop_board import Board, build_board_harness, fleet_dir_env, plain, run_driven, until
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.account_reserve import WorkClass, WorkKind
+from shared.account_reserve import ReserveState, WorkClass, WorkKind
+from shared.cost_store import CostStore
+from shared.project_layout import runs_db
 from shared.testing_reserve import (
     DEFAULT_RESERVE_BLOCK,
     PROTECTED,
@@ -349,3 +352,67 @@ class TestTheSlotWait:
                 await asyncio.gather(*waiters, return_exceptions=True)
 
         await loop.drive_then_release(drive)
+
+
+UNKNOWN_TIER_BLOCK = {**DEFAULT_RESERVE_BLOCK, 'admit_tiers': {'default': ['critical', 'urgent']}}
+_ANY_TIME = ('2000-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00')
+
+
+class TestTierNamesAtStartUp:
+    """Row C7: a reserve admitting a tier the orchestrator does not know is inert, and escalated once."""
+
+    async def _start(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: dict[str, object],
+    ) -> UsageGate:
+        """One process start: a board harness with no tasks, run until idle; its gate."""
+        fleet_dir_env(monkeypatch, tmp_path, 'orchestrator-reserve-tiers-test.service')
+        h, _board = build_board_harness(tmp_path, monkeypatch, general_slots=1, reserve=0, tasks=[])
+        accounts = tmp_path / 'accounts'
+        accounts.mkdir(exist_ok=True)
+        gate = reserve_gate(accounts, clock=ReserveClock(PROTECTED), block=block)
+        h.usage_gate = gate
+        h._escalation_queue = EscalationQueue(tmp_path / 'escalations')
+        await h.run(until_idle=True)
+        return gate
+
+    def _tier_l2s(self, tmp_path: Path) -> list[Escalation]:
+        return [
+            esc for esc in EscalationQueue(tmp_path / 'escalations').get_pending()
+            if esc.level == 2 and esc.agent_role == 'orchestrator-reserve-tier-guard'
+        ]
+
+    async def _config_rows(self, tmp_path: Path) -> list[dict]:
+        store = CostStore(runs_db(tmp_path))
+        await store.open()
+        try:
+            rows = await store.account_events_in_window(*_ANY_TIME, event_type='reserve_config')
+        finally:
+            await store.close()
+        return [json.loads(row['details']) for row in rows]
+
+    async def test_c7_an_unknown_tier_makes_the_reserve_inert_and_files_one_escalation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        for start in (1, 2):
+            gate = await self._start(tmp_path, monkeypatch, UNKNOWN_TIER_BLOCK)
+
+            assert gate.reserve_state is ReserveState.INVALID
+            rows = await self._config_rows(tmp_path)
+            assert len(rows) == start
+            assert rows[-1]['state'] == 'invalid'
+            assert 'urgent' in rows[-1]['reason']
+
+        [escalation] = self._tier_l2s(tmp_path)
+        assert 'urgent' in escalation.detail
+
+    async def test_a_valid_block_leaves_the_reserve_active_and_heals_the_escalation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        await self._start(tmp_path, monkeypatch, UNKNOWN_TIER_BLOCK)
+        assert len(self._tier_l2s(tmp_path)) == 1
+
+        gate = await self._start(tmp_path, monkeypatch, ADMITS_PINNED_BLOCK)
+
+        assert gate.reserve_state is ReserveState.ACTIVE
+        assert (await self._config_rows(tmp_path))[-1]['state'] == 'active'
+        assert self._tier_l2s(tmp_path) == []
