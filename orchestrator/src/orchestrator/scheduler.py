@@ -29,6 +29,7 @@ from typing import (
 )
 
 from shared import safe_io
+from shared.account_reserve import WorkClass
 from shared.capability_manifest import CHECK_SUBJECT_FIELD
 from shared.cli_invoke import is_server_error_status
 from shared.declared_checks import declared_checks
@@ -1265,7 +1266,8 @@ class TickContext:
     as of; it is None only for a context no tick read built.
 
     ``reserve_holds`` names, by task id, the tasks the allowance reserve held
-    back this tick (:meth:`Scheduler._dispatch_eligibility`).
+    back this tick (:meth:`Scheduler._dispatch_eligibility`). Only dispatch is
+    held: the landed consults still see them (:meth:`landed_consult_tasks`).
     """
 
     tasks: list[dict]
@@ -1295,6 +1297,15 @@ class TickContext:
     def tier_of(self, task_id: str, task: dict) -> str:
         """*task_id*'s tier this tick: its effective priority, else its own ``priority`` coerced."""
         return self.effective_priorities.get(task_id, coerce_tier(task.get('priority')))
+
+    def landed_consult_tasks(self) -> list[dict]:
+        """The tasks the landed consults ask about: the candidates, then the tasks the reserve held."""
+        held = [self.tasks_by_id[tid] for tid in self.reserve_holds if tid in self.tasks_by_id]
+        return [*self.candidates, *held]
+
+    def reserve_holds_not_landed(self) -> dict[str, ReserveHold]:
+        """This tick's reserve holds, less any task a landed consult is driving to done instead."""
+        return {tid: hold for tid, hold in self.reserve_holds.items() if tid not in self.gated_ids}
 
 
 # Sentinel a `_phase_*` method returns to mean "proceed to the next phase in
@@ -5007,17 +5018,20 @@ class Scheduler:
     def reserve_hold(self, task_id: str, task: dict) -> ReserveHold | None:
         """The allowance reserve's hold on starting *task_id* now, or None (task 10431).
 
-        The task's class is :func:`reserve_dispatch_hold.dispatch_work_class`
-        at the tier this scheduler last computed (:meth:`task_priority`); the
-        harness asks again with the run slot in hand.
+        The task's class is :meth:`dispatch_work_class`; the harness asks
+        again with the run slot in hand.
         """
         query = self._callbacks.allowance_reserve_refusal
         if query is None:
             return None
-        return reserve_hold(query, dispatch_work_class(
+        return reserve_hold(query, self.dispatch_work_class(task_id, task))
+
+    def dispatch_work_class(self, task_id: str, task: dict) -> WorkClass:
+        """*task_id*'s class as the reserve judges starting it: at the tier this scheduler last computed (:meth:`task_priority`)."""
+        return dispatch_work_class(
             project_id=self.config.fused_memory.project_id, task_id=task_id,
             lookup=self.task_priority, own_priority=task.get('priority'),
-        ))
+        )
 
     def _passes_dispatch_gates(
         self,
@@ -7287,11 +7301,13 @@ class Scheduler:
     async def _phase_landed_outbox_gate(self, ctx: TickContext) -> object:
         """Landed-outbox consult-before-dispatch gate.
 
-        Reads: ``ctx.candidates``. Writes: ``ctx.gated_ids``. Consulted
-        once per candidate here, BEFORE the starvation watchdog and every
-        dispatch loop, so a single ``gated_ids`` set is honored by all of
-        them. A gated task's merge already landed on main and is
-        being driven to done inline by the injected hook.
+        Reads: ``ctx.candidates``, ``ctx.reserve_holds``. Writes:
+        ``ctx.gated_ids``. Consulted once per candidate, and per task the
+        allowance reserve held (which waits for dispatch only, never for its
+        landed merge to be driven to done), here, BEFORE the starvation
+        watchdog and every dispatch loop, so a single ``gated_ids`` set is
+        honored by all of them. A gated task's merge already landed on main
+        and is being driven to done inline by the injected hook.
         ``ctx.candidates`` is left unfiltered: ``_phase_already_landed_gate``
         consults the same list and then filters by the union.
         ``_consult_landed_outbox`` is a TOTAL function (fails open
@@ -7299,18 +7315,19 @@ class Scheduler:
         Always continues.
         """
         ctx.gated_ids = await self._consult_landed_outbox(
-            [str(t.get('id', '')) for t in ctx.candidates]
+            [str(t.get('id', '')) for t in ctx.landed_consult_tasks()]
         )
         return _CONTINUE
 
     async def _phase_already_landed_gate(self, ctx: TickContext) -> object:
         """Already-landed consult-before-dispatch gate, then the gated filter.
 
-        Reads: ``ctx.candidates``, ``ctx.gated_ids``. Writes:
-        ``ctx.gated_ids`` (unioned), ``ctx.candidates`` (filtered).
-        Consults the same candidate list ``_phase_landed_outbox_gate`` saw,
-        outbox-gated candidates included, so splitting the two consults
-        into separate phases changes only their timing visibility in
+        Reads: ``ctx.candidates``, ``ctx.reserve_holds``, ``ctx.gated_ids``.
+        Writes: ``ctx.gated_ids`` (unioned), ``ctx.candidates`` (filtered).
+        Consults the same task list ``_phase_landed_outbox_gate`` saw,
+        outbox-gated candidates and reserve-held tasks included, so
+        splitting the two consults into separate phases changes only their
+        timing visibility in
         ``scheduler_tick.phases``. ``_consult_already_landed`` is a TOTAL
         function — no outer try/except needed here. Always continues.
         """
@@ -7321,7 +7338,7 @@ class Scheduler:
         # / gated_ids pattern verbatim). Catches out-of-band landings
         # (ancestry / merge-marker / content-equivalence) that never passed
         # through this orchestrator's own merge queue.
-        ctx.gated_ids |= await self._consult_already_landed(ctx.candidates)
+        ctx.gated_ids |= await self._consult_already_landed(ctx.landed_consult_tasks())
         if ctx.gated_ids:
             ctx.candidates = [
                 t for t in ctx.candidates
@@ -8308,9 +8325,11 @@ class Scheduler:
     def _settle_reserve_hold(self, ctx: TickContext) -> None:
         """Keep the tick's reserve holds for :attr:`last_tick_reserve_hold`, and record any as one event.
 
-        Fail-open like the tick telemetry: recording can never break dispatch.
+        A held task a landed consult gated is being driven to done, so it is
+        not a hold. Fail-open like the tick telemetry: recording can never
+        break dispatch.
         """
-        hold = ReserveHoldTick.of(ctx.reserve_holds)
+        hold = ReserveHoldTick.of(ctx.reserve_holds_not_landed())
         self._last_tick_reserve_hold = hold
         if hold is None or self.event_store is None:
             return

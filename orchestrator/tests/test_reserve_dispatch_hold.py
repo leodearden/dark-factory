@@ -9,19 +9,20 @@ state B2: every account but the reserve capped, the clock protected.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import DEFAULT, AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
 from _run_loop_board import Board, build_board_harness, fleet_dir_env, plain, run_driven, until
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.account_reserve import ReserveState, WorkClass, WorkKind
+from shared.account_reserve import ReserveRefusal, ReserveState, WorkClass, WorkKind
 from shared.cost_store import CostStore
 from shared.project_layout import runs_db
 from shared.testing_reserve import (
@@ -39,7 +40,7 @@ from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import Harness
 from orchestrator.overrides import OverrideSource, OverrideStore
-from orchestrator.reserve_dispatch_hold import ReserveHoldTick
+from orchestrator.reserve_dispatch_hold import ReserveHoldTick, reserve_hold, reserve_refusal
 from orchestrator.run_slots import DispatchScope
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.starvation_state import StarvationStateStore
@@ -180,6 +181,40 @@ class TestC3AndC4AtTheScheduler:
         assert len(scene.holds()) == holds_before
         assert scene.scheduler.last_tick_reserve_hold is None
 
+    async def test_a_held_task_whose_merge_landed_is_still_driven_to_done(self, tmp_path: Path) -> None:
+        scene = _scene(tmp_path, hold=True)
+        consulted: list[str] = []
+
+        async def landed_outbox(tid: str) -> bool:
+            consulted.append(tid)
+            if tid != 'L':
+                return False
+            for task in scene.tasks:
+                if task['id'] == 'L':
+                    task['status'] = 'done'
+            return True
+
+        scene.scheduler._landed_outbox_gate = landed_outbox
+        started, _ticks = await scene.drain()
+
+        assert 'L' in consulted
+        assert set(started) == {'P', 'H'}
+        assert {tuple(hold['task_ids']) for hold in scene.holds()} == {('S', 'W')}
+
+
+class TestTheReserveQueryGuard:
+    """reserve_refusal is the one guard that keeps the reserve question from raising into dispatch."""
+
+    async def test_a_raising_query_refuses_nothing(self) -> None:
+        def raising(work_class: WorkClass) -> ReserveRefusal | None:
+            raise RuntimeError('reserve table unreadable')
+
+        assert reserve_refusal(raising, _low_call('L')) is None
+        assert reserve_hold(raising, _low_call('L')) is None
+
+    async def test_an_answer_that_is_not_a_refusal_refuses_nothing(self) -> None:
+        assert reserve_refusal(MagicMock(return_value='refused'), _low_call('L')) is None
+
 
 @dataclass
 class _Loop:
@@ -225,16 +260,12 @@ class TestTheRunLoop:
     ) -> None:
         loop = _loop(tmp_path, monkeypatch, plain('L', 'low'))
         cap_all_but_reserve(loop.gate)
-        sweep = loop.h._reconcile_stranded_in_progress
-        assert isinstance(sweep, AsyncMock)
-
-        def drained_sweeps() -> int:
-            return sum(1 for call in sweep.await_args_list if call.kwargs.get('mid_run'))
 
         async def drive() -> None:
             await loop.board.settle()
             assert not loop.board.started('L')
-            assert drained_sweeps() == 0
+            assert loop.board.drained_sweeps() == 0
+            assert loop.board.restart_safe_waits > 0
 
             loop.release()
             await loop.board.until(lambda: loop.board.started('L'), 'L starts once the reserve releases')
@@ -279,9 +310,48 @@ class TestTheRunLoop:
 
         await loop.drive_then_release(drive)
 
+    async def test_a_gate_whose_reserve_query_raises_holds_nothing_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        loop = _loop(tmp_path, monkeypatch, plain('L', 'low'))
+        cap_all_but_reserve(loop.gate)
+
+        def raising(work_class: WorkClass) -> ReserveRefusal | None:
+            raise RuntimeError('reserve table unreadable')
+
+        monkeypatch.setattr(loop.gate, 'reserve_refusal', raising)
+
+        async def drive() -> None:
+            await loop.board.until(lambda: loop.board.started('L'), 'L starts though the gate cannot answer')
+
+        await loop.drive_then_release(drive)
+
 
 def _low_call(task_id: str) -> WorkClass:
     return WorkClass(kind=WorkKind.TASK, tier='low', task_id=task_id, role='implementer')
+
+
+@contextlib.asynccontextmanager
+async def _reserve_waiters(gate: UsageGate) -> AsyncIterator[Callable[[int], Awaitable[None]]]:
+    """``add(n)`` starts one more low call on *gate* and waits until *n* calls wait on the reserve; all are cancelled on exit."""
+    waiters: list[asyncio.Task] = []
+
+    async def add(count: int) -> None:
+        waiters.append(asyncio.create_task(gate.before_invoke(work_class=_low_call(str(count)))))
+        await until(lambda: gate.reserve_waiters == count, f'{count} call(s) wait on the reserve')
+
+    try:
+        yield add
+    finally:
+        for waiter in waiters:
+            waiter.cancel()
+        await asyncio.gather(*waiters, return_exceptions=True)
+
+
+def _slot_waits(h: Harness) -> list[dict]:
+    assert h.event_store is not None
+    return [event['data'] | {'task_id': event['task_id']}
+            for event in h.event_store.fetch_events_by_type(EventType.reserve_slot_wait)]
 
 
 class TestTheSlotWait:
@@ -296,11 +366,6 @@ class TestTheSlotWait:
         queue = EscalationQueue(tmp_path / 'escalations')
         h._escalation_queue = queue
         project = h.config.fused_memory.project_id
-        waiters: list[asyncio.Task] = []
-
-        async def add_waiter(count: int) -> None:
-            waiters.append(asyncio.create_task(gate.before_invoke(work_class=_low_call(str(count)))))
-            await until(lambda: gate.reserve_waiters == count, f'{count} call(s) wait on the reserve')
 
         def pending_l2s() -> list[Escalation]:
             return [
@@ -309,12 +374,10 @@ class TestTheSlotWait:
             ]
 
         def slot_waits() -> list[dict]:
-            assert h.event_store is not None
-            return [event['data'] | {'task_id': event['task_id']}
-                    for event in h.event_store.fetch_events_by_type(EventType.reserve_slot_wait)]
+            return _slot_waits(h)
 
         async def drive() -> None:
-            try:
+            async with _reserve_waiters(gate) as add_waiter:
                 await board.until(lambda: board.started('L'), 'L starts while every account is open')
                 cap_all_but_reserve(gate)
                 await add_waiter(1)
@@ -346,10 +409,112 @@ class TestTheSlotWait:
                 await board.until(lambda: board.started('H2'), 'H2 starts once H ends')
                 second = slot_waits()[1]
                 assert (second['task_id'], second['reserve_waiters'], second['outcome']) == ('H2', 2, 'started')
+
+        await loop.drive_then_release(drive)
+
+    async def test_a_wait_ended_by_a_tick_that_picks_nothing_is_recorded_as_nothing_picked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        loop = _loop(tmp_path, monkeypatch, plain('L', 'low'))
+        board, gate, h = loop.board, loop.gate, loop.h
+        h.slot_wait_clock = loop.clock
+
+        async def drive() -> None:
+            async with _reserve_waiters(gate) as add_waiter:
+                await board.until(lambda: board.started('L'), 'L starts while every account is open')
+                cap_all_but_reserve(gate)
+                await add_waiter(1)
+                board.file(plain('M', 'low'))
+                loop.clock.advance(timedelta(minutes=2))
+                await board.settle()
+
+                board.gates['L'].set()
+                await board.until(lambda: 'L' not in board.live, 'L ends')
+                await board.settle()
+
+                assert not board.started('M')
+                assert _slot_waits(h) == [{
+                    'waited_secs': 120, 'reserve_waiters': 1, 'slots': 1,
+                    'tier': None, 'outcome': 'nothing_picked', 'task_id': None,
+                }]
+
+        await loop.drive_then_release(drive)
+
+    async def test_a_wait_ended_by_a_put_back_is_recorded_as_put_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        loop = _loop(tmp_path, monkeypatch, plain('L', 'low'))
+        board, gate, h = loop.board, loop.gate, loop.h
+        wait_clock = ReserveClock(PROTECTED)
+        h.slot_wait_clock = wait_clock
+        recorded = board.scheduler.acquire_next
+        admit_next_tick = False
+
+        async def admit_during_one_tick(scope: DispatchScope = DispatchScope.ANY) -> TaskAssignment | None:
+            nonlocal admit_next_tick
+            if not (admit_next_tick and scope is DispatchScope.ANY):
+                return await recorded(scope)
+            admit_next_tick = False
+            loop.clock.now = RELEASE_AT + timedelta(minutes=1)
+            try:
+                return await recorded(scope)
             finally:
-                for waiter in waiters:
-                    waiter.cancel()
-                await asyncio.gather(*waiters, return_exceptions=True)
+                loop.clock.now = PROTECTED
+
+        monkeypatch.setattr(board.scheduler, 'acquire_next', admit_during_one_tick)
+
+        async def drive() -> None:
+            nonlocal admit_next_tick
+            async with _reserve_waiters(gate) as add_waiter:
+                await board.until(lambda: board.started('L'), 'L starts while every account is open')
+                cap_all_but_reserve(gate)
+                await add_waiter(1)
+                board.file(plain('M', 'low'))
+                wait_clock.advance(timedelta(minutes=2))
+                await board.settle()
+
+                admit_next_tick = True
+                board.gates['L'].set()
+                await board.until(lambda: any(tick.picked == 'M' for tick in board.ticks), 'the loop picks M')
+                await board.settle()
+
+                assert not board.started('M')
+                assert not board.holds_locks('M')
+                assert _slot_waits(h) == [{
+                    'waited_secs': 120, 'reserve_waiters': 1, 'slots': 1,
+                    'tier': 'low', 'outcome': 'put_back', 'task_id': 'M',
+                }]
+
+        await loop.drive_then_release(drive)
+
+    async def test_a_wait_whose_event_cannot_be_recorded_does_not_stop_the_loop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        loop = _loop(tmp_path, monkeypatch, plain('L', 'low'))
+        board, gate, h = loop.board, loop.gate, loop.h
+        h.slot_wait_clock = loop.clock
+
+        async def drive() -> None:
+            async with _reserve_waiters(gate) as add_waiter:
+                await board.until(lambda: board.started('L'), 'L starts while every account is open')
+                events = h.event_store
+                assert events is not None
+
+                def refuse_slot_waits(event_type: EventType, **_: object) -> object:
+                    if event_type is EventType.reserve_slot_wait:
+                        raise OSError('disk full')
+                    return DEFAULT
+
+                monkeypatch.setattr(events, 'emit', MagicMock(wraps=events.emit, side_effect=refuse_slot_waits))
+                cap_all_but_reserve(gate)
+                await add_waiter(1)
+                board.file(plain('H', 'high'))
+                loop.clock.advance(timedelta(minutes=2))
+                await board.settle()
+
+                board.gates['L'].set()
+                await board.until(lambda: board.started('H'), 'H starts once L ends')
+                assert _slot_waits(h) == []
 
         await loop.drive_then_release(drive)
 
@@ -361,10 +526,10 @@ _ANY_TIME = ('2000-01-01T00:00:00+00:00', '2100-01-01T00:00:00+00:00')
 class TestTierNamesAtStartUp:
     """Row C7: a reserve admitting a tier the orchestrator does not know is inert, and escalated once."""
 
-    async def _start(
+    def _process(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: dict[str, object],
-    ) -> UsageGate:
-        """One process start: a board harness with no tasks, run until idle; its gate."""
+    ) -> tuple[Harness, UsageGate]:
+        """A process about to start: a board harness with no tasks, and its gate."""
         fleet_dir_env(monkeypatch, tmp_path, 'orchestrator-reserve-tiers-test.service')
         h, _board = build_board_harness(tmp_path, monkeypatch, general_slots=1, reserve=0, tasks=[])
         accounts = tmp_path / 'accounts'
@@ -372,6 +537,13 @@ class TestTierNamesAtStartUp:
         gate = reserve_gate(accounts, clock=ReserveClock(PROTECTED), block=block)
         h.usage_gate = gate
         h._escalation_queue = EscalationQueue(tmp_path / 'escalations')
+        return h, gate
+
+    async def _start(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block: dict[str, object],
+    ) -> UsageGate:
+        """One process start, run until idle; its gate."""
+        h, gate = self._process(tmp_path, monkeypatch, block)
         await h.run(until_idle=True)
         return gate
 
@@ -412,6 +584,21 @@ class TestTierNamesAtStartUp:
         assert len(self._tier_l2s(tmp_path)) == 1
 
         gate = await self._start(tmp_path, monkeypatch, ADMITS_PINNED_BLOCK)
+
+        assert gate.reserve_state is ReserveState.ACTIVE
+        assert (await self._config_rows(tmp_path))[-1]['state'] == 'active'
+        assert self._tier_l2s(tmp_path) == []
+
+    async def test_a_tier_check_that_raises_leaves_the_reserve_alone_and_the_process_starts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        h, gate = self._process(tmp_path, monkeypatch, UNKNOWN_TIER_BLOCK)
+
+        def raising(problem: Callable[..., str | None]) -> str | None:
+            raise RuntimeError('tier vocabulary unavailable')
+
+        monkeypatch.setattr(gate, 'invalidate_reserve_if', raising)
+        await h.run(until_idle=True)
 
         assert gate.reserve_state is ReserveState.ACTIVE
         assert (await self._config_rows(tmp_path))[-1]['state'] == 'active'

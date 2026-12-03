@@ -8,8 +8,10 @@ body is stubbed at its one seam, ``_run_slot``: each slot holds its run slot
 until the test opens its gate.  Startup collaborators are stubbed the way
 ``test_harness_parked_loop.py`` stubs them.
 
-``Board`` records every dispatch tick and every wait for a slot to turn over;
-``build_board_harness`` wires it into a harness; ``run_driven`` runs ``h.run()``
+``Board`` records every dispatch tick, every wait for a slot to turn over (and
+whether a polite service restart could have fired during it), and every
+drained-queue sweep; ``build_board_harness`` wires it into a harness, whose
+service restarts it stubs out; ``run_driven`` runs ``h.run()``
 while a test coroutine steers it.  Nothing here sleeps in real time:
 ``Board.until`` wakes on each change the board records, ``Board.settle`` counts
 the loop's own polls, and ``until`` polls by yielding, for a predicate over
@@ -83,6 +85,8 @@ class Board:
         self.max_live = 0
         self.leases: dict[str, SlotLease] = {}
         self.turnover_waits = 0
+        self.restart_safe_waits = 0
+        self.stranded_sweep = AsyncMock(return_value=0)
         self._change = asyncio.Event()
         self._all_open = False
         self._inside_next_restricted_tick: Callable[[], Awaitable[None]] | None = None
@@ -123,9 +127,14 @@ class Board:
         """The run loop's polls so far: every dispatch tick and every wait for a slot to turn over."""
         return len(self.ticks) + self.turnover_waits
 
-    def count_turnover_wait(self) -> None:
+    def count_turnover_wait(self, *, restart_safe: bool) -> None:
         self.turnover_waits += 1
+        self.restart_safe_waits += restart_safe
         self._changed()
+
+    def drained_sweeps(self) -> int:
+        """The stranded in-progress sweeps the run loop made on finding its queue drained."""
+        return sum(1 for call in self.stranded_sweep.await_args_list if call.kwargs.get('mid_run'))
 
     def _changed(self) -> None:
         change, self._change = self._change, asyncio.Event()
@@ -246,10 +255,18 @@ def build_board_harness(
     h.usage_gate = None
     h.review_checkpoint = None
     wait_for_slot_turnover = h._wait_for_slot_turnover
+    restart_offers: list[bool] = []
+
+    async def offer_restart(*, agents_idle: bool) -> bool:
+        restart_offers.append(agents_idle)
+        return False
 
     async def counted_wait_for_slot_turnover() -> None:
+        restart_offers.clear()
+        await h._run_stale_service_restart_pass()
+        restart_safe = True in restart_offers
         await wait_for_slot_turnover()
-        board.count_turnover_wait()
+        board.count_turnover_wait(restart_safe=restart_safe)
 
     stubs: tuple[tuple[str, object], ...] = (
         ('_start_escalation_server', AsyncMock()),
@@ -257,7 +274,8 @@ def build_board_harness(
         ('_dismiss_stale_escalations', AsyncMock()),
         ('_recover_crashed_tasks', AsyncMock()),
         ('_reconcile_lane_checkouts', AsyncMock()),
-        ('_reconcile_stranded_in_progress', AsyncMock(return_value=0)),
+        ('_reconcile_stranded_in_progress', board.stranded_sweep),
+        ('_maybe_restart_stale_service', offer_restart),
         ('_run_slot', board.run_slot),
         ('_wait_for_slot_turnover', counted_wait_for_slot_turnover),
     )

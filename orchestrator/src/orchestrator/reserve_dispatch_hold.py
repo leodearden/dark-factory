@@ -8,6 +8,7 @@ admitted and an automatic pin is judged by its base tier.
 """
 from __future__ import annotations
 
+import logging
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -26,12 +27,19 @@ __all__ = [
     'ReserveRefusalQuery',
     'dispatch_work_class',
     'reserve_hold',
+    'reserve_refusal',
 ]
+
+logger = logging.getLogger(__name__)
 
 ReserveRefusalQuery: TypeAlias = Callable[[WorkClass], ReserveRefusal | None]
 """Would the usage gate refuse a caller of this class now; the refusal, or None."""
 
 DISPATCH_ROLE = 'dispatch'
+
+# Per-process: the first raising query is a WARNING with its traceback, every
+# later one DEBUG, so a broken gate cannot flood the log every tick.
+_query_raise_warned = False
 
 
 def dispatch_work_class(
@@ -53,15 +61,40 @@ class ReserveHold:
     release_at: datetime
 
 
+def reserve_refusal(query: ReserveRefusalQuery | None, work_class: WorkClass) -> ReserveRefusal | None:
+    """*query*'s refusal of *work_class* now, or None.
+
+    The single guard that keeps the reserve question from raising into
+    dispatch: a missing query, a raising one, or one answering anything but a
+    :class:`ReserveRefusal` refuses nothing. That fails open, since the gate
+    still refuses the task's calls when they are made.
+    """
+    global _query_raise_warned
+    if query is None:
+        return None
+    try:
+        refused = query(work_class)
+    except Exception:
+        first = not _query_raise_warned
+        _query_raise_warned = True
+        logger.log(
+            logging.WARNING if first else logging.DEBUG,
+            'Allowance reserve query raised: dispatch holds nothing back; '
+            'the gate still refuses at call time', exc_info=first,
+        )
+        return None
+    return refused if isinstance(refused, ReserveRefusal) else None
+
+
 def reserve_hold(query: ReserveRefusalQuery | None, work_class: WorkClass) -> ReserveHold | None:
-    """The hold *query* puts on *work_class*'s task now, or None.
+    """The hold *query* puts on *work_class*'s task now, or None; total (:func:`reserve_refusal`).
 
     *work_class* is a task's class (:func:`dispatch_work_class`), which names
     its task and tier; a class naming neither is never held.
     """
-    if query is None or work_class.task_id is None or work_class.tier is None:
+    if work_class.task_id is None or work_class.tier is None:
         return None
-    refused = query(work_class)
+    refused = reserve_refusal(query, work_class)
     if refused is None:
         return None
     return ReserveHold(task_id=work_class.task_id, tier=work_class.tier, release_at=refused.release_at)
