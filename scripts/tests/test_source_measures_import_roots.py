@@ -13,8 +13,8 @@ _SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 _TESTS_DIR = _SCRIPTS_DIR / 'tests'
 
 
-def test_the_extra_import_roots_are_the_sys_path_entries_below_scripts():
-    below_scripts = {
+def _roots_conftest_adds_below_scripts() -> set[Path]:
+    return {
         path
         for entry in sys.path
         if entry
@@ -22,5 +22,17 @@ def test_the_extra_import_roots_are_the_sys_path_entries_below_scripts():
         and path != _SCRIPTS_DIR
         and not path.is_relative_to(_TESTS_DIR)
     }
+
+
+def _declared_extra_import_roots() -> set[Path]:
     (scripts,) = [member for member in PSEUDO_MEMBERS if member.name == 'scripts']
-    assert below_scripts == {_SCRIPTS_DIR.parent / root for root in scripts.extra_import_roots}
+    return {_SCRIPTS_DIR.parent / root for root in scripts.extra_import_roots}
+
+
+def test_the_extra_import_roots_are_the_sys_path_entries_below_scripts():
+    assert _roots_conftest_adds_below_scripts() == _declared_extra_import_roots()
+
+
+def test_a_directory_an_earlier_test_left_on_sys_path_is_not_a_conftest_root(monkeypatch):
+    monkeypatch.syspath_prepend(str(_SCRIPTS_DIR / 'left-on-sys-path-by-an-earlier-test'))
+    assert _roots_conftest_adds_below_scripts() == _declared_extra_import_roots()
