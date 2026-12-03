@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import re
 from collections.abc import Iterator
 
@@ -47,6 +48,23 @@ def target(config) -> str:
 @pytest.fixture
 def default_read() -> float:
     return httpx_default_read_timeout()
+
+
+def _highest_open_fd() -> int:
+    return max(int(name) for name in os.listdir('/proc/self/fd'))
+
+
+@contextlib.contextmanager
+def _every_freed_fd_reused(ceiling: int) -> Iterator[None]:
+    """A thread still waiting on an fd another thread closed then waits on one of these idle pipe ends, which never turn readable."""
+    fds: list[int] = []
+    try:
+        while not fds or fds[-1] < ceiling:
+            fds.extend(os.pipe())
+        yield
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 @pytest.mark.asyncio
@@ -106,10 +124,13 @@ async def test_a_close_while_mem0_builds_its_indexes_leaves_the_backend_serving(
             first_touch = asyncio.create_task(backend.get(MEMORY_ID, SCOPE))
             try:
                 await poll_until(lambda: stub.index_creates_in_flight(target) == 1)
+                ceiling = _highest_open_fd()
                 await backend.close()
+                with _every_freed_fd_reused(ceiling):
+                    stub.release_event.set()
+                    assert await first_touch is None
             finally:
                 stub.release_event.set()
-            assert await first_touch is None
             assert await backend.get(MEMORY_ID, SCOPE) is None
 
 
