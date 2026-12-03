@@ -3396,6 +3396,35 @@ class TestLaneCommandValidation:
     def test_slug_names_are_accepted(self, name):
         assert LaneCommand(name=name, command='pytest').name == name
 
+    @staticmethod
+    def _load_lane_commands(*entries: dict[str, Any]) -> OrchestratorConfig:
+        return OrchestratorConfig.model_validate({'git': {'offline_lane_commands': list(entries)}})
+
+    def test_two_entries_sharing_a_name_are_rejected(self):
+        with pytest.raises(ValidationError) as excinfo:
+            self._load_lane_commands(
+                {'name': 'qdrant-integration', 'command': 'pytest -m integration', 'cwd': 'fused-memory'},
+                {'name': 'qdrant-integration', 'command': 'pytest -m slow', 'cwd': 'orchestrator'},
+            )
+
+        assert 'qdrant-integration' in str(excinfo.value)
+        assert 'offline_lane_commands' in str(excinfo.value)
+
+    def test_a_disabled_entry_still_counts_toward_uniqueness(self):
+        with pytest.raises(ValidationError):
+            self._load_lane_commands(
+                {'name': 'qdrant-integration', 'command': 'pytest -m integration'},
+                {'name': 'qdrant-integration', 'command': 'pytest -m slow', 'enabled': False},
+            )
+
+    def test_distinct_names_load(self):
+        config = self._load_lane_commands(
+            {'name': 'qdrant-integration', 'command': 'pytest -m integration'},
+            {'name': 'warm-lane-bash', 'command': 'pytest -m warm_lane_bash'},
+        )
+
+        assert [c.name for c in config.git.offline_lane_commands] == ['qdrant-integration', 'warm-lane-bash']
+
 
 @pytest.mark.usefixtures("code_default_config")
 class TestApplyReload:
