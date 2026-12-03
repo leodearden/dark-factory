@@ -8,7 +8,7 @@ signal_leaves:
 - Gate2
 tasks:
 - label: T1
-  task_id: null
+  task_id: 12585
   title: Remove what has no caller
   note: Intermediate; unlocks T2 (scheduler.py, config.py). No prerequisites. Leaves lock_table.py, dependency_verdict.py and branch_stack.py to T2 and T3.
   capabilities:
@@ -76,7 +76,7 @@ tasks:
       kind: manual
       reason: A behavioural equality; the existing scheduler tests prove it.
 - label: T2
-  task_id: null
+  task_id: 12586
   title: The attempt register and the writers-only count
   note: Intermediate; unlocks T4. After T1 (scheduler.py).
   capabilities:
@@ -135,7 +135,7 @@ tasks:
       kind: manual
       reason: Behavioural (row 38); no name marks it.
 - label: T3
-  task_id: null
+  task_id: 12587
   title: A base of several tips, and the ledger's edges
   note: Intermediate; unlocks T5. No prerequisites; touches files nothing else in this plan touches.
   capabilities:
@@ -158,7 +158,7 @@ tasks:
       kind: manual
       reason: The ref namespace is the architect's; the T3 signal (read back by commit, pruned) proves it.
 - label: T4
-  task_id: null
+  task_id: 12588
   title: The claim
   note: Intermediate; unlocks T5. After T2 (scheduler.py).
   capabilities:
@@ -193,7 +193,7 @@ tasks:
       kind: manual
       reason: Reason names are the architect's; the rows prove them.
 - label: T5
-  task_id: null
+  task_id: 12589
   title: The launch
   note: Intermediate; unlocks T6. After T3 and T4.
   capabilities:
@@ -252,7 +252,7 @@ tasks:
       kind: manual
       reason: Behavioural (rows 13, 14, 41).
 - label: T6
-  task_id: null
+  task_id: 12590
   title: The settle
   note: Intermediate; unlocks T7 and T8. After T5 and task 10474.
   capabilities:
@@ -332,7 +332,7 @@ tasks:
       kind: manual
       reason: Behavioural (row 28).
 - label: T7
-  task_id: null
+  task_id: 12591
   title: A later start, and restart
   note: Intermediate; unlocks T9. After T6.
   capabilities:
@@ -379,7 +379,7 @@ tasks:
       kind: manual
       reason: The declaration's form follows task 11063's register; rows 34 and 35 prove the restored state.
 - label: T8
-  task_id: null
+  task_id: 12592
   title: A settled request joins the merge queue at its age
   note: Intermediate; unlocks T10. After T6 and tasks 11049, 11051, 11052, 11053 and 9935 (same merge-lane files).
   capabilities:
@@ -405,7 +405,7 @@ tasks:
       kind: manual
       reason: Behavioural (row 46).
 - label: T9
-  task_id: null
+  task_id: 12593
   title: Operator views and the wait report
   note: Intermediate; unlocks T10. After T7.
   capabilities:
@@ -447,7 +447,7 @@ tasks:
       - scripts/start_wait_report.py
       expect: present
 - label: T10
-  task_id: null
+  task_id: 12594
   title: The default turned on
   note: Intermediate; unlocks T11 and Gate3. After T9 and T8.
   capabilities:
@@ -461,7 +461,7 @@ tasks:
       kind: manual
       reason: A default value; a grep for its literal text is too brittle to gate the deployment on.
 - label: T11
-  task_id: null
+  task_id: 12595
   title: Deploy
   note: Intermediate; unlocks Gate1 and Gate2. Deterministic; after T10.
   capabilities:
@@ -475,7 +475,7 @@ tasks:
       kind: manual
       reason: A runtime fact checked by the runner's target unit, not a tree change.
 - label: Gate1
-  task_id: null
+  task_id: 12596
   title: 'Gate: the first real cases'
   note: Signal leaf. Pure gate, delayed two days after T11.
   capabilities:
@@ -489,7 +489,7 @@ tasks:
       kind: manual
       reason: A reading of production events; nothing in the tree changes.
 - label: Gate2
-  task_id: null
+  task_id: 12597
   title: 'Gate: fourteen days'
   note: Signal leaf. Pure gate, delayed fourteen days after T11; carries gate 1's proof if gate 1 could not.
   capabilities:
@@ -503,7 +503,7 @@ tasks:
       kind: manual
       reason: A report for the operator.
 - label: Gate3
-  task_id: null
+  task_id: 12598
   title: 'Gate: author same-batch landing'
   note: Decision gate; fires when tasks 11049 to 11057 are done and T10 has landed.
   capabilities:
