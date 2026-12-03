@@ -1184,6 +1184,39 @@ class TestRepairableFieldTable:
         assert 'probe_flavoured' in message
         assert 'flavour' in message
 
+    def test_a_sweep_seeds_through_the_real_writers_once_not_per_probe(
+        self, tmp_path, monkeypatch,
+    ):
+        seedings: list[Path] = []
+        real_init = TaskArtifacts.init
+
+        def counting_init(self, *args, **kwargs):
+            seedings.append(self.worktree)
+            return real_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(TaskArtifacts, 'init', counting_init)
+
+        _undeclared_alternates(
+            tmp_path, registered=frozenset({'replace_plan_step', 'update_plan_metadata'}),
+        )
+
+        assert len(seedings) == 1, (
+            f'the sweep seeded through the real writers {len(seedings)} times; '
+            'it must seed once and probe copies, since every extra seeding '
+            "re-pays seven fsync'd artifact writes per probe"
+        )
+
+    def test_a_probe_works_on_a_copy_and_leaves_the_seed_untouched(self, tmp_path):
+        seeded = _seed_plan_through_real_writers(tmp_path / 'seeded')
+        seeded_plan = seeded.artifact_path('plan.json').read_bytes()
+
+        for probe_root in (tmp_path / 'probe-1', tmp_path / 'probe-2'):
+            assert _alternate_writer_changed_the_cell(
+                seeded.worktree, probe_root, 'steps', 'description', 'replace_plan_step',
+            ) == (True, None)
+
+        assert seeded.artifact_path('plan.json').read_bytes() == seeded_plan
+
 
 # ---------------------------------------------------------------------------
 # step-3 — the pure repair pass over the DOMINANT trailing-residue shape.
