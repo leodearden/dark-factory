@@ -33,8 +33,9 @@ file.
   comments merge is debugged directly from the main-tip sweep's finding and
   the merge's `merge_gate_resolution` event.
 - **Amended 2026-11-20.** Three changes:
-  - Queue order belongs to the docs lane, task 10996. This gate adds no order
-    bypass.
+  - Queue order belongs to the docs lane, task 10996 (see
+    [The docs merge lane](#the-docs-merge-lane-task-10996)). This gate adds no
+    order bypass of its own.
   - The gate-delta re-verify, task 6661, reuses this gate's command set on a
     rebased tree (see
     [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661)).
@@ -206,10 +207,69 @@ formers take their ids from it:
   an anchor. A docs-only head therefore still lets the code singles behind it
   form a train.
 
-Queue order is unchanged: the docs lane is task 10996. That lane classifies a
-request before its verify with `narrow_gate_delta.py::classify_branch_change`
-and `narrow_gate_class.py::classify_docs_change`. The re-verify gate's use of
-this command set is described in
+Queue order is the docs lane's, described next.
+
+## The docs merge lane (task 10996)
+
+The queue, not the submitter, puts a docs-only request in the docs lane. That
+lane is picked after the high lane and before the normal lane:
+`orchestrator/src/orchestrator/merge_lane/types.py::MergeLaneName` declares the
+lanes in pick order, high, docs, normal.
+
+- **Assignment at intake.** Every request passes
+  `orchestrator/src/orchestrator/merge_lane/intake.py::enqueue_merge_request`.
+  There `orchestrator/src/orchestrator/merge_lane/lane_assignment.py::assign_queue_lane`
+  classifies the branch's own change, `merge-base(main, tip)..tip`, with
+  `narrow_gate_delta.py::classify_branch_docs_change`. That function applies
+  only `narrow_gate_class.py::classify_docs_change` and reads no blobs.
+  - A docs-only request submitted to the normal lane is placed in the docs lane.
+  - A high request stays high.
+  - A comments-only or code request stays where it was submitted.
+  - A classifier miss or a git fault reads as not docs-only.
+
+  `merge_queued` records `lane_assigned_by` (`queue` or `submitter`) and
+  `submitted_lane`.
+- **No submitter names it.**
+  - `merge_request(lane='docs')` is refused with code `queue_assigned_lane`.
+  - `metadata.merge_lane: docs` is refused with a WARNING and read as `normal`,
+    where intake classifies the request.
+  - `merge_relane` moves a docs-lane request to high or normal. It moves a
+    request into the docs lane only when intake found it docs-only and the lane
+    has not returned it; any other move into docs is refused as
+    `not_docs_only`.
+- **The landing.** A docs-lane request never joins the speculative chain:
+  nothing is stacked on it, and it is stacked on nothing.
+  `orchestrator/src/orchestrator/merge_lane/docs_landing.py::land_docs_request`
+  does four things:
+  - it leases the next free verify host
+    (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire_next_free`);
+  - it merges onto the main tip;
+  - it decides the gate on that real merge with
+    `orchestrator/src/orchestrator/verify.py::narrow_merge_gate_decision`; a
+    docs decision runs the docs command set, recorded on the
+    `merge_gate_resolution` row with `decided_by='docs_lane'`;
+  - it lands through its own CAS loop. When main moves under it, the docs gate
+    is decided again on the rebased tree against the new main.
+- **Overtaking.** A docs-lane request may therefore land ahead of code requests
+  dispatched before it. To each of them the landing is one more move of main,
+  which their re-verify gate meets as it meets any other. Where that gate
+  would run the full gate, its docs-class arm below (task 6661) runs only the
+  docs checks. Code requests still advance main in dispatch order among
+  themselves.
+- **Failing closed.** Any decision other than docs, at the merge or on a rebased
+  tree, returns the request to the normal lane at its original age. One
+  `merge_docs_lane_returned` event names its `request_id`, `branch`, the miss
+  `reason` and `path`. `merge_relane` will not move a returned request back
+  into the docs lane.
+- **Gate off.** While `narrow_merge_gate.enabled` is false, intake reads no git
+  and the docs lane stays empty. A journal-restored docs-lane request is placed
+  in the normal lane.
+- **Where the lane shows.** The lane is on `merge_queued`, `merge_finalized`,
+  the `merge_heartbeat` head of line, `get_merge_queue` entries and
+  `merge_status`'s live answer. The operator halt covers the docs lane with the
+  others.
+
+The re-verify gate's use of this command set is described in
 [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661).
 
 ## The re-verify gate's docs-class main delta (task 6661)
