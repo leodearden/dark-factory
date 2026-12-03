@@ -25,8 +25,9 @@ FIRST_LINE_MAX_CHARS = 300
 
 # Underscored because command_key's alphabet cannot produce '_', so no slug is a
 # legacy key; a generic pass named exactly a legacy name is refused by
-# RunRecordStore.allocate_pass. Distinct names that slug alike share a directory
-# until task 4078's name validator lands, and reads filter on the header command.
+# RunRecordStore.allocate_pass. config.py::LaneCommand admits only a name that is
+# its own key, so no two configured commands share a directory; reads still filter
+# on the header command.
 LEGACY_NUMERIC_COMMAND = 'legacy_numeric'
 LEGACY_INFRA_COMMAND = 'legacy_infra'
 LEGACY_COMMANDS: frozenset[str] = frozenset({LEGACY_NUMERIC_COMMAND, LEGACY_INFRA_COMMAND})

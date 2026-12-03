@@ -379,8 +379,15 @@ def _lane_env() -> dict[str, str]:
 
 
 def command_cwd(worktree: Path, command: LaneCommand) -> Path:
-    """Where *command*'s sub-runs and its outage probe run: ``<worktree>/<cwd>``."""
-    return worktree / command.cwd
+    """Where *command*'s sub-runs and its outage probe run: ``<worktree>/<cwd>``, refused if it resolves outside."""
+    run_cwd = worktree / command.cwd
+    resolved, root = run_cwd.resolve(), worktree.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError(
+            f'offline-lane: {command.name}: cwd {command.cwd!r} resolves to {resolved}, outside the '
+            f'offline-deep worktree {root}; LaneCommand.cwd must stay inside it'
+        )
+    return run_cwd
 
 
 def probe_result(returncode: int | None, stdout: str, duration: float) -> ProbeResult:
