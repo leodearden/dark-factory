@@ -24,6 +24,7 @@ _ARMING_CONFTEST = (
 )
 _INI = (
     '[pytest]\n'
+    'asyncio_default_fixture_loop_scope = function\n'
     'markers =\n'
     '    medium: cost class\n'
     '    large: cost class\n'
@@ -48,7 +49,7 @@ def _module(*body: str) -> str:
 
 class TestRaiseMode:
     @pytest.fixture(autouse=True)
-    def _raise(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _raise(self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(MODE_ENV, 'raise')
 
     def test_an_unmarked_spawn_fails_with_the_violation_message(self, inner: pytest.Pytester) -> None:

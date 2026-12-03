@@ -17,6 +17,7 @@ import glob
 import inspect
 import ipaddress
 import itertools
+import json
 import os
 import shlex
 import shutil
@@ -243,12 +244,16 @@ class Enforcement:
     violations: list[CostfulCall] = field(default_factory=list)
 
     def __call__(self, call: CostfulCall) -> None:
+        self.check(call, self.label)
+
+    def check(self, call: CostfulCall, where: str) -> None:
+        """Hold *call* to the declared class, naming the offender *where* in any message."""
         if call.required <= self.declared:
             return
         self.violations.append(call)
         if self.mode is Mode.OFF:
             return
-        message = violation_message(self.label, self.declared, call)
+        message = violation_message(where, self.declared, call)
         if self.mode is Mode.RAISE:
             raise CostClassViolation(message)
         warnings.warn(CostClassWarning(message), stacklevel=4)
@@ -452,3 +457,161 @@ def install_interception() -> None:
         original = getattr(owner, name, None)
         if original is not None:
             setattr(owner, name, _intercepting(original, call_of))
+
+
+def item_cost_class(item: pytest.Item) -> CostClass:
+    return declared_cost_class(mark.name for mark in item.iter_markers())
+
+
+def runs_off_gate(cost_class: CostClass) -> bool:
+    return cost_class >= CostClass.LARGE
+
+
+def gate_refusal_message(nodeid: str, cost_class: CostClass, role: str) -> str:
+    return (
+        f'{nodeid} is {cost_class.label}: it belongs on {cost_class.lane}, and '
+        f'{VERIFY_ROLE_ENV}={role} is a gate role. See docs/test-cost-classes.md'
+    )
+
+
+@dataclass
+class _ItemCharge:
+    """One item's costful calls, each with the phase it came through (its *via*)."""
+
+    nodeid: str
+    path: str
+    enforcement: Enforcement
+    observed: list[tuple[str, CostfulCall]] = field(default_factory=list)
+
+    def observer(self, via: str) -> Observer:
+        return functools.partial(self.observe, via=via)
+
+    def observe(self, call: CostfulCall, *, via: str) -> None:
+        self.observed.append((via, call))
+        self.enforcement.check(call, f'{self.nodeid} via {via}')
+
+    def swallowed_violation(self) -> CostClassViolation:
+        messages = (violation_message(self.nodeid, self.enforcement.declared, call)
+                    for call in self.enforcement.violations)
+        return CostClassViolation('the test caught its own cost-class violations:\n' + '\n'.join(messages))
+
+    def census_row(self) -> dict[str, object]:
+        required = max((call.required for _, call in self.observed), default=CostClass.SMALL)
+        return {
+            'nodeid': self.nodeid,
+            'path': self.path,
+            'declared': self.enforcement.declared.label,
+            'required': required.label,
+            'calls': [
+                {'kind': call.kind.value, 'detail': call.detail, 'required': call.required.label, 'via': via}
+                for via, call in self.observed
+            ],
+        }
+
+
+_ITEM_CHARGE = pytest.StashKey[_ItemCharge]()
+_GATE_REFUSAL = pytest.StashKey[str]()
+_PLUGIN_NAME = 'df-cost-class'
+
+
+def _recorder(calls: dict[CostfulCall, None]) -> Observer:
+    def record(call: CostfulCall) -> None:
+        calls[call] = None
+    return record
+
+
+class _CostClassPlugin:
+    def __init__(self, mode: Mode, census_dir: Path | None) -> None:
+        self.mode = mode
+        self.census_dir = census_dir
+        self.wide_calls: dict[str, dict[CostfulCall, None]] = {}
+
+    def recording(self, argname: str) -> contextlib.AbstractContextManager[None]:
+        return observing(_recorder(self.wide_calls.setdefault(argname, {})))
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
+        role = os.environ.get(VERIFY_ROLE_ENV, '')
+        if role not in GATE_ROLES:
+            return
+        for item in items:
+            cost_class = item_cost_class(item)
+            if runs_off_gate(cost_class):
+                item.stash[_GATE_REFUSAL] = gate_refusal_message(item.nodeid, cost_class, role)
+
+    @pytest.hookimpl(tryfirst=True, specname='pytest_runtest_setup')
+    def pytest_runtest_setup_refusal(self, item: pytest.Item) -> None:
+        refusal = item.stash.get(_GATE_REFUSAL, None)
+        if refusal is not None:
+            pytest.fail(refusal, pytrace=False)
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_setup(self, item: pytest.Item) -> Iterator[None]:
+        charge = _ItemCharge(item.nodeid, str(item.path), Enforcement(item_cost_class(item), self.mode, item.nodeid))
+        item.stash[_ITEM_CHARGE] = charge
+        with observing(charge.observer('setup')):
+            result = yield
+        fixturenames = item.fixturenames if isinstance(item, pytest.Function) else ()
+        for argname in fixturenames:
+            for call in self.wide_calls.get(argname, ()):
+                charge.observe(call, via=f'fixture:{argname}')
+        return result
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_fixture_setup(self, fixturedef: pytest.FixtureDef[object]) -> Iterator[object]:
+        if fixturedef.scope == 'function':
+            return (yield)
+        with self.recording(fixturedef.argname):
+            return (yield)
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_call(self, item: pytest.Item) -> Iterator[None]:
+        charge = item.stash[_ITEM_CHARGE]
+        with observing(charge.observer('call')):
+            result = yield
+        if self.mode is Mode.RAISE and charge.enforcement.violations:
+            raise charge.swallowed_violation()
+        return result
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_teardown(self, item: pytest.Item) -> Iterator[None]:
+        try:
+            with observing():
+                return (yield)
+        finally:
+            charge = item.stash.get(_ITEM_CHARGE, None)
+            if charge is not None and self.census_dir is not None:
+                _append_census_row(self.census_dir, charge.census_row())
+
+
+def _append_census_row(census_dir: Path, row: dict[str, object]) -> None:
+    worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
+    with (census_dir / f'{worker}-{os.getpid()}.jsonl').open('a', encoding='utf-8') as sink:
+        sink.write(json.dumps(row) + '\n')
+
+
+def arm_cost_class_enforcement(config: pytest.Config) -> None:
+    """Hold every test of this session to its cost class, from ``pytest_configure``.
+
+    Idempotent, because a session that collects several test roots runs each
+    root's ``pytest_configure``. The mode is resolved once, here.
+    """
+    if config.pluginmanager.has_plugin(_PLUGIN_NAME):
+        return
+    mode = resolve_mode(os.environ)
+    census = os.environ.get(CENSUS_ENV)
+    census_dir = Path(census) if census else None
+    if census_dir is not None:
+        census_dir.mkdir(parents=True, exist_ok=True)
+    install_interception()
+    config.pluginmanager.register(_CostClassPlugin(mode, census_dir), _PLUGIN_NAME)
+
+
+def charge_to_fixture(config: pytest.Config, argname: str) -> contextlib.AbstractContextManager[None]:
+    """Charge the wrapped work, done outside every fixture, to each test requesting *argname*.
+
+    For a collection-time prebuild of a wide fixture's value. A no-op when
+    *config*'s session is not armed.
+    """
+    plugin = config.pluginmanager.get_plugin(_PLUGIN_NAME)
+    return plugin.recording(argname) if isinstance(plugin, _CostClassPlugin) else contextlib.nullcontext()
