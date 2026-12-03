@@ -12,6 +12,7 @@ import contextlib
 import glob
 import os
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from pathlib import Path
 from subprocess import Popen
 
 import pytest
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from df_pytest_cost_class import (
     REPO_ROOT,
@@ -36,6 +38,8 @@ from df_pytest_cost_class import (
     install_interception,
     session_amortised,
 )
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 REPO_DIR = REPO_ROOT / 'docs'
 SMALL, MEDIUM, LARGE = CostClass.SMALL, CostClass.MEDIUM, CostClass.LARGE
@@ -90,10 +94,10 @@ class TestSmallScopeRaises:
         with _raising(), pytest.raises(CostClassViolation):
             os.system('true')
 
-    @pytest.mark.parametrize('spawn', [os.posix_spawn, os.posix_spawnp])
-    def test_posix_spawn_raises(self, spawn) -> None:
+    @pytest.mark.parametrize(('name', 'program'), [('posix_spawn', shutil.which('true')), ('posix_spawnp', 'true')])
+    def test_posix_spawn_raises(self, name: str, program: str) -> None:
         with _raising(), pytest.raises(CostClassViolation):
-            pid = spawn('/bin/true' if spawn is os.posix_spawn else 'true', ['true'], dict(os.environ))
+            pid = getattr(os, name)(program, ['true'], dict(os.environ))
             os.waitpid(pid, 0)
 
     def test_os_fork_raises(self) -> None:
@@ -126,7 +130,7 @@ class TestSmallScopeRaises:
             sock.connect_ex(listener)
 
     @pytest.mark.parametrize('walk', [
-        os.walk,
+        lambda root: os.walk(root),
         lambda root: Path(root).rglob('*.md'),
         lambda root: Path(root).glob('*.md'),
         lambda root: Path(root).walk(),
