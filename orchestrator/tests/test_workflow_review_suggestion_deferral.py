@@ -237,6 +237,7 @@ class _FlushScene:
 
     def routed(self) -> list[dict]:
         self.route.assert_awaited_once()
+        assert self.route.await_args is not None
         [aggregation] = self.route.await_args.args
         assert aggregation.has_blocking_issues is False
         return aggregation.suggestions
