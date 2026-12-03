@@ -17,6 +17,7 @@ from fused_memory.reconciliation.live_workflow_section import (
     CLAIMANT_FIELD,
     LIVE_WORKFLOW_SECTION_HEADER,
     PROJECT_LOCK_HELD,
+    STALE_WORKTREE_TOKEN,
     LiveSignal,
     LiveWorkflowRow,
     LiveWorkflowSnapshot,
@@ -74,6 +75,28 @@ def _snapshot(*, probed: int, total_active: int) -> LiveWorkflowSnapshot:
     return LiveWorkflowSnapshot(
         rows=(row,), project_orchestrator_live=False, probed=probed, total_active=total_active,
     )
+
+
+class TestStaleWorktreeToken:
+    def test_the_rules_quote_the_stale_token_the_section_renders(self) -> None:
+        assert STALE_WORKTREE_TOKEN in render_live_workflow_authority_rules()
+
+    def test_a_stale_flag_without_the_worktree_signal_is_refused(self) -> None:
+        with pytest.raises(ValueError, match=r'worktree_stale.*True|True.*worktree_stale') as refused:
+            LiveWorkflowRow(
+                task_id='1',
+                branch='task/1',
+                is_live=True,
+                signals=(LiveSignal.RECENT_COMMIT,),
+                claimant=ClaimantLabel.NONE,
+                landing=LandingVerdict.unknown(),
+                worktree_stale=True,
+            )
+
+        assert LiveSignal.RECENT_COMMIT in str(refused.value)
+
+    def test_a_row_built_without_the_flag_is_not_stale(self) -> None:
+        assert _snapshot(probed=1, total_active=1).rows[0].worktree_stale is False
 
 
 class TestProbedScopeRule:
