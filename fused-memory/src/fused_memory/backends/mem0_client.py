@@ -10,6 +10,7 @@ from mem0 import AsyncMemory
 from mem0.embeddings.openai import OpenAIEmbedding
 from qdrant_client import QdrantClient
 
+from fused_memory.backends.retiring_client import RetiringClient
 from fused_memory.backends.sdk_request_timeout import bounded_attempts
 from fused_memory.backends.timeout_budget import await_within, socket_timeout_outlasting
 from fused_memory.config.env_precedence import warn_if_ambient_base_url_is_overridden
@@ -292,7 +293,7 @@ class Mem0Backend:
         self._read_timeout: float = config.queue.backend_read_timeout_seconds
         self._write_timeout: float = config.queue.backend_write_timeout_seconds
         self._async_qdrant_client = None  # Lazy async client for count/list ops
-        self._vector_store_client: QdrantClient | None = None
+        self._vector_store: RetiringClient[QdrantClient] | None = None
 
     def _build_config_dict(self, collection_name: str) -> dict[str, Any]:
         """Build a Mem0 config dict from the unified config."""
@@ -406,18 +407,15 @@ class Mem0Backend:
         return await asyncio.shield(creation)
 
     async def _create_instance(self, scope: Scope) -> AsyncMemory:
-        """Build and cache *scope*'s instance; start afresh if :meth:`close` closed its client meanwhile.
-
-        mem0 swallows a failed payload-index create, so an instance built on a
-        client closed mid-build is returned as if whole and would fail every call.
-        """
+        """Build and cache *scope*'s instance; :meth:`close` retires its client, closed once this build lets go, and a build on a retired client is discarded and started afresh."""
         collection_name = scope.mem0_collection_name(self.config.mem0.collection_prefix)
         config_dict = self._build_config_dict(collection_name)
         await self._ensure_collection(collection_name)
-        client = self._get_vector_store_client()
-        config_dict['vector_store']['config']['client'] = client
-        instance = await self._timed_write(asyncio.to_thread(AsyncMemory.from_config, config_dict), 'create_instance')
-        if client is not self._vector_store_client:
+        shared = self._shared_vector_store()
+        with shared.held() as client:
+            config_dict['vector_store']['config']['client'] = client
+            instance = await self._timed_write(asyncio.to_thread(AsyncMemory.from_config, config_dict), 'create_instance')
+        if shared.retired:
             return await self._create_instance(scope)
         _bound_embedder_attempts(instance, self.config.embedder.request_attempts)
         self._instances[scope.project_id] = instance
@@ -789,15 +787,15 @@ class Mem0Backend:
             'delete',
         )
 
-    def _get_vector_store_client(self) -> QdrantClient:
+    def _shared_vector_store(self) -> RetiringClient[QdrantClient]:
         """Get or create the sync Qdrant client every mem0 instance's vector store shares."""
-        if self._vector_store_client is None:
-            self._vector_store_client = build_vector_store_client(
+        if self._vector_store is None:
+            self._vector_store = RetiringClient(build_vector_store_client(
                 self.config.mem0.qdrant_url,
                 read_budget_s=self._read_timeout,
                 write_budget_s=self._write_timeout,
-            )
-        return self._vector_store_client
+            ))
+        return self._vector_store
 
     async def _get_async_qdrant(self):
         """Get or create a shared async Qdrant client for lightweight ops."""
@@ -1764,13 +1762,15 @@ class Mem0Backend:
         return {str(point.id): float(point.score) for point in response.points}
 
     async def close(self) -> None:
-        """Drop the cached AsyncMemory instances and close the two Qdrant clients this backend owns."""
+        """Drop the cached AsyncMemory instances and release the two Qdrant clients this backend owns.
+
+        The vector-store client is retired, closing once no build still holds it.
+        """
         import contextlib
         self._instances.clear()
-        if self._vector_store_client is not None:
-            with contextlib.suppress(Exception):
-                self._vector_store_client.close()
-            self._vector_store_client = None
+        if self._vector_store is not None:
+            self._vector_store.retire()
+            self._vector_store = None
         if self._async_qdrant_client is not None:
             with contextlib.suppress(Exception):
                 await self._async_qdrant_client.close()
