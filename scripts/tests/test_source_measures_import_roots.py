@@ -5,9 +5,11 @@ The census names a module by each root it imports from, so a root added to
 ``sys.path`` but not to ``source_measures`` would leave its modules uncounted.
 
 conftest.py is run in a fresh ``-I`` interpreter, so a directory that a module
-imported by an earlier test put on ``sys.path`` is not counted.
+imported by an earlier test put on ``sys.path`` is not counted, and a root the
+environment already has on ``PYTHONPATH`` is not missed.
 """
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -57,3 +59,9 @@ def test_the_extra_import_roots_are_the_roots_conftest_adds_below_scripts():
 def test_a_directory_an_earlier_test_left_on_sys_path_is_not_a_conftest_root(monkeypatch):
     monkeypatch.syspath_prepend(str(_SCRIPTS_DIR / 'left-on-sys-path-by-an-earlier-test'))
     assert _roots_conftest_adds_below_scripts() == _declared_extra_import_roots()
+
+
+def test_a_root_the_environment_already_has_on_pythonpath_is_still_a_conftest_root(monkeypatch):
+    declared = _declared_extra_import_roots()
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join(str(root) for root in declared))
+    assert _roots_conftest_adds_below_scripts() == declared
