@@ -22,10 +22,15 @@ A ``pending`` row whose worker is gone (a restart, or a dead worker) is
 recovered by one rule: one already deferred (``attempts > 0``) is re-parked,
 due now; one never deferred is failed. A restart also makes every parked row
 due now.
+
+A second table, ``dedup_outage_filings``, holds the ticket janitor's last
+dedup-outage filing per project (:class:`DedupOutageFiling`), so a restart
+cannot re-file what it already reported.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 import statistics
@@ -109,6 +114,27 @@ class DedupHealth:
 
 
 @dataclass(frozen=True)
+class DedupOutageFiling:
+    """The janitor's durable memory of the dedup-outage signature it last reported for a project."""
+
+    filed_at: datetime
+    fail_open_modes: frozenset[FailOpenMode]
+    escalation_id: str
+
+    def __post_init__(self) -> None:
+        if self.filed_at.tzinfo is None or self.filed_at.utcoffset() is None:
+            raise ValueError(
+                f'DedupOutageFiling.filed_at must be timezone-aware, got naive '
+                f'{self.filed_at.isoformat()} for {self.escalation_id}'
+            )
+        if not self.fail_open_modes:
+            raise ValueError(
+                f'DedupOutageFiling.fail_open_modes must name at least one fail-open mode, '
+                f'got none for {self.escalation_id}: only a fail-open signature is ever filed'
+            )
+
+
+@dataclass(frozen=True)
 class CurationBacklog:
     """One project's parked tickets of one reason and kind (see :meth:`TicketStore.summarise_awaiting_curation`).
 
@@ -188,6 +214,13 @@ CREATE TABLE IF NOT EXISTS tickets (
     first_deferred_at TEXT,
     model_verdict INTEGER NOT NULL DEFAULT 0,
     fail_open_mode TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dedup_outage_filings (
+    project_id      TEXT PRIMARY KEY,
+    filed_at        TEXT NOT NULL,
+    fail_open_modes TEXT NOT NULL,
+    escalation_id   TEXT NOT NULL
 );
 """
 
@@ -765,6 +798,40 @@ class TicketStore:
             last_model_combine_at=max(model_combine_times, default=None),
             median_resolve_seconds=statistics.median(latencies) if latencies else None,
             top_create_reasons=tuple(create_reasons.most_common(5)),
+        )
+
+    async def record_dedup_outage_filing(self, project_id: str, filing: DedupOutageFiling) -> None:
+        """Remember *filing* as the project's last dedup-outage filing, so a restart cannot re-file it."""
+        async with self._require_access().write() as db:
+            await db.execute(
+                """
+                INSERT INTO dedup_outage_filings (project_id, filed_at, fail_open_modes, escalation_id)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    filed_at = excluded.filed_at,
+                    fail_open_modes = excluded.fail_open_modes,
+                    escalation_id = excluded.escalation_id
+                """,
+                (
+                    project_id, _utc_iso(filing.filed_at),
+                    json.dumps(sorted(mode.value for mode in filing.fail_open_modes)),
+                    filing.escalation_id,
+                ),
+            )
+
+    async def last_dedup_outage_filing(self, project_id: str) -> DedupOutageFiling | None:
+        """Return the project's last dedup-outage filing, the janitor's memory of what it reported."""
+        row = await self._require_access().read_one(
+            'SELECT filed_at, fail_open_modes, escalation_id FROM dedup_outage_filings '
+            'WHERE project_id = ?',
+            (project_id,),
+        )
+        if row is None:
+            return None
+        return DedupOutageFiling(
+            filed_at=datetime.fromisoformat(row['filed_at']),
+            fail_open_modes=frozenset(FailOpenMode(mode) for mode in json.loads(row['fail_open_modes'])),
+            escalation_id=row['escalation_id'],
         )
 
     async def fetch_unescalated_failures(
