@@ -4678,7 +4678,8 @@ class TestWriteJournalGrowthAlarmConfig:
 
 class TestDedupOutageDetectorConfig:
     """Task 4718: the TicketJanitor's dedup-outage detector is configured under
-    ``curator.janitor.dedup_outage``. The defaults are back-tested in
+    ``curator.janitor.dedup_outage``. Task 11620 recalibrated it onto the
+    fail-open share; its back-test is §10 of
     ``plans/curator-dedup-outage-2026-08-15-rca.md``.
     """
 
@@ -4695,11 +4696,12 @@ class TestDedupOutageDetectorConfig:
         assert cfg.enabled is True
         assert cfg.window_seconds == 21600.0
         assert cfg.min_samples == 10
-        assert cfg.max_median_resolve_seconds == 15.0
+        assert cfg.min_fail_open_share == 0.5
+        assert 'max_median_resolve_seconds' not in DedupOutageDetectorConfig.model_fields
 
     @pytest.mark.parametrize(
         'field',
-        ['window_seconds', 'max_median_resolve_seconds', 'min_samples'],
+        ['window_seconds', 'min_samples', 'min_fail_open_share'],
     )
     def test_non_positive_bounds_are_rejected(self, field):
         from fused_memory.config.schema import DedupOutageDetectorConfig
@@ -4707,6 +4709,13 @@ class TestDedupOutageDetectorConfig:
         with pytest.raises(ValidationError) as excinfo:
             DedupOutageDetectorConfig.model_validate({field: 0})
         assert field in str(excinfo.value)
+
+    def test_a_fail_open_share_above_one_is_rejected(self):
+        from fused_memory.config.schema import DedupOutageDetectorConfig
+
+        with pytest.raises(ValidationError) as excinfo:
+            DedupOutageDetectorConfig.model_validate({'min_fail_open_share': 1.5})
+        assert 'min_fail_open_share' in str(excinfo.value)
 
     def test_reachable_from_the_top_level_config(self):
         from fused_memory.config.schema import DedupOutageDetectorConfig
