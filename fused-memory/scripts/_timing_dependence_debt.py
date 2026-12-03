@@ -5,7 +5,8 @@
 # path -> the number of UNCOVERED timing-dependence VIOLATIONS that file carries.
 # A covered site (under a valid @pytest.mark.timing or a virtual clock) is not
 # counted.  The count is an EXACT budget, enforced by the lint itself: above it
-# the overrun is reported, below it one slack violation names the lowered number.
+# the overrun is reported, below it one slack violation names the lowered number,
+# and a row whose file is gone is reported by the lint of the directory that held it.
 #
 # The baseline is opt-OUT: a NEW file with a timing-dependent test must fail the
 # gate, which an opt-in list could never do.

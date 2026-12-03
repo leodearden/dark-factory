@@ -60,7 +60,7 @@ from typing import NamedTuple
 # Sibling import that survives `python3 -I`: see _lint_cli.py's module docstring.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
-    from _lint_cli import DebtBaseline, DebtEntry, Violation, apply_debt_budget
+    from _lint_cli import DebtAudit, DebtBaseline, DebtEntry, Violation, apply_debt_budget
     from _timing_dependence_debt import TIMING_DEPENDENCE_DEBT
 finally:
     del sys.path[0]
@@ -698,13 +698,21 @@ def _overrun_msg(entry: DebtEntry, found: int) -> str:
     )
 
 
+def _debt_key(entry: DebtEntry) -> str:
+    return f'TIMING_DEPENDENCE_DEBT[{entry.key!r}]'
+
+
+def _deletion_edit(entry: DebtEntry) -> str:
+    return (
+        f'delete {_debt_key(entry)} in {_DEBT_HOME}. While other entries remain, the'
+        f' INV-12 declaration {_INV12_DECLARATION} is unaffected.'
+    )
+
+
 def _slack_msg(entry: DebtEntry, found: int) -> str:
-    key = f'TIMING_DEPENDENCE_DEBT[{entry.key!r}]'
+    key = _debt_key(entry)
     if found == 0:
-        edit = (
-            f'This file is fully migrated: delete {key} in {_DEBT_HOME}. While other'
-            f' entries remain, the INV-12 declaration {_INV12_DECLARATION} is unaffected.'
-        )
+        edit = f'This file is fully migrated: {_deletion_edit(entry)}'
     else:
         edit = f'Fix: lower {key} from {entry.budget} to {found} in {_DEBT_HOME}.'
     return (
@@ -713,6 +721,20 @@ def _slack_msg(entry: DebtEntry, found: int) -> str:
         ' found. A budget above the measurement lets that many NEW timing-dependent'
         f' sites land here silently. {edit}'
     )
+
+
+def _stale_msg(entry: DebtEntry) -> str:
+    return (
+        f'{RULE_CODE}: this path is on the SHRINK-ONLY timing-dependence debt baseline'
+        f' with a recorded budget of {entry.budget} violation(s), but this scan read no'
+        ' file at it: the file was deleted or renamed, or is not one the lint scans. A row'
+        f' for a missing path would grandfather {entry.budget} sites in a NEW file created'
+        f' there. Fix: {_deletion_edit(entry)} If the file was renamed, its sites now'
+        ' report under the new path, each with its own remedy.'
+    )
+
+
+TIMING_DEPENDENCE_AUDIT = DebtAudit(TIMING_DEPENDENCE_BUDGETS, Path(__file__).resolve().parents[2], _stale_msg)
 
 
 def timing_violations(

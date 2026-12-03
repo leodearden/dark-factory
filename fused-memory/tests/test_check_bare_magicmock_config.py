@@ -2546,8 +2546,9 @@ class TestWallClockDeadlineBaselineIntegrity:
     checker's ``_lint_cli.py::apply_debt_budget`` makes it at every lint call site (and
     TestAllScannedTestDirsClean runs that lint over every scanned dir), so a
     removal reds the owning package's lint_command naming the edit (task 6202).
-    What a per-file lint cannot see is a debt file that no longer exists, which
-    is why the existence test stays.
+    A debt row whose file is gone is reported by the package lint of the directory
+    that held it (the checker's ``DEBT_AUDITS``, task 11478); the existence test
+    stays as the whole-baseline backstop for rows outside every scanned directory.
     """
 
     def test_every_debt_entry_resolves_to_an_existing_file(self):
@@ -2595,7 +2596,9 @@ class TestTimingDependenceBaselineIntegrity:
     ``_timing_dependence_debt.py::TIMING_DEPENDENCE_DEBT``. There is no literal
     expected-paths set: at some 400 entries it would only restate the baseline
     (INV-5), and each file's exact count is enforced by the lint's own budget at
-    every call site.
+    every call site. A row whose file is gone is reported by the package lint of
+    the directory that held it; the existence test stays as the whole-baseline
+    backstop for rows outside every scanned directory.
 
     Known gap: ``repo_test_scan`` reads TestAllScannedTestDirsClean._SCANNED_DIRS,
     which omits client-feed/tests although the dark-factory-orchestrator.yaml
