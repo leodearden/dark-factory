@@ -165,12 +165,13 @@ class StackBaseLedger:
         which :meth:`read` tells apart."""
         return (await self.read(full_branch)).base
 
-    async def forget(self, full_branch: str) -> None:
-        """Drop *full_branch*'s record, if any.  Never raises."""
-        rc, _, err = await self.run(
-            ['git', 'update-ref', '-d', self.ref_for(full_branch)],
-            cwd=self.repo_root,
-        )
+    async def forget(self, full_branch: str, *, expected: str | None = None) -> None:
+        """Drop *full_branch*'s record, if any; given *expected*, only while the
+        record names it, in one compare-and-delete.  Never raises."""
+        command = ['git', 'update-ref', '-d', self.ref_for(full_branch)]
+        if expected is not None:
+            command.append(expected)
+        rc, _, err = await self.run(command, cwd=self.repo_root)
         if rc != 0:
             logger.debug(
                 'Could not clear stack base of %s: %s', full_branch, err.strip(),

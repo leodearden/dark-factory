@@ -24,7 +24,7 @@ from _stacked_repo import (
     rev_parse,
 )
 
-from orchestrator.branch_stack import StackRecordState
+from orchestrator.branch_stack import StackBaseLedger, StackRecordState, abort_recovery_hint
 from orchestrator.git_ops import _run
 from orchestrator.own_work_replay import (
     OwnWorkReplay,
@@ -69,6 +69,19 @@ async def _resolve(scene: RestackScene, content: str) -> None:
 
 async def _continue(scene: RestackScene, paused: OwnWorkReplay) -> OwnWorkReplay:
     return await continue_own_work_replay(_run, paused, ledger=scene.ledger)
+
+
+def _ledger_rewritten_before_each_drop(scene: RestackScene, rewritten_to: str) -> StackBaseLedger:
+    """The scene's ledger, except that another writer records *rewritten_to*
+    for task/D just before each delete of a record reaches git."""
+    ref = scene.ledger.ref_for(_D_BRANCH)
+
+    async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        if cmd[:3] == ['git', 'update-ref', '-d']:
+            await git(scene.root, 'update-ref', ref, rewritten_to)
+        return await _run(cmd, cwd=cwd)
+
+    return StackBaseLedger(repo_root=scene.root, run=run)
 
 
 @pytest.mark.asyncio
@@ -134,10 +147,32 @@ class TestReplayNotStarted:
         assert await _d_tip(scene) == scene.d_tip
         assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
 
+    async def test_an_operation_already_in_progress_refuses(self, scene: RestackScene) -> None:
+        rc, _, _ = await _run(['git', 'cherry-pick', scene.p_new], cwd=scene.d_worktree)
+        assert rc != 0, 'the cherry-pick of P\'s new tip onto D was expected to conflict'
+
+        result = await _replay(scene)
+
+        assert result.outcome is ReplayOutcome.REFUSED
+        assert 'in progress' in result.detail
+        assert await _d_tip(scene) == scene.d_tip
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
+
+    async def test_a_head_that_is_not_the_branch_refuses(self, scene: RestackScene) -> None:
+        await git(scene.d_worktree, 'checkout', '--detach')
+
+        result = await _replay(scene)
+
+        assert result.outcome is ReplayOutcome.REFUSED
+        assert _D_BRANCH in result.detail
+        assert await rev_parse(scene.d_worktree, 'HEAD') == scene.d_tip
+        assert await _d_tip(scene) == scene.d_tip
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
+
 
 @pytest.mark.asyncio
-class TestRecordKeptWhenItCannotBeDropped:
-    async def test_a_failed_drop_is_a_check_failure_and_the_record_stays(
+class TestAFailedCheckRollsTheBranchBack:
+    async def test_a_failed_drop_puts_the_branch_back_and_the_record_stays(
         self, scene: RestackScene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
     ) -> None:
         fail_git(monkeypatch, tmp_path / 'bin', 'update-ref -d*')
@@ -146,8 +181,35 @@ class TestRecordKeptWhenItCannotBeDropped:
 
         assert result.outcome is ReplayOutcome.CHECK_FAILED
         assert scene.ledger.ref_for(_D_BRANCH) in result.detail
+        assert await _d_tip(scene) == scene.d_tip
         assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
-        assert await scene.git_ops.is_ancestor_checked(scene.main_tip, await _d_tip(scene)) is True
+
+    async def test_the_drop_spares_a_record_rewritten_before_it(self, scene: RestackScene) -> None:
+        racing = _ledger_rewritten_before_each_drop(scene, scene.p_new)
+
+        result = await replay_own_work_onto_main(
+            _run, scene.d_worktree, ledger=racing, branch=_D_BRANCH, main_ref='main',
+        )
+
+        assert result.outcome is ReplayOutcome.CHECK_FAILED
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_new)
+        assert await _d_tip(scene) == scene.d_tip
+
+    async def test_a_record_rewritten_while_paused_is_kept_and_the_branch_put_back(
+        self, conflict_scene: RestackScene,
+    ) -> None:
+        scene = conflict_scene
+        paused = await _replay(scene)
+        await scene.ledger.record(_D_BRANCH, scene.p_new)
+        await _resolve(scene, 'resolved\n')
+
+        result = await _continue(scene, paused)
+
+        assert result.outcome is ReplayOutcome.CHECK_FAILED
+        assert scene.p_old in result.detail
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_new)
+        assert await _d_tip(scene) == scene.d_tip
+        assert not operation_still_in_progress(scene.d_worktree)
 
 
 @pytest.mark.asyncio
@@ -220,6 +282,63 @@ class TestConflictPausesTheReplay:
         assert aborted.outcome is ReplayOutcome.ABORTED
         assert await _d_tip(scene) == scene.d_tip
         assert not operation_still_in_progress(scene.d_worktree)
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
+
+    async def test_an_abort_git_refuses_is_an_abort_failure_with_the_recovery(
+        self, conflict_scene: RestackScene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        scene = conflict_scene
+        paused = await _replay(scene)
+        fail_git(monkeypatch, tmp_path / 'bin', '*rebase --abort*')
+
+        result = await abort_own_work_replay(_run, paused)
+
+        assert result.outcome is ReplayOutcome.ABORT_FAILED
+        assert abort_recovery_hint(scene.d_worktree) in result.detail
+        assert operation_still_in_progress(scene.d_worktree)
+        assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
+
+    async def test_continue_does_not_depend_on_the_editor_environment(
+        self, conflict_scene: RestackScene, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene = conflict_scene
+        paused = await _replay(scene)
+        await _resolve(scene, 'resolved\n')
+        monkeypatch.setenv('GIT_EDITOR', 'false')
+
+        done = await _continue(scene, paused)
+
+        assert done.outcome is ReplayOutcome.COMPLETED
+        assert (await scene.ledger.read(_D_BRANCH)).state is StackRecordState.ABSENT
+
+
+@pytest.mark.asyncio
+class TestContinueAfterTheRebaseEndedOutside:
+    async def test_a_replay_continued_outside_is_checked_and_its_record_dropped(
+        self, conflict_scene: RestackScene,
+    ) -> None:
+        scene = conflict_scene
+        paused = await _replay(scene)
+        await _resolve(scene, 'resolved\n')
+        await git(scene.d_worktree, '-c', 'core.editor=true', 'rebase', '--continue')
+
+        done = await _continue(scene, paused)
+
+        assert done.outcome is ReplayOutcome.COMPLETED
+        assert done.new_tip == await rev_parse(scene.d_worktree, 'HEAD')
+        assert (await scene.ledger.read(_D_BRANCH)).state is StackRecordState.ABSENT
+
+    async def test_a_replay_aborted_outside_is_a_check_failure_and_the_record_stays(
+        self, conflict_scene: RestackScene,
+    ) -> None:
+        scene = conflict_scene
+        paused = await _replay(scene)
+        await git(scene.d_worktree, 'rebase', '--abort')
+
+        result = await _continue(scene, paused)
+
+        assert result.outcome is ReplayOutcome.CHECK_FAILED
+        assert await _d_tip(scene) == scene.d_tip
         assert (await scene.ledger.read(_D_BRANCH)).names(scene.p_old)
 
 

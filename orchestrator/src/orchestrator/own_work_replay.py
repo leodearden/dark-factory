@@ -7,6 +7,12 @@ record is dropped only once the replay is complete
 (plans/start-on-queued-work-prd.md §5.6 step 3).  Each call is stateless: a
 paused result carries everything its continue or abort needs.
 
+A replay that pauses records no rebase drops:
+``orchestrator/src/orchestrator/rebase_drops.py::run_rebase_reporting_drops``
+measures a rebase only when it exits 0 at once, so an own commit the replay
+skips because main already carries it leaves no ``RebaseDropLedger`` record
+once the replay has paused.
+
 Layering as branch_stack: the git runner is injected, and nothing here imports
 git_ops or merge_lane.
 """
@@ -47,7 +53,12 @@ _MAY_STOP_BEFORE_THE_RANGE_IS_KNOWN = frozenset({ReplayOutcome.NOT_STACKED, Repl
 class OwnWorkReplay:
     """Verdict of replaying *branch*'s commits above *base* onto *onto*, in
     *worktree*, from the tip *old_tip*.  Only NOT_STACKED and REFUSED may stop
-    before that range is known; COMPLETED, and only it, carries ``new_tip``."""
+    before that range is known; COMPLETED, and only it, carries ``new_tip``.
+
+    A CHECK_FAILED with the branch checked out and nothing in progress has
+    put the branch back on *old_tip*, and a record naming no base back on
+    *base*; its detail says whether that held.
+    """
 
     outcome: ReplayOutcome
     branch: str
@@ -141,21 +152,21 @@ async def _range_to_replay(
     return _Range(branch=branch, worktree=worktree, onto=onto, base=record.base, old_tip=old_tip)
 
 
+#: GIT_EDITOR outranks ``core.editor``, so only the environment keeps an
+#: editor the orchestrator inherited from opening on the replayed message.
+_CONTINUE_KEEPING_THE_MESSAGE = ('env', 'GIT_EDITOR=true', 'git', 'rebase', '--continue')
+
+
 async def continue_own_work_replay(
     run: GitRunner, paused: OwnWorkReplay, *, ledger: StackBaseLedger,
 ) -> OwnWorkReplay:
-    """Continue a PAUSED replay once its conflict is resolved and staged."""
+    """Continue a PAUSED replay once its conflict is resolved and staged.  A
+    rebase that already ended outside this call is checked as a finished one."""
     replay = _paused_range(paused, 'continue')
-    rc, _, err = await run(
-        ['git', '-c', 'core.editor=true', 'rebase', '--continue'], cwd=replay.worktree,
-    )
-    if rc == 0:
-        return await _finish(run, ledger, replay)
-    if await asyncio.to_thread(operation_still_in_progress, replay.worktree):
+    rc, _, err = await run(list(_CONTINUE_KEEPING_THE_MESSAGE), cwd=replay.worktree)
+    if rc != 0 and await asyncio.to_thread(operation_still_in_progress, replay.worktree):
         return await _paused(run, replay, err)
-    return replay.result(
-        ReplayOutcome.CHECK_FAILED, detail=f'the replay ended without completing: {err.strip()}',
-    )
+    return await _finish(run, ledger, replay)
 
 
 async def abort_own_work_replay(run: GitRunner, paused: OwnWorkReplay) -> OwnWorkReplay:
@@ -214,19 +225,29 @@ async def _paused(run: GitRunner, replay: _Range, stderr: str) -> OwnWorkReplay:
 
 async def _finish(run: GitRunner, ledger: StackBaseLedger, replay: _Range) -> OwnWorkReplay:
     """COMPLETED once the replay is checked complete and its record dropped;
-    otherwise CHECK_FAILED naming the first check that failed, record kept."""
+    otherwise CHECK_FAILED naming the first check that failed.  A check failing
+    once the branch is known checked out with nothing in progress aborts the
+    replay (PRD §5.6 step 3): see :func:`_roll_back`."""
     try:
-        new_tip = await _completed_tip(run, replay)
-        await _drop_record(ledger, replay)
+        await _require_settled_on_branch(run, replay)
     except (GitReadError, _Unmet) as exc:
         return replay.result(ReplayOutcome.CHECK_FAILED, detail=str(exc))
+    try:
+        new_tip = await _tip_starting_at_main(run, replay)
+        await _drop_record(ledger, replay)
+    except (GitReadError, _Unmet) as exc:
+        rolled_back = await _roll_back(run, ledger, replay)
+        return replay.result(ReplayOutcome.CHECK_FAILED, detail=f'{exc}; {rolled_back}')
     return replay.result(ReplayOutcome.COMPLETED, new_tip=new_tip)
 
 
-async def _completed_tip(run: GitRunner, replay: _Range) -> str:
+async def _require_settled_on_branch(run: GitRunner, replay: _Range) -> None:
     if await asyncio.to_thread(operation_still_in_progress, replay.worktree):
         raise _Unmet(f'a git operation is still in progress in {replay.worktree}')
     await _require_head_on(run, replay.worktree, replay.branch)
+
+
+async def _tip_starting_at_main(run: GitRunner, replay: _Range) -> str:
     new_tip = await _head(run, replay.worktree)
     if not await _is_ancestor(run, replay.worktree, replay.onto, new_tip):
         raise _Unmet(f'{replay.branch} at {new_tip} does not start at main {replay.onto}')
@@ -241,10 +262,29 @@ async def _drop_record(ledger: StackBaseLedger, replay: _Range) -> None:
             f'the stack-base record {ref} reads {before.state} {before.base}, '
             f'not the base {replay.base} the replay started from',
         )
-    await ledger.forget(replay.branch)
+    await ledger.forget(replay.branch, expected=replay.base)
     after = await ledger.read(replay.branch)
     if after.state is not StackRecordState.ABSENT:
-        raise _Unmet(f'the stack-base record {ref} still reads {after.state} after the drop')
+        raise _Unmet(
+            f'the stack-base record {ref} still reads {after.state} {after.base} after the drop',
+        )
+
+
+async def _roll_back(run: GitRunner, ledger: StackBaseLedger, replay: _Range) -> str:
+    """Put the branch back on its old tip, and a record naming no base back on
+    the replay's base; a record naming another base is another writer's and is
+    left alone.  Returns the clause saying whether that held."""
+    _, head_out, _ = await run(['git', 'rev-parse', '--verify', 'HEAD'], cwd=replay.worktree)
+    left_at = head_out.strip() or 'an unread HEAD'
+    rc, _, err = await run(['git', 'reset', '--hard', replay.old_tip], cwd=replay.worktree)
+    record = await ledger.read(replay.branch)
+    if record.state is not StackRecordState.RECORDED:
+        record = await ledger.ensure_record(replay.branch, replay.base)
+    branch_clause = (
+        f'the branch is back on its old tip {replay.old_tip} from {left_at}' if rc == 0
+        else f'rolling the branch back to {replay.old_tip} FAILED: {err.strip()}'
+    )
+    return f'{branch_clause}; the record reads {record.state} {record.base}'
 
 
 async def _head(run: GitRunner, worktree: Path) -> str:
