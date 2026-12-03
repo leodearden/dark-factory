@@ -1796,16 +1796,35 @@ git:
       command: "uv run pytest -m warm_lane_bash"
       cwd: "orchestrator"
       fix_task_priority: "high"
-    # Cost classes large and host (task 8398; df_pytest_cost_class.py,
-    # docs/test-cost-classes.md): every gate -m deselects them, so these entries
-    # are where they run, one per suite holding marked tests. Pinned both ways by
+    # Cost classes large and host run here, one entry per module leg holding
+    # marked tests (task 8398): docs/test-cost-classes.md, pinned both ways by
     # orchestrator/tests/test_cost_class_lane_placement.py.
-    - name: orchestrator-large-host
-      command: "uv run pytest -m 'large or host'"
+    - name: cost-class-off-gate-client-feed
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "client-feed"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-cockpit
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "cockpit"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-dashboard
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "dashboard"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-fused-memory
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "fused-memory"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-orchestrator
+      command: "uv run pytest tests/ -m 'large or host'"
       cwd: "orchestrator"
       fix_task_priority: "medium"
-    - name: tests-scripts-large-host
-      command: "uv run --project shared pytest tests/scripts/ -m 'large or host'"
+    - name: cost-class-off-gate-shared
+      command: "uv run pytest tests/ -m 'large or host'"
+      cwd: "shared"
+      fix_task_priority: "medium"
+    - name: cost-class-off-gate-scripts
+      command: "uv run --project shared pytest tests/scripts/ scripts/tests/ --import-mode=importlib -m 'large or host'"
       cwd: "."
       fix_task_priority: "medium"
     # The verify-result cache audit (plans/verify-result-cache-prd.md § Audit, task 5655).
