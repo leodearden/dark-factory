@@ -181,6 +181,14 @@ class TestHigherClasses:
         assert scope.violations == []
 
 
+class TestTheCodeUnderTestsPatches:
+    def test_a_test_patching_shutil_which_still_spawns(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(shutil, 'which', lambda name: None)
+        with _raising(MEDIUM) as scope:
+            assert subprocess.run(['true'], check=False).returncode == 0
+        assert scope.violations == []
+
+
 class TestModesAndRecording:
     def test_warn_lets_the_call_proceed_and_warns(self) -> None:
         with (
