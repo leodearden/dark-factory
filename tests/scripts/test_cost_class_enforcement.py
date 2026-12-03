@@ -37,7 +37,6 @@ from df_pytest_cost_class import (
     Mode,
     cost_class_scope,
     install_interception,
-    session_amortised,
 )
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -236,11 +235,6 @@ class TestModesAndRecording:
             thread.start()
             thread.join()
         assert errors == []
-        assert scope.violations == []
-
-    def test_session_amortised_suspends_charging(self) -> None:
-        with _raising() as scope, session_amortised():
-            os.walk(REPO_DIR)
         assert scope.violations == []
 
     def test_outside_any_scope_every_call_passes_through(self, listener: tuple[str, int]) -> None:

@@ -363,14 +363,6 @@ def cost_class_scope(
         yield enforcement
 
 
-def session_amortised() -> contextlib.AbstractContextManager[None]:
-    """Charge nothing for the wrapped code: a lazy SESSION cache built once for every test.
-
-    Never valid for per-test work, which would then cost nothing it is charged for.
-    """
-    return observing()
-
-
 def _charging_scope() -> _Scope | None:
     stack = _scope_stack()
     return stack[-1] if stack and stack[-1].observers else None

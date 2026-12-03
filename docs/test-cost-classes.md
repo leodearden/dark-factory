@@ -101,10 +101,6 @@ Work done outside every fixture and test is charged with
 builds the `first_party_tree` parse at collection time this way, so every test
 requesting `first_party_tree` reads as `medium`: "one shared parsed tree".
 
-`session_amortised()` charges nothing for the code it wraps. It is only for a
-lazy session cache that is genuine per-session overhead, never for per-test work
-and never for the `first_party_tree` prebuild.
-
 ## Keeping large and host off the gate
 
 Two mechanisms, the second a check on the first:

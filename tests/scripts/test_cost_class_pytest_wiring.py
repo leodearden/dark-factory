@@ -101,15 +101,6 @@ class TestRaiseMode:
         ])
         assert result.stdout.str().count('fixture:shared_tree') >= 2
 
-    def test_a_session_amortised_autouse_fixture_charges_nobody(self, inner: pytest.Pytester) -> None:
-        inner.makepyfile(test_inner=_module(
-            "@pytest.fixture(scope='session', autouse=True)\ndef cache():\n"
-            f'    with df_pytest_cost_class.session_amortised():\n        {_SPAWN}',
-            'def test_one():\n    pass',
-            'def test_two():\n    pass',
-        ))
-        inner.runpytest_inprocess().assert_outcomes(passed=2)
-
     def test_teardown_calls_are_not_charged(self, inner: pytest.Pytester) -> None:
         inner.makepyfile(test_inner=_module(
             f'@pytest.fixture\ndef tidies():\n    yield\n    {_SPAWN}',
