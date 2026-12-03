@@ -1994,7 +1994,7 @@ pending_since_backfilled, claimant_exception, audit_trail_rotation,
 plan_text_fp, plan_authored_at,
 main_health_signature, ptodo_fingerprints, superseded_by,
 cancel_dispositions, trigger_chain, predicate_recheck, predicate_verdict,
-filed_from_project
+filed_from_project, review_suggestions_not_filed
 ```
 <!-- tier-a-blessed-keys-mirror:end -->
 

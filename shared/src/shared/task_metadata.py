@@ -1774,6 +1774,8 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'cancel_dispositions',
         # shared/src/shared/filing_origin.py: the follow-up parent edge reads it.
         FILED_FROM_PROJECT_KEY,
+        # TaskWorkflow._note_unfiled_suggestions writes it additively (task 8031); shape: orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion.
+        'review_suggestions_not_filed',
     }
 )
 
