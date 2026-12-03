@@ -5776,6 +5776,9 @@ class ReconciliationHarness:
                             # toward live with no extra check here.
                             pure_gate=is_pure_gate_metadata(_metadata),
                             corroborated=verdict.detector_input(live_is_protective=False),
+                            max_worktree_age_hours=(
+                                self.config.live_workflow_max_worktree_age_hours
+                            ),
                         )
                     except Exception:
                         logger.warning(

@@ -71,6 +71,7 @@ from typing import Literal, Protocol
 from shared.task_fields import dependency_ids as task_dependency_ids
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.services.live_workflow_detector import (
     corroboration_verdict,
@@ -345,6 +346,7 @@ async def check(
     task_metadata: object = None,
     task_snapshot: object = None,
     dependency_statuses: Mapping[str, str] | None = None,
+    max_worktree_age_hours: float | None = DEFAULT_MAX_WORKTREE_AGE_HOURS,
 ) -> Verdict:
     """Decide whether a recon-stage caller may perform *op* on *task_id*.
 
@@ -475,6 +477,10 @@ async def check(
     ``False`` — every input read, and no fresh per-task signal found —
     changes this gate's verdict.
 
+    ``max_worktree_age_hours`` is forwarded to the detector's stale-worktree
+    gate; ``task_interceptor`` passes the
+    ``reconciliation.live_workflow_max_worktree_age_hours`` config leaf.
+
     ``dependency_statuses`` (task 8330) is the ``{dep_id: status}`` map of the
     task's dependencies, normally from :func:`read_dependency_statuses`. With
     ``task_snapshot`` it feeds :func:`is_unclaimed_awaiting_dependency`, whose
@@ -549,6 +555,7 @@ async def check(
                 task_snapshot, dependency_statuses,
             ),
             corroborated=corroborated,
+            max_worktree_age_hours=max_worktree_age_hours,
         ):
             return _reject(
                 op=op,

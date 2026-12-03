@@ -170,10 +170,10 @@ POSITIVE evidence: a LIVE (non-prunable) worktree is registered for
 own beyond ``base_branch`` (``git rev-list --count <base_branch>..<branch> >
 0`` — a bare branch's tip is just the base-branch commit, not task work); and
 the branch's newest commit is older than *max_worktree_age_hours* (default:
-168 h / 7 days — unlike *max_commit_age_hours*, this default is ON, since no
-production caller overrides it, so the signal must default on to ever
-resolve without caller wiring). Passing ``None`` or any non-positive value
-disables the check entirely. When ``worktree_stale`` is True AND
+168 h / 7 days, and ON, unlike *max_commit_age_hours*). Every production
+caller passes ``reconciliation.live_workflow_max_worktree_age_hours``, whose
+default this is. Passing ``None`` or any non-positive value disables the
+check entirely. When ``worktree_stale`` is True AND
 ``orchestrator_live`` is False AND the caller has not supplied
 ``corroborated=True``, ``is_live`` is downgraded to False and the result is
 flagged ``indeterminate=True`` — the same semantics as the task-2963 gate
@@ -362,8 +362,10 @@ async def detect_live_workflow(
             Defaults to :data:`DEFAULT_MAX_WORKTREE_AGE_HOURS` (168 h / 7
             days, deliberately ON — see the module docstring's "Stale
             worktree registrations" section for the full rationale and
-            fail-safe contract). Pass ``None`` or any non-positive value to
-            disable the check entirely. Independent of *max_commit_age_hours*
+            fail-safe contract). Every production caller passes
+            ``reconciliation.live_workflow_max_worktree_age_hours``. Pass
+            ``None`` or any non-positive value to disable the check
+            entirely. Independent of *max_commit_age_hours*
             — a commit inside that window sets ``recent_commit`` True, which
             the stale-gate computation requires False, so the two windows
             overlapping is harmless.
