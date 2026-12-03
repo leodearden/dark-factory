@@ -506,6 +506,35 @@ def verify_cache_audit_run_cmd(config: OrchestratorConfig, log_dir: Path | None)
     sys.exit(asyncio.run(run_audit(tree, config, log_dir or tree / DEFAULT_LOG_DIR)))
 
 
+@verify_cache_group.command('record-run')
+@pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree recorded.')
+@click.option('--log-dir', type=click.Path(path_type=Path), default=None,
+              help='Where each module\'s raw output and shards are written '
+                   '(default: <project_root>/.df-verify-cache-record).')
+@click.option('--registry', 'registry_path', type=click.Path(path_type=Path), default=None,
+              help='The registry the recordings are written to '
+                   '(default: the registry of the tree\'s main checkout).')
+def verify_cache_record_run_cmd(config: OrchestratorConfig, log_dir: Path | None, registry_path: Path | None):
+    """Run every module's test leg with per-test recording on, and record each green module's tests.
+
+    The offline lane's verify-cache-record command (plans/verify-result-cache-prd.md A3).
+    """
+    from shared.project_layout import CheckoutRootError, main_checkout_of
+
+    from orchestrator.verify_cache.audit_run import drop_runner_only_env
+    from orchestrator.verify_cache.record_run import DEFAULT_LOG_DIR, run_record
+    from orchestrator.verify_cache.registry import Registry, registry_db_path
+
+    drop_runner_only_env(os.environ)
+    tree = Path(config.project_root)
+    if registry_path is None:
+        try:
+            registry_path = registry_db_path(main_checkout_of(tree))
+        except CheckoutRootError as exc:
+            raise click.ClickException(f'cannot find the main checkout of {tree}: {exc}') from exc
+    sys.exit(asyncio.run(run_record(tree, config, log_dir or tree / DEFAULT_LOG_DIR, Registry(registry_path))))
+
+
 @verify_cache_group.command('enable')
 @click.option('--reason', required=True, help='Why the cache is safe to re-enable; recorded on the policy row.')
 @pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Selects the target project.')
