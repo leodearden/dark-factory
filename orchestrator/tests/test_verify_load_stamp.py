@@ -1187,3 +1187,65 @@ class TestTheWindowClosesWhenTheCommandDoes:
             'duration_secs must not describe; the command itself returned '
             f"instantly. Measured {lint['duration_secs']}s"
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('segmented', [False, True], ids=['unsegmented', 'segmented'])
+    async def test_the_window_closes_before_the_capture_directories_are_removed(
+        self, tmp_path, segmented,
+    ):
+        """The clock and the load window close at one instant, and it must come
+        before the capture teardown: `allocate_command_capture`'s exit spawns an
+        `rm -rf` child (orchestrator/tree_removal.py::remove_tree) whose cost on
+        a loaded host is not the command's (task 12091).
+        """
+        from unittest.mock import patch
+
+        from orchestrator import verify as verify_mod
+        from orchestrator.config import ModuleConfig, OrchestratorConfig
+
+        capture_dirs: list = []
+        samples: list[tuple[bool, ...]] = []
+        reader = _rising_reader()
+        real_load_sample = verify_mod._load_sample
+
+        def recording_load_sample():
+            samples.append(tuple(d.exists() for d in capture_dirs))
+            return real_load_sample(read=reader)
+
+        async def fake_run_cmd(
+            cmd, cwd, timeout, env=None, log_path=None, capture=None, **_kw,
+        ):
+            if capture is not None:
+                assert capture.directory is not None, 'no capture directory was allocated'
+                capture_dirs.append(capture.directory)
+            return 0, 'ok', False
+
+        (tmp_path / '.task').mkdir(parents=True, exist_ok=True)
+        config = OrchestratorConfig(project_root=tmp_path, verify_admission_enabled=False)
+        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd), \
+             patch('orchestrator.verify._load_sample', side_effect=recording_load_sample):
+            await verify_mod.run_verification(
+                tmp_path,
+                config,
+                ModuleConfig(
+                    prefix='__fallback__',
+                    test_command=_CHAIN_TEST_COMMAND if segmented else 'uv run pytest tests/ -n 8',
+                    lint_command=None,
+                    type_check_command=None,
+                ),
+                attempt_id=1,
+                task_id='3353',
+                max_retries=0,
+                segment_chained_test=segmented,
+            )
+
+        assert len(capture_dirs) == (2 if segmented else 1), capture_dirs
+        assert samples[-1] == (True,) * len(capture_dirs), (
+            "the leg's closing load sample, and the duration_secs taken beside "
+            'it, were drawn after its capture directory was removed, so both '
+            'describe an `rm -rf` spawn rather than the command. Samples, as '
+            f'existence of {capture_dirs}: {samples}'
+        )
+        assert not any(d.exists() for d in capture_dirs), (
+            f'capture directories outlived the verify: {capture_dirs}'
+        )
