@@ -2734,7 +2734,9 @@ class GitConfig(BaseModel):
             'head — that reuses the existing red path (confirm → per-test '
             'episodes → fix task filed on persistence); a declared '
             '``outage_probe`` can turn a red into an escalated outage. Generic commands run IN ADDITION to whichever '
-            'legacy seams (numeric / infra) are enabled. Defaults to [] '
+            'legacy seams (numeric / infra) are enabled. Entry names must be '
+            'unique, disabled entries included: each keys its own episodes, '
+            'run records and escalations; checked at load. Defaults to [] '
             '(opt-in, byte-identical no-op). Uses default_factory to avoid a '
             'shared mutable default across model instances.'
         ),
@@ -3062,6 +3064,18 @@ class GitConfig(BaseModel):
             '(5 000 000 inodes).'
         ),
     )
+
+    @field_validator('offline_lane_commands', mode='after')
+    @classmethod
+    def _reject_duplicate_lane_command_names(cls, commands: list[LaneCommand]) -> list[LaneCommand]:
+        duplicated = sorted(name for name, count in Counter(c.name for c in commands).items() if count > 1)
+        if duplicated:
+            raise ValueError(
+                'git.offline_lane_commands names must be unique: each keys its '
+                'own episodes, run records and escalations, and two entries '
+                f'sharing one merge them; duplicated: {duplicated!r}'
+            )
+        return commands
 
     @model_validator(mode='after')
     def _reject_soft_floor_at_or_below_hard_floor(self) -> 'GitConfig':
