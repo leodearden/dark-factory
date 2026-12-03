@@ -21,7 +21,7 @@ from typing import Any, Literal
 from sitting.gates import RECOMMEND_ONLY, Verdict
 from sitting.inventory import ESC_ID_RE, Glossary, ItemKey, OpenItem
 from sitting.ownership import OwnershipFinding
-from sitting.payloads import ApplyPayload
+from sitting.payloads import ApplyPayload, ResolveIntent
 from sitting.preparation import Manual, NoLean, Preparation, Standing, TaskStatusIs
 
 AUDIT_SAMPLE_EVERY = 5
@@ -268,12 +268,22 @@ def _raw_label(index: int) -> str:
 
 
 def _option_lines(entry: BriefEntry, g: _Glosser) -> list[str]:
+    recorded = {o.label: o.resolve for o in entry.preparation.options} if entry.preparation is not None else {}
     lines = []
     for label, text, ramification in _options(entry):
         lines.append(f'- **{label}** — {_indent(g.text(text), "  ")}')
         if ramification:
             lines.append(f'  - _ramification:_ {_indent(g.text(ramification), "    ")}')
+        if (resolve := _resolve_line(recorded.get(label))) is not None:
+            lines.append(resolve)
     return lines
+
+
+def _resolve_line(intent: ResolveIntent | None) -> str | None:
+    if intent is None:
+        return None
+    recut = ', recut=True' if intent.recut else ''
+    return f'  - _on apply:_ resolve_issue action={intent.action}{recut}'
 
 
 def _recommendation_line(prep: Preparation, g: _Glosser) -> str:
