@@ -43,7 +43,7 @@ from orchestrator.agents.lane_task_guidance import LANE_TASK_LINKS_SECTION
 from orchestrator.agents.merge_conflict_guidance import STEWARD_MERGE_CONFLICT_RULE
 from orchestrator.agents.path_not_found_guidance import PATH_NOT_FOUND_GUIDANCE
 from orchestrator.agents.review_briefing import ReviewBriefing
-from orchestrator.review_issue_contract import IssueSeverity
+from orchestrator.review_issue_contract import IssueSeverity, LocationKind
 
 # Maps each MCP-family name to the allowed_tools prefixes that "belong" to
 # it.  Used by AgentRole.__post_init__ (below) to enforce that wiring a tool
@@ -1228,6 +1228,14 @@ _ISSUE_KIND_MEANINGS: Mapping[IssueKind, str] = MappingProxyType({
     ),
 })
 
+_LOCATION_KIND_MEANINGS: Mapping[LocationKind, str] = MappingProxyType({
+    LocationKind.FILE: 'the code at `location`; the default, so omit the field for a finding in the code.',
+    LocationKind.COMMIT_MESSAGE: 'the message of a commit on this branch; `location` names its sha.',
+    LocationKind.EDITED_TASK_RECORD: (
+        "another task's record that this task itself edited; `location` names that task's id."
+    ),
+})
+
 _RULING_SUBJECT_MEANINGS: Mapping[RulingSubject, str] = MappingProxyType({
     RulingSubject.CLOSURE: "an exemption or withdrawal declared for one of this task's defects.",
     RulingSubject.RETIREMENT: 'a defect test this change removes.',
@@ -1255,6 +1263,8 @@ Call `submit_review_verdict` with these fields:
 """ + _choice_meanings(IssueKind, _ISSUE_KIND_MEANINGS) + """\
   Every issue MUST carry one. An issue without a valid `kind` is refused and
   nothing is written, so call `submit_review_verdict` again with it.
+  An issue may also carry `location_kind`, which says what `location` points at:
+""" + _choice_meanings(LocationKind, _LOCATION_KIND_MEANINGS) + """\
 - **summary**: a one-paragraph summary of the review.
 - **note_dispositions**: one object per id listed under
   `{notes_heading}` in your briefing, each with
