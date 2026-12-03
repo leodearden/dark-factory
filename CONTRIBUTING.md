@@ -429,6 +429,9 @@ branch, before any merge submission:
 3. `uv run pyright` in each touched, pyright-configured package — any of the
    eight workspace members the §3 **Type-check** command walks.
 
+Every test has a cost class (small, medium, large or host), enforced at run
+time and by where it runs: see `docs/test-cost-classes.md`.
+
 **Defect fixes** start from a test that fails without the fix, for a human
 committing directly as much as for an agent. The rule's one home is
 `orchestrator/src/orchestrator/agents/roles.py::DEFECT_TEST_RULE`, the text the
