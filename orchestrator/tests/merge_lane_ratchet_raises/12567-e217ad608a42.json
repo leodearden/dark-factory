@@ -1,0 +1,18 @@
+{
+  "task_id": "12567",
+  "reason": "task 12567: a dispatch-time re-merge's replacement is re-checked once against INV-3 and the stacking rule (net-additive guard)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 55,
+      "current": 58
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5638,
+      "current": 5641
+    }
+  ]
+}
