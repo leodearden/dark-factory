@@ -61,10 +61,11 @@ class TestCleanReplay:
     ) -> None:
         result = await _replay(scene)
 
+        new_tip = await rev_parse(scene.d_worktree, 'HEAD')
         assert result.outcome is ReplayOutcome.COMPLETED
-        assert result.new_tip == await rev_parse(scene.d_worktree, 'HEAD')
-        assert await _is_ancestor(scene.root, scene.main_tip, result.new_tip)
-        assert not await _is_ancestor(scene.root, scene.p_old, result.new_tip)
+        assert result.new_tip == new_tip
+        assert await _is_ancestor(scene.root, scene.main_tip, new_tip)
+        assert not await _is_ancestor(scene.root, scene.p_old, new_tip)
         own_paths = await git(scene.d_worktree, 'diff', '--name-only', 'main', 'HEAD')
         assert own_paths.split() == [D_FILE]
         assert (await scene.ledger.read(_D_BRANCH)).state is StackRecordState.ABSENT

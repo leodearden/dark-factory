@@ -391,7 +391,7 @@ async def rebase_own_delta(
     rebased = await run_rebase_reporting_drops(run, worktree, onto=onto, upstream=cut)
     if rebased.ok:
         return OwnDeltaRebase(ok=True, conflicted_paths=(), stderr='')
-    conflicted = await _conflicted_paths(run, worktree)
+    conflicted = await conflicted_paths(run, worktree)
     abort_rc, _, _ = await guarded_abort('rebase', worktree, run)
     abort_failed = abort_rc != 0 and await asyncio.to_thread(
         operation_still_in_progress, worktree,
@@ -670,7 +670,7 @@ async def restack_trial(
     )
 
 
-async def _conflicted_paths(run: GitRunner, worktree: Path) -> tuple[str, ...]:
+async def conflicted_paths(run: GitRunner, worktree: Path) -> tuple[str, ...]:
     _, out, _ = await run(
         [
             'git', '-c', 'core.quotePath=false', 'diff', '--name-only', '-z',
