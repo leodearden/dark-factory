@@ -8,7 +8,7 @@ import subprocess
 import sys
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -329,24 +329,44 @@ def _cooldown_line(at: datetime, account: str, sentinel: str) -> str:
     )
 
 
+LogLine = Callable[[datetime, str], str]
+
+
+def _write_log(path: Path, entries: Sequence[tuple[datetime, LogLine]]) -> tuple[str, ...]:
+    """Write one line per entry, stamped in UTC, each carrying its own sentinel; return the sentinels."""
+    sentinels = tuple(f'SENTINEL-{uuid.uuid4().hex}' for _ in entries)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(''.join(f'{line(at, sentinel)}\n' for (at, line), sentinel in zip(entries, sentinels, strict=True)))
+    return sentinels
+
+
 def write_proxy_log(home: Path, reset: datetime, now: datetime) -> tuple[str, ...]:
     """The proxy's log as the interactive proxy writes it, stamps in UTC; one sentinel per line.
 
     max-h is asked twice this week and once the week before; max-d once; one cooldown line names
     max-h as an auth_file, which is not a request.
     """
-    entries = [
+    return _write_log(home / PROXY_LOG, [
         (reset - timedelta(days=2), lambda at, sentinel: _selector_line(at, RESERVE_ACCOUNT, sentinel)),
         (now - timedelta(minutes=30), lambda at, sentinel: _selector_line(at, RESERVE_ACCOUNT, sentinel)),
         (now - timedelta(minutes=25), lambda at, sentinel: _selector_line(at, 'max-d', sentinel)),
         (now - timedelta(minutes=24), lambda at, sentinel: _cooldown_line(at, RESERVE_ACCOUNT, sentinel)),
         (now - timedelta(minutes=20), lambda at, sentinel: _selector_line(at, RESERVE_ACCOUNT, sentinel)),
-    ]
-    sentinels = tuple(f'SENTINEL-{uuid.uuid4().hex}' for _ in entries)
-    path = home / PROXY_LOG
-    path.parent.mkdir(parents=True)
-    path.write_text(''.join(f'{line(at, sentinel)}\n' for (at, line), sentinel in zip(entries, sentinels, strict=True)))
-    return sentinels
+    ])
+
+
+def rotated_proxy_log(home: Path, rotated_at: datetime) -> Path:
+    """Where the proxy puts the log it rotated out of main.log at *rotated_at*."""
+    return home / PROXY_LOG.parent / f'main-{rotated_at:%Y-%m-%dT%H-%M-%S}.000.log'
+
+
+def write_rotated_proxy_log(home: Path, week_start: datetime, rotated_at: datetime) -> tuple[str, ...]:
+    """A log the proxy rotated out at *rotated_at*: it begins with max-d asked an hour before *week_start*,
+    and max-h is asked a day into that week."""
+    return _write_log(rotated_proxy_log(home, rotated_at), [
+        (week_start - timedelta(hours=1), lambda at, sentinel: _selector_line(at, 'max-d', sentinel)),
+        (week_start + timedelta(days=1), lambda at, sentinel: _selector_line(at, RESERVE_ACCOUNT, sentinel)),
+    ])
 
 
 async def build_fleet(tmp_path: Path) -> Fleet:

@@ -7,6 +7,7 @@ import asyncio
 import gc
 import os
 import re
+import shutil
 import subprocess
 import sys
 import warnings
@@ -27,8 +28,10 @@ from allowance_reserve_report_fixtures import (
     protected_block,
     real_now,
     report_env,
+    rotated_proxy_log,
     run_report,
     store_with_config,
+    write_rotated_proxy_log,
 )
 from orchestrator.event_store import EventType
 from shared.account_reserve import ReserveEvent
@@ -526,6 +529,34 @@ class TestWeeklyReport:
             line = _line_with(week, 'Interactive proxy requests')
             assert 'not counted' in line
             assert re.search(r'max-h: \d', line) is None
+
+    def test_a_rotated_log_beside_main_log_completes_the_previous_week(self, fleet: Fleet, tmp_path: Path):
+        home = tmp_path / 'home'
+        shutil.copytree(fleet.home, home)
+        sentinels = write_rotated_proxy_log(home, fleet.previous_reset, rotated_at=fleet.reset - timedelta(days=2))
+
+        result = run_report(fleet_args(fleet), {'HOME': str(home)})
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        previous, current = _weeks(result.stdout)
+        assert _line_with(previous, 'Interactive proxy requests') == 'Interactive proxy requests to max-h: 2 requests'
+        assert _line_with(current, 'Interactive proxy requests') == 'Interactive proxy requests to max-h: 2 requests'
+        assert 'Could not read' not in _header(result.stdout)
+        printed = result.stdout + result.stderr
+        assert [sentinel for sentinel in sentinels if sentinel in printed] == []
+
+    def test_a_rotated_log_that_cannot_be_read_is_named_and_the_rest_counted(self, fleet: Fleet, tmp_path: Path):
+        home = tmp_path / 'home'
+        shutil.copytree(fleet.home, home)
+        unreadable = rotated_proxy_log(home, fleet.previous_reset)
+        unreadable.mkdir()
+
+        result = run_report(fleet_args(fleet), {'HOME': str(home)})
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert str(unreadable) in _lines_with(_header(result.stdout), 'Could not read proxy log')
+        current = _weeks(result.stdout)[-1]
+        assert _line_with(current, 'Interactive proxy requests') == 'Interactive proxy requests to max-h: 2 requests'
 
     def test_a_week_before_the_log_starts_is_not_covered(self, fleet: Fleet):
         result = run_report(fleet_args(fleet, weeks=3), {'HOME': str(fleet.home)})

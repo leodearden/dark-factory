@@ -559,6 +559,14 @@ class ProxyCounts:
     def count(self, week: Week) -> int:
         return self.per_week.get(week.start, 0)
 
+    @classmethod
+    def merged(cls, parts: Sequence[ProxyCounts]) -> ProxyCounts:
+        """The counts of every part; the log begins at the earliest stamp of any part."""
+        per_week: Counter[datetime] = Counter()
+        for part in parts:
+            per_week.update(part.per_week)
+        return cls(min((part.first for part in parts if part.first is not None), default=None), per_week)
+
 
 def _log_stamp(line: str) -> datetime | None:
     """A line's leading stamp; the proxy writes host-local time with no zone."""
@@ -568,9 +576,8 @@ def _log_stamp(line: str) -> datetime | None:
     return datetime.strptime(match.group(1), '%Y-%m-%d %H:%M:%S').astimezone(UTC)
 
 
-def count_proxy_requests(path: Path, account: str, weeks: Sequence[Week]) -> ProxyCounts:
-    """Count the selector lines naming *account* as their auth, per week; no line content is kept."""
-    token = re.compile(rf'(?<!\S)auth=claude-{re.escape(account)}\.json(?!\S)')
+def count_log_file(path: Path, token: re.Pattern[str], weeks: Sequence[Week]) -> ProxyCounts:
+    """Count the lines of one log file *token* matches, per week; no line content is kept."""
     first: datetime | None = None
     per_week: Counter[datetime] = Counter()
     with path.open(encoding='utf-8', errors='replace') as log:
@@ -583,8 +590,28 @@ def count_proxy_requests(path: Path, account: str, weeks: Sequence[Week]) -> Pro
     return ProxyCounts(first, per_week)
 
 
-def proxy_log_path() -> Path:
-    return Path.home() / PROXY_LOG_RELPATH
+def count_proxy_requests(
+    paths: Sequence[Path], account: str, weeks: Sequence[Week]
+) -> tuple[ProxyCounts | None, list[tuple[str, str]]]:
+    """Count the selector lines naming *account* as their auth, per week, over every file of the log.
+
+    Returns the counts of the files that could be read (None when none could) and each file that could not.
+    """
+    token = re.compile(rf'(?<!\S)auth=claude-{re.escape(account)}\.json(?!\S)')
+    counted: list[ProxyCounts] = []
+    unread: list[tuple[str, str]] = []
+    for path in paths:
+        try:
+            counted.append(count_log_file(path, token, weeks))
+        except OSError as exc:
+            unread.append((f'proxy log {path}', exc.strerror or str(exc)))
+    return (ProxyCounts.merged(counted) if counted else None), unread
+
+
+def proxy_log_paths() -> list[Path]:
+    """The proxy's log: the files it rotated out beside main.log (main-<when>.log), then main.log."""
+    current = Path.home() / PROXY_LOG_RELPATH
+    return [*sorted(current.parent.glob(f'{current.stem}-*{current.suffix}')), current]
 
 
 # --- stores --------------------------------------------------------------------------------------
@@ -820,11 +847,8 @@ def build_report(stores: Sequence[Store], weeks: int, now: datetime) -> Report:
             readings.append(read_store(store, rows, choice.calendar.account, lower))
         except UnreadableStore as exc:
             unreadable.append((store.label, str(exc)))
-    proxy: ProxyCounts | None = None
-    try:
-        proxy = count_proxy_requests(proxy_log_path(), choice.calendar.account, reported)
-    except OSError as exc:
-        unreadable.append((f'proxy log {proxy_log_path()}', exc.strerror or str(exc)))
+    proxy, unread_logs = count_proxy_requests(proxy_log_paths(), choice.calendar.account, reported)
+    unreadable += unread_logs
     return Report(now, choice, reported, lower, tuple(readings), proxy, tuple(unreadable))
 
 
