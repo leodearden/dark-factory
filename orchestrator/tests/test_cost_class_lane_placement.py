@@ -59,11 +59,6 @@ class _Run:
     def of(cls, cmd: VerifyCmd, cwd: str = '.') -> _Run:
         return cls(cmd.cwd_rel or cwd, cmd.targets)
 
-    def collects(self, other: _Run) -> bool:
-        """Does a lane entry running as *self* collect exactly what *other* does?"""
-        mine = self.targets or _DEFAULT_TARGETS
-        return self.directory == other.directory and mine == (other.targets or _DEFAULT_TARGETS)
-
 
 def _pytest_modules() -> dict[str, tuple[str, VerifyCmd]]:
     modules = {}
@@ -140,15 +135,14 @@ def _tracked_python_files(run: _Run) -> list[str]:
     return listed.split()
 
 
-def _off_gate_marked_files() -> dict[str, _Run]:
-    """Every tracked test file applying a large or host mark, keyed to a module run collecting it."""
-    marked: dict[str, _Run] = {}
-    for _, cmd in _pytest_modules().values():
-        run = _Run.of(cmd)
-        for relpath in _tracked_python_files(run):
-            if marker_names_applied_anywhere(_read(relpath)) & OFF_GATE_COST_CLASS_MARKER_NAMES:
-                marked.setdefault(relpath, run)
-    return marked
+def _off_gate_marked_files() -> set[str]:
+    """Every tracked test file a module run collects that applies a large or host mark."""
+    return {
+        relpath
+        for _, cmd in _pytest_modules().values()
+        for relpath in _tracked_python_files(_Run.of(cmd))
+        if marker_names_applied_anywhere(_read(relpath)) & OFF_GATE_COST_CLASS_MARKER_NAMES
+    }
 
 
 def _covers(lane: _Run, relpath: str) -> bool:
