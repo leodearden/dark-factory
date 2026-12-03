@@ -1,0 +1,123 @@
+{
+  "recorded_at": "2026-12-02T13:59:22+00:00",
+  "images": {
+    "v621": {
+      "Id": "sha256:7bf6fde3f92b8914558575fad404f8acbb6ce6da5ebec54daf2b15e0334e1bc0",
+      "RepoDigests": [
+        "falkordb/falkordb@sha256:50f95836dbd6b6624f407ffdf1372dfc076bd0c57588a7eb3c610345a431dc0c"
+      ],
+      "RepoTags": [],
+      "Created": "2026-11-24T08:42:43.690675307Z",
+      "Architecture": "amd64",
+      "Env": [
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "FALKORDB_HOME=/var/lib/falkordb",
+        "FALKORDB_DATA_PATH=/var/lib/falkordb/data",
+        "FALKORDB_BIN_PATH=/var/lib/falkordb/bin",
+        "FALKORDB_IMPORT_PATH=/var/lib/falkordb/import",
+        "FALKORDB_TLS_PATH=/var/lib/falkordb/tls",
+        "FALKORDB_SERVER=redis",
+        "FALKORDB_SERVER_VERSION=8.10.2",
+        "ARCH=linux/amd64",
+        "TLS=0",
+        "BROWSER=1",
+        "FALKORDB_ARGS=MAX_QUEUED_QUERIES 25 TIMEOUT 1000 RESULTSET_SIZE 10000",
+        "FALKORDB_BROWSER_PATH=/var/lib/falkordb/browser"
+      ],
+      "Entrypoint": [
+        "/var/lib/falkordb/bin/run.sh"
+      ],
+      "Cmd": null,
+      "ExposedPorts": {
+        "3000/tcp": {},
+        "6379/tcp": {}
+      },
+      "WorkingDir": "/var/lib/falkordb",
+      "Volumes": null,
+      "Labels": {
+        "com.falkordb.server.name": "redis",
+        "com.falkordb.server.version": "8.10.2"
+      }
+    },
+    "v418": {
+      "Id": "sha256:80c87fd15ca54e1ec532f96ffe36285efa477f4154ff3ae3793898e6a419561c",
+      "RepoDigests": [
+        "falkordb/falkordb@sha256:58a95a33d591b25648bbb13268a23329aa39e70b4cbeff0752c65f8b4beba6db"
+      ],
+      "RepoTags": [
+        "falkordb/falkordb:latest"
+      ],
+      "Created": "2026-04-07T07:38:01.695363676Z",
+      "Architecture": "amd64",
+      "Env": [
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "FALKORDB_HOME=/var/lib/falkordb",
+        "FALKORDB_DATA_PATH=/var/lib/falkordb/data",
+        "FALKORDB_BIN_PATH=/var/lib/falkordb/bin",
+        "FALKORDB_IMPORT_PATH=/var/lib/falkordb/import",
+        "FALKORDB_TLS_PATH=/var/lib/falkordb/tls",
+        "FALKORDB_BROWSER_PATH=/var/lib/falkordb/browser",
+        "ARCH=",
+        "TLS=0",
+        "BROWSER=1",
+        "FALKORDB_ARGS=MAX_QUEUED_QUERIES 25 TIMEOUT 1000 RESULTSET_SIZE 10000"
+      ],
+      "Entrypoint": [
+        "/var/lib/falkordb/bin/run.sh"
+      ],
+      "Cmd": [
+        "redis-server",
+        "--loadmodule",
+        "/var/lib/falkordb/bin/falkordb.so"
+      ],
+      "ExposedPorts": {
+        "6379/tcp": {}
+      },
+      "WorkingDir": "/var/lib/falkordb",
+      "Volumes": null,
+      "Labels": null
+    }
+  },
+  "manifest_inspect_6.2.1-redis": {
+    "schemaVersion": 2,
+    "mediaType": "application/vnd.oci.image.index.v1+json",
+    "manifests": [
+      {
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "size": 3328,
+        "digest": "sha256:23628588cb35ec5aec6d2152463f9f2cc596b1f3796815a6a98ad879e81c45be",
+        "platform": {
+          "architecture": "arm64",
+          "os": "linux"
+        }
+      },
+      {
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "size": 3328,
+        "digest": "sha256:0631d224f3f6fd39f528684eae67d5ccc81c9bbba083054f4ff9f095c39b6434",
+        "platform": {
+          "architecture": "amd64",
+          "os": "linux"
+        }
+      }
+    ]
+  },
+  "docker_hub_tag_6.2.1-redis": {
+    "name": "6.2.1-redis",
+    "digest": "sha256:50f95836dbd6b6624f407ffdf1372dfc076bd0c57588a7eb3c610345a431dc0c",
+    "tag_last_pushed": "2026-11-24T09:12:23.098741Z",
+    "images": [
+      {
+        "architecture": "amd64",
+        "os": "linux",
+        "digest": "sha256:0631d224f3f6fd39f528684eae67d5ccc81c9bbba083054f4ff9f095c39b6434"
+      },
+      {
+        "architecture": "arm64",
+        "os": "linux",
+        "digest": "sha256:23628588cb35ec5aec6d2152463f9f2cc596b1f3796815a6a98ad879e81c45be"
+      }
+    ]
+  },
+  "v6.2.1-redis_manifest_inspect": "no such manifest: docker.io/falkordb/falkordb:v6.2.1-redis"
+}

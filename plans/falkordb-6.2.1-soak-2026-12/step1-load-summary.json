@@ -1,0 +1,33 @@
+{
+  "task_step": "1: load a copy of production's data, census, rollback",
+  "copy": {"record": "copy-out.json", "bytes": 7352914578, "seconds": 63.7, "aof_rewrite_during_copy": false, "rdb_saved_during_copy": false,
+           "manifest": "appendonly.aof.20.base.rdb (2548637101 B) + appendonly.aof.20.incr.aof (2073963877 B)",
+           "production_counts": "production-counts.json (read 2026-12-02T14:39:16Z..14:39:35Z, GRAPH.RO_QUERY only)"},
+  "boots": [
+    {"label": "v418-aof", "image": "4.18.0 sha256:58a95a33…", "data": "production copy, AOF (base 20 + incr 20)", "redis_args": "--appendonly yes --appendfsync everysec",
+     "outcome": "served", "seconds_to_pong": 128.3, "log": "base 59.062 s + incr 67.986 s = 127.049 s; no truncation lines",
+     "loadavg_1m_at_start": 161.41, "production_cpu_at_start": "1.58%", "records": ["start-v418-aof.json", "logs-v418-aof-load.txt"]},
+    {"label": "v621-aof", "image": "6.2.1-redis sha256:50f95836…", "data": "the same production copy, AOF (base 20 + incr 20)", "redis_args": "--appendonly yes --appendfsync everysec",
+     "outcome": "exited", "exit_code": 1, "oom_killed": false, "seconds_to_exit": 102.3,
+     "log": "base loaded in 99.355 s, then '<module> Diverged applying GRAPH.EFFECT on graph 'reify' while loading from disk: effects buffer is version 1, this build reads 3. A full resync cannot repair already-loaded state, shutting down.'",
+     "repeated": {"record": "v621-aof-reboot.json", "outcome": "exited", "exit_code": 1, "seconds_to_exit": 103, "same_log_line": true},
+     "loadavg_1m_at_start": 115.16, "production_cpu_at_start": "1.41%", "records": ["start-v621-aof.json", "logs-v621-aof-load.txt", "v621-aof-reboot.json"]},
+    {"label": "v621-aof-rewritten", "image": "6.2.1-redis sha256:50f95836…",
+     "data": "appendonlydir of the private 4.18.0 control after BGREWRITEAOF (79 s; base 21 = 2736886697 B, incr 21 = 0 B): the state an upgrade would boot from if 4.18.0 rewrote its AOF first",
+     "redis_args": "--appendonly yes --appendfsync everysec", "outcome": "served", "seconds_to_pong": 98.3, "log": "base 95.578 s, empty incr",
+     "loadavg_1m_at_start": 171.24, "production_cpu_at_start": "1.43%", "records": ["start-v621-aof-rewritten.json", "logs-v621-aof-rewritten-load.txt"],
+     "note": "this is the falkordb-soak-12459-v621 server used for the census, task steps 2-6 and the rollback SAVE"},
+    {"label": "v621-rdb", "image": "6.2.1-redis sha256:50f95836…", "data": "production copy dump.rdb only (RDB saved 2026-12-02 14:36)", "redis_args": "--appendonly no",
+     "outcome": "served", "seconds_to_pong": 102.3, "log": "DB loaded from disk: 101.815 s",
+     "loadavg_1m_at_start": 180.35, "production_cpu_at_start": "1.87%", "records": ["start-v621-rdb.json"]},
+    {"label": "rollback418", "image": "4.18.0 sha256:58a95a33…", "data": "dump.rdb written by SAVE on v621 (67 s, 2726710070 B, Redis 8.10.2)", "redis_args": "--appendonly no",
+     "outcome": "exited", "exit_code": 1, "seconds_to_exit": 1.7, "log": "'Can't handle RDB format version 15' then 'Fatal error loading the DB, check server logs. Exiting.'",
+     "records": ["start-rollback418.json", "logs-rollback418.txt"]}
+  ],
+  "census": {
+    "v418_vs_v621": {"record": "census-diff.json", "differences": "3, all GRAPH.CONFIG keys new on 6.2.1: EFFECTS_COMPRESSION=0, INDEX_WORKER_THREADS=0, WRITE_LOCK_POLL_INTERVAL=5; every graph's label counts, type counts and index catalog equal"},
+    "v418_vs_v621_rdb": {"record": "census-diff-rdb.json", "differences": "the same 3 config keys; appendonly no (settings shortfall, expected in RDB mode); graph reify Entity -9, Episodic -1, MENTIONS -24, RELATES_TO -20 because dump.rdb predates the AOF copy by about 2 minutes; every other graph equal"},
+    "vs_production": {"record": "census-vs-production.json", "result": "node and edge totals of all 16 graphs equal production's hand-read counts on both versions (zero drift)"},
+    "expected_index_set": "every registered graph lists the full expected set on both versions, none unsettled, no catalog read errors; the unregistered empty graphs _probe, default_db and knowlive lack indexes identically on both"
+  }
+}

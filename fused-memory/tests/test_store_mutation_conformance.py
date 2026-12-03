@@ -947,6 +947,7 @@ _MIN_SUBSTANTIVE_REASON_LENGTH = 40
 EXPECTED_EXEMPT_SCRIPTS = frozenset({
     'bake_off_storage_shape.py',
     'cleanup_test_collections.py',
+    'falkordb_soak_shapes.py',
     'seed_scratch_reference_graph.py',
 })
 

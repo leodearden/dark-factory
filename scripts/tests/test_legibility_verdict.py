@@ -206,6 +206,16 @@ def _kinds(v: verdict.Verdict) -> list[verdict.NormalisationKind]:
     return [note.kind for note in v.normalisations]
 
 
+def _is_offer_of(offered: str, value: str) -> bool:
+    """*offered* is repr(*value*): whole, or with its middle elided, since every
+    offer is bounded and an absolute tmp_path anchor can exceed that bound."""
+    whole = repr(value)
+    head, elided, tail = offered.partition("...")
+    if not elided:
+        return offered == whole
+    return len(offered) < len(whole) and whole.startswith(head) and whole.endswith(tail)
+
+
 @pytest.mark.parametrize(
     ("offered", "expected"),
     [
@@ -226,11 +236,9 @@ def test_parse_verdict_rewrites_a_repairable_anchor_and_counts_it(
     v = _parse({**_FULL_RAW, "anchor": raw_anchor}, root)
 
     assert v.anchor == expected
-    assert v.normalisations == (
-        verdict.Normalisation(
-            verdict.NormalisationKind.ANCHOR_REWRITTEN, repr(raw_anchor), expected,
-        ),
-    )
+    [note] = v.normalisations
+    assert (note.kind, note.used) == (verdict.NormalisationKind.ANCHOR_REWRITTEN, expected)
+    assert _is_offer_of(note.offered, raw_anchor)
 
 
 @pytest.mark.parametrize(

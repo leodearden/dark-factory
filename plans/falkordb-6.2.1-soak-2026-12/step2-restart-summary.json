@@ -1,0 +1,89 @@
+{
+  "task_step": "2: AOF restart soak, the #3483 shape",
+  "image": "6.2.1-redis sha256:50f95836\u2026",
+  "runs": {
+    "shape_term": {
+      "record": "restart-soak-term.json",
+      "stop_mode": "term",
+      "restarts": 30,
+      "deadline_secs": 120.0,
+      "tallies": {
+        "served": 30,
+        "exited": 0,
+        "stalled": 0
+      },
+      "manifest_unchanged": true,
+      "crashed_by_signal_lines": 0,
+      "seconds_to_pong": {
+        "n": 30,
+        "min": 0.176,
+        "max": 2.622,
+        "mean": 0.722
+      },
+      "loadavg_before": "15:02:05 up 81 days,  5:24,  3 users,  load average: 162.40, 174.55, 183.45"
+    },
+    "shape_kill": {
+      "record": "restart-soak-kill.json",
+      "stop_mode": "kill",
+      "restarts": 10,
+      "deadline_secs": 120.0,
+      "tallies": {
+        "served": 10,
+        "exited": 0,
+        "stalled": 0
+      },
+      "manifest_unchanged": true,
+      "crashed_by_signal_lines": 0,
+      "seconds_to_pong": {
+        "n": 10,
+        "min": 0.343,
+        "max": 1.208,
+        "mean": 0.649
+      },
+      "loadavg_before": "15:03:24 up 81 days,  5:25,  3 users,  load average: 163.18, 172.00, 181.87"
+    },
+    "real_data_term": {
+      "record": "restart-soak-real.json",
+      "stop_mode": "term",
+      "restarts": 3,
+      "deadline_secs": 295.0,
+      "tallies": {
+        "served": 3,
+        "exited": 0,
+        "stalled": 0
+      },
+      "manifest_unchanged": true,
+      "crashed_by_signal_lines": 0,
+      "seconds_to_pong": {
+        "n": 3,
+        "min": 73.328,
+        "max": 79.833,
+        "mean": 76.816
+      },
+      "loadavg_before": "15:02:27 up 81 days,  5:24,  3 users,  load average: 168.27, 174.98, 183.39"
+    }
+  },
+  "shape": {
+    "container": "falkordb-soak-12459-shape, empty, --appendonly yes --appendfsync everysec --auto-aof-rewrite-percentage 0, compose FALKORDB_ARGS",
+    "seed_record": "shape-seed.json",
+    "seed": "cycles 6: 162 index statements accepted, 18 refused (node FULLTEXT db.idx.fulltext.createNodeIndex), 3 GRAPH.DELETE, 6 Entity/RELATES_TO writes",
+    "incr_file": "incr_file_counts: GRAPH.DELETE=3 GRAPH.EFFECT=168 GRAPH.QUERY=0 'CREATE INDEX'=0 createNodeIndex=0 (grep -c in appendonly.aof.1.incr.aof, 29507 bytes)",
+    "note": "6.2.1 logs accepted index statements and writes to the AOF as GRAPH.EFFECT, not as GRAPH.QUERY text, so grep finds no 'CREATE INDEX' line; 168 GRAPH.EFFECT = 162 index statements + 6 writes",
+    "graphs_after_40_restarts": [
+      "soak_shape_1 nodes=6 indexes=9",
+      "soak_shape_0 nodes=6 indexes=9",
+      "soak_shape_2 nodes=6 indexes=9"
+    ]
+  },
+  "real_data": {
+    "container": "falkordb-soak-12459-v621 (booted from the 4.18.0 control BGREWRITEAOF output, see step1-load-summary.json)",
+    "seed_record": "shape-seed-real.json",
+    "seed": "cycles 2 on soak_shape_real_*: 54 accepted, 6 refused, 1 GRAPH.DELETE",
+    "incr_file": "incr_file_counts: GRAPH.DELETE=1 GRAPH.EFFECT=56 GRAPH.QUERY=0 (appendonly.aof.21.incr.aof, 10316 bytes, before the restarts)",
+    "deadline_basis": "3 x 98.3 s measured load (step 13) = 295 s",
+    "census_after": {
+      "record": "census-diff-v621-after-restarts.json",
+      "result": "only the soak_shape_real_0 graph differs from census-v621.json; all 16 real graphs equal"
+    }
+  }
+}

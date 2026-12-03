@@ -1,0 +1,18 @@
+{
+  "name": "falkordb-soak-12459-v418",
+  "image": "falkordb/falkordb@sha256:58a95a33d591b25648bbb13268a23329aa39e70b4cbeff0752c65f8b4beba6db",
+  "image_id": "sha256:80c87fd15ca54e1ec532f96ffe36285efa477f4154ff3ae3793898e6a419561c",
+  "host_port": 32774,
+  "redis_args": "--appendonly yes --appendfsync everysec",
+  "falkordb_args": "MAX_QUEUED_QUERIES 25 TIMEOUT 30000 RESULTSET_SIZE 10000",
+  "data": "/tmp/falkordb-soak-12459/copy",
+  "outcome": {
+    "kind": "served",
+    "seconds": 128.3,
+    "last_reply": "PONG",
+    "status": "running",
+    "exit_code": null,
+    "oom_killed": null
+  },
+  "seconds": 128.3
+}

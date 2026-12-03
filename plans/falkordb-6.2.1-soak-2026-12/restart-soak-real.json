@@ -1,0 +1,53 @@
+{
+  "name": "falkordb-soak-12459-v621",
+  "stop_mode": "term",
+  "restarts": 3,
+  "deadline_secs": 295.0,
+  "cycles": [
+    {
+      "cycle": 1,
+      "command_secs": 13.362,
+      "outcome": {
+        "kind": "served",
+        "seconds": 77.286,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 2,
+      "command_secs": 12.628,
+      "outcome": {
+        "kind": "served",
+        "seconds": 79.833,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    },
+    {
+      "cycle": 3,
+      "command_secs": 14.634,
+      "outcome": {
+        "kind": "served",
+        "seconds": 73.328,
+        "last_reply": "PONG",
+        "status": "running",
+        "exit_code": null,
+        "oom_killed": null
+      }
+    }
+  ],
+  "tallies": {
+    "served": 3,
+    "exited": 0,
+    "stalled": 0
+  },
+  "manifest_before": "file appendonly.aof.21.base.rdb seq 21 type b\nfile appendonly.aof.21.incr.aof seq 21 type i startoffset 5247620490\n",
+  "manifest_after": "file appendonly.aof.21.base.rdb seq 21 type b\nfile appendonly.aof.21.incr.aof seq 21 type i startoffset 5247620490\n",
+  "manifest_unchanged": true,
+  "crashed_by_signal_lines": 0
+}

@@ -1,0 +1,18 @@
+# docker logs falkordb-soak-12459-rollback418: 4.18.0 (production digest), --appendonly no, data = dump.rdb written by SAVE on falkordb-soak-12459-v621 (6.2.1-redis, Redis 8.10.2)
+1:C 02 Dec 2026 14:59:33.565 # WARNING Memory overcommit must be enabled! Without it, a background save or replication may fail under low memory condition. Being disabled, it can also cause failures without low memory condition, see https://github.com/jemalloc/jemalloc/issues/1328. To fix this issue add 'vm.overcommit_memory = 1' to /etc/sysctl.conf and then reboot or run the command 'sysctl vm.overcommit_memory=1' for this to take effect.
+1:C 02 Dec 2026 14:59:33.571 * oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0Oo
+1:C 02 Dec 2026 14:59:33.571 * Redis version=8.6.2, bits=64, commit=00000000, modified=1, pid=1, just started
+1:C 02 Dec 2026 14:59:33.571 * Configuration loaded
+1:M 02 Dec 2026 14:59:33.572 * Increased maximum number of open files to 10032 (it was originally set to 1024).
+1:M 02 Dec 2026 14:59:33.572 * monotonic clock: POSIX clock_gettime
+1:M 02 Dec 2026 14:59:33.582 * Running mode=standalone, port=6379.
+1:M 02 Dec 2026 14:59:33.774 * <graph> GraphBLAS JIT restrict to pre-jit kernels
+1:M 02 Dec 2026 14:59:33.817 * <graph> Enabled role change notification
+1:M 02 Dec 2026 14:59:33.824 * <graph> Starting up FalkorDB version 4.18.0.
+1:M 02 Dec 2026 14:59:33.864 * <graph> Thread pool created, using 32 threads.
+1:M 02 Dec 2026 14:59:33.864 * <graph> Maximum number of OpenMP threads set to 32
+1:M 02 Dec 2026 14:59:33.864 * <graph> Query backlog size: 1000
+1:M 02 Dec 2026 14:59:33.865 * Module 'graph' loaded from /var/lib/falkordb/bin/falkordb.so
+1:M 02 Dec 2026 14:59:33.865 * Server initialized
+1:M 02 Dec 2026 14:59:33.866 # Can't handle RDB format version 15
+1:M 02 Dec 2026 14:59:33.867 # Fatal error loading the DB, check server logs. Exiting.

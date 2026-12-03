@@ -1,0 +1,10 @@
+{
+  "what": "second boot of falkordb-soak-12459-v621 (6.2.1-redis, AOF mode, production copy), started with docker start after the first boot exited",
+  "started_at": "2026-12-02T14:47:35Z",
+  "docker_wait_exit_code": 1,
+  "seconds_to_exit": 103,
+  "log_lines": [
+    "DB loaded from base file appendonly.aof.20.base.rdb: 100.715 seconds",
+    "<module> Diverged applying GRAPH.EFFECT on graph 'reify' while loading from disk: effects buffer is version 1, this build reads 3. A full resync cannot repair already-loaded state, shutting down."
+  ]
+}

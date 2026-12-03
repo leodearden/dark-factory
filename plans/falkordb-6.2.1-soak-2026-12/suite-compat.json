@@ -1,0 +1,691 @@
+{
+  "what": "every fused-memory test module importing _fm_falkor_live (40 modules, modules list below), integration included, -n 4, against fresh empty private servers started with compose REDIS_ARGS/FALKORDB_ARGS",
+  "command": "FALKOR_HOST=127.0.0.1 FALKOR_PORT=<port> uv run --project fused-memory pytest <modules> -n 4 -m \"integration or not integration\" -p no:cacheprovider -rfEs --junitxml=/tmp/falkordb-soak-12459/suite/junit-<label>.xml",
+  "servers": {
+    "suite418": "4.18.0 sha256:58a95a33\u2026, falkordb-soak-12459-suite418",
+    "suite621": "6.2.1-redis sha256:50f95836\u2026, falkordb-soak-12459-suite621"
+  },
+  "environment": "no .env sourced (no API keys), dispatched agent sandbox (no write access to ~/.mem0); run 2026-12-02 ~16:00-16:08Z, host loadavg 150-300",
+  "counts": {
+    "suite418": {
+      "passed": 1444,
+      "failed": 9,
+      "wall_s": 274
+    },
+    "suite621": {
+      "passed": 1364,
+      "failed": 66,
+      "error": 23,
+      "wall_s": 190
+    }
+  },
+  "environment_bound_identical_on_both": {
+    "tests.test_lane_dependency_probe (7)": "sandbox: 'Refusing to begin lane_dependency_probe: this process cannot create files in mem0's history directory /home/leo/.mem0'",
+    "tests.test_falkor_index_barrier_guard [test_falkordb_soak_shapes.py] (2)": "this task's own defect, not a server property: test_falkordb_soak_shapes.py drove index creation without the shared barrier. Fixed by 'fix(12459): the string-range probe settles its indexes before it reads'; both guard tests pass after it (39 passed with the soak-shapes unit tests)",
+    "items": [
+      {
+        "test": "tests.test_falkor_index_barrier_guard.TestLiveIndexModulesUseSharedBarrier::test_actually_calls_the_barrier[test_falkordb_soak_shapes.py]",
+        "outcome": "failed",
+        "message_head": "AssertionError: test_falkordb_soak_shapes.py: never calls await_index_operational(...). The call belongs in the live-graph fixture, AFTER index creation and BEFORE `yield graph` \u2014 importing the barrier alone gates nothing."
+      },
+      {
+        "test": "tests.test_falkor_index_barrier_guard.TestLiveIndexModulesUseSharedBarrier::test_imports_the_shared_barrier[test_falkordb_soak_shapes.py]",
+        "outcome": "failed",
+        "message_head": "AssertionError: test_falkordb_soak_shapes.py: imports ['FALKOR_HOST', 'FALKOR_PORT', 'falkor_skipif', 'unique_graph_name'] from _fm_falkor_live, but this module creates an index on a live FalkorDB graph and so must import the shared await_index_operational barrier. FalkorDB builds indices asynchrono"
+      },
+      {
+        "test": "tests.test_lane_dependency_probe::test_a_falkordb_probe_aimed_at_production_is_a_broken_probe_not_an_outage",
+        "outcome": "failed",
+        "message_head": "assert 'production' in \"error: store mutation not allowed: Refusing to begin 'lane_dependency_probe': this process cannot create files in mem...y MCP server (the unsandboxed owner of the store); an in-sandbox script must never mutate the shared store directly.\\n\""
+      },
+      {
+        "test": "tests.test_lane_dependency_probe::test_a_qdrant_that_refuses_writes_is_an_outage_at_the_step_that_was_refused",
+        "outcome": "failed",
+        "message_head": "AssertionError: error: store mutation not allowed: Refusing to begin 'lane_dependency_probe': this process cannot create files in mem0's history directory '/home/leo/.mem0' (PermissionError(13, 'Permission denied')). SQLite must create a rollback journal beside history.db, so a directory that denies"
+      },
+      {
+        "test": "tests.test_lane_dependency_probe::test_a_run_leaves_no_probe_lease_in_the_machine_global_lease_dir",
+        "outcome": "failed",
+        "message_head": "AssertionError: error: store mutation not allowed: Refusing to begin 'lane_dependency_probe': this process cannot create files in mem0's history directory '/home/leo/.mem0' (PermissionError(13, 'Permission denied')). SQLite must create a rollback journal beside history.db, so a directory that denies"
+      },
+      {
+        "test": "tests.test_lane_dependency_probe::test_live_stores_and_models_pass_every_check_silently",
+        "outcome": "failed",
+        "message_head": "AssertionError: error: store mutation not allowed: Refusing to begin 'lane_dependency_probe': this process cannot create files in mem0's history directory '/home/leo/.mem0' (PermissionError(13, 'Permission denied')). SQLite must create a rollback journal beside history.db, so a directory that denies"
+      },
+      {
+        "test": "tests.test_lane_dependency_probe::test_the_qdrant_check_holds_a_lease_in_the_given_lease_dir_while_it_works",
+        "outcome": "failed",
+        "message_head": "ValueError: not enough values to unpack (expected 1, got 0)"
+      },
+      {
+        "test": "tests.test_lane_dependency_probe::test_unreachable_falkordb_is_an_outage_naming_falkordb",
+        "outcome": "failed",
+        "message_head": "AssertionError: error: store mutation not allowed: Refusing to begin 'lane_dependency_probe': this process cannot create files in mem0's history directory '/home/leo/.mem0' (PermissionError(13, 'Permission denied')). SQLite must create a rollback journal beside history.db, so a directory that denies"
+      },
+      {
+        "test": "tests.test_lane_dependency_probe::test_unreachable_qdrant_is_an_outage_naming_qdrant",
+        "outcome": "failed",
+        "message_head": "AssertionError: error: store mutation not allowed: Refusing to begin 'lane_dependency_probe': this process cannot create files in mem0's history directory '/home/leo/.mem0' (PermissionError(13, 'Permission denied')). SQLite must create a rollback journal beside history.db, so a directory that denies"
+      }
+    ]
+  },
+  "differ_count": 80,
+  "differ_by_cause": {
+    "node_fulltext_procedure_refused": 75,
+    "index_statistics_unchanged_by_write": 1,
+    "drop_rebuild_phantom_absent": 1,
+    "bfs_plan_per_row_scan": 3
+  },
+  "causes": {
+    "node_fulltext_procedure_refused": "6.2.1 refuses fused-memory's node FULLTEXT provisioning call: \"Received N arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\" (falkor_indices.plan_index_statements emits CALL db.idx.fulltext.createNodeIndex(<label>, <field>...)). Every test that provisions, drops, counts or queries a node fulltext index then fails downstream (missing specs, 'Unable to drop index ... no such index', canary not serving, setup errors).",
+    "bfs_plan_per_row_scan": "fused-memory's own discriminating plan gate (non_leaf_scans) finds an index scan below Apply/Union in the BFS legs' plans on 6.2.1: the 6.2 CALL {} UNION planning runs the origin index scan per row. The same change shows in the workload as edge_bfs_d1 losing its origin index scan (workload-explain-edge-bfs-d1.txt).",
+    "drop_rebuild_phantom_absent": "characterization of a 4.18 behaviour: after DROP VECTOR INDEX, 4.18 rebuilds the merged VECTOR+RANGE index in place (a transient phantom row); 6.2.1 showed the settled RANGE index on all 5 attempts. Not a 6.2.1 defect: the post-drop barriers task 4748 added become unnecessary, and the pin would need updating.",
+    "index_statistics_unchanged_by_write": "the test needs a write to move a statistic in CALL db.indexes(); on 6.2.1 the raw catalog row was identical before and after the write, so the test's own precondition fails. A catalog-shape change, not a data defect."
+  },
+  "fulltext_bucket_members_without_a_fulltext_marker_in_their_message": [],
+  "differ": [
+    {
+      "test": "tests.arm_harness.test_live_embedding_integration::test_a_copy_is_re_embedded_and_moved_through_both_index_configurations",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "fused_memory.arm_harness.arm_backend.IndexBuildError: index build on 'evalmem_test_f586e4fd' failed for 9 spec(s): ('Episodic', 'NODE', 'content', 'FULLTEXT'): Received 5 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1; ('Episodic', 'NODE', 'group_id', 'FULLTEXT'): Recei"
+    },
+    {
+      "test": "tests.arm_harness.test_live_replay_integration::test_index_definitions_ignore_statistics_and_see_definition_changes",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "index_statistics_unchanged_by_write",
+      "v621_message_head": "AssertionError: the write moved no index statistic, so this test proves nothing"
+    },
+    {
+      "test": "tests.arm_harness.test_live_replay_integration::test_live_replay_lands_only_on_scratch_graphs",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "fused_memory.arm_harness.arm_backend.IndexBuildError: index build on 'evalmem_test_0f8e2c2c' failed for 9 spec(s): ('Episodic', 'NODE', 'content', 'FULLTEXT'): Received 5 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1; ('Episodic', 'NODE', 'group_id', 'FULLTEXT'): Recei"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestCanaryDistinguishesPresentFromServing::test_not_serving_while_under_construction_then_serving_once_operational",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Received 4 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_production_startup_sweep_leaves_nothing_missing",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == []"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Community.NODE.group_id.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Unable to drop index on :Community(group_id): no such index."
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Community.NODE.name.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Unable to drop index on :Community(name): no such index."
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Community.NODE.uuid.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Community'...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Entity.NODE.created_at.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Entity', '...at', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Entity.NODE.group_id.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Unable to drop index on :Entity(group_id): no such index."
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Entity.NODE.group_id.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Entity', '...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Entity.NODE.name.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Unable to drop index on :Entity(name): no such index."
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Entity.NODE.name.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Entity', '...me', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Entity.NODE.summary.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Unable to drop index on :Entity(summary): no such index."
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Entity.NODE.uuid.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...'RANGE'), ...] == [('Entity', '...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Episodic.NODE.content.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Unable to drop index on :Episodic(content): no such index."
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Episodic.NODE.created_at.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Episodic',...at', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Episodic.NODE.group_id.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Unable to drop index on :Episodic(group_id): no such index."
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Episodic.NODE.group_id.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Episodic',...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Episodic.NODE.source.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Unable to drop index on :Episodic(source): no such index."
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Episodic.NODE.source_description.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Unable to drop index on :Episodic(source_description): no such index."
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Episodic.NODE.uuid.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Episodic',...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Episodic.NODE.valid_at.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Episodic',...at', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[HAS_EPISODE.RELATIONSHIP.group_id.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('HAS_EPISOD...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[HAS_EPISODE.RELATIONSHIP.uuid.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('HAS_EPISOD...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[HAS_MEMBER.RELATIONSHIP.uuid.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('HAS_MEMBER...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[MENTIONS.RELATIONSHIP.group_id.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('MENTIONS',...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[MENTIONS.RELATIONSHIP.uuid.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('MENTIONS',...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[NEXT_EPISODE.RELATIONSHIP.group_id.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('NEXT_EPISO...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[NEXT_EPISODE.RELATIONSHIP.uuid.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('NEXT_EPISO...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[RELATES_TO.RELATIONSHIP.created_at.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('RELATES_TO...at', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[RELATES_TO.RELATIONSHIP.expired_at.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('RELATES_TO...at', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[RELATES_TO.RELATIONSHIP.fact.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('RELATES_TO..., 'FULLTEXT')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[RELATES_TO.RELATIONSHIP.group_id.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('RELATES_TO..., 'FULLTEXT')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[RELATES_TO.RELATIONSHIP.group_id.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('RELATES_TO...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[RELATES_TO.RELATIONSHIP.invalid_at.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('RELATES_TO...at', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[RELATES_TO.RELATIONSHIP.name.FULLTEXT]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('RELATES_TO..., 'FULLTEXT')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[RELATES_TO.RELATIONSHIP.name.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('RELATES_TO...me', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[RELATES_TO.RELATIONSHIP.uuid.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('RELATES_TO...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[RELATES_TO.RELATIONSHIP.valid_at.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('RELATES_TO...at', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Saga.NODE.group_id.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Saga', 'NO...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Saga.NODE.name.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Saga', 'NO...me', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionExpectedSet::test_reports_exactly_the_one_missing_spec[Saga.NODE.uuid.RANGE]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == [('Saga', 'NO...id', 'RANGE')]"
+    },
+    {
+      "test": "tests.test_bm25_serving_integration.TestProductionIndexesServe::test_production_startup_sweep_serves_every_fulltext_target",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: [CanaryReading(target=FulltextTarget(label='Community', entity_type='NODE', text_fields=('name',)), rows=0), CanaryRea...ryReading(target=FulltextTarget(label='RELATES_TO', entity_type='RELATIONSHIP', text_fields=('fact', 'name')), rows=1)]"
+    },
+    {
+      "test": "tests.test_drop_vector_indices_integration.TestDropRebuildWindow::test_drop_vector_index_opens_a_rebuild_window_the_barrier_closes",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "drop_rebuild_phantom_absent",
+      "v621_message_head": "AssertionError: retry_until_observed: condition not observed in 5 attempt(s). Expected the drop-side rebuild phantom (>1 Entity row, one still VECTOR-typed, one not yet OPERATIONAL), each attempt against an INDEPENDENTLY re-opened window (re-create then re-drop the merged VECTOR+RANGE index). If Fal"
+    },
+    {
+      "test": "tests.test_ensure_indices_integration.TestAbsentGraphLive::test_provisions_from_absent_rather_than_raising",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: provisioning an absent graph failed: ((('Episodic', 'NODE', 'content', 'FULLTEXT'), \"Received 5 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\"), (('Episodic', 'NODE', 'group_id', 'FULLTEXT'), \"Received 5 arguments to procedure 'db.idx.fulltext.createNod"
+    },
+    {
+      "test": "tests.test_ensure_indices_integration.TestBoundary1TrapState::test_all_eleven_lost_range_fields_are_restored",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: provisioning the trap state failed: ((('Episodic', 'NODE', 'content', 'FULLTEXT'), \"Received 5 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\"), (('Episodic', 'NODE', 'group_id', 'FULLTEXT'), \"Received 5 arguments to procedure 'db.idx.fulltext.createNode"
+    },
+    {
+      "test": "tests.test_ensure_indices_integration.TestBoundary2VirginGraph::test_creates_the_whole_expected_set_and_round_trips_exactly",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: provisioning a virgin graph failed: ((('Episodic', 'NODE', 'content', 'FULLTEXT'), \"Received 5 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\"), (('Episodic', 'NODE', 'group_id', 'FULLTEXT'), \"Received 5 arguments to procedure 'db.idx.fulltext.createNode"
+    },
+    {
+      "test": "tests.test_ensure_indices_integration.TestBoundary3IdempotentRerun::test_second_run_issues_no_statements_at_all",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "assert ((('Episodic'...most 1'), ...) == ()"
+    },
+    {
+      "test": "tests.test_falkor_edge_search_integration.TestEdgeBfsLeg::test_issued_cypher_plans_without_a_per_row_scan",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "bfs_plan_per_row_scan",
+      "v621_message_head": "AssertionError: Limit"
+    },
+    {
+      "test": "tests.test_falkor_edge_search_integration.TestNodeBfsLeg::test_issued_cypher_plans_without_a_per_row_scan[group-scoped]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "bfs_plan_per_row_scan",
+      "v621_message_head": "AssertionError: Limit"
+    },
+    {
+      "test": "tests.test_falkor_edge_search_integration.TestNodeBfsLeg::test_issued_cypher_plans_without_a_per_row_scan[unscoped]",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "bfs_plan_per_row_scan",
+      "v621_message_head": "AssertionError: Limit"
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestGroupFilterEscapingAgainstLiveParser::test_escaped_group_id_parses[a-b]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestGroupFilterEscapingAgainstLiveParser::test_escaped_group_id_parses[q\"uote]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestGroupFilterEscapingAgainstLiveParser::test_escaped_group_id_parses[x\\\\y]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestGroupFilterEscapingAgainstLiveParser::test_ordinary_group_id_is_unaffected_end_to_end",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestGroupFilterEscapingAgainstLiveParser::test_unescaped_group_id_is_rejected[a-b]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestGroupFilterEscapingAgainstLiveParser::test_unescaped_group_id_is_rejected[q\"uote]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_alnum_bearing_tokens_survive_and_parse[A_B_C]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_alnum_bearing_tokens_survive_and_parse[\\u65e5\\u672c\\u8a9e1]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_alnum_bearing_tokens_survive_and_parse[_x]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_alnum_bearing_tokens_survive_and_parse[```a```]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_alnum_bearing_tokens_survive_and_parse[caf\\xe9]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_alnum_bearing_tokens_survive_and_parse[x\\u2014y]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_hardened_query_parses_for_adversarial_corpus[!!!]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_hardened_query_parses_for_adversarial_corpus[Please note _ is the Python throwaway variable]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_hardened_query_parses_for_adversarial_corpus[See the note: \\\\_ escaped underscore in markdown]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_hardened_query_parses_for_adversarial_corpus[]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_hardened_query_parses_for_adversarial_corpus[caf\\xe9 \\u2014 na\\xefve \\u65e5\\u672c\\u8a9e note]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_hardened_query_parses_for_adversarial_corpus[for _ in range(10): pass  # note the idiom]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_hardened_query_parses_for_adversarial_corpus[note `` empty code span]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_hardened_query_parses_for_adversarial_corpus[the and of]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_hardened_query_parses_for_adversarial_corpus[word0 word1 word2 word3 word4 word5 word6 word7 word8 word9 word10 word11 word12 word13 word14 word15 word16 word17 word18 word19 word20 word21 word22 word23 word24 word25 word26 word27 word28 word29 word30 word31 word32 word33 word34 word35 word36 word37 word38 word39 word40 word41 word42 word43 word44 word45 word46 word47 word48 word49 word50 word51 word52 word53 word54 word55 word56 word57 word58 word59 word60 word61 word62 word63 word64 word65 word66 word67 word68 word69 word70 word71 word72 word73 word74 word75 word76 word77 word78 word79 word80 word81 word82 word83 word84 word85 word86 word87 word88 word89 word90 word91 word92 word93 word94 word95 word96 word97 word98 word99 word100 word101 word102 word103 word104 word105 word106 word107 word108 word109 word110 word111 word112 word113 word114 word115 word116 word117 word118 word119 word120 word121 word122 word123 word124 word125 word126 word127 word128 word129 word130 word131 word132 word133 word134 word135 word136 word137 word138 word139 word140 word141 word142 word143 word144 word145 word146 word147 word148 word149 word150 word151 word152 word153 word154 word155 word156 word157 word158 word159 word160 word161 word162 word163 word164 word165 word166 word167 word168 word169 word170 word171 word172 word173 word174 word175 word176 word177 word178 word179 word180 word181 word182 word183 word184 word185 word186 word187 word188 word189 word190 word191 word192 word193 word194 word195 word196 word197 word198 word199]",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_hardened_query_still_returns_matches",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_falkor_fulltext_integration.TestHardenedQueryIsAcceptedByRediSearch::test_stock_upstream_driver_still_rejects_the_repro",
+      "v418": "passed",
+      "v621": "error",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "failed on setup with \"redis.exceptions.ResponseError: Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1\""
+    },
+    {
+      "test": "tests.test_index_provisioning_wiring_integration.TestFirstWriteLive::test_first_write_provisions_a_registered_graph_with_no_restart",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == []"
+    },
+    {
+      "test": "tests.test_index_provisioning_wiring_integration.TestStartupSweepLive::test_startup_sweep_leaves_an_unregistered_probe_graph_untouched",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: the sweep must have run and provisioned the graph it WAS given"
+    },
+    {
+      "test": "tests.test_index_provisioning_wiring_integration.TestStartupSweepLive::test_startup_sweep_provisions_a_registered_trap_state_graph",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "AssertionError: assert [('Community'...LLTEXT'), ...] == []"
+    },
+    {
+      "test": "tests.test_seed_scratch_reference_graph.TestLiveSeed::test_a_graph_the_target_already_holds_is_refused_and_left_untouched",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Received 2 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1"
+    },
+    {
+      "test": "tests.test_seed_scratch_reference_graph.TestLiveSeed::test_a_restored_graph_keeps_its_topology_vectors_and_indexes_and_is_saved",
+      "v418": "passed",
+      "v621": "failed",
+      "cause": "node_fulltext_procedure_refused",
+      "v621_message_head": "redis.exceptions.ResponseError: Received 2 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1"
+    }
+  ],
+  "modules": [
+    "fused-memory/tests/arm_harness/test_live_embedding_integration.py",
+    "fused-memory/tests/arm_harness/test_live_fork_slot_integration.py",
+    "fused-memory/tests/arm_harness/test_live_replay_integration.py",
+    "fused-memory/tests/test_add_episode_uuid_identity.py",
+    "fused-memory/tests/test_bm25_serving_integration.py",
+    "fused-memory/tests/test_cleanup_litter_graphs.py",
+    "fused-memory/tests/test_cross_graph_leak_census.py",
+    "fused-memory/tests/test_cross_graph_move_carried_edge_properties.py",
+    "fused-memory/tests/test_drop_vector_indices_integration.py",
+    "fused-memory/tests/test_drop_vector_indices.py",
+    "fused-memory/tests/test_ensure_indices_integration.py",
+    "fused-memory/tests/test_episode_toolcall_leak_scan.py",
+    "fused-memory/tests/test_falkordb_soak_shapes.py",
+    "fused-memory/tests/test_falkor_edge_search_integration.py",
+    "fused-memory/tests/test_falkor_fulltext_integration.py",
+    "fused-memory/tests/test_falkor_graph_operations_integration.py",
+    "fused-memory/tests/test_falkor_index_barrier_guard.py",
+    "fused-memory/tests/test_falkor_indices.py",
+    "fused-memory/tests/test_falkor_probe_routing_guard.py",
+    "fused-memory/tests/test_falkor_read_only.py",
+    "fused-memory/tests/test_falkor_string_upper_bounds.py",
+    "fused-memory/tests/test_fm_falkor_live.py",
+    "fused-memory/tests/test_graph_access.py",
+    "fused-memory/tests/test_graphiti_search_active_edges.py",
+    "fused-memory/tests/test_graphiti_update_edge.py",
+    "fused-memory/tests/test_graphiti_uuid_prefix_queries.py",
+    "fused-memory/tests/test_graph_read_pagination.py",
+    "fused-memory/tests/test_index_provisioning_wiring_integration.py",
+    "fused-memory/tests/test_lane_dependency_probe.py",
+    "fused-memory/tests/test_list_indices_integration.py",
+    "fused-memory/tests/test_live_gate_integration_tier.py",
+    "fused-memory/tests/test_local_memory_models_eval_corpus.py",
+    "fused-memory/tests/test_merge_entities.py",
+    "fused-memory/tests/test_reassign_edge.py",
+    "fused-memory/tests/test_refresh_entity_summary.py",
+    "fused-memory/tests/test_retrieve_episodes_bounded_read.py",
+    "fused-memory/tests/test_scratch_falkordb_session.py",
+    "fused-memory/tests/test_seed_scratch_reference_graph.py",
+    "fused-memory/tests/test_startup_identity_scan.py",
+    "fused-memory/tests/test_write_time_identity.py"
+  ]
+}

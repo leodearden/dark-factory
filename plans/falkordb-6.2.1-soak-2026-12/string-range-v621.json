@@ -1,0 +1,62 @@
+{
+  "endpoint": "redis://127.0.0.1:32824",
+  "command": "string-range",
+  "started_at": "2026-12-02T15:57:38+00:00",
+  "result": {
+    "probe": {
+      "graph_name": "soak_7548_window_73461d2b",
+      "window_start": "2026-10-01T00:00:00Z",
+      "window_end": "2026-10-10T00:00:00Z",
+      "seeded_edges": 33,
+      "range_indexes": 26,
+      "verdict": {
+        "raw": 9,
+        "exact": 9,
+        "truth": 9,
+        "exact_matches_truth": true,
+        "raw_is_superset": false,
+        "raw_matches_truth": true
+      },
+      "raw_plan": [
+        "Project",
+        "Filter",
+        "Edge By Index Scan | (@anon_0)-[e:RELATES_TO]->(@anon_1)"
+      ],
+      "exact_plan": [
+        "Project",
+        "Filter",
+        "Edge By Index Scan | (@anon_0)-[e:RELATES_TO]->(@anon_1)"
+      ]
+    },
+    "real_graph": {
+      "graph": "dark_factory",
+      "window_start": "2026-10-01T00:00:00Z",
+      "window_end": "2026-10-10T00:00:00Z",
+      "uuid_upper": "80000000",
+      "window_raw": 10929,
+      "window_raw_plan": [
+        "Aggregate",
+        "Filter",
+        "Edge By Index Scan | (@anon_0)-[e:RELATES_TO]->(@anon_1)"
+      ],
+      "window_exact": 10929,
+      "window_exact_plan": [
+        "Aggregate",
+        "Filter",
+        "Edge By Index Scan | (@anon_0)-[e:RELATES_TO]->(@anon_1)"
+      ],
+      "uuid_raw": 37421,
+      "uuid_raw_plan": [
+        "Aggregate",
+        "Filter",
+        "Node By Index Scan | (n:Entity)"
+      ],
+      "uuid_exact": 37421,
+      "uuid_exact_plan": [
+        "Aggregate",
+        "Filter",
+        "Node By Label Scan | (n:Entity)"
+      ]
+    }
+  }
+}

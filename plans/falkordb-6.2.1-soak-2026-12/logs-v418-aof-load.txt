@@ -1,0 +1,37 @@
+# docker logs falkordb-soak-12459-v418 (AOF mode, production copy): every line except per-graph decode progress and repeated fork-GC errno 17 lines
+1:C 02 Dec 2026 14:41:06.307 # WARNING Memory overcommit must be enabled! Without it, a background save or replication may fail under low memory condition. Being disabled, it can also cause failures without low memory condition, see https://github.com/jemalloc/jemalloc/issues/1328. To fix this issue add 'vm.overcommit_memory = 1' to /etc/sysctl.conf and then reboot or run the command 'sysctl vm.overcommit_memory=1' for this to take effect.
+1:C 02 Dec 2026 14:41:06.309 * oO0OoO0OoO0Oo Redis is starting oO0OoO0OoO0Oo
+1:C 02 Dec 2026 14:41:06.309 * Redis version=8.6.2, bits=64, commit=00000000, modified=1, pid=1, just started
+1:C 02 Dec 2026 14:41:06.309 * Configuration loaded
+1:M 02 Dec 2026 14:41:06.310 * Increased maximum number of open files to 10032 (it was originally set to 1024).
+1:M 02 Dec 2026 14:41:06.310 * monotonic clock: POSIX clock_gettime
+1:M 02 Dec 2026 14:41:06.316 * Running mode=standalone, port=6379.
+1:M 02 Dec 2026 14:41:06.583 * <graph> GraphBLAS JIT restrict to pre-jit kernels
+1:M 02 Dec 2026 14:41:06.593 * <graph> Enabled role change notification
+1:M 02 Dec 2026 14:41:06.594 * <graph> Starting up FalkorDB version 4.18.0.
+1:M 02 Dec 2026 14:41:06.604 * <graph> Thread pool created, using 32 threads.
+1:M 02 Dec 2026 14:41:06.604 * <graph> Maximum number of OpenMP threads set to 32
+1:M 02 Dec 2026 14:41:06.604 * <graph> Query backlog size: 1000
+1:M 02 Dec 2026 14:41:06.604 * Module 'graph' loaded from /var/lib/falkordb/bin/falkordb.so
+1:M 02 Dec 2026 14:41:06.605 * Server initialized
+1:M 02 Dec 2026 14:41:06.605 * Reading RDB base file on AOF loading...
+1:M 02 Dec 2026 14:41:06.608 * Loading RDB produced by version 8.6.2
+1:M 02 Dec 2026 14:41:06.608 * RDB age 254017 seconds
+1:M 02 Dec 2026 14:41:06.608 * RDB memory usage when created 4340.66 Mb
+1:M 02 Dec 2026 14:41:06.608 * RDB is base AOF
+▲ Next.js 16.2.2
+- Local:         http://localhost:3000
+- Network:       http://0.0.0.0:3000
+✓ Ready in 0ms
+1:M 02 Dec 2026 14:42:05.667 * Done loading RDB, keys loaded: 40, keys expired: 0.
+1:M 02 Dec 2026 14:42:05.668 * DB loaded from base file appendonly.aof.20.base.rdb: 59.062 seconds
+1:M 02 Dec 2026 14:43:13.654 * DB loaded from incr file appendonly.aof.20.incr.aof: 67.986 seconds
+1:M 02 Dec 2026 14:43:13.654 * DB loaded from append only file: 127.049 seconds
+1:M 02 Dec 2026 14:43:13.654 * Opening AOF incr file appendonly.aof.20.incr.aof on server start
+1:M 02 Dec 2026 14:43:13.654 * Ready to accept connections tcp
+1:M 02 Dec 2026 14:43:13.654 # WARNING: Redis does not require authentication and is not protected by network restrictions. Redis will accept connections from any IP address on any network interface.
+1:M 02 Dec 2026 14:43:13.654 * 10000 changes in 60 seconds. Saving...
+1:M 02 Dec 2026 14:43:13.717 * <module> Fork preparation time: 62.700216 ms
+
+1:M 02 Dec 2026 14:43:13.977 * Background saving started by pid 438
+# repeated lines elided: 32 x '<module> fork failed - got errno 17, aborting fork GC' (fork GC skipped while the post-load BGSAVE child ran)

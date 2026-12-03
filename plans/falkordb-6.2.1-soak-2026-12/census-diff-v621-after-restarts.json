@@ -1,0 +1,12 @@
+{
+  "left": "plans/falkordb-6.2.1-soak-2026-12/census-v621.json",
+  "right": "/tmp/falkordb-soak-12459/realdata/census-v621-after-restarts.json",
+  "differences": [
+    {
+      "scope": "graphs",
+      "field": "soak_shape_real_0",
+      "left": false,
+      "right": true
+    }
+  ]
+}

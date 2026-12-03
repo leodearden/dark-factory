@@ -1,0 +1,19 @@
+{
+  "endpoint": "redis://127.0.0.1:32777",
+  "command": "seed-aof-shape",
+  "started_at": "2026-12-02T15:02:18+00:00",
+  "result": {
+    "cycles": 2,
+    "index_statements": 54,
+    "refused_statements": 6,
+    "refusals": [
+      "Received 3 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1",
+      "Received 4 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1",
+      "Received 5 arguments to procedure 'db.idx.fulltext.createNodeIndex', expected at most 1"
+    ],
+    "deletes": 1,
+    "surviving_graphs": [
+      "soak_shape_real_0"
+    ]
+  }
+}

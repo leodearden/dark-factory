@@ -1,0 +1,68 @@
+{
+  "left": "plans/falkordb-6.2.1-soak-2026-12/census-v418.json",
+  "right": "plans/falkordb-6.2.1-soak-2026-12/census-v621-rdb.json",
+  "differences": [
+    {
+      "scope": "server",
+      "field": "graph_config.EFFECTS_COMPRESSION",
+      "left": null,
+      "right": 0
+    },
+    {
+      "scope": "server",
+      "field": "graph_config.INDEX_WORKER_THREADS",
+      "left": null,
+      "right": 0
+    },
+    {
+      "scope": "server",
+      "field": "graph_config.WRITE_LOCK_POLL_INTERVAL",
+      "left": null,
+      "right": 5
+    },
+    {
+      "scope": "settings",
+      "field": "appendonly",
+      "left": "yes",
+      "right": "no"
+    },
+    {
+      "scope": "settings",
+      "field": "ok",
+      "left": true,
+      "right": false
+    },
+    {
+      "scope": "settings",
+      "field": "shortfalls",
+      "left": [],
+      "right": [
+        "appendonly is 'no', not yes; writes since the last RDB snapshot are lost on a crash"
+      ]
+    },
+    {
+      "scope": "graph reify",
+      "field": "label_counts.Entity",
+      "left": 56804,
+      "right": 56795
+    },
+    {
+      "scope": "graph reify",
+      "field": "label_counts.Episodic",
+      "left": 11264,
+      "right": 11263
+    },
+    {
+      "scope": "graph reify",
+      "field": "type_counts.MENTIONS",
+      "left": 132347,
+      "right": 132323
+    },
+    {
+      "scope": "graph reify",
+      "field": "type_counts.RELATES_TO",
+      "left": 69817,
+      "right": 69797
+    }
+  ]
+}

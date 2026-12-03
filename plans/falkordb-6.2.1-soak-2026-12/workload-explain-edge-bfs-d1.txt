@@ -1,0 +1,50 @@
+=== port 32774
+Results
+    Limit
+        Project
+            Filter
+                Project
+                    Apply
+                        EmptyRow
+                        Distinct
+                            Join
+                                Project
+                                    Project
+                                        Filter
+                                            Unwind
+                                                Conditional Traverse | (origin)-[@anon_1:RELATES_TO|:MENTIONS]->(@anon_0:Entity)
+                                                    Node By Index Scan | (origin:Entity)
+                                Project
+                                    Project
+                                        Filter
+                                            Unwind
+                                                Conditional Traverse | (origin)-[@anon_3:RELATES_TO|:MENTIONS]->(@anon_2:Entity)
+                                                    Node By Index Scan | (origin:Episodic)
+=== port 32824
+Limit
+    Project
+        Filter
+            Project
+                Apply
+                    Argument
+                    Project
+                        Distinct
+                            Union
+                                Project
+                                    Filter
+                                        Project
+                                            Unwind
+                                                PathBuilder
+                                                    Filter
+                                                        Conditional Traverse | (origin)->(@anon_1:Entity)
+                                                            Project
+                                                                Argument
+                                Project
+                                    Filter
+                                        Project
+                                            Unwind
+                                                PathBuilder
+                                                    Filter
+                                                        Conditional Traverse | (origin)->(@anon_3:Entity)
+                                                            Project
+                                                                Argument

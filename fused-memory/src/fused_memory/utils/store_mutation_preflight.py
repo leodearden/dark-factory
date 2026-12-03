@@ -159,6 +159,9 @@ measured:
     premises that would kill it, into each of those two files. Task 7792 added
     ``seed_scratch_reference_graph`` on the same footing: it writes only
     ``evalmem_`` graphs on the scratch FalkorDB and never touches mem0 or Qdrant.
+    Task 12459 added ``falkordb_soak_shapes`` on that footing too: it refuses
+    production, deletes only graphs its own run created, and never touches
+    mem0 or Qdrant.
 
 ``tests/test_store_mutation_conformance.py`` is that mechanism now, for the
 RULE. The three columns above are all still hand-written prose rather than
@@ -510,5 +513,19 @@ PREFLIGHT_EXEMPT_SCRIPTS: dict[str, str] = {
         'exemption: it dies the moment this script gains a MemoryService or a '
         'Qdrant client, its target can resolve to production, or a graph name '
         'can bypass require_scratch_name.'
+    ),
+    'falkordb_soak_shapes.py': (
+        'Its unprobed mutations (index creation, Entity/RELATES_TO writes and '
+        'graph.delete()) are FalkorDB-only and bounded to a non-production '
+        'soak server: require_soak_endpoint raises ProductionFalkorDBTarget '
+        'before any connection is made, and both commands refuse to start on a '
+        'graph name the server already holds (_refuse_existing), so each '
+        'graph.delete() removes a graph this run created. It constructs no '
+        'MemoryService and no Qdrant client, so it writes no mem0 SQLite '
+        'history and needs none of the capability this probe tests for. '
+        'Measured against this file as it stands (task 12459), not a standing '
+        'exemption: it dies the moment this script gains a MemoryService or a '
+        'Qdrant client, its target can resolve to production, or it deletes a '
+        'graph it did not create.'
     ),
 }
