@@ -980,8 +980,18 @@ class _Workflow:
             self.task.cancel()
 
     async def raised(self, *, within: float = _HANG_GUARD_SECS) -> None:
+        """Wait for the call to raise, never cancelling it: a cancel would be a second
+        cancel, on which ``orchestrator/src/orchestrator/task_verify_dispatch.py::TaskVerifyDispatcher._race``
+        abandons its shielded reap and
+        ``orchestrator/src/orchestrator/workflow_types.py::CancellationScope.supervise``
+        still raises an ordinary ``WorkflowCancelled``."""
+        done, _ = await asyncio.wait({self.task}, timeout=within)
+        if not done:
+            raise _StillUnwinding(
+                f'the {self._kind}-cancelled call was still unwinding {within}s after raised() began waiting',
+            )
         with pytest.raises(WorkflowCancelled) as cancelled:
-            await _bounded(self.task, within)
+            self.task.result()
         assert cancelled.value.kind == self._kind
 
 
