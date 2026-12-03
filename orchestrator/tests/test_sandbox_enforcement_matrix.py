@@ -55,6 +55,8 @@ from orchestrator.agents.write_set import compute_write_set, ensure_sandbox_dirs
 from orchestrator.mcp import markup_journal
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server
 
+pytestmark = pytest.mark.medium
+
 # subprocess timeout for each sandboxed inner command — comfortably under
 # this suite's 60s per-test pytest-timeout even accounting for scaffold
 # setup (real git init/worktree-add), matching test_landlock.py's own

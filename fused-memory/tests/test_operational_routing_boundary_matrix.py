@@ -488,7 +488,7 @@ async def test_untagged_legacy_ask_still_routed_by_curator_fallback(
 
 @pytest.mark.asyncio
 async def test_planning_mode_operational_stamp_preserves_siblings_and_survives_update_merge(
-    _real_stack, tmp_path,
+    _real_stack, tmp_path, monkeypatch,
 ):
     server, _interceptor = _real_stack
     root = str(tmp_path / 'proj')
@@ -521,6 +521,10 @@ async def test_planning_mode_operational_stamp_preserves_siblings_and_survives_u
     assert meta['x_probe_sibling'] == 'kept', f'got {meta!r}'
     assert meta['human_decomposed'] is True, f'got {meta!r}'
 
+    async def _no_corpus_reembed(self, task_id, candidate, project_id):
+        return None
+
+    monkeypatch.setattr(TaskCurator, 'reembed_task', _no_corpus_reembed)
     updated = await server._tool_manager.call_tool(
         'update_task', {'id': task_id, 'project_root': root, 'metadata': {'x_followup': 1}},
     )
