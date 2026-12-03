@@ -2,11 +2,12 @@
 
 Closing a client while another thread is blocked on one of its sockets can
 stall that thread until its socket timeout (task 12517,
-fused-memory/tests/test_mem0_vector_store_client.py). Every call is made on the
-event loop's thread, so no lock is needed.
+fused-memory/tests/test_mem0_vector_store_client.py). It is used only on the
+thread that wrapped the client, and refuses any other, so no lock is needed.
 """
 
 import logging
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Generic, Protocol, TypeVar
@@ -28,6 +29,7 @@ class RetiringClient(Generic[C]):
         self._client = client
         self._holders = 0
         self._retired = False
+        self._owner_thread = threading.get_ident()
 
     @property
     def retired(self) -> bool:
@@ -36,6 +38,7 @@ class RetiringClient(Generic[C]):
     @contextmanager
     def held(self) -> Iterator[C]:
         """Yield the client, keeping it open until this block exits; refused once retired."""
+        self._require_owner_thread()
         if self._retired:
             raise RuntimeError(f'{self._client!r} is retired and may not be held again')
         self._holders += 1
@@ -48,11 +51,20 @@ class RetiringClient(Generic[C]):
 
     def retire(self) -> None:
         """Refuse new holders, and close the client now if none still holds it."""
+        self._require_owner_thread()
         if self._retired:
             return
         self._retired = True
         if self._holders == 0:
             self._close()
+
+    def _require_owner_thread(self) -> None:
+        caller = threading.get_ident()
+        if caller != self._owner_thread:
+            raise RuntimeError(
+                f'{self._client!r} is used only on thread {self._owner_thread}, '
+                f'the one that wrapped it; refused on thread {caller}'
+            )
 
     def _close(self) -> None:
         try:

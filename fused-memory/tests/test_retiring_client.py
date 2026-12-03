@@ -2,9 +2,27 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
+
 import pytest
 
 from fused_memory.backends.retiring_client import RetiringClient
+
+
+def _raised_on_another_thread(call: Callable[[], object]) -> BaseException | None:
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            call()
+        except BaseException as exc:
+            raised.append(exc)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    worker.join()
+    return raised[0] if raised else None
 
 
 class _Closeable:
@@ -69,3 +87,19 @@ def test_a_failing_close_does_not_escape_the_last_holder():
     with retiring.held():
         retiring.retire()
     assert client.closes == 1
+
+
+def test_a_client_is_held_and_retired_only_on_the_thread_that_wrapped_it():
+    client = _Closeable()
+    retiring = RetiringClient(client)
+
+    def hold() -> None:
+        with retiring.held():
+            pass
+
+    for use in (hold, retiring.retire):
+        raised = _raised_on_another_thread(use)
+        assert isinstance(raised, RuntimeError)
+        assert str(threading.get_ident()) in str(raised)
+    assert client.closes == 0
+    assert not retiring.retired
