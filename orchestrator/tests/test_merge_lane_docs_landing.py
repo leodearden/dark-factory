@@ -154,6 +154,17 @@ class _Ports:
             )
         return rebased
 
+    def rebase_gaining(self, drift: dict[str, str], extra: dict[str, str]) -> Advance:
+        """An advance that rebases the merge onto main moved by *drift*, whose rebased tree also gains *extra*."""
+        async def rebased(merge: DocsMerge, expected_main: str) -> AdvanceOutcome:
+            moved = _commit(self.repo, drift, 'main moves')
+            git(merge.merge_wt, 'rebase', moved)
+            return AdvanceOutcome(
+                'rebased_pending_reverify', advanced_sha=_commit(merge.merge_wt, extra, 'rebase gains'),
+                rebased_from=expected_main, rebased_onto=moved,
+            )
+        return rebased
+
     def lost_cas(self) -> Advance:
         async def lost(_merge: DocsMerge, _expected_main: str) -> AdvanceOutcome:
             return AdvanceOutcome('cas_failed')
@@ -281,16 +292,38 @@ class TestItsOwnCasLoop:
         assert all(gate.decision.resolution is MergeGateResolution.DOCS for gate in _verified_gates(ports))
         assert result == DocsLanded(MergeOutcome('done', merge_sha=rebased_sha))
         assert first == ('advance', merge.merge_sha, merge.base_sha)
+        assert _verified_gates(ports)[1].base_sha == rebased_onto
 
-    async def test_a_main_moved_by_code_returns_it(self, scene: _Scene) -> None:
+    async def test_a_main_moved_by_code_re_decides_against_the_new_tip_and_lands(self, scene: _Scene) -> None:
         ports = scene.ports()
         ports.advances = [ports.rebase_after_main_moves({'pkg/src/pkg/other.py': 'y = 1\n'})]
 
         result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
 
+        [merge] = ports.merges
+        rebased_onto = git(scene.repo, 'rev-parse', 'main')
+        first, second = [call for call in ports.calls if call[0] == 'advance']
+        rebased_sha = second[1]
+        assert result == DocsLanded(MergeOutcome('done', merge_sha=rebased_sha))
+        assert [call[1] for call in ports.calls if call[0] == 'verify'] == [merge.merge_sha, rebased_sha]
+        gates = _verified_gates(ports)
+        assert [(gate.decision.resolution, gate.decided_by) for gate in gates] == [
+            (MergeGateResolution.DOCS, 'docs_lane'), (MergeGateResolution.DOCS, 'docs_lane'),
+        ]
+        assert gates[1].base_sha == rebased_onto
+        assert (first[2], second[2]) == (merge.base_sha, rebased_onto)
+
+    async def test_a_rebased_tree_whose_own_change_is_not_docs_only_is_returned(self, scene: _Scene) -> None:
+        ports = scene.ports()
+        ports.advances = [ports.rebase_gaining({'docs/n.md': 'n\n'}, {'pkg/src/pkg/extra.py': 'z = 1\n'})]
+
+        result = await land_docs_request(ports, scene.request(), max_cas_retries=3)
+
         assert isinstance(result, DocsReturned)
-        assert [call[0] for call in ports.calls].count('verify') == 1
-        assert 'settle' not in ports.names() and ports.names()[-1] == 'release_host'
+        assert result.miss.reason in {MissReason.NOT_ALLOWLISTED, MissReason.CODE_CHANGED}
+        assert ports.names().count('verify') == 1
+        assert 'settle' not in ports.names()
+        assert 'discard' in ports.names() and ports.names()[-1] == 'release_host'
 
     async def test_a_lost_cas_retries_the_same_candidate_then_blocks(self, scene: _Scene) -> None:
         ports = scene.ports()
