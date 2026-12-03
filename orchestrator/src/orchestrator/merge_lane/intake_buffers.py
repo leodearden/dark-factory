@@ -245,8 +245,17 @@ def _insert_by_age(buf: collections.deque[MergeRequest], req: MergeRequest) -> N
     buf.insert(idx, req)
 
 
-def _returned_from_docs(req: MergeRequest) -> bool:
-    return req.lane_assignment is not None and req.lane_assignment.returned_from_docs is not None
+def _buffer_in_lane(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
+    """Append *req* to *buf*; one the docs lane returned keeps the age it first queued with."""
+    if req.lane_assignment is not None and req.lane_assignment.returned_from_docs is not None:
+        _insert_by_age(buf, req)
+    else:
+        buf.append(req)
+
+
+def _may_enter_lane(req: MergeRequest, lane: MergeLaneName) -> bool:
+    """Whether *req* may move into *lane*: the docs lane takes only a docs-lane-eligible request."""
+    return lane != 'docs' or (req.lane_assignment is not None and req.lane_assignment.docs_lane_eligible)
 
 
 @dataclass(frozen=True)
@@ -449,10 +458,7 @@ class MergeIntake:
         self._lifecycle.advance_if_at(
             rid, ItemLifecycleState.QUEUED, ItemLifecycleState.LANE_BUFFERED, live_obj=item,
         )
-        if _returned_from_docs(item):
-            _insert_by_age(self._lane_buffers[lane], item)
-        else:
-            self._lane_buffers[lane].append(item)
+        _buffer_in_lane(self._lane_buffers[lane], item)
 
         if self._merge_store is not None:
             try:
@@ -748,7 +754,7 @@ class MergeIntake:
         )
         if target is None:
             return None
-        if lane == 'docs' and not (target.lane_assignment and target.lane_assignment.docs_lane_eligible):
+        if not _may_enter_lane(target, lane):
             return RelaneRefused(target, 'not_docs_only')
         from_lane = target.lane
         target.lane = lane

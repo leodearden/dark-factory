@@ -1,0 +1,78 @@
+{
+  "task_id": "10996",
+  "reason": "The docs merge lane is net-additive: intake assigns a queue-chosen third lane and records who chose it, the relane door refuses a non-docs request into it, and the merger lands a docs-lane request alone outside the speculative chain (its own merger branch, no stacking base, no chain_snapshot link); the new modules lane_assignment.py and docs_landing.py carry the rest.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake.py",
+      "baseline": 93,
+      "current": 96
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake.py::_emit_merge_queued",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake_buffers.py",
+      "baseline": 83,
+      "current": 87
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake::relane_waiting",
+      "baseline": 8,
+      "current": 9
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1498,
+      "current": 1515
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_fresh_dequeue_offer",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_merger_loop",
+      "baseline": 79,
+      "current": 81
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::chain_snapshot",
+      "baseline": 7,
+      "current": 8
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::relane",
+      "baseline": 5,
+      "current": 6
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::lane_for_task_metadata",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5638,
+      "current": 5691
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6127,
+      "current": 6128
+    }
+  ]
+}
