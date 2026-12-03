@@ -28,7 +28,7 @@ def _l1(*, triaged_at: str | None, updated_at: str | None = None) -> Escalation:
 
 
 def test_staleness_window_is_six_hours() -> None:
-    assert TRIAGE_ACK_STALENESS == timedelta(hours=6)
+    assert timedelta(hours=6) == TRIAGE_ACK_STALENESS
 
 
 @pytest.mark.parametrize('triaged_at', [None, ''])
