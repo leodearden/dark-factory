@@ -2482,17 +2482,17 @@ class ReconciliationConfig(BaseModel):
     )
 
 class DedupOutageDetectorConfig(BaseModel):
-    """Detects a window of curated tickets with no combine at all, resolved
-    faster than any real curator LLM call can complete.
+    """Detects a window in which at least ``min_samples`` curated tickets resolved and at least
+    ``min_fail_open_share`` of them were created with no curator verdict behind them
+    (``tickets.fail_open_mode``).
 
-    The back-test behind these defaults is in
-    ``plans/curator-dedup-outage-2026-08-15-rca.md``.
+    The back-test behind these defaults is §10 of ``plans/curator-dedup-outage-2026-08-15-rca.md``.
     """
 
     enabled: bool = Field(default=True)
     window_seconds: float = Field(default=21600.0, gt=0)
     min_samples: int = Field(default=10, ge=1)
-    max_median_resolve_seconds: float = Field(default=15.0, gt=0)
+    min_fail_open_share: float = Field(default=0.5, gt=0, le=1)
 
 
 class TicketJanitorConfig(BaseModel):

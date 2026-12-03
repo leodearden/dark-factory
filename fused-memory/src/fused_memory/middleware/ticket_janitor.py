@@ -168,13 +168,8 @@ def _curation_backlog_summary(backlog: CurationBacklog) -> str:
 
 
 def is_dedup_outage(health: DedupHealth, cfg: DedupOutageDetectorConfig) -> bool:
-    """True when a window holds enough curated tickets, none combined, resolved implausibly fast."""
-    return (
-        health.resolved >= cfg.min_samples
-        and health.combined == 0
-        and health.median_resolve_seconds is not None
-        and health.median_resolve_seconds <= cfg.max_median_resolve_seconds
-    )
+    """True when enough of a window's curated tickets were created with no curator verdict behind them."""
+    return health.resolved >= cfg.min_samples and health.fail_open >= cfg.min_fail_open_share * health.resolved
 
 
 def _file_janitor_escalation(
