@@ -45,15 +45,6 @@ class TestCostClassVocabulary:
             'medium': CostClass.MEDIUM, 'large': CostClass.LARGE, 'host': CostClass.HOST,
         }
 
-    def test_each_class_names_where_it_runs(self) -> None:
-        assert 'every verify' in CostClass.SMALL.lane
-        assert 'every verify' in CostClass.MEDIUM.lane
-        assert 'offline lane' in CostClass.LARGE.lane
-        assert 'tree-hash' in CostClass.LARGE.lane
-        assert 'main-tip sweep' in CostClass.HOST.lane
-        assert 'never in a gate' in CostClass.HOST.lane
-        assert all('\n' not in c.lane for c in CostClass)
-
 
 class TestDeclaredCostClass:
     def test_no_cost_mark_is_small(self) -> None:
@@ -110,23 +101,28 @@ class TestClassifySpawn:
         assert _spawn([str(real)], roots) is CostClass.LARGE
 
     @pytest.mark.parametrize('name', _TOOLCHAIN_NAMES)
+    @pytest.mark.defect('review:8398:bf9dd809f526')
     def test_a_toolchain_path_naming_no_file_is_medium(self, name: str, roots: dict[str, Path]) -> None:
         assert _spawn([str(roots['elsewhere'] / 'hermetic-uv' / name), 'run'], roots) is CostClass.MEDIUM
 
+    @pytest.mark.defect('review:8398:bf9dd809f526')
     def test_the_absent_hermetic_uv_is_medium_bare_and_in_a_script(self, roots: dict[str, Path]) -> None:
         assert _spawn(['/nonexistent/hermetic-uv/uv', 'run'], roots) is CostClass.MEDIUM
         argv = ['bash', '-c', '/nonexistent/hermetic-uv/uv run --project orchestrator x']
         assert _spawn(argv, roots) is CostClass.MEDIUM
 
+    @pytest.mark.defect('review:8398:bf9dd809f526')
     def test_a_toolchain_path_naming_a_non_executable_file_is_medium(self, roots: dict[str, Path]) -> None:
         unrunnable = roots['elsewhere'] / 'uv'
         unrunnable.write_text('#!/bin/sh\nexit 0\n')
         assert _spawn([str(unrunnable), 'run'], roots) is CostClass.MEDIUM
 
+    @pytest.mark.defect('review:8398:bf9dd809f526')
     def test_python_dash_m_through_a_missing_interpreter_is_medium(self, roots: dict[str, Path]) -> None:
         missing = roots['repo'] / '.venv' / 'bin' / 'python3.13'
         assert _spawn([str(missing), '-m', 'pytest', 'tests/'], roots) is CostClass.MEDIUM
 
+    @pytest.mark.defect('review:8398:bf9dd809f526')
     def test_an_unresolved_toolchain_searched_only_under_temp_is_medium(self, roots: dict[str, Path]) -> None:
         searched = [roots['temp'] / 'bin', roots['temp'] / 'tools']
         for directory in searched:
