@@ -2413,18 +2413,13 @@ def _drain_observations(state):
     ]
 
 
-def test_a_units_request_is_written_only_when_the_sweep_reaches_it(tmp_path):
-    """The request is the contract orchestrator.fleet_drain reads: exactly the
-    keys unit/invocation_id/sweep_pid/requested_ts, as str/str/int/int, at
-    <fleet_dir>/<unit>.drain.json -- written when the sweep reaches that unit,
-    so at each restart the sweep holds that unit's request and no other
-    (task 7297: a unit later in the order keeps admitting merges meanwhile).
-
-    The units hold legacy (pre-5371) heartbeats, so the gate ignores the
-    requests and only their presence is under test.
-    """
+def _assert_each_unit_holds_only_its_own_request_at_its_restart(
+    tmp_path, *, spawn_latency_secs=None,
+) -> int:
+    """Returns how many interpreter starts the sweep made."""
     fleet_dir = tmp_path / "fleet"
     lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path,
         running_units=[UNIT_R, UNIT_S],
@@ -2434,16 +2429,23 @@ def test_a_units_request_is_written_only_when_the_sweep_reaches_it(tmp_path):
         },
     )
     _install_fixed_epoch(bin_dir, _REQUESTED_TS)
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
     for unit in (UNIT_R, UNIT_S):
         _write_heartbeat(fleet_dir, unit, **_HB_IDLE)
 
     result = _run_script(
         bin_dir, state_path, fleet_dir, "--drain",
-        env={"RESTART_VERIFY_TIMEOUT": "5", "ORCH_FLEET_LEASE": str(lease_path)},
+        env={
+            "RESTART_VERIFY_TIMEOUT": "5",
+            "ORCH_FLEET_LEASE": str(lease_path),
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+        },
     )
 
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     state = _load_state(state_path)
+    polls = read_drain_poll_trace(trace_path)
     sweep_pid = next(
         o["lease"]["pid"] for o in state["lease_observations"] if o["lease"] is not None
     )
@@ -2469,6 +2471,43 @@ def test_a_units_request_is_written_only_when_the_sweep_reaches_it(tmp_path):
                 str, str, int, int,
             ], body
     assert not list(fleet_dir.glob("*.drain.json")), "the sweep must leave no request behind"
+    assert polls == [("idle", UNIT_R), ("idle", UNIT_S)], (
+        f"each unit's gate must poll once and take the idle fast path; ledger={polls!r}"
+    )
+    return len(state["calls"]) + len(polls)
+
+
+def test_a_units_request_is_written_only_when_the_sweep_reaches_it(tmp_path):
+    """The request is the contract orchestrator.fleet_drain reads: exactly the
+    keys unit/invocation_id/sweep_pid/requested_ts, as str/str/int/int, at
+    <fleet_dir>/<unit>.drain.json -- written when the sweep reaches that unit,
+    so at each restart the sweep holds that unit's request and no other
+    (task 7297: a unit later in the order keeps admitting merges meanwhile).
+
+    The units hold legacy (pre-5371) heartbeats, so the gate ignores the
+    requests and only their presence is under test.
+    """
+    _assert_each_unit_holds_only_its_own_request_at_its_restart(tmp_path)
+
+
+# Delays every interpreter start so their sleeps alone outlast a whole-run bound the size of _SWEEP_STALL_TIMEOUT_SECS.
+_STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS = 2.5
+
+
+def test_the_request_sweep_completes_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 12612 (pass 20261203T122250-d41eba) made
+    deterministic. The sweep is correct and keeps making progress, so it must
+    complete however slow its interpreter starts are."""
+    starts = _assert_each_unit_holds_only_its_own_request_at_its_restart(
+        tmp_path, spawn_latency_secs=_STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS,
+    )
+    assert starts * _STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS > _SWEEP_STALL_TIMEOUT_SECS, (
+        f"{starts} starved interpreter starts sleep only "
+        f"{starts * _STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS}s in all, inside the "
+        f"{_SWEEP_STALL_TIMEOUT_SECS}s stall bound, so a whole-run bound of that size "
+        "would not have killed this sweep either and this guard proves nothing; raise "
+        "_STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS"
+    )
 
 
 UNIT_SELF = synthetic_unit("dark-factory")
