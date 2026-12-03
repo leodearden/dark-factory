@@ -6,7 +6,8 @@ the docs checks only when the narrow gate decides that real merge is docs-only;
 any other decision returns it to the normal lane. When main moves under it, the
 docs gate is decided again on the rebased tree against the new main tip, as a
 fresh docs-lane merge onto that tip would be. Only a miss in the request's own
-change returns it. Rationale: docs/narrow-merge-gate.md.
+change returns it. An operator or admission halt holds the landing before main
+advances. Rationale: docs/narrow-merge-gate.md.
 """
 from __future__ import annotations
 
@@ -54,7 +55,12 @@ class DocsAbandoned:
     """The request was cancelled before main advanced."""
 
 
-DocsLandingResult = DocsLanded | DocsReturned | DocsAbandoned
+@dataclass(frozen=True)
+class DocsHeld:
+    """A halt arrived before main advanced; the request goes back to its lane unchanged."""
+
+
+DocsLandingResult = DocsLanded | DocsReturned | DocsAbandoned | DocsHeld
 _Ending = TypeVar('_Ending', bound=DocsLandingResult)
 
 
@@ -99,6 +105,10 @@ class DocsLandingPorts(Protocol):
         """Whether *req* was cancelled: its result future is settled."""
         ...
 
+    def halted(self) -> bool:
+        """An operator halt or an admission halt is in force, from ``worker.py::SpeculativeMergeWorker`` halt predicates."""
+        ...
+
 
 async def land_docs_request(
     ports: DocsLandingPorts, req: MergeRequest, *, max_cas_retries: int,
@@ -106,6 +116,8 @@ async def land_docs_request(
     """Land *req* alone on the main tip, holding the next free verify host until the landing ends."""
     lease = await ports.lease_next_host()
     try:
+        if ports.halted():
+            return DocsHeld()
         merge = await ports.merge_onto(req, await ports.main_sha())
         if isinstance(merge, Decided):
             return DocsLanded(merge.outcome)
@@ -123,10 +135,12 @@ async def land_docs_request(
 async def _docs_verify(
     ports: DocsLandingPorts, req: MergeRequest, lease: HostLease, merge: DocsMerge,
     gate: NarrowGateDecision, *, base_sha: str,
-) -> DocsLanded | DocsReturned | None:
+) -> DocsLanded | DocsReturned | DocsHeld | None:
     """The docs checks *gate* decided, run on *merge*: None when green, else how the landing ends."""
     if gate.resolution is not MergeGateResolution.DOCS:
         return DocsReturned(_docs_miss(gate, req.config.narrow_merge_gate.docs_paths))
+    if ports.halted():
+        return DocsHeld()
     red = await ports.verify(req, merge, lease, DecidedGate(gate, base_sha, decided_by='docs_lane'))
     return None if red is None else DocsLanded(red)
 
@@ -137,8 +151,9 @@ async def _advance_until_settled(
     """CAS main to the verified candidate; a lost CAS retries it, a rebase re-decides its docs gate."""
     candidate, expected_main, retries = merge, merge.base_sha, 0
     while True:
-        if ports.abandoned(req):
-            return await _discarded(ports, candidate, DocsAbandoned())
+        stopped = _stopped(ports, req)
+        if stopped is not None:
+            return await _discarded(ports, candidate, stopped)
         advance = await ports.advance(req, candidate, expected_main)
         if advance.result not in ('cas_failed', 'rebased_pending_reverify'):
             return DocsLanded(await ports.settle(req, candidate, advance))
@@ -157,7 +172,7 @@ async def _advance_until_settled(
 
 async def _reverified_rebase(
     ports: DocsLandingPorts, req: MergeRequest, lease: HostLease, verified: DocsMerge, advance: AdvanceOutcome,
-) -> DocsMerge | DocsLanded | DocsReturned:
+) -> DocsMerge | DocsLanded | DocsReturned | DocsHeld:
     """The tree *advance* rebased onto a moved main, once its docs gate against the new tip passes."""
     if advance.advanced_sha is None or advance.rebased_onto is None:
         raise AssertionError(f'advance_main returned rebased_pending_reverify without SHA fields (task {req.task_id})')
@@ -169,6 +184,13 @@ async def _reverified_rebase(
     if ending is not None:
         return await _discarded(ports, rebased, ending)
     return rebased
+
+
+def _stopped(ports: DocsLandingPorts, req: MergeRequest) -> DocsAbandoned | DocsHeld | None:
+    """Why the landing stops before advancing main, if it does: abandon before halt, as ``inflight_verify.py`` orders them."""
+    if ports.abandoned(req):
+        return DocsAbandoned()
+    return DocsHeld() if ports.halted() else None
 
 
 def _docs_miss(gate: NarrowGateDecision, docs_paths: Sequence[str]) -> GateMiss:

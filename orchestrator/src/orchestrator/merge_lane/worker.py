@@ -104,6 +104,7 @@ from orchestrator.merge_lane.disposition import (
 )
 from orchestrator.merge_lane.docs_landing import (
     DocsAbandoned,
+    DocsHeld,
     DocsMerge,
     DocsReturned,
     land_docs_request,
@@ -3590,6 +3591,8 @@ class _WorkerDocsLandingPorts:
 
     async def lease_next_host(self) -> HostLease:
         local = functools.partial(placeholder_local_runner, self._req.worktree, self._req, self._worker._verifier)
+        if self._allocator.free_host_count() == 0:
+            logger.info('Task %s: docs-lane landing waits for the next free verify host', self._req.task_id)
         return await self._allocator.acquire_next_free(local, policy=self._req.config.verify_host_policy)
 
     async def release_host(self, lease: HostLease) -> None:
@@ -3667,6 +3670,9 @@ class _WorkerDocsLandingPorts:
 
     def abandoned(self, req: MergeRequest) -> bool:
         return self._worker._request_abandoned(req)
+
+    def halted(self) -> bool:
+        return self._worker._docs_landing_halted()
 
 
 class MergeMetrics:
@@ -5765,27 +5771,30 @@ class SpeculativeMergeWorker:
         test_merge_queue_lifecycle_registry.py's
         ``TestRequeueRecipeHasASingleChokepoint``, which fails if any
         ``_queue.put_nowait`` or ``on_requeued`` call site appears outside this
-        method. Its nine requeue sites are the head-failure cascade's downstream
+        method. Its eleven requeue sites are the head-failure cascade's downstream
         self-requeue, the operator-halt mid-verify abort, the dead-verify
         no-progress abort, the ``MergeVerifyLeaseContended`` defer, the
         pre-dispatch operator/admission halt in :meth:`VerifyDispatcher.dispatch`, the
-        admission-halted declared train in :meth:`_stand_down_train`
-        (the one MERGING -> QUEUED caller, task 5371), a gate-rebased head
+        admission-halted declared train in :meth:`_stand_down_train` (task 5371),
+        the docs-lane request a halt held in :meth:`_hold_docs_request` or that
+        was not docs-only in :meth:`_return_docs_request` (task 10996), those
+        three being the MERGING -> QUEUED callers, a gate-rebased head
         whose worktree could not be made in :meth:`_rebased_head_worktree`
         (the one GATE_REVERIFY -> QUEUED caller, task 8525), and — task 3185,
         PRD γ, narrowed by task 3186, PRD δ — the deep-tip verify's two
         NON-ADOPTING exits in :meth:`VerifyDispatcher.run_inflight_verify`: the tip-FAIL exit
         and (review fix 3) the chain-arm ``except Exception`` exit. Those last
-        two are the odd ones out in WHY they defer: the other five are all
+        two are the odd ones out in WHY they defer: the others are all
         "something went wrong, come back later", while these defer because the
         verdict is about the WRONG TREE. A tip verdict proves the cumulative
         tree, never any individual member's own subset tree — so a red tip
         names no culprit to blame (the fail arm) and an infra error is not a
         verdict about anyone at all (the error arm).
 
-        Every site but the train and the rebased head requeues a built item,
-        so it arrives through :meth:`_requeue_built_item`, which records that
-        item's merge commit dead first (task 8933); those two call here directly.
+        Every site but the train, the two docs-lane sites and the rebased head
+        requeues a built item, so it arrives through :meth:`_requeue_built_item`,
+        which records that item's merge commit dead first (task 8933); those four
+        call here directly.
 
         The tip-PASS exit used to be a third such caller and is NOT one any
         more: δ adopts there, because the cumulative tree that went green is a
@@ -10739,20 +10748,22 @@ class SpeculativeMergeWorker:
     async def _land_docs_lane_request(self, req: MergeRequest, actual_main: str, started: float) -> None:
         """Land docs-lane *req* through :func:`land_docs_request`, outside the speculative pipeline.
 
-        Under an admission halt it is requeued before any git work. Landed or
-        decided, its outcome rides the verifier queue as a train's does; a merge
-        that is not docs-only sends it back to the normal lane.
+        Under a halt it is requeued in the docs lane, before any git work or
+        when the landing is held. Landed or decided, its outcome rides the
+        verifier queue as a train's does; a merge that is not docs-only sends
+        it back to the normal lane.
         """
         self._speculation_controller.on_abort()
-        if self.is_admission_halted:
-            self._drift_base.pop(req.request_id, None)
-            self._requeue_request(req)
+        if self._docs_landing_halted():
+            self._hold_docs_request(req)
             return
         result = await land_docs_request(
             _WorkerDocsLandingPorts(self, req, started), req, max_cas_retries=self.MAX_CAS_RETRIES,
         )
         if isinstance(result, DocsReturned):
             self._return_docs_request(req, result.miss)
+        elif isinstance(result, DocsHeld):
+            self._hold_docs_request(req)
         elif isinstance(result, DocsAbandoned):
             self._drift_base.pop(req.request_id, None)
             self._retire_item(req.request_id)
@@ -10768,6 +10779,16 @@ class SpeculativeMergeWorker:
                 req.request_id, ItemLifecycleState.MERGING,
                 ItemLifecycleState.AWAITING_VERIFY, live_obj=decided,
             )
+
+    def _docs_landing_halted(self) -> bool:
+        """Whether a halt holds a docs landing: the operator halt or the restart drain's admission halt."""
+        return self.is_operator_halted or self.is_admission_halted
+
+    def _hold_docs_request(self, req: MergeRequest) -> None:
+        """Requeue docs-lane *req*, whose landing a halt held before main advanced, in the docs lane."""
+        logger.warning('Task %s: a halt held its docs-lane landing; requeued in the docs lane', req.task_id)
+        self._drift_base.pop(req.request_id, None)
+        self._requeue_request(req)
 
     def _return_docs_request(self, req: MergeRequest, miss: GateMiss) -> None:
         """Requeue docs-lane *req*, whose merge *miss* shows was not docs-only, in the normal lane at its age."""

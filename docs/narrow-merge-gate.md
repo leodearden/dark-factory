@@ -269,10 +269,14 @@ lanes in pick order, high, docs, normal.
 - **Gate off.** While `narrow_merge_gate.enabled` is false, intake reads no git
   and the docs lane stays empty. A journal-restored docs-lane request is placed
   in the normal lane.
+- **Halts.** The operator halt and the restart drain's admission halt hold a
+  docs landing at three points: once its host slot is granted, before each
+  docs verify, and before each advance of main. A held request goes back to
+  the docs lane and main does not move. A docs verify already running is not
+  killed: its result is discarded at the next point.
 - **Where the lane shows.** The lane is on `merge_queued`, `merge_finalized`,
   the `merge_heartbeat` head of line, `get_merge_queue` entries and
-  `merge_status`'s live answer. The operator halt covers the docs lane with the
-  others.
+  `merge_status`'s live answer.
 
 The re-verify gate's use of this command set is described in
 [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661).
