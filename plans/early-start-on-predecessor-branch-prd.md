@@ -1,5 +1,12 @@
 # Start a dependent early on its predecessor's branch while the predecessor waits for its merge
 
+**Superseded in part, 2026-12-03.** Leo ruled that a task may start on finished queued work whether or not it
+depends on it, and that the unbuilt half of this plan is replaced by `plans/start-on-queued-work-prd.md`. That
+plan reuses what tasks 10472, 10473, 10476 and 10477 built and task 10474 as designed; it re-cuts tasks 10478 to
+10484, and it changes four rulings recorded below (the idle slot, the narrowed tier condition, one dependent per
+predecessor, stopping a running dependent). Read this document as the record of the 2026-11-16 design; read that
+one for what is to be built.
+
 **Status: committed 2026-11-16 (draft 9). All seven design choices are ruled by Leo (section 6).** Written in `/prd` author mode on Leo's rulings of
 2026-11-16 (section 4). Drafts 1 and 2 were each blocked by a critic; a third, gating pass on draft 3 said "commit
 after the listed text fixes", and those fixes are applied here (`prd-critic.md`, `prd-critic-delta.md` and
