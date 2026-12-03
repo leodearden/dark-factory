@@ -21,9 +21,10 @@ import asyncio
 import dataclasses
 import os
 import time
+from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -34,7 +35,7 @@ from shared.task_claimant import compose_claimant_run_id
 import orchestrator.workflow as workflow_module
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import WorktreeInfo
-from orchestrator.scheduler import BlastRadiusResult
+from orchestrator.scheduler import BlastRadiusResult, SetTaskStatusRejected
 from orchestrator.task_ground_truth import ClaimantSource
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, WorkflowState
 
@@ -378,7 +379,12 @@ async def test_heartbeat_loop_ends_on_its_own_after_a_confirmed_done_write(tmp_p
 async def test_a_tick_that_absorbs_the_stop_cancel_cannot_wedge_teardown_after_done(
     tmp_path: Path,
 ):
-    """The reify 4289/6151 shape: an in-flight tick swallows the stop's cancel."""
+    """The reify 4289/6151 shape: an in-flight tick swallows the stop's cancel.
+
+    This is the variant where the tick then returns and the loop iterates on. The
+    variant where the tick stays stuck forever (test_done_phase_wedge.py) never
+    gets back to the loop head, so the 6660 hard cancel still owns it.
+    """
     wf = _make_workflow(project_root=tmp_path, claimant_heartbeat_interval_secs=0.01)
     await _setup(wf)
     await _await_heartbeat_refreshes(wf)
@@ -417,24 +423,54 @@ async def test_a_tick_that_absorbs_the_stop_cancel_cannot_wedge_teardown_after_d
     assert wf._claimant_heartbeat_task is None
 
 
+def _attempt_done_write(wf: TaskWorkflow, error: Exception) -> Coroutine[Any, Any, WorkflowOutcome]:
+    _stage_merged_done_write(wf, 'b' * 40)
+    wf.scheduler.mark_done = AsyncMock(side_effect=error)
+    return wf._finalise_merged_done()
+
+
+async def _done_write_fails(wf: TaskWorkflow) -> None:
+    with pytest.raises(RuntimeError):
+        await _attempt_done_write(wf, RuntimeError('mcp transport down'))
+
+
+async def _done_write_refused(wf: TaskWorkflow) -> None:
+    refusal = SetTaskStatusRejected(wf.task_id, 'rejected', 'row contradicts done')
+    assert await _attempt_done_write(wf, refusal) is WorkflowOutcome.BLOCKED
+
+
+async def _hard_cancel(wf: TaskWorkflow) -> None:
+    assert await wf._finalise_cancellation('hard') is WorkflowOutcome.CANCELLED
+    assert wf.state is WorkflowState.CANCELLED
+
+
+@pytest.mark.parametrize(
+    'end_without_confirmed_done',
+    [
+        pytest.param(_done_write_fails, id='done-write-fails'),
+        pytest.param(_done_write_refused, id='done-write-refused'),
+        pytest.param(_hard_cancel, id='cancelled-with-no-status-write'),
+    ],
+)
 @pytest.mark.asyncio
-async def test_heartbeat_loop_keeps_refreshing_when_the_done_write_fails(tmp_path: Path):
+async def test_heartbeat_loop_keeps_refreshing_until_a_confirmed_done(
+    tmp_path: Path, end_without_confirmed_done: Callable[[TaskWorkflow], Awaitable[None]],
+):
     """Placement guard: the loop stops after a confirmed terminal write, never before it
-    (docs/prds/claimant-invariant-enforcement.md, Contract (B+H))."""
+    (docs/prds/claimant-invariant-enforcement.md, Contract (B+H)).
+
+    CANCELLED is terminal but carries no status write, so an exit keyed on any
+    terminal phase rather than on DONE would stop ahead of the write.
+    """
     wf = _make_workflow(project_root=tmp_path, claimant_heartbeat_interval_secs=0.01)
     await _setup(wf)
     await _await_heartbeat_refreshes(wf)
-    _stage_merged_done_write(wf, 'b' * 40)
-    wf.scheduler.mark_done = AsyncMock(side_effect=RuntimeError('mcp transport down'))
 
-    with pytest.raises(RuntimeError):
-        await wf._finalise_merged_done()
+    await end_without_confirmed_done(wf)
 
     assert wf.state is not WorkflowState.DONE
     refreshes = cast(AsyncMock, wf.scheduler.set_task_claimant).await_count
     await _await_heartbeat_refreshes(wf, count=refreshes + 2)
-    hb = wf._claimant_heartbeat_task
-    assert hb is not None and not hb.done()
     await wf._stop_claimant_heartbeat()
 
 
