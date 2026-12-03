@@ -45,6 +45,16 @@ pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 REPO_DIR = REPO_ROOT / 'docs'
 SMALL, MEDIUM, LARGE = CostClass.SMALL, CostClass.MEDIUM, CostClass.LARGE
 
+_WALKS = {
+    'os.walk': lambda root: os.walk(root),
+    'rglob': lambda root: Path(root).rglob('*.md'),
+    'glob': lambda root: Path(root).glob('**/*.md'),
+    'glob.glob': lambda root: glob.glob(f'{root}/**/*.md', recursive=True),
+    'glob.iglob': lambda root: glob.iglob(f'{root}/**/*.md', recursive=True),
+}
+if sys.version_info >= (3, 12):
+    _WALKS['Path.walk'] = lambda root: Path(root).walk()
+
 
 @pytest.fixture
 def listener() -> Iterator[tuple[str, int]]:
@@ -130,14 +140,7 @@ class TestSmallScopeRaises:
         with socket.socket() as sock, _raising(), pytest.raises(CostClassViolation):
             sock.connect_ex(listener)
 
-    @pytest.mark.parametrize('walk', [
-        lambda root: os.walk(root),
-        lambda root: Path(root).rglob('*.md'),
-        lambda root: Path(root).glob('**/*.md'),
-        lambda root: Path(root).walk(),
-        lambda root: glob.glob(f'{root}/**/*.md', recursive=True),
-        lambda root: glob.iglob(f'{root}/**/*.md', recursive=True),
-    ], ids=['os.walk', 'rglob', 'glob', 'Path.walk', 'glob.glob', 'glob.iglob'])
+    @pytest.mark.parametrize('walk', list(_WALKS.values()), ids=list(_WALKS))
     def test_a_walk_over_the_repo_raises_and_over_tmp_path_does_not(self, walk, tmp_path: Path) -> None:
         with _raising() as scope:
             list(walk(tmp_path))

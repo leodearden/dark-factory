@@ -219,7 +219,7 @@ class TestClassifySleep:
 
 
 class TestClassifyWalk:
-    def _walk(self, root: str | Path, roots: dict[str, Path], *prefixes: Path, cwd: Path | None = None) -> CostClass | None:
+    def _walk(self, root: str | bytes | Path, roots: dict[str, Path], *prefixes: Path, cwd: Path | None = None) -> CostClass | None:
         return classify_walk(
             root, repo_root=roots['repo'], temp_root=roots['temp'], prefixes=prefixes,
             cwd=cwd or roots['elsewhere'],

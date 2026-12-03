@@ -44,8 +44,8 @@ NESTED_SESSION_TIMEOUT_SECS = 120
 # repo's addopts (`--import-mode=importlib -m 'not smoke ...'`).
 _NESTED_INI = '[pytest]\n'
 
-_HARNESS_PLUGINS = (df_pytest_isolation, df_pytest_cost_class)
-_HARNESS_FILES = frozenset({'pytest.ini', *(Path(plugin.__file__).name for plugin in _HARNESS_PLUGINS)})
+_HARNESS_PLUGIN_FILES = (Path(df_pytest_isolation.__file__), Path(df_pytest_cost_class.__file__))
+_HARNESS_FILES = frozenset({'pytest.ini', *(plugin_file.name for plugin_file in _HARNESS_PLUGIN_FILES)})
 
 
 def arming_conftest(fixture_name: str, *, setup: str = '') -> str:
@@ -93,8 +93,8 @@ def run_nested_pytest(
         )
     basetemp = root.with_name(f'{root.name}.basetemp')
     root.mkdir(parents=True)
-    for plugin in _HARNESS_PLUGINS:
-        shutil.copy2(Path(plugin.__file__), root / Path(plugin.__file__).name)
+    for plugin_file in _HARNESS_PLUGIN_FILES:
+        shutil.copy2(plugin_file, root / plugin_file.name)
     (root / 'pytest.ini').write_text(_NESTED_INI)
     for relpath, source in files.items():
         path = root / relpath
