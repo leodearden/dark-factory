@@ -85,6 +85,7 @@ from escalation.action_effects import ACTION_EFFECTS
 from escalation.categories import EscalationCategory, require_registered_category
 from escalation.models import Escalation
 from escalation.store_identity import QueueKind
+from escalation.triage_ack import TRIAGE_ACK_STALENESS
 
 # Must equal orchestrator.harness._WATCHER_ESCALATION_HEADERS['X-Escalation-Identity'].
 # Duplicated (not imported) to preserve the escalation -> orchestrator layer
@@ -207,10 +208,9 @@ HOST_FILER_ROLES: frozenset[str] = frozenset({
 # Its deny categories ARE L2_AUTO_CLOSE_DENY_CATEGORIES.
 EXECUTOR_DENY_ROLES: frozenset[str] = L2_AUTO_CLOSE_DENY_ROLES | HOST_FILER_ROLES
 
-# How long an executor claim stays fresh. The code home of the triage-ack
-# freshness window that skills/escalation-watcher-auto/SKILL.md "Triage-ack
-# freshness contract" states in prose.
-CLAIM_TTL = timedelta(hours=6)
+# How long an executor claim stays fresh: it expires with the triage-ack
+# freshness window (plans/decision-stream-prd.md §3 decision 4).
+CLAIM_TTL = TRIAGE_ACK_STALENESS
 
 
 # ---------------------------------------------------------------------------

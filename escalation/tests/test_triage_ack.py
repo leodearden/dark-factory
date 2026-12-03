@@ -31,6 +31,12 @@ def test_staleness_window_is_six_hours() -> None:
     assert timedelta(hours=6) == TRIAGE_ACK_STALENESS
 
 
+def test_executor_claim_expires_with_the_triage_ack_window() -> None:
+    from escalation.authority import CLAIM_TTL
+
+    assert CLAIM_TTL is TRIAGE_ACK_STALENESS
+
+
 @pytest.mark.parametrize('triaged_at', [None, ''])
 def test_untriaged_record_is_not_current(triaged_at: str | None) -> None:
     esc = _l1(triaged_at=triaged_at)
