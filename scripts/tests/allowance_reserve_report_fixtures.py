@@ -9,13 +9,26 @@ import sys
 from collections import Counter
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
+from orchestrator.reserve_slot_wait import SlotWait, SlotWaitOutcome, slot_wait_event_data
+from shared.account_reserve import ReserveEvent, WorkClass, WorkKind
 from shared.cost_store import CostStore
+from shared.invocation_outcome import AuthFailed
 from shared.project_layout import runs_db
-from shared.testing_reserve import DEFAULT_RESERVE_BLOCK, ReserveClock, reserve_gate
-from shared.usage_gate import UsageGate
+from shared.testing_reserve import (
+    DEFAULT_RESERVE_BLOCK,
+    RESERVE_ACCOUNT,
+    ReserveClock,
+    cap_account,
+    cap_all_but_reserve,
+    reserve_gate,
+)
+from shared.usage_gate import InvokeSlot, PoolFrozen, UsageGate
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'allowance_reserve_report.py'
 WRITE_TIMEOUT_SECS = 5.0
@@ -60,9 +73,14 @@ class RecordingCostStore(CostStore):
             )
 
 
+def current_reset(now: datetime) -> datetime:
+    """The reserve's weekly reset in every fixture: two hours before *now*, floored to the minute."""
+    return (now - timedelta(hours=2)).replace(second=0, microsecond=0)
+
+
 def protected_block(now: datetime) -> dict[str, object]:
     """The default reserve block, its weekly reset two hours before *now*: *now* is protected."""
-    reset = (now - timedelta(hours=2)).replace(second=0, microsecond=0)
+    reset = current_reset(now)
     return {**DEFAULT_RESERVE_BLOCK, 'weekly_reset_utc': f'{_WEEKDAYS[reset.weekday()]} {reset:%H:%M}'}
 
 
@@ -78,7 +96,7 @@ async def attached_gate(
     now: datetime,
     block: Mapping[str, object] | None,
     run_id: str,
-    project_id: str,
+    project_id: str | None,
 ) -> AsyncIterator[tuple[UsageGate, RecordingCostStore]]:
     """A reserve gate on *now*'s clock, attached to a store at *store_path*; its config row is written."""
     gate_dir.mkdir(parents=True, exist_ok=True)
@@ -104,7 +122,7 @@ async def store_with_config(
     now: datetime,
     block: Mapping[str, object] | None,
     run_id: str,
-    project_id: str,
+    project_id: str | None,
 ) -> Path:
     """Write *store_path* as a process with reserve *block* would at start; return it."""
     async with attached_gate(
@@ -121,12 +139,190 @@ async def project_store_with_config(
     now: datetime,
     block: Mapping[str, object] | None,
     run_id: str,
-    project_id: str,
+    project_id: str | None,
 ) -> Path:
     """Write *root*'s runs.db as a process with reserve *block* would at start; return the store."""
     return await store_with_config(
         runs_db(root), tmp, now=now, block=block, run_id=run_id, project_id=project_id
     )
+
+
+CAP_HIT = 'cap_hit'
+OTHER_ACCOUNTS = 6
+HIGH_CALL_USD = 1.25
+STEWARD_CALL_USD = 0.75
+CURATOR_CALL_USD = 0.50
+LOW_WAIT_SECS = 0.5
+UNCLASSIFIED_WAIT_SECS = 0.2
+SLOT_WAIT_SECS = 180
+SLOTS = 2
+
+
+@dataclass(frozen=True)
+class Fleet:
+    """Two project roots and a curator store, as B2 leaves them: every account but the reserve capped."""
+
+    alpha: Path
+    beta: Path
+    curator_store: Path
+    home: Path
+    now: datetime
+    reset: datetime
+
+    @property
+    def next_reset(self) -> datetime:
+        return self.reset + timedelta(days=7)
+
+    @property
+    def previous_reset(self) -> datetime:
+        return self.reset - timedelta(days=7)
+
+    @property
+    def release_at(self) -> datetime:
+        return self.next_reset - timedelta(hours=int(str(DEFAULT_RESERVE_BLOCK['release_hours'])))
+
+
+def _task(project_id: str, tier: str, task_id: str, role: str) -> WorkClass:
+    return WorkClass(kind=WorkKind.TASK, project_id=project_id, tier=tier, task_id=task_id, role=role)
+
+
+async def _call(gate: UsageGate, work_class: WorkClass, cost_usd: float) -> None:
+    async with gate.invoke_slot(work_class=work_class) as slot:
+        slot.confirm(cost_usd)
+
+
+async def _frozen_wait(gate: UsageGate, work_class: WorkClass | None, max_wait_secs: float) -> None:
+    try:
+        await gate.before_invoke(work_class=work_class, max_wait_secs=max_wait_secs)
+    except PoolFrozen:
+        return
+    raise AssertionError(f'{work_class!r} was served; the reserve should have refused it')
+
+
+async def _save_reserve_invocation(
+    store: CostStore, *, model: str, model_id: str, cost_usd: float, completed_at: datetime
+) -> None:
+    await store.save_invocation(
+        run_id='run-a1',
+        task_id='t7',
+        project_id='alpha',
+        account_name=RESERVE_ACCOUNT,
+        model=model,
+        role='implementer',
+        cost_usd=cost_usd,
+        input_tokens=None,
+        output_tokens=None,
+        cache_read_tokens=None,
+        cache_create_tokens=None,
+        duration_ms=1000,
+        capped=False,
+        started_at=(completed_at - timedelta(seconds=1)).isoformat(),
+        completed_at=completed_at.isoformat(),
+        model_id=model_id,
+    )
+
+
+async def _write_alpha(fleet: Fleet, tmp: Path) -> None:
+    async with attached_gate(
+        runs_db(fleet.alpha), tmp / 'gate-alpha', now=fleet.now,
+        block=protected_block(fleet.now), run_id='run-a1', project_id='alpha',
+    ) as (gate, store):
+        cap_all_but_reserve(gate)
+        await _call(gate, _task('alpha', 'high', 't7', 'implementer'), HIGH_CALL_USD)
+        await _call(gate, WorkClass(kind=WorkKind.ESSENTIAL, project_id='alpha', role='steward'), STEWARD_CALL_USD)
+        await asyncio.gather(
+            _frozen_wait(gate, _task('alpha', 'low', 't1', 'implementer'), LOW_WAIT_SECS),
+            _frozen_wait(gate, _task('alpha', 'low', 't2', 'implementer'), LOW_WAIT_SECS),
+        )
+        await _frozen_wait(gate, None, UNCLASSIFIED_WAIT_SECS)
+        cap_account(gate, RESERVE_ACCOUNT, resets_at=fleet.next_reset + timedelta(hours=1))
+        await store.written(CAP_HIT, OTHER_ACCOUNTS + 1)
+        await store.written(ReserveEvent.SERVED, 3)
+        await store.written(ReserveEvent.WAIT_ENDED, 3)
+        await store.written(ReserveEvent.SCHEDULE_DRIFT)
+        await _save_reserve_invocation(
+            store, model='opus', model_id='claude-opus-5-5', cost_usd=10.0,
+            completed_at=fleet.reset - timedelta(hours=3),
+        )
+        await _save_reserve_invocation(
+            store, model='claude-fable-5-1', model_id='claude-fable-5-1', cost_usd=5.0,
+            completed_at=fleet.reset - timedelta(days=5),
+        )
+        await _save_reserve_invocation(
+            store, model='opus', model_id='claude-opus-5-5', cost_usd=4.0,
+            completed_at=fleet.now - timedelta(hours=1),
+        )
+    _emit_scheduler_events(fleet)
+
+
+def _emit_scheduler_events(fleet: Fleet) -> None:
+    events = EventStore(runs_db(fleet.alpha), 'run-a1')
+    holds = {
+        't1': ReserveHold(task_id='t1', tier='low', release_at=fleet.release_at),
+        't2': ReserveHold(task_id='t2', tier='medium', release_at=fleet.release_at),
+    }
+    tick = ReserveHoldTick.of(holds)
+    assert tick is not None
+    for _ in range(2):
+        events.emit(EventType.dispatch_reserve_hold, task_id=None, data=tick.event_data())
+    now = datetime.now(UTC)
+    wait = SlotWait(started_at=now - timedelta(seconds=SLOT_WAIT_SECS), reserve_waiters=2)
+    events.emit(
+        EventType.reserve_slot_wait,
+        task_id='t9',
+        data=slot_wait_event_data(wait, now, slots=SLOTS, tier='high', outcome=SlotWaitOutcome.STARTED),
+    )
+
+
+async def _write_beta(fleet: Fleet, tmp: Path) -> None:
+    async with attached_gate(
+        runs_db(fleet.beta), tmp / 'gate-beta', now=fleet.now, block=None, run_id='run-b1', project_id='beta',
+    ) as (gate, store):
+        cap_account(gate, 'max-d')
+        await store.written(CAP_HIT)
+
+
+async def _write_curator(fleet: Fleet, tmp: Path) -> None:
+    async with attached_gate(
+        fleet.curator_store, tmp / 'gate-curator', now=fleet.now,
+        block=protected_block(fleet.now), run_id='run-c1', project_id=None,
+    ) as (gate, store):
+        cap_all_but_reserve(gate)
+        await _call(gate, WorkClass(kind=WorkKind.ESSENTIAL, project_id='dark_factory', role='curator'), CURATOR_CALL_USD)
+        others = [name for name in gate.account_names if name != RESERVE_ACCOUNT]
+        lease = gate.try_lease(exclude=others, work_class=WorkClass(kind=WorkKind.ESSENTIAL))
+        assert lease is not None and lease.name == RESERVE_ACCOUNT, lease
+        InvokeSlot(gate, lease).report(AuthFailed(status=401))
+        await store.written(ReserveEvent.ACCOUNT_UNAVAILABLE)
+        await store.written(ReserveEvent.SERVED, 2)
+        await store.written(CAP_HIT, OTHER_ACCOUNTS)
+
+
+async def build_fleet(tmp_path: Path) -> Fleet:
+    """alpha (active, waits, a cap on the reserve), beta (no reserve block) and a curator store."""
+    now = real_now()
+    fleet = Fleet(
+        alpha=tmp_path / 'alpha',
+        beta=tmp_path / 'beta',
+        curator_store=tmp_path / 'curator_events.db',
+        home=tmp_path / 'home',
+        now=now,
+        reset=current_reset(now),
+    )
+    fleet.home.mkdir()
+    await _write_alpha(fleet, tmp_path)
+    await _write_beta(fleet, tmp_path)
+    await _write_curator(fleet, tmp_path)
+    return fleet
+
+
+def fleet_args(fleet: Fleet, weeks: int = 2) -> list[str]:
+    return [
+        '--weeks', str(weeks),
+        '--project-root', str(fleet.alpha),
+        '--project-root', str(fleet.beta),
+        '--store', str(fleet.curator_store),
+    ]
 
 
 def report_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:

@@ -3,6 +3,7 @@ read from stores the real producers wrote."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
@@ -11,8 +12,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import allowance_reserve_report as report
+import pytest
 from allowance_reserve_report_fixtures import (
     SCRIPT,
+    Fleet,
+    build_fleet,
+    fleet_args,
     project_store_with_config,
     protected_block,
     real_now,
@@ -187,3 +192,77 @@ class TestState:
 
         assert result.returncode == 0, result.stdout + result.stderr
 
+
+
+@pytest.fixture(scope='module')
+def fleet(tmp_path_factory: pytest.TempPathFactory) -> Fleet:
+    return asyncio.run(build_fleet(tmp_path_factory.mktemp('fleet')))
+
+
+@pytest.fixture(scope='module')
+def fleet_report(fleet: Fleet) -> subprocess.CompletedProcess[str]:
+    result = run_report(fleet_args(fleet), {'HOME': str(fleet.home)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result
+
+
+def _weeks(stdout: str) -> list[str]:
+    """The report's per-week sections, oldest first."""
+    sections = stdout.split('\n== Week ')[1:]
+    assert sections, stdout
+    return sections
+
+
+def _header(stdout: str) -> str:
+    return stdout.split('\n== Week ')[0]
+
+
+def _line_with(section: str, text: str) -> str:
+    lines = [line for line in section.splitlines() if text in line]
+    assert len(lines) == 1, (text, section)
+    return lines[0]
+
+
+class TestWeeklyReport:
+    def test_header_names_the_calendar_from_the_active_config_row(self, fleet: Fleet, fleet_report):
+        line = _line_with(_header(fleet_report.stdout), 'Calendar:')
+        assert 'max-h' in line
+        assert str(protected_block(fleet.now)['weekly_reset_utc']) in line
+        assert 'from reserve_config of' in line
+
+    def test_reports_the_weeks_asked_for_newest_in_progress(self, fleet: Fleet, fleet_report):
+        previous, current = _weeks(fleet_report.stdout)
+        assert previous.startswith(report.when(fleet.previous_reset))
+        assert current.startswith(report.when(fleet.reset))
+        assert 'in progress' in current.splitlines()[0]
+        assert 'in progress' not in previous.splitlines()[0]
+
+    def test_the_current_week_reached_its_limit(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        line = _line_with(current, 'Limit:')
+        assert 'reached its weekly limit at' in line
+        hours_before = float(line.split(', ')[-1].split(' h before the reset')[0])
+        assert 0 < hours_before < 7 * 24
+
+    def test_the_previous_week_did_not_and_shows_weighted_spend(self, fleet_report):
+        previous = _weeks(fleet_report.stdout)[0]
+        line = _line_with(previous, 'Limit:')
+        assert 'not reached' in line
+        assert '$20.00' in line
+        assert '$2,190' in line
+        assert 'estimate' in line
+        assert 'omits consumers that record no spend' in line
+
+    def test_whole_week_spend_on_the_reserve_by_project(self, fleet_report):
+        previous, current = _weeks(fleet_report.stdout)
+        assert '$15.00' in _line_with(previous, 'alpha: 2 calls')
+        assert '$4.00' in _line_with(current, 'alpha: 1 call,')
+
+    def test_the_current_week_lists_cap_banner_resets_and_drift(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        observed = report.when(fleet.next_reset + timedelta(hours=1))
+        assert observed in _line_with(current, 'Cap banners on max-h:')
+        drift = _line_with(current, 'drift: configured')
+        assert report.when(fleet.next_reset) in drift
+        assert observed in drift
+        assert str(fleet.alpha) in drift
