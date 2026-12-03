@@ -141,8 +141,12 @@ edges), which no `delete_episode` produced.
 **(a) Cascade on delete, with upstream graphiti semantics.** Delete the edges
 whose first episode is the deleted one, and the entities only it mentions.
 - Affects every future delete. Had it been in force, it would have deleted
-  at most the absent class's 62 fully dangling edges: only those whose first
-  cited episode was the deleted one.
+  at most 72 edges: the absent class's 62 fully dangling edges, plus the 10
+  others that cite an absent uuid (9 partially dangling, and 1 fully dangling
+  edge that also cites a relocated uuid). Each one goes only if the deleted
+  episode was its first. Upstream deletes such an edge even when a later
+  episode survives. report.json sorts `missing` and `surviving`, so it cannot
+  tell which episode came first.
 - Cost: it destroys knowledge that is valid. esc-5603-1 deliberately kept the
   true edges of `fd103f5f`, and redaction exists because deleting
   `d12b0eb4` would have destroyed valid collateral. It is also irreversible.
