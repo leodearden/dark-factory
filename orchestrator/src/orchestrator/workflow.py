@@ -1056,6 +1056,15 @@ def classify_rebase_cohort(
 # away, while fresh nits far from the amendment are still filtered (task 2750).
 _AMENDMENT_DELTA_CONTEXT_LINES = 3
 
+# Merge-phase outcomes after which the branch is final although this workflow
+# does not run the finalise tail: a train member parked or absorbed by a
+# coalesced train (MERGE_DEFERRED), and a train tip whose group merge landed
+# (DONE, from TaskWorkflow._maybe_enqueue_group_merge).
+_BRANCH_FINAL_MERGE_OUTCOMES: frozenset[WorkflowOutcome] = frozenset({
+    WorkflowOutcome.MERGE_DEFERRED,
+    WorkflowOutcome.DONE,
+})
+
 # The most follow-up sessions one workflow run starts, each only to brief a
 # contested scope request no writer received
 # (TaskWorkflow._brief_contested_scope_drift).
@@ -4229,10 +4238,15 @@ class TaskWorkflow:
         can never return ``None`` (a ``None`` would make ``_drive`` fall through
         to PLAN). Eval mode (``self._worktree_external``) skips the merge into
         main but still runs the finalise tail, exactly as the inline tail did.
+        Once the branch is final the deferred review suggestions are flushed,
+        judged against the head the final review passed (task 8031).
         """
+        reviewed_head = await self._reviewed_head_or_unknown()
         # MERGE (skip for eval mode — no merge into main)
         if not self._worktree_external:
             _merge_result = await self._run_merge_phase(branch_name)
+            if _merge_result in _BRANCH_FINAL_MERGE_OUTCOMES:
+                await self._flush_deferred_suggestions(reviewed_head)
             if _merge_result is not None:
                 return _merge_result
 
@@ -4258,11 +4272,35 @@ class TaskWorkflow:
                 f'Task {self.task_id}: completion memory write failed '
                 f'(non-fatal): {e}'
             )
+        await self._flush_deferred_suggestions(reviewed_head)
         # Info leftovers are the exit finalizer's (_disposition_info_l0s), not a steward's.
         if self._pending_steward_l0s():
             await self._ensure_steward_started()
         await self._await_steward_completion(escalation_id=None, skip_if_idle=True)
         return await self._finalise_merged_done()
+
+    async def _reviewed_head_or_unknown(self) -> str:
+        """The HEAD the final review passed, or ``''`` (unknown, so the flush files) when git cannot even start."""
+        try:
+            return await self._get_head_commit()
+        except OSError as exc:
+            logger.warning(
+                'Task %s: could not read the reviewed HEAD before the merge; '
+                'deferred review suggestions will be judged without it: %s',
+                self.task_id, exc,
+            )
+            return ''
+
+    async def _flush_deferred_suggestions(self, reviewed_head: str) -> None:
+        """Route the deferred review suggestions, never blocking the DONE tail or the train hand-off."""
+        try:
+            await self._route_deferred_review_suggestions(reviewed_head)
+        except Exception:
+            logger.warning(
+                'Task %s: flushing the deferred review suggestions failed; the '
+                'queue stays on disk',
+                self.task_id, exc_info=True,
+            )
 
     async def _resume_merge_retry_if_pending(
         self, branch_name: str,
