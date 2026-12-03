@@ -43,8 +43,7 @@ BlobPair = tuple[str | None, str | None]
 
 async def read_tree_delta(repo: Path, base: str, head: str) -> tuple[ChangedPath, ...] | None:
     """Every path that differs between *base* and *head*, renames split into a deletion and an addition; None when git cannot say."""
-    out = await _git_stdout(repo, ['diff', '--raw', '--no-renames', '--no-color', '-z', base, head])
-    return None if out is None else _parse_raw_delta(out)
+    return await _read_delta(repo, base, head)
 
 
 async def read_head(repo: Path) -> str | None:
@@ -87,9 +86,11 @@ async def classify_branch_change(
 async def classify_branch_docs_change(
     repo: Path, main_ref: str, branch_ref: str, docs_paths: Sequence[str],
 ) -> GateClassification:
-    """Whether *branch_ref*'s own change is docs only (class A), reading no blob: DOCS, or FULL with the miss."""
-    merge_base = await _merge_base(repo, main_ref, branch_ref)
-    delta = None if merge_base is None else await read_tree_delta(repo, merge_base, branch_ref)
+    """Whether *branch_ref*'s own change is docs only (class A), reading no blob: DOCS, or FULL with the miss.
+
+    One git read, the three-dot diff from the merge base: intake runs this on every enqueue.
+    """
+    delta = await _read_delta(repo, f'{main_ref}...{branch_ref}')
     if delta is None:
         return full_gate(MissReason.DELTA_UNREADABLE)
     return classify_docs_change(delta, docs_paths)
@@ -127,6 +128,11 @@ async def train_exclusions(
     if excluded:
         logger.info('narrow gate: %s stay off any merge train', sorted(excluded))
     return excluded
+
+
+async def _read_delta(repo: Path, *revisions: str) -> tuple[ChangedPath, ...] | None:
+    out = await _git_stdout(repo, ['diff', '--raw', '--no-renames', '--no-color', '-z', *revisions])
+    return None if out is None else _parse_raw_delta(out)
 
 
 async def _merge_base(repo: Path, main_ref: str, branch_ref: str) -> str | None:
