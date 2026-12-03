@@ -53,5 +53,7 @@ def test_an_absent_identity_field_is_noted_blank(absent):
 def test_an_unfiled_suggestion_is_frozen():
     unfiled = UnfiledSuggestion(review_issue('alpha'), NotFiledReason.REWRITTEN_SINCE_RAISED)
 
-    with pytest.raises(dataclasses.FrozenInstanceError):
-        unfiled.reason = NotFiledReason.COMMIT_MESSAGE  # type: ignore[misc]
+    pytest.raises(
+        dataclasses.FrozenInstanceError,
+        setattr, unfiled, 'reason', NotFiledReason.COMMIT_MESSAGE,
+    )

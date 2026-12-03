@@ -73,22 +73,26 @@ def _non_blocking(suggestions: list[dict]):
 _HEAD = 'head-at-cap'
 
 
-def _spy_on_deferral(wf: TaskWorkflow) -> list[SuggestionDisposition]:
+def _spy_on_deferral(
+    wf: TaskWorkflow, monkeypatch: pytest.MonkeyPatch,
+) -> list[SuggestionDisposition]:
     """Record what the REAL ``_defer_review_suggestions`` reports, raising at HEAD ``_HEAD``."""
     dispositions: list[SuggestionDisposition] = []
     real_defer = wf._defer_review_suggestions
-    wf._get_head_commit = AsyncMock(return_value=_HEAD)  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_get_head_commit', AsyncMock(return_value=_HEAD))
 
     async def spy(reviews):
         disposition = await real_defer(reviews)
         dispositions.append(disposition)
         return disposition
 
-    wf._defer_review_suggestions = spy  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_defer_review_suggestions', spy)
     return dispositions
 
 
-async def test_defers_then_escalates_with_the_reported_disposition(tmp_path: Path):
+async def test_defers_then_escalates_with_the_reported_disposition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     wf = _make_cap_workflow(tmp_path)
     reviews = _blocking([review_issue('s1')])
     wf._review = AsyncMock(return_value=reviews)  # type: ignore[method-assign]
@@ -98,7 +102,7 @@ async def test_defers_then_escalates_with_the_reported_disposition(tmp_path: Pat
     escalate = MagicMock()
     manager.attach_mock(defer, 'defer')
     manager.attach_mock(escalate, 'escalate')
-    wf._defer_review_suggestions = defer  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_defer_review_suggestions', defer)
     wf._route_review_suggestions_to_curator = route  # type: ignore[method-assign]
     wf._escalate_review_issues = escalate  # type: ignore[method-assign]
 
@@ -128,13 +132,15 @@ async def test_no_suggestions_escalates_with_none(tmp_path: Path):
     )
 
 
-async def test_deferral_failure_still_files_the_escalation(tmp_path: Path, caplog):
+async def test_deferral_failure_still_files_the_escalation(
+    tmp_path: Path, caplog, monkeypatch: pytest.MonkeyPatch,
+):
     wf = _make_cap_workflow(tmp_path)
     reviews = _blocking([review_issue('s1')])
     wf._review = AsyncMock(return_value=reviews)  # type: ignore[method-assign]
-    wf._defer_review_suggestions = AsyncMock(  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_defer_review_suggestions', AsyncMock(
         side_effect=TypeError('not JSON serializable'),
-    )
+    ))
     escalate = MagicMock()
     wf._escalate_review_issues = escalate  # type: ignore[method-assign]
 
@@ -155,7 +161,9 @@ async def test_deferral_failure_still_files_the_escalation(tmp_path: Path, caplo
     )
 
 
-async def test_esc_4223_1_shape_one_blocking_eight_suggestions(tmp_path: Path):
+async def test_esc_4223_1_shape_one_blocking_eight_suggestions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     """The shape of esc-4223-1: the stored escalation counted 8 suggestions and
     carried none of them, and none reached the curator.  Now the escalation
     carries all 8, the cap exit defers them, and the merge-time flush files each
@@ -165,7 +173,7 @@ async def test_esc_4223_1_shape_one_blocking_eight_suggestions(tmp_path: Path):
 
     with StubMcpServer(stateful=False, payload={'ticket': 'tkt_X'}) as server:
         wf = _make_cap_workflow(tmp_path, escalation_queue=queue, mcp_url=server.url)
-        _spy_on_deferral(wf)
+        _spy_on_deferral(wf, monkeypatch)
         wf._review = AsyncMock(return_value=_blocking(suggestions))  # type: ignore[method-assign]
         outcome = await wf._execute_verify_review_loop()
         assert not server.tool_call_arguments('submit_task')
@@ -190,7 +198,9 @@ async def test_esc_4223_1_shape_one_blocking_eight_suggestions(tmp_path: Path):
     assert len({m['suggestion_hash'] for m in metadata}) == 8
 
 
-async def test_refused_submissions_at_the_flush_are_undelivered(tmp_path: Path):
+async def test_refused_submissions_at_the_flush_are_undelivered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     """A submit_task the server refused holds no ticket: the flush says undelivered and
     files the refused suggestions for steward triage, since nothing retries the flush."""
     queue = EscalationQueue(tmp_path / 'esc')
@@ -199,7 +209,7 @@ async def test_refused_submissions_at_the_flush_are_undelivered(tmp_path: Path):
 
     with StubMcpServer(stateful=False, payload=refusal) as server:
         wf = _make_cap_workflow(tmp_path, escalation_queue=queue, mcp_url=server.url)
-        _spy_on_deferral(wf)
+        _spy_on_deferral(wf, monkeypatch)
         with patch.object(wf, '_review', AsyncMock(return_value=_blocking(suggestions))):
             outcome = await wf._execute_verify_review_loop()
         flushed = await wf._route_deferred_review_suggestions(ReviewedTip(_HEAD, ''))
@@ -217,12 +227,14 @@ async def test_refused_submissions_at_the_flush_are_undelivered(tmp_path: Path):
         assert suggestion['description'] in miss.detail
 
 
-async def test_same_instance_identical_reentry_is_filed_once_at_the_flush(tmp_path: Path):
+async def test_same_instance_identical_reentry_is_filed_once_at_the_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     wf = _make_cap_workflow(tmp_path)
     wf._review = AsyncMock(  # type: ignore[method-assign]
         side_effect=[_blocking([review_issue('s1')]), _blocking([review_issue('s1')])],
     )
-    dispositions = _spy_on_deferral(wf)
+    dispositions = _spy_on_deferral(wf, monkeypatch)
 
     delivered = SubmitBatchResult(outcomes=(SubmitOutcome(title='s1', ticket='tkt_X'),))
 
@@ -240,7 +252,9 @@ async def test_same_instance_identical_reentry_is_filed_once_at_the_flush(tmp_pa
     assert len(post.await_args.args[0]) == 1
 
 
-async def test_blocking_then_done_reentry_files_each_suggestion_once(tmp_path: Path):
+async def test_blocking_then_done_reentry_files_each_suggestion_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     """After an unblock the re-review passes and re-raises b beside a new c.
 
     Both exits defer; the flush collapses the queue to one entry per
@@ -251,7 +265,7 @@ async def test_blocking_then_done_reentry_files_each_suggestion_once(tmp_path: P
     """
     a, b, c = review_issue('s1'), review_issue('s2'), review_issue('s3')
     wf = _make_cap_workflow(tmp_path)
-    _spy_on_deferral(wf)
+    _spy_on_deferral(wf, monkeypatch)
     wf._review = AsyncMock(  # type: ignore[method-assign]
         side_effect=[_blocking([a, b]), _non_blocking([dict(b), c])],
     )
@@ -277,7 +291,9 @@ async def test_blocking_then_done_reentry_files_each_suggestion_once(tmp_path: P
     ]
 
 
-async def test_post_amendment_cap_exit_applies_amendment_delta_scope(tmp_path: Path):
+async def test_post_amendment_cap_exit_applies_amendment_delta_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     """After an amendment round the cap exit scopes to the amendment delta,
     as the DONE exit does: out-of-delta suggestions are deferred on their own,
     and the escalation inlines (and counts) only the in-delta ones.
@@ -302,7 +318,7 @@ async def test_post_amendment_cap_exit_applies_amendment_delta_scope(tmp_path: P
         return_value={'src/a.py': [(1, 50)]},
     )
     defer = AsyncMock(return_value=SuggestionDisposition.DEFERRED)
-    wf._defer_review_suggestions = defer  # type: ignore[method-assign]
+    monkeypatch.setattr(wf, '_defer_review_suggestions', defer)
 
     outcome = await wf._execute_verify_review_loop()
 

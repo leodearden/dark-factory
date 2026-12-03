@@ -938,7 +938,7 @@ class TestDoneBranchCallSiteViaWorkflow:
         ([], 0, 1),
     ])
     async def test_done_branch_routing_via_real_workflow(
-        self, tmp_path, suggestions, route_n, write_n
+        self, tmp_path, monkeypatch, suggestions, route_n, write_n
     ):
         """DONE-branch call site: deferral vs memory routing.
 
@@ -963,7 +963,7 @@ class TestDoneBranchCallSiteViaWorkflow:
         defer_mock = AsyncMock(return_value=SuggestionDisposition.DEFERRED)
         route_mock = AsyncMock()
         write_mock = AsyncMock()
-        wf._defer_review_suggestions = defer_mock  # type: ignore[method-assign]
+        monkeypatch.setattr(wf, '_defer_review_suggestions', defer_mock)
         wf._route_review_suggestions_to_curator = route_mock  # type: ignore[method-assign]
         wf._write_suggestions_to_memory = write_mock  # type: ignore[method-assign]
 
