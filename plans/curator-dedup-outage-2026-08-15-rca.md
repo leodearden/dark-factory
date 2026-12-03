@@ -237,7 +237,9 @@ ticket. The streak alarm would have fired at the 5th ticket, which resolved at
   **blocking** `infra_issue` whose detail lists `top_create_reasons`. The 10th
   window ticket resolved at 2026-08-15T12:56:49Z, so the escalation would have
   queued by ~12:58Z, 29 minutes before the first victim ticket at 13:26:49Z.
-  Whether anyone would have acted in time is unknowable.
+  Whether anyone would have acted in time is unknowable. Task 11620 replaced
+  this signature with a fail-open share and made its re-file decision
+  durable; see §10.
 
 **Detector back-test.** The back-test below runs the production predicate,
 `ticket_janitor.py::is_dedup_outage`, with the shipped defaults. It scores every
@@ -316,10 +318,12 @@ print('after 08-19:', sum(x >= datetime(2026, 8, 19, tzinfo=UTC) for ts in fires
 - **A raising invocation still writes no ledger row.** A missing binary or
   all-accounts-capped raises before `invoke_with_cap_retry` reaches its write,
   so the ledger's silence is itself the signal. The tickets.db signature
-  detector is the backstop for that case.
+  detector is the backstop for that case. (Since §10, a raising call defers
+  instead of creating, so the curation-backlog record is that backstop.)
 - **Any `combined` counts as health.** That includes the deterministic
   `idempotency_hit` (118 ever) and `candidate_key_collision` (26 ever). A
   window holding one such combine among LLM-less creates would not fire.
+  Retired by task 11620: the signature no longer reads `combined`; see §10.
 - **Low-volume projects are invisible to the detector.** A project filing fewer
   than 10 tickets per 6h never trips it: reify filed 5 tickets over 08-15..08-17
   and never fired. 4448's 5-curation streak is the guard there.
@@ -328,6 +332,8 @@ print('after 08-19:', sum(x >= datetime(2026, 8, 19, tzinfo=UTC) for ts in fires
 - **The detector is not wired while `curator.enabled` is false.** A
   deliberately disabled curator produces the signature itself, so wiring it
   would page every window (`server/main.py::_dedup_outage_detector_config`).
+  Under §10's signature it no longer would: a disabled curator's creates
+  carry no fail-open mode.
   A curator disabled by mistake therefore raises no alarm here; its tickets
   still read `create: curator-unavailable: disabled`.
 - **The ledger exists only while `usage_cap.enabled`.** Without it,
@@ -336,4 +342,210 @@ print('after 08-19:', sum(x >= datetime(2026, 8, 19, tzinfo=UTC) for ts in fires
 - **Both alarms' state resets on restart.** The detector's rate limit and
   4448's streak live in process memory. The detector re-derives its evidence
   from tickets.db on each tick, so a restart costs at most one duplicate
-  escalation; the streak restarts its count.
+  escalation; the streak restarts its count. The detector's re-file state is
+  now durable in tickets.db (task 11620, §10), so a restart no longer
+  re-files; 4448's streak still restarts its count.
+- **A filing the store cannot record is filed again.** The janitor records a
+  dedup-outage filing only after its escalation is submitted
+  (`ticket_janitor.py::TicketJanitor._check_project_dedup_outage`). While
+  tickets.db refuses that write, every tick files another blocking record for
+  the same signature, and logs at ERROR the id of each record it could not
+  record (task 11620).
+
+## 10. Recalibration (task 11620, 2026-12-01)
+
+**The false firings.** Measured 2026-12-03, read-only, with the script below:
+every project, each hour boundary from 2026-10-09T12:00Z to 2026-12-01T00:00Z,
+over the preceding 6h. §7's predicate fired in **19** hours, every one with
+**0** fail-open creates and medians of 6.6-14.2s:
+
+| project | firing hours (UTC) | resolved | median |
+|---|---|---|---|
+| dark_factory | 11-16T22, 11-16T23, 11-17T00, 11-17T01 (4) | 12-15 | 8.0-8.5s |
+| reify | 11-20T03 (esc-task-curator-32); 11-24T12, 11-24T13 (esc-task-curator-33); 11-26T05 (4) | 15-22 | 10.7-14.2s |
+| scoping_intake | 11-26T08..13 (6) | 11-18 | 8.4-9.2s |
+| solar_challenge | 11-19T17 (1) | 10 | 13.8s |
+| stream_touch | 11-23T20, 11-23T21; 11-28T22, 11-28T23 (4) | 12-16 | 6.6-9.4s |
+
+Each window was a burst of reasoned creates ("No pool task covers …") that a
+model judged quickly. The rate limit lived in process memory, so a restart
+re-filed: esc-task-curator-33 closed benign at 11:55Z on 11-24, the service
+restarted at 12:02Z, and esc-ticket-janitor-37 refiled identical numbers at
+12:03Z.
+
+**Why the latency arm is retired.**
+
+- Healthy medians reach 6.6s (stream_touch, 11-28) against the 08-15 outage's
+  3.0-4.7s daily means (§3), so no latency bound keeps a margin on both sides.
+- A raising LLM call no longer creates. `TaskCurator._failure_decision` defers
+  it as `DeferReason.LLM_FAILED`, and only a zero-output hang creates. So the
+  08-15 fault, a missing `claude` binary, today parks its tickets, and after
+  two deferrals the curation-backlog escalation files a BLOCKING
+  nothing-curated record (`curation_deferral.py::backlog_severity`). It no
+  longer produces fast creates at all.
+
+**Why `combined == 0` is dropped.** §9 records that a deterministic combine
+(`idempotency_hit`, `candidate_key_collision`) masks a real outage. A fail-open
+share measures the outage directly, whatever else resolves beside it.
+
+**The new signature.** Every created ticket records how it came to exist with
+no curator verdict behind it, in `tickets.fail_open_mode`
+(`ticket_store.py::FailOpenMode`). `task_interceptor.py::_fail_open_mode_landed`
+writes it from the curator's structured classification:
+
+- `zero-output-hang`: `CuratorDecision.degraded_by_zot`;
+- `degraded-decision`: any other `CuratorDecision.degraded` create;
+- `no-curator-decision`: a submission with no title. A live curator cannot
+  read it (`TaskInterceptor._build_candidate` builds no candidate), so it is
+  never asked to judge, and nothing dedupes the ticket. It counts toward the
+  share on purpose: a window where they reach it means some caller is filing
+  past dedup, and the record names the mode, so an operator will not read it
+  as a curator fault. tickets.db holds one such create ever (dark_factory,
+  2026-10-20T20:21Z; read-only query, 2026-12-03);
+- `curator-unavailable`: no curator existed (closed, construction failed,
+  unknown). A curator disabled by config is not failing, so its creates
+  record no mode.
+
+`ticket_janitor.py::is_dedup_outage` fires when at least `min_samples` (10)
+tickets resolved in the window and at least `min_fail_open_share` (0.5) of
+them are fail-open (config `curator.janitor.dedup_outage`). Over the same span
+it fired in **0** hours. The highest fail-open share in any window of at least
+10 tickets was **15.4%**: dark_factory, 2 of 13, in the window ending
+2026-10-12T18:00Z (one `llm-error-escalated` and one `all-accounts-capped`
+create).
+
+**The 08-15 outage.** Its tickets carry NULL reasons in tickets.db, because the
+column was not yet written (§6), so the back-test proxy cannot score them.
+§7 says each would have read `create: llm-failed: …`, a fail-open create. The
+window at the 10th ticket (2026-08-15T12:56:49Z) holds 10 resolved and 0
+combined, so its share is 1.0, and the new predicate fires at that ticket,
+exactly as the old one did. Today the same fault parks instead, as above.
+
+**Alternatives rejected.**
+
+- A lower latency bound: no margin, as above.
+- Judging whether create reasons look degenerate: a parser of free-text
+  justifications, where the structured `degraded` / `degraded_by_zot` fields
+  already exist.
+- Excluding "parent in progress" creates: it patches one burst shape, and any
+  other burst of reasoned creates trips the same latency signature.
+
+**The durable re-file rule.** The janitor records its last filing per project
+in tickets.db (`dedup_outage_filings`, through
+`TicketStore.record_dedup_outage_filing`). Neither a restart nor closing the
+record, benign or actionable, refiles a reported signature.
+`ticket_janitor.py::dedup_outage_evidence_start` re-arms it only on:
+
+- window turnover, when the filing predates the window;
+- a fail-open mode the filing did not name;
+- a model-verdict combine resolved after the filing, which shows the curator
+  recovered. The signature must then hold on the tickets resolved since that
+  combine alone, and the refile's `evidence_since` names that start.
+
+A deterministic combine proves no recovery and re-arms nothing.
+
+<details><summary>Back-test script (read-only; run from a worktree carrying task 11620 with <code>uv run --project fused-memory python -I backtest.py data/reconciliation/tickets.db 2026-10-09T12:00:00+00:00 2026-12-01T00:00:00+00:00</code>)</summary>
+
+Rows resolved before task 11620 carry no `fail_open_mode`, so the script
+scores them by their create-reason label instead (`_PROXY_LABELS`). That
+proxy is a back-test device only, never production logic. It lists the
+justifications of the `degraded=True` create arms, plus the historical
+fail-open labels `llm-failed`, `corpus-failed` and `all-accounts-capped`,
+which created before parking existed. `invalid-target` is a pool-state veto
+(`degraded=False`) and `combine-failed` / `drop-failed` are fall-throughs of a
+judged decision, so neither is fail-open.
+
+```python
+import sqlite3, statistics, sys
+from collections import defaultdict
+from datetime import datetime, timedelta
+
+from fused_memory.config.schema import DedupOutageDetectorConfig
+from fused_memory.middleware.ticket_janitor import is_dedup_outage
+from fused_memory.middleware.ticket_store import DedupHealth, FailOpenMode
+
+# BACK-TEST PROXY ONLY, never production logic: rows resolved before task 11620
+# carry no fail_open_mode, so their create-reason label stands in for it.
+_PROXY_LABELS = {
+    FailOpenMode.ZERO_OUTPUT_HANG: ('llm-error-escalated', 'curator-failed:', 'zero-output-breaker-open'),
+    FailOpenMode.DEGRADED_DECISION: (
+        'llm-failed', 'corpus-failed', 'all-accounts-capped', 'parse-failed', 'invalid-action',
+        'ambiguous-', 'missing-target',
+        'combine-missing-rewrite', 'rewrite-parse-failed', 'rewrite-empty-title-or-details',
+        'batch-item-missing', 'batch-item-parse-failed', 'batch-cycle', 'batch-target-out-of-range',
+        'batch-sibling-failed', 'batch-target-not-create',
+    ),
+    FailOpenMode.NO_CURATOR_DECISION: ('no-curator-decision',),
+    FailOpenMode.CURATOR_UNAVAILABLE: (
+        'curator-unavailable: closed', 'curator-unavailable: construction-failed', 'curator-unavailable: unknown',
+    ),
+}
+
+
+def mode_of(status, reason, stored_mode):
+    if stored_mode is not None:
+        return FailOpenMode(stored_mode)
+    if status != 'created' or not reason:
+        return None
+    label = reason.removeprefix('create: ')
+    return next((m for m, prefixes in _PROXY_LABELS.items() if label.startswith(prefixes)), None)
+
+
+def health(sel):
+    modes = [x['mode'] for x in sel if x['mode'] is not None]
+    combines = [x['resolved'] for x in sel if x['status'] == 'combined' and x['model_verdict']]
+    return DedupHealth(
+        resolved=len(sel), combined=sum(x['status'] == 'combined' for x in sel),
+        fail_open=len(modes), fail_open_modes=frozenset(modes),
+        last_model_combine_at=max(combines, default=None),
+        median_resolve_seconds=statistics.median(x['latency'] for x in sel) if sel else None,
+        top_create_reasons=(),
+    )
+
+
+def retired_predicate(h):  # task 4718's predicate, for comparison
+    return h.resolved >= 10 and h.combined == 0 and h.median_resolve_seconds <= 15.0
+
+
+db, start, end = sys.argv[1], datetime.fromisoformat(sys.argv[2]), datetime.fromisoformat(sys.argv[3])
+cfg = DedupOutageDetectorConfig()
+con = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+con.row_factory = sqlite3.Row
+by_pid = defaultdict(list)
+for row in con.execute(
+        "SELECT * FROM tickets WHERE resolved_at IS NOT NULL AND status IN ('created','combined')"):
+    keys = row.keys()
+    resolved = datetime.fromisoformat(row['resolved_at'])
+    by_pid[row['project_id']].append({
+        'resolved': resolved, 'status': row['status'],
+        'latency': (resolved - datetime.fromisoformat(row['created_at'])).total_seconds(),
+        'model_verdict': bool(row['model_verdict']) if 'model_verdict' in keys else False,
+        'mode': mode_of(row['status'], row['reason'],
+                        row['fail_open_mode'] if 'fail_open_mode' in keys else None),
+    })
+window = timedelta(seconds=cfg.window_seconds)
+old, new, top = defaultdict(list), defaultdict(list), (0.0, None)
+t = start
+while t <= end:
+    for pid, items in by_pid.items():
+        sel = [x for x in items if t - window <= x['resolved'] < t]
+        if not sel:
+            continue
+        h = health(sel)
+        if retired_predicate(h):
+            old[pid].append((t, h))
+        if is_dedup_outage(h, cfg):
+            new[pid].append((t, h))
+        elif h.resolved >= cfg.min_samples and h.fail_open / h.resolved > top[0]:
+            top = (h.fail_open / h.resolved, (pid, t.isoformat(), h.fail_open, h.resolved))
+    t += timedelta(hours=1)
+for label, fires in (('retired predicate', old), ('fail-open predicate', new)):
+    print(f'{label}: {sum(len(v) for v in fires.values())} firing hours')
+    for pid, hits in sorted(fires.items()):
+        for t, h in hits:
+            print(f'  {pid} {t.isoformat()} resolved={h.resolved} combined={h.combined} '
+                  f'fail_open={h.fail_open} median={h.median_resolve_seconds:.1f}s')
+print('highest non-firing fail-open share over >= min_samples:', top)
+```
+
+</details>

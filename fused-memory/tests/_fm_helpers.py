@@ -50,6 +50,7 @@ from fused_memory.backends.llm_token_usage import measure_llm_tokens
 from fused_memory.services.durable_queue import WORKER_TASK_NAME_PREFIX, DurableWriteQueue
 
 if TYPE_CHECKING:
+    from fused_memory.middleware.ticket_store import FailOpenMode
     from fused_memory.services.memory_service import MemoryService
 
 # Constants for the process lifetime — lifted out of pydantic_spec (task 1426)
@@ -1516,6 +1517,7 @@ async def seed_resolved_ticket(
     resolved_at: datetime,
     reason: str | None = None,
     model_verdict: bool = False,
+    fail_open_mode: 'FailOpenMode | None' = None,
 ) -> str:
     """Submit and resolve one ticket, then pin its age and resolve latency.
 
@@ -1528,6 +1530,7 @@ async def seed_resolved_ticket(
     ticket_id = await store.submit(project_id, '{}')
     await store.mark_resolved(
         ticket_id, status=status, task_id='1', reason=reason, model_verdict=model_verdict,
+        fail_open_mode=fail_open_mode,
     )
     created_at = resolved_at - timedelta(seconds=latency_s)
     async with aiosqlite.connect(str(db_path), timeout=5) as db:

@@ -14,14 +14,23 @@ any reason, and ``last_defer_error`` is the latest deferral's scrubbed error.
 All of them survive the requeue. A parked ticket has no terminal bound: it
 waits for a verdict.
 
+A resolved row's ``model_verdict`` records that a model verdict put it where it
+landed; a ``created`` row's ``fail_open_mode`` records the :class:`FailOpenMode`
+of a create that no curator verdict stands behind.
+
 A ``pending`` row whose worker is gone (a restart, or a dead worker) is
 recovered by one rule: one already deferred (``attempts > 0``) is re-parked,
 due now; one never deferred is failed. A restart also makes every parked row
 due now.
+
+A second table, ``dedup_outage_filings``, holds the ticket janitor's last
+dedup-outage filing per project (:class:`DedupOutageFiling`), so a restart
+cannot re-file what it already reported.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 import statistics
@@ -68,6 +77,19 @@ TERMINAL_TICKET_STATUSES: Final = frozenset(TicketStatus) - OPEN_TICKET_STATUSES
 TASK_LANDED_STATUSES: Final = (TicketStatus.CREATED, TicketStatus.COMBINED)
 
 
+class FailOpenMode(StrEnum):
+    """How a created ticket came to exist with no curator verdict behind it.
+
+    ``NO_CURATOR_DECISION`` is a submission with no title: a live curator cannot
+    read it, so it is never asked to judge, and nothing dedupes it.
+    """
+
+    ZERO_OUTPUT_HANG = 'zero-output-hang'
+    DEGRADED_DECISION = 'degraded-decision'
+    NO_CURATOR_DECISION = 'no-curator-decision'
+    CURATOR_UNAVAILABLE = 'curator-unavailable'
+
+
 class ResolveReason(StrEnum):
     """A reason resolve_ticket answers with that no ticket row carries."""
 
@@ -80,12 +102,40 @@ class ResolveReason(StrEnum):
 
 @dataclass(frozen=True)
 class DedupHealth:
-    """One project's curator verdicts over a window (see :meth:`TicketStore.dedup_health`)."""
+    """One project's curator verdicts over a window (see :meth:`TicketStore.dedup_health`).
+
+    ``fail_open`` counts the created tickets with no curator verdict behind
+    them, and ``fail_open_modes`` names their :class:`FailOpenMode` families.
+    """
 
     resolved: int
     combined: int
+    fail_open: int
+    fail_open_modes: frozenset[FailOpenMode]
+    last_model_combine_at: datetime | None
     median_resolve_seconds: float | None
     top_create_reasons: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
+class DedupOutageFiling:
+    """The janitor's durable memory of the dedup-outage signature it last reported for a project."""
+
+    filed_at: datetime
+    fail_open_modes: frozenset[FailOpenMode]
+    escalation_id: str
+
+    def __post_init__(self) -> None:
+        if self.filed_at.tzinfo is None or self.filed_at.utcoffset() is None:
+            raise ValueError(
+                f'DedupOutageFiling.filed_at must be timezone-aware, got naive '
+                f'{self.filed_at.isoformat()} for {self.escalation_id}'
+            )
+        if not self.fail_open_modes:
+            raise ValueError(
+                f'DedupOutageFiling.fail_open_modes must name at least one fail-open mode, '
+                f'got none for {self.escalation_id}: only a fail-open signature is ever filed'
+            )
 
 
 @dataclass(frozen=True)
@@ -166,7 +216,15 @@ CREATE TABLE IF NOT EXISTS tickets (
     reason_first_deferred_at TEXT,
     last_deferred_at TEXT,
     first_deferred_at TEXT,
-    model_verdict INTEGER NOT NULL DEFAULT 0
+    model_verdict INTEGER NOT NULL DEFAULT 0,
+    fail_open_mode TEXT
+);
+
+CREATE TABLE IF NOT EXISTS dedup_outage_filings (
+    project_id      TEXT PRIMARY KEY,
+    filed_at        TEXT NOT NULL,
+    fail_open_modes TEXT NOT NULL,
+    escalation_id   TEXT NOT NULL
 );
 """
 
@@ -191,7 +249,7 @@ CREATE INDEX IF NOT EXISTS ix_tickets_status_next_attempt
 # janitor tick per project, so ``ix_tickets_project_status_resolved`` keeps
 # its cost bounded by the window rather than by the unpruned table.
 DEDUP_HEALTH_SQL = f"""
-SELECT status, reason, created_at, resolved_at FROM tickets
+SELECT status, reason, created_at, resolved_at, fail_open_mode, model_verdict FROM tickets
 WHERE project_id = ? AND status IN ({', '.join('?' * len(TASK_LANDED_STATUSES))})
   AND resolved_at IS NOT NULL AND resolved_at >= ?
 """
@@ -251,6 +309,7 @@ _CURATION_COLUMNS: Final = {
     'last_deferred_at': 'TEXT',
     'first_deferred_at': 'TEXT',
     'model_verdict': 'INTEGER NOT NULL DEFAULT 0',
+    'fail_open_mode': 'TEXT',
 }
 
 
@@ -410,6 +469,7 @@ class TicketStore:
         result_json: str | None = None,
         from_statuses: tuple[str, ...] = (TicketStatus.PENDING,),
         model_verdict: bool = False,
+        fail_open_mode: FailOpenMode | None = None,
     ) -> bool:
         """Update the ticket to a terminal status.
 
@@ -417,7 +477,9 @@ class TicketStore:
         double-resolve attempt returns ``False`` without clobbering the
         existing terminal data. *model_verdict* records that the ticket landed
         where a model verdict put it, so only a ``TASK_LANDED_STATUSES``
-        resolve may set it.
+        resolve may set it. *fail_open_mode* records how a ``created`` ticket
+        came to exist with no curator verdict behind it, so only a ``created``
+        resolve without a model verdict may set it.
         """
         if not from_statuses:
             raise ValueError('mark_resolved needs at least one status to resolve from')
@@ -427,17 +489,29 @@ class TicketStore:
                 f'{"/".join(TASK_LANDED_STATUSES)} resolve, got ticket {ticket_id} '
                 f'model_verdict={model_verdict!r} status={str(status)!r}'
             )
+        if fail_open_mode is not None and status != TicketStatus.CREATED:
+            raise ValueError(
+                f'mark_resolved: fail_open_mode may be set only on a '
+                f'{TicketStatus.CREATED} resolve, got ticket {ticket_id} '
+                f'fail_open_mode={str(fail_open_mode)!r} status={str(status)!r}'
+            )
+        if fail_open_mode is not None and model_verdict:
+            raise ValueError(
+                f'mark_resolved: a fail-open create has no model verdict behind it, got ticket '
+                f'{ticket_id} fail_open_mode={str(fail_open_mode)!r} model_verdict={model_verdict!r}'
+            )
         now = datetime.now(UTC).isoformat()
         async with self._require_access().write() as db:
             cursor = await db.execute(
                 f"""
                 UPDATE tickets
                 SET status = ?, task_id = ?, reason = ?, result_json = ?, resolved_at = ?,
-                    next_attempt_at = NULL, model_verdict = ?
+                    next_attempt_at = NULL, model_verdict = ?, fail_open_mode = ?
                 WHERE ticket_id = ? AND status IN ({_placeholders(from_statuses)})
                 """,
                 (
                     status, task_id, reason, result_json, now, int(model_verdict),
+                    None if fail_open_mode is None else fail_open_mode.value,
                     ticket_id, *from_statuses,
                 ),
             )
@@ -686,6 +760,12 @@ class TicketStore:
     async def dedup_health(self, project_id: str, *, since: datetime) -> DedupHealth:
         """Summarise ``created`` / ``combined`` verdicts resolved at or after *since*.
 
+        ``fail_open`` and ``fail_open_modes`` come from the rows'
+        ``fail_open_mode``; ``last_model_combine_at`` is the newest
+        ``resolved_at`` of a ``combined`` row a model verdict put there, so a
+        deterministic combine (an idempotency hit, say) counts in ``combined``
+        but never sets it.
+
         Latency is raw wall clock (``resolved_at - created_at``), so a verdict
         reached after parking counts its parked time. Pending and parked rows
         and ``failed`` / ``refused`` / ``cancelled`` rows are not curator dedup
@@ -696,6 +776,14 @@ class TicketStore:
             DEDUP_HEALTH_SQL,
             (project_id, *TASK_LANDED_STATUSES, since.isoformat()),
         )
+        fail_open_modes = [
+            FailOpenMode(row['fail_open_mode']) for row in rows if row['fail_open_mode'] is not None
+        ]
+        model_combine_times = [
+            datetime.fromisoformat(row['resolved_at'])
+            for row in rows
+            if row['status'] == TicketStatus.COMBINED and row['model_verdict'] == 1
+        ]
         latencies = [
             (
                 datetime.fromisoformat(row['resolved_at'])
@@ -709,8 +797,45 @@ class TicketStore:
         return DedupHealth(
             resolved=len(rows),
             combined=sum(1 for row in rows if row['status'] == TicketStatus.COMBINED),
+            fail_open=len(fail_open_modes),
+            fail_open_modes=frozenset(fail_open_modes),
+            last_model_combine_at=max(model_combine_times, default=None),
             median_resolve_seconds=statistics.median(latencies) if latencies else None,
             top_create_reasons=tuple(create_reasons.most_common(5)),
+        )
+
+    async def record_dedup_outage_filing(self, project_id: str, filing: DedupOutageFiling) -> None:
+        """Remember *filing* as the project's last dedup-outage filing, so a restart cannot re-file it."""
+        async with self._require_access().write() as db:
+            await db.execute(
+                """
+                INSERT INTO dedup_outage_filings (project_id, filed_at, fail_open_modes, escalation_id)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    filed_at = excluded.filed_at,
+                    fail_open_modes = excluded.fail_open_modes,
+                    escalation_id = excluded.escalation_id
+                """,
+                (
+                    project_id, _utc_iso(filing.filed_at),
+                    json.dumps(sorted(mode.value for mode in filing.fail_open_modes)),
+                    filing.escalation_id,
+                ),
+            )
+
+    async def last_dedup_outage_filing(self, project_id: str) -> DedupOutageFiling | None:
+        """Return the project's last dedup-outage filing, the janitor's memory of what it reported."""
+        row = await self._require_access().read_one(
+            'SELECT filed_at, fail_open_modes, escalation_id FROM dedup_outage_filings '
+            'WHERE project_id = ?',
+            (project_id,),
+        )
+        if row is None:
+            return None
+        return DedupOutageFiling(
+            filed_at=datetime.fromisoformat(row['filed_at']),
+            fail_open_modes=frozenset(FailOpenMode(mode) for mode in json.loads(row['fail_open_modes'])),
+            escalation_id=row['escalation_id'],
         )
 
     async def fetch_unescalated_failures(

@@ -14,6 +14,8 @@ from test_daemon_connect_consolidation import assert_connection_thread_is_daemon
 from fused_memory.middleware.curation_deferral import BacklogKind, CurationRetryPolicy, DeferReason
 from fused_memory.middleware.ticket_store import (
     CurationBacklog,
+    DedupOutageFiling,
+    FailOpenMode,
     OrphanedPendingRecovery,
     TicketStatus,
     TicketStore,
@@ -93,6 +95,7 @@ async def test_initialize_creates_schema_and_reinit_after_close_is_safe(tmp_path
             'last_deferred_at',
             'first_deferred_at',
             'model_verdict',
+            'fail_open_mode',
         }
         assert expected_columns == col_names, (
             f"Missing columns: {expected_columns - col_names}; "
@@ -265,7 +268,7 @@ async def test_get_returns_row_or_none(store):
         'task_id', 'reason', 'result_json', 'created_at', 'resolved_at',
         'expires_at', 'escalated_at', 'attempts', 'next_attempt_at', 'defer_reason',
         'last_defer_error', 'reason_attempts', 'reason_first_deferred_at', 'last_deferred_at',
-        'first_deferred_at', 'model_verdict',
+        'first_deferred_at', 'model_verdict', 'fail_open_mode',
     }
     assert expected_keys == set(row.keys())
     assert row['ticket_id'] == ticket_id
@@ -739,7 +742,8 @@ async def test_checkpoint_after_close_answers_unavailable(tmp_path):
 
 class TestDedupHealthWindow:
     """``TicketStore.dedup_health`` summarises one project's curator verdicts
-    over a window: resolved/combined counts, raw wall-clock median resolve
+    over a window: resolved/combined counts, the fail-open creates and their
+    modes, the newest model-verdict combine, raw wall-clock median resolve
     latency, and the most common create reasons as opaque strings.
     """
 
@@ -763,13 +767,15 @@ class TestDedupHealthWindow:
             await seed_resolved_ticket(
                 store, db_path, 'proj', status='created',
                 latency_s=1.5 + i * (1.5 / 19), resolved_at=now - timedelta(minutes=i + 1),
-                reason=self._OUTAGE_REASON,
+                reason=self._OUTAGE_REASON, fail_open_mode=FailOpenMode.DEGRADED_DECISION,
             )
 
         health = await store.dedup_health('proj', since=since)
 
         assert health.resolved == 20
         assert health.combined == 0
+        assert health.fail_open == 20
+        assert health.fail_open_modes == frozenset({FailOpenMode.DEGRADED_DECISION})
         assert health.median_resolve_seconds == pytest.approx(2.25, abs=1e-3)
         assert health.top_create_reasons == ((self._OUTAGE_REASON, 20),)
 
@@ -790,6 +796,7 @@ class TestDedupHealthWindow:
 
         assert health.resolved == 20
         assert health.combined == 5
+        assert health.fail_open == 0
         assert health.median_resolve_seconds is not None
         assert 60 <= health.median_resolve_seconds <= 180
         assert health.top_create_reasons == (('create: new work', 15),)
@@ -876,8 +883,87 @@ class TestDedupHealthWindow:
 
         assert health.resolved == 0
         assert health.combined == 0
+        assert health.fail_open == 0
+        assert health.fail_open_modes == frozenset()
+        assert health.last_model_combine_at is None
         assert health.median_resolve_seconds is None
         assert health.top_create_reasons == ()
+
+    @pytest.mark.asyncio
+    async def test_a_window_mixing_modes_reports_their_distinct_set(
+        self, store, db_path, now, since,
+    ):
+        seeded = (
+            [FailOpenMode.DEGRADED_DECISION] * 3 + [FailOpenMode.ZERO_OUTPUT_HANG] * 2 + [None] * 4
+        )
+        for mode in seeded:
+            await seed_resolved_ticket(
+                store, db_path, 'proj', status='created', latency_s=5.0,
+                resolved_at=now - timedelta(minutes=5), reason='create: x', fail_open_mode=mode,
+            )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.resolved == 9
+        assert health.fail_open == 5
+        assert health.fail_open_modes == frozenset(
+            {FailOpenMode.DEGRADED_DECISION, FailOpenMode.ZERO_OUTPUT_HANG},
+        )
+
+    @pytest.mark.asyncio
+    async def test_last_model_combine_at_is_the_newest_model_verdict_combine(
+        self, store, db_path, now, since,
+    ):
+        newest = now - timedelta(minutes=10)
+        for resolved_at in (now - timedelta(minutes=50), newest, now - timedelta(minutes=30)):
+            await seed_resolved_ticket(
+                store, db_path, 'proj', status='combined', latency_s=90.0,
+                resolved_at=resolved_at, reason='combine: same as 12', model_verdict=True,
+            )
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='created', latency_s=90.0,
+            resolved_at=now - timedelta(minutes=1), reason='create: new', model_verdict=True,
+        )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.last_model_combine_at == newest
+        assert health.last_model_combine_at.utcoffset() == timedelta(0)
+
+    @pytest.mark.asyncio
+    async def test_a_deterministic_combine_counts_but_is_no_model_combine(
+        self, store, db_path, now, since,
+    ):
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='combined', latency_s=0.5,
+            resolved_at=now - timedelta(minutes=5), reason='idempotency_hit',
+        )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.combined == 1
+        assert health.last_model_combine_at is None
+
+    @pytest.mark.asyncio
+    async def test_rows_before_since_contribute_no_fail_open_and_no_combine_time(
+        self, store, db_path, now, since,
+    ):
+        before = since - timedelta(minutes=1)
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='created', latency_s=2.0, resolved_at=before,
+            reason=self._OUTAGE_REASON, fail_open_mode=FailOpenMode.ZERO_OUTPUT_HANG,
+        )
+        await seed_resolved_ticket(
+            store, db_path, 'proj', status='combined', latency_s=90.0, resolved_at=before,
+            reason='combine: same as 12', model_verdict=True,
+        )
+
+        health = await store.dedup_health('proj', since=since)
+
+        assert health.resolved == 0
+        assert health.fail_open == 0
+        assert health.fail_open_modes == frozenset()
+        assert health.last_model_combine_at is None
 
     @pytest.mark.asyncio
     async def test_null_reason_buckets_as_unrecorded(self, store, db_path, now, since):
@@ -938,6 +1024,96 @@ class TestDedupHealthWindow:
         assert isinstance(health, DedupHealth)
         with pytest.raises(dataclasses.FrozenInstanceError):
             health.resolved = 1  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# dedup_outage_filings — the janitor's durable record of what it last reported
+# ---------------------------------------------------------------------------
+
+
+_FILED_AT = datetime(2026, 11, 24, 12, 3, 0, tzinfo=UTC)
+_BOTH_MODES = frozenset({FailOpenMode.DEGRADED_DECISION, FailOpenMode.ZERO_OUTPUT_HANG})
+
+
+class TestDedupOutageFilings:
+    @pytest.mark.asyncio
+    async def test_a_fresh_store_has_no_filing(self, store):
+        assert await store.last_dedup_outage_filing('proj') is None
+
+    @pytest.mark.asyncio
+    async def test_a_filing_round_trips(self, store):
+        filing = DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        )
+
+        await store.record_dedup_outage_filing('proj', filing)
+        read_back = await store.last_dedup_outage_filing('proj')
+
+        assert read_back == filing
+        assert read_back.filed_at.utcoffset() == timedelta(0)
+
+    @pytest.mark.asyncio
+    async def test_a_second_filing_replaces_the_first(self, store):
+        await store.record_dedup_outage_filing('proj', DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        ))
+        second = DedupOutageFiling(
+            filed_at=_FILED_AT + timedelta(hours=7),
+            fail_open_modes=frozenset({FailOpenMode.CURATOR_UNAVAILABLE}),
+            escalation_id='esc-ticket-janitor-9',
+        )
+
+        await store.record_dedup_outage_filing('proj', second)
+
+        assert await store.last_dedup_outage_filing('proj') == second
+
+    @pytest.mark.asyncio
+    async def test_a_filing_belongs_to_its_project_alone(self, store):
+        await store.record_dedup_outage_filing('a', DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        ))
+
+        assert await store.last_dedup_outage_filing('b') is None
+
+    @pytest.mark.asyncio
+    async def test_a_filing_survives_a_restart(self, tmp_path):
+        db_path = tmp_path / 'tickets.db'
+        filing = DedupOutageFiling(
+            filed_at=_FILED_AT, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+        )
+        first = TicketStore(db_path)
+        await first.initialize()
+        try:
+            await first.record_dedup_outage_filing('proj', filing)
+        finally:
+            await first.close()
+
+        restarted = TicketStore(db_path)
+        await restarted.initialize()
+        try:
+            assert await restarted.last_dedup_outage_filing('proj') == filing
+        finally:
+            await restarted.close()
+
+    def test_a_naive_filed_at_is_refused(self):
+        naive = datetime(2026, 11, 24, 12, 3, 0)
+
+        with pytest.raises(ValueError) as raised:
+            DedupOutageFiling(
+                filed_at=naive, fail_open_modes=_BOTH_MODES, escalation_id='esc-ticket-janitor-3',
+            )
+
+        assert naive.isoformat() in str(raised.value)
+
+    def test_a_filing_without_a_fail_open_mode_is_refused(self):
+        with pytest.raises(ValueError) as raised:
+            DedupOutageFiling(
+                filed_at=_FILED_AT, fail_open_modes=frozenset(),
+                escalation_id='esc-ticket-janitor-3',
+            )
+
+        assert 'fail_open_modes' in str(raised.value)
+        assert 'esc-ticket-janitor-3' in str(raised.value)
 
 
 # ---------------------------------------------------------------------------
@@ -1035,6 +1211,7 @@ class TestCurationParking:
             assert legacy['defer_reason'] is None
             assert _history(legacy) == (None, 0, None, None)
             assert legacy['model_verdict'] == 0
+            assert legacy['fail_open_mode'] is None
             assert await _park(store, 'tkt_legacy') == 1
         finally:
             await store.close()
@@ -1042,7 +1219,10 @@ class TestCurationParking:
         with sqlite3.connect(db_path) as conn:
             columns = {row[1] for row in conn.execute('PRAGMA table_info(tickets)')}
             indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-        assert {'attempts', 'next_attempt_at', 'defer_reason', 'model_verdict', *_HISTORY_COLUMNS} <= columns
+        assert {
+        'attempts', 'next_attempt_at', 'defer_reason', 'model_verdict', 'fail_open_mode',
+        *_HISTORY_COLUMNS,
+    } <= columns
         assert 'ix_tickets_status_next_attempt' in indexes
 
     @pytest.mark.asyncio
@@ -1394,6 +1574,61 @@ class TestModelVerdictColumn:
 
         assert 'model_verdict' in str(raised.value)
         assert status in str(raised.value)
+        assert (await store.get(tid))['status'] == TicketStatus.PENDING
+
+
+class TestFailOpenModeColumn:
+    def test_the_modes_are_the_four_fail_open_families(self):
+        assert {mode.name: mode.value for mode in FailOpenMode} == {
+            'ZERO_OUTPUT_HANG': 'zero-output-hang',
+            'DEGRADED_DECISION': 'degraded-decision',
+            'NO_CURATOR_DECISION': 'no-curator-decision',
+            'CURATOR_UNAVAILABLE': 'curator-unavailable',
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('mode', list(FailOpenMode), ids=lambda mode: mode.value)
+    async def test_a_created_resolve_persists_its_fail_open_mode(self, store, mode):
+        tid = await store.submit('p', '{}')
+
+        assert await store.mark_resolved(tid, status=TicketStatus.CREATED, task_id='7', fail_open_mode=mode)
+
+        assert (await store.get(tid))['fail_open_mode'] == mode.value
+
+    @pytest.mark.asyncio
+    async def test_a_resolve_without_a_mode_stores_null(self, store):
+        tid = await store.submit('p', '{}')
+
+        assert await store.mark_resolved(tid, status=TicketStatus.CREATED, task_id='7')
+
+        assert (await store.get(tid))['fail_open_mode'] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['combined', 'failed', 'refused', 'cancelled'])
+    async def test_a_resolve_that_created_nothing_refuses_a_fail_open_mode(self, store, status):
+        tid = await store.submit('p', '{}')
+
+        with pytest.raises(ValueError) as raised:
+            await store.mark_resolved(tid, status=status, fail_open_mode=FailOpenMode.DEGRADED_DECISION)
+
+        assert tid in str(raised.value)
+        assert status in str(raised.value)
+        assert FailOpenMode.DEGRADED_DECISION.value in str(raised.value)
+        assert (await store.get(tid))['status'] == TicketStatus.PENDING
+
+    @pytest.mark.asyncio
+    async def test_a_fail_open_mode_never_stands_beside_a_model_verdict(self, store):
+        tid = await store.submit('p', '{}')
+
+        with pytest.raises(ValueError) as raised:
+            await store.mark_resolved(
+                tid, status=TicketStatus.CREATED, task_id='7', model_verdict=True,
+                fail_open_mode=FailOpenMode.ZERO_OUTPUT_HANG,
+            )
+
+        assert 'model_verdict' in str(raised.value)
+        assert 'fail_open_mode' in str(raised.value)
+        assert tid in str(raised.value)
         assert (await store.get(tid))['status'] == TicketStatus.PENDING
 
 
