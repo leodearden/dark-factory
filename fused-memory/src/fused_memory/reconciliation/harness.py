@@ -5711,8 +5711,11 @@ class ReconciliationHarness:
                 # renderer's identical hoist (render_live_workflow_section in
                 # reconciliation/live_workflow_section.py) is safe at the top of
                 # its call only because its read-to-use gap is microseconds; this
-                # one's is not, so the read moves to the use.
-                _corroboration_inputs = read_corroboration_inputs(project_root)
+                # one's is not, so the read moves to the use. It is file I/O, so
+                # it runs off the event loop like the renderer's and Gate 2's.
+                _corroboration_inputs = await asyncio.to_thread(
+                    read_corroboration_inputs, project_root,
+                )
 
                 # Task 3778: hoist the whole-repo `git worktree list --porcelain`
                 # out of the cited-task fan-out below, the same way

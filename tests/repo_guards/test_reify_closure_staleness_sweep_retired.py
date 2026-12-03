@@ -263,17 +263,25 @@ def test_hard_constraint_stage2_reconciliation_preserved():
     stops asserting liveness, and the corroboration verdict is what stops a
     post-redeploy task from being reported live and blocking remediation.
 
-    The pair lives in ``reconciliation/live_workflow_section.py``, and Stage 2
+    The renderer lives in ``reconciliation/live_workflow_section.py`` and
+    reaches the verdict through ``corroboration_verdict``; the verdict and the
+    ``corroboration_for_task`` assembler behind it live in
+    ``services/live_workflow_detector.py`` (task 4875). Stage 2
     (``reconciliation/stages/task_knowledge_sync.py``) must still name the
-    renderer, which is its import and call site. Without that second check
+    renderer, which is its import and call site. Without that check
     "renderer preserved" could not be told apart from "Stage 2 stopped
     calling it".
     """
-    reconciliation = REPO_ROOT / "fused-memory" / "src" / "fused_memory" / "reconciliation"
+    fused_memory = REPO_ROOT / "fused-memory" / "src" / "fused_memory"
+    reconciliation = fused_memory / "reconciliation"
     required_symbols = {
         reconciliation / "live_workflow_section.py": (
             "render_live_workflow_section",
-            "corroboration_for_task",
+            "corroboration_verdict",
+        ),
+        fused_memory / "services" / "live_workflow_detector.py": (
+            "def corroboration_verdict",
+            "def corroboration_for_task",
         ),
         reconciliation / "stages" / "task_knowledge_sync.py": (
             "render_live_workflow_section",
