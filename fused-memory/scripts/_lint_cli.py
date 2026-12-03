@@ -15,7 +15,10 @@ failure.
 Debt budget: a rule that grandfathers pre-existing violations keeps a
 SHRINK-ONLY ``path -> count`` baseline, built once into a ``DebtBaseline``.
 ``apply_debt_budget`` compares one file's violation COUNT with its row, so a
-debt file is silent only at exactly its budget.
+debt file is silent only at exactly its budget.  A directory scan also reports,
+through a ``DebtAudit``, a row that resolves under that directory but names no
+file the scan read, because that row would grandfather a new file created at
+its path.
 
 Stdlib only, because hooks/project-checks runs the checkers with plain
 ``python3``.  A checker imports this module through this bootstrap, which works
@@ -34,7 +37,7 @@ import dataclasses
 import functools
 import re
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import NamedTuple
@@ -133,6 +136,47 @@ class DebtBaseline:
                 return entry
         return None
 
+    def entries(self) -> tuple[DebtEntry, ...]:
+        """Return every row once."""
+        return tuple(entry for rows in self._rows_by_name.values() for _parts, entry in rows)
+
+
+@dataclasses.dataclass(frozen=True)
+class DebtAudit:
+    """One rule's audit that each debt row names a file its directory's scan read.
+
+    Each row's key is anchored at *root*, the checkout root, so a scan of a
+    directory outside *root* (a tmp fixture tree, say) puts no row in scope.
+    *build_stale_msg* is the rule's own ``entry -> str`` remedy builder.
+    """
+
+    baseline: DebtBaseline
+    root: Path
+    build_stale_msg: Callable[[DebtEntry], str]
+
+    def stale(self, directory_arg: str, scanned: Collection[Path]) -> list[Violation]:
+        """Report each row under *directory_arg* that names none of the *scanned* files.
+
+        The report sits at line 1 of the row's path, spelled from *directory_arg*
+        as given, so a cwd-relative scan prints a cwd-relative path.
+        """
+        directory = Path(directory_arg).resolve()
+        read = {path.resolve() for path in scanned}
+        found: list[Violation] = []
+        for entry in self.baseline.entries():
+            target = (self.root / entry.key).resolve()
+            if target in read or not target.is_relative_to(directory):
+                continue
+            found.append(
+                Violation(
+                    filename=str(Path(directory_arg) / target.relative_to(directory)),
+                    lineno=1,
+                    col_offset=0,
+                    message=self.build_stale_msg(entry),
+                )
+            )
+        return found
+
 
 def apply_debt_budget(
     found: list[Violation],
@@ -199,13 +243,16 @@ def run_cli(
     discover: Callable[[Path], Iterable[Path]],
     find_violations: Callable[[str, str], list[Violation]],
     is_scannable: Callable[[str], bool] = _scan_every_file,
+    debt_audits: Sequence[DebtAudit] = (),
 ) -> int:
     """Run a checker over the paths in *argv* and return its exit code.
 
     Directories expand through *discover*; explicit files are taken as given.
     Every collected file, explicit or discovered, must pass *is_scannable*
-    before it is read.  See the module docstring for the output and exit-code
-    contract.
+    before it is read.  Each of *debt_audits* reports its stale rows under every
+    DIRECTORY argument; explicit files cannot vouch for a directory's whole
+    population, so they are never audited.  See the module docstring for the
+    output and exit-code contract.
     """
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('paths', nargs='+', help='Files or directories to check')
@@ -214,9 +261,11 @@ def run_cli(
     # Phase 1: discovery.  Discovered files exist, so only explicit paths need the
     # existence check, and it completes before anything is read.
     files_to_scan: list[Path] = []
+    directory_args: list[str] = []
     for path_str in args.paths:
         p = Path(path_str)
         if p.is_dir():
+            directory_args.append(path_str)
             files_to_scan.extend(discover(p))
         elif not p.exists():
             print(f'error: {p}: No such file or directory', file=sys.stderr)
@@ -236,6 +285,9 @@ def run_cli(
             read_errors.append((file_path, exc))
             continue
         all_violations.extend(find_violations(source, str(file_path)))
+    for audit in debt_audits:
+        for directory_arg in directory_args:
+            all_violations.extend(audit.stale(directory_arg, files_to_scan))
 
     # Phase 3: report.
     all_violations.sort(key=lambda v: (v.filename, v.lineno, v.col_offset))
