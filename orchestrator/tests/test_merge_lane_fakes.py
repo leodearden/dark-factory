@@ -9,7 +9,7 @@ import asyncio
 import contextlib
 import dataclasses
 import time
-from collections.abc import AsyncIterator, Coroutine, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -400,6 +400,10 @@ def _request(task_id: str) -> _Request:
     return _Request(task_id, asyncio.get_running_loop().create_future())
 
 
+async def _runs_until_cancelled() -> None:
+    await asyncio.Event().wait()
+
+
 async def _returns() -> None:
     return None
 
@@ -409,9 +413,11 @@ async def _raises_boom() -> None:
 
 
 @contextlib.asynccontextmanager
-async def _lane_run(run: Coroutine[Any, Any, None] | None = None) -> AsyncIterator[LaneRun]:
+async def _lane_run(
+    run: Callable[[], Coroutine[Any, Any, None]] = _runs_until_cancelled,
+) -> AsyncIterator[LaneRun]:
     """A ``LaneRun`` around a stand-in ``run()`` task; by default one that never ends."""
-    task = asyncio.create_task(asyncio.Event().wait() if run is None else run)
+    task = asyncio.create_task(run())
     try:
         yield LaneRun(task)
     finally:
@@ -482,7 +488,7 @@ class TestLaneRunReachesABarrier:
     @pytest.mark.asyncio
     async def test_a_lane_whose_run_returns_first_fails_naming_the_barrier(self):
         barrier = asyncio.Event()
-        async with _lane_run(_returns()) as run:
+        async with _lane_run(_returns) as run:
             with _leaves_no_task_pending():
                 with pytest.raises(_merge_lane_fakes.LaneStoppedBeforeBarrier) as raised:
                     await run.reaches(barrier, label='H under way', unresolved=(_request('H'),))
@@ -493,7 +499,7 @@ class TestLaneRunReachesABarrier:
     @pytest.mark.asyncio
     async def test_a_lane_whose_run_raises_first_propagates_that_exception(self):
         barrier = asyncio.Event()
-        async with _lane_run(_raises_boom()) as run:
+        async with _lane_run(_raises_boom) as run:
             with _leaves_no_task_pending():
                 with pytest.raises(RuntimeError, match='boom'):
                     await run.reaches(barrier, label='H under way')
