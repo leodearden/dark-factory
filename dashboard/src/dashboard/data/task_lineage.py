@@ -96,7 +96,13 @@ the store: it covers a cold first read on the common path."""
 
 LINEAGE_RETRY_SECONDS = 30.0
 """Least interval between the start of a failed read and the next attempt,
-so a down substrate is not asked again by every poll."""
+so a down substrate is not asked again by every poll.
+
+It may be shorter than :data:`LINEAGE_READ_TIMEOUT`: a read that bound ends
+is retried at the next poll. A silent server trips
+:data:`LINEAGE_PER_CALL_TIMEOUT` first; the whole-read bound ends only a hang
+or a run of slow posts.
+"""
 
 @dataclass(frozen=True, slots=True)
 class TaskLineage:
