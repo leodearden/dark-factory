@@ -6007,6 +6007,27 @@ class OrchestratorConfig(BaseSettings):
             'across multiple digest steps. Task 1327.'
         ),
     )
+    digest_ewa_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'How many EWA trips the open-L1 dedup on __ewa_rate__ may suppress '
+            'inside digest_ewa_streak_window_secs before one distinct streak '
+            'record files on __ewa_rate_streak__. The cap bounds ALARM VOLUME '
+            'and gates no halt. The default is held, not derived: there is no '
+            'data for it. Task 4687.'
+        ),
+    )
+    digest_ewa_streak_window_secs: float = Field(
+        default=86400.0,
+        gt=0.0,
+        description=(
+            'The window over which digest_ewa_streak_threshold counts '
+            'suppressed EWA trips. The cap bounds ALARM VOLUME and gates no '
+            'halt. The default is held, not derived: there is no data for it, '
+            "and it mirrors the digest's own 24h cold-start window. Task 4687."
+        ),
+    )
 
     # Two LIVE uses: (1) per-role timeout FALLBACK — workflow._invoke reads
     # `timeouts.<role_key>` keyed on the role's FULL name (role_key =
@@ -7520,6 +7541,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'digest_dir',
         'digest_ewa_alpha',
         'digest_ewa_threshold',
+        'digest_ewa_streak_threshold',
+        'digest_ewa_streak_window_secs',
         'starvation_watchdog.enabled',
         'starvation_watchdog.skip_threshold',
         'starvation_watchdog.idle_secs',

@@ -46,6 +46,7 @@ class EscalationCategory(StrEnum):
     DURABLE_WRITE_DEAD_LETTER = 'durable_write_dead_letter'
     ENTITY_MINT_STORM = 'entity_mint_storm'
     EVAL_REGRESSION = 'eval_regression'
+    EWA_RATE_EXCEEDED = 'ewa_rate_exceeded'
     FOLLOWUP_PROMOTION_FAILED = 'followup_promotion_failed'
     GATE_REAPER_STALE = 'gate_reaper_stale'
     ILLEGAL_DEPLOY_TRANSITION = 'illegal_deploy_transition'

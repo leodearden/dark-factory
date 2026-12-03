@@ -11,7 +11,7 @@ import asyncio
 import dataclasses
 import re
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -242,8 +242,17 @@ class TestSentinelIsolation:
         assert len(rig.pending_on(EWA_SENTINEL)) == 1
 
     @pytest.mark.asyncio
-    async def test_resolving_the_ewa_record_resumes_nothing(self, rig: _Rig) -> None:
+    async def test_resolving_the_ewa_record_resumes_nothing(
+        self, rig: _Rig, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
         harness = rig.harness
+        # A resolved non-__scheduler__ sentinel takes the generic orphan-unblock
+        # path, which reads and writes the task store; keep it off live MCP.
+        scheduler = harness.scheduler
+        monkeypatch.setattr(scheduler, 'get_task', AsyncMock(return_value=None))
+        monkeypatch.setattr(scheduler, 'get_status', AsyncMock(return_value=None))
+        monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock())
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(return_value=True))
         await harness.pause_scheduler('watcher_crashloop: test', PauseClass.WATCHER_GUARD)
         await _tripping_step(harness)
         record = _the_ewa_record(rig)
