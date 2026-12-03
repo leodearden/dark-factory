@@ -12,24 +12,20 @@ from __future__ import annotations
 import argparse
 import ast
 import json
-import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-# scripts/, this file's own directory, is the only path entry Python adds; the vocabulary is at the root.
-if str(REPO_ROOT) not in sys.path:
-    sys.path.append(str(REPO_ROOT))
-
-from shared.pytest_mark_grammar import (  # noqa: E402
+import _repo_root as _repo_root
+from shared.pytest_mark_grammar import (
     marker_name,
     pytestmark_elements,
     pytestmark_value,
 )
 
-from df_pytest_cost_class import CostClass, declared_cost_class  # noqa: E402
+from df_pytest_cost_class import CostClass, declared_cost_class
 
+REPO_ROOT = _repo_root.REPO_ROOT
 _TWO_PART_PACKAGES = frozenset({'tests/scripts', 'tests/repo_guards', 'scripts/tests'})
 Row = Mapping[str, object]
 Summary = dict[str, dict[str, dict[str, int]]]

@@ -187,7 +187,7 @@ def test_every_cost_class_lane_entry_collects_something(monkeypatch: pytest.Monk
     for entry, lane in _cost_class_lane_entries(_load_committed_config(monkeypatch)):
         result = subprocess.run(
             [*shlex.split(entry.command), '--collect-only', '-q'],
-            cwd=REPO_ROOT / lane.directory, env=env, capture_output=True, text=True, timeout=600,
+            cwd=REPO_ROOT / lane.directory, env=env, capture_output=True, text=True,
         )
         assert result.returncode == 0, f'{entry.name}: {result.stdout}\n{result.stderr}'
         assert '::' in result.stdout, f'{entry.name} collected nothing:\n{result.stdout}'

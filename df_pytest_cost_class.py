@@ -408,7 +408,7 @@ def _popen_call(self: subprocess.Popen[Any], *args: Any) -> CostfulCall:
     return _spawn_call(argv, executable=bound['executable'], env=bound['env'])
 
 
-_EXECUTE_CHILD_SIGNATURE = inspect.signature(subprocess.Popen._execute_child)  # pyright: ignore[reportAttributeAccessIssue]
+_EXECUTE_CHILD_SIGNATURE = inspect.signature(vars(subprocess.Popen)['_execute_child'])
 
 
 def _system_call(command: str | bytes) -> CostfulCall:
