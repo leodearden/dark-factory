@@ -14,12 +14,13 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import Mapping, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import Final, TypeVar
 
 
 class AccountEvent(StrEnum):
@@ -45,6 +46,9 @@ WEEKLY_LIMIT_ESTIMATE_USD: Final = 2190
 ALLOWANCE_WEIGHTS: Final = {'claude-fable-5-1': 2}
 NOT_RECORDED: Final = ('reconciliation', 'the nightly census', 'evals')
 WEEKDAYS: Final = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
+WEEK: Final = timedelta(days=7)
+Row = TypeVar('Row')
+SQL_SLACK: Final = timedelta(days=1)
 
 
 def project_store(root: Path) -> Path:
@@ -60,6 +64,31 @@ class Calendar:
 
     def weekly_reset_text(self) -> str:
         return f'{WEEKDAYS[self.reset_weekday]} {self.reset_time:%H:%M}'
+
+    def last_reset(self, now: datetime) -> datetime:
+        """The last weekly reset at or before *now*."""
+        now = now.astimezone(UTC)
+        days_back = timedelta(days=(now.weekday() - self.reset_weekday) % 7)
+        candidate = datetime.combine(now.date() - days_back, self.reset_time, tzinfo=UTC)
+        return candidate if candidate <= now else candidate - WEEK
+
+    def weeks(self, count: int, now: datetime) -> tuple[Week, ...]:
+        """The *count* most recent weeks, reset to reset, oldest first; the last one holds *now*."""
+        latest = self.last_reset(now)
+        release = timedelta(hours=self.release_hours)
+        starts = [latest - WEEK * back for back in reversed(range(count))]
+        return tuple(Week(start, start + WEEK, start + WEEK - release, start == latest) for start in starts)
+
+
+@dataclass(frozen=True)
+class Week:
+    start: datetime
+    end: datetime
+    release_at: datetime
+    in_progress: bool
+
+    def holds(self, instant: datetime) -> bool:
+        return self.start <= instant < self.end
 
 
 DEFAULT_CALENDAR: Final = Calendar(account='max-h', reset_weekday=0, reset_time=time(21, 0), release_hours=36)
@@ -165,6 +194,129 @@ def _config_row(store: Store, run_id: str | None, details_text: str | None, crea
     )
 
 
+def calendar_of(row: ConfigRow) -> Calendar | None:
+    """The calendar an active reserve_config row reports, or None when it names none."""
+    if not row.active or row.account is None or row.next_reset is None or row.release_at is None:
+        return None
+    release_hours = round((row.next_reset - row.release_at).total_seconds() / 3600)
+    return Calendar(row.account, row.next_reset.weekday(), row.next_reset.time(), release_hours)
+
+
+@dataclass(frozen=True)
+class EventRow:
+    """One account_events row, its details parsed."""
+
+    store: str
+    account: str
+    event_type: str
+    project_id: str | None
+    run_id: str | None
+    details: Mapping[str, object]
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class CapRow:
+    store: str
+    created_at: datetime
+    resets_at: datetime | None
+    scope: str | None
+
+    @classmethod
+    def of(cls, row: EventRow) -> CapRow:
+        return cls(row.store, row.created_at, _instant(row.details, 'resets_at'), _text(row.details, 'scope'))
+
+
+@dataclass(frozen=True)
+class DriftRow:
+    store: str
+    created_at: datetime
+    configured: datetime | None
+    observed: datetime | None
+
+    @classmethod
+    def of(cls, row: EventRow) -> DriftRow:
+        return cls(
+            row.store,
+            row.created_at,
+            _instant(row.details, 'configured_reset'),
+            _instant(row.details, 'observed_reset'),
+        )
+
+
+@dataclass(frozen=True)
+class InvocationRow:
+    """One call on the reserve account, from the invocations table."""
+
+    store: str
+    project_id: str
+    model: str
+    cost_usd: float
+    completed_at: datetime
+
+    @property
+    def allowance_usd(self) -> float:
+        return self.cost_usd * ALLOWANCE_WEIGHTS.get(self.model, 1)
+
+
+_READ_EVENT_TYPES: Final = (*(event.value for event in AccountEvent), CAP_HIT)
+
+
+def read_account_events(conn: sqlite3.Connection, store: Store, lower: datetime) -> list[EventRow]:
+    marks = ', '.join('?' for _ in _READ_EVENT_TYPES)
+    rows = conn.execute(
+        'SELECT account_name, event_type, project_id, run_id, details, created_at FROM account_events '
+        f'WHERE created_at >= ? AND event_type IN ({marks})',
+        (lower.isoformat(), *_READ_EVENT_TYPES),
+    ).fetchall()
+    return [
+        EventRow(store.label, account, event_type, project_id, run_id, _details(details), parse_instant(created_at))
+        for account, event_type, project_id, run_id, details, created_at in rows
+    ]
+
+
+def read_invocations(conn: sqlite3.Connection, store: Store, account: str, lower: datetime) -> list[InvocationRow]:
+    rows = conn.execute(
+        'SELECT project_id, COALESCE(model_id, model), cost_usd, completed_at FROM invocations '
+        'WHERE account_name = ? AND completed_at >= ?',
+        (account, lower.isoformat()),
+    ).fetchall()
+    return [
+        InvocationRow(store.label, project_id, model, float(cost_usd or 0.0), parse_instant(completed_at))
+        for project_id, model, cost_usd, completed_at in rows
+    ]
+
+
+@dataclass(frozen=True)
+class StoreReading:
+    """Everything the report reads from one store over the reported weeks."""
+
+    store: Store
+    configs: tuple[ConfigRow, ...]
+    caps: tuple[CapRow, ...]
+    drifts: tuple[DriftRow, ...]
+    invocations: tuple[InvocationRow, ...]
+
+
+def read_store(store: Store, configs: Sequence[ConfigRow], account: str, lower: datetime) -> StoreReading:
+    conn = open_read_only(store.path)
+    try:
+        events = read_account_events(conn, store, lower)
+        invocations = read_invocations(conn, store, account, lower)
+    except (sqlite3.Error, ValueError) as exc:
+        raise UnreadableStore(str(exc)) from exc
+    finally:
+        conn.close()
+    reserve = [row for row in events if row.account == account]
+    return StoreReading(
+        store=store,
+        configs=tuple(configs),
+        caps=tuple(CapRow.of(row) for row in reserve if row.event_type == CAP_HIT),
+        drifts=tuple(DriftRow.of(row) for row in reserve if row.event_type == AccountEvent.SCHEDULE_DRIFT),
+        invocations=tuple(invocations),
+    )
+
+
 def config_rows_of(store: Store) -> list[ConfigRow]:
     conn = open_read_only(store.path)
     try:
@@ -193,6 +345,18 @@ def discover_stores(
 
 def when(instant: datetime | None) -> str:
     return '-' if instant is None else f'{instant.astimezone(UTC):%Y-%m-%d %H:%M} UTC'
+
+
+def usd(amount: float) -> str:
+    return f'${amount:,.2f}'
+
+
+def calls(count: int) -> str:
+    return f'{count} call' if count == 1 else f'{count} calls'
+
+
+def hours(seconds: float) -> str:
+    return f'{seconds / 3600:.2f} h'
 
 
 # --- --state -------------------------------------------------------------------------------------
@@ -237,6 +401,149 @@ def run_state(stores: Sequence[Store], since: datetime) -> int:
     passed = sum(verdict.passed for verdict in verdicts)
     print(f'{passed} of {len(verdicts)} stores report an active reserve since {when(since)}')
     return 0 if passed == len(verdicts) else STATE_FAILED
+
+
+# --- the weekly report ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CalendarChoice:
+    calendar: Calendar
+    source: str
+
+
+def choose_calendar(configs: Iterable[ConfigRow]) -> CalendarChoice:
+    """The calendar of the newest active reserve_config row in any store, else the defaults."""
+    reported = [(row, calendar) for row in configs if (calendar := calendar_of(row)) is not None]
+    if not reported:
+        return CalendarChoice(DEFAULT_CALENDAR, 'defaults: no store has an active reserve_config row')
+    row, calendar = max(reported, key=lambda pair: pair[0].created_at)
+    return CalendarChoice(calendar, f'from reserve_config of {row.store} at {when(row.created_at)}')
+
+
+@dataclass(frozen=True)
+class Report:
+    """The rows of every readable store, and what the report could not read."""
+
+    now: datetime
+    choice: CalendarChoice
+    weeks: tuple[Week, ...]
+    readings: tuple[StoreReading, ...]
+    unreadable: tuple[tuple[str, str], ...]
+
+    @property
+    def account(self) -> str:
+        return self.choice.calendar.account
+
+    def caps(self, week: Week) -> list[CapRow]:
+        return [cap for reading in self.readings for cap in reading.caps if week.holds(cap.created_at)]
+
+    def drifts(self, week: Week) -> list[DriftRow]:
+        return [row for reading in self.readings for row in reading.drifts if week.holds(row.created_at)]
+
+    def invocations(self, week: Week) -> list[InvocationRow]:
+        return [
+            row for reading in self.readings for row in reading.invocations if week.holds(row.completed_at)
+        ]
+
+
+def build_report(stores: Sequence[Store], weeks: int, now: datetime) -> Report:
+    configs: dict[Store, list[ConfigRow]] = {}
+    unreadable: list[tuple[str, str]] = []
+    for store in stores:
+        try:
+            configs[store] = config_rows_of(store)
+        except UnreadableStore as exc:
+            unreadable.append((store.label, str(exc)))
+    choice = choose_calendar(row for rows in configs.values() for row in rows)
+    reported = choice.calendar.weeks(weeks, now)
+    lower = reported[0].start - SQL_SLACK
+    readings: list[StoreReading] = []
+    for store, rows in configs.items():
+        try:
+            readings.append(read_store(store, rows, choice.calendar.account, lower))
+        except UnreadableStore as exc:
+            unreadable.append((store.label, str(exc)))
+    return Report(now, choice, reported, tuple(readings), tuple(unreadable))
+
+
+def _grouped(rows: Iterable[Row], key: Callable[[Row], str], amount: Callable[[Row], float]) -> dict[str, tuple[int, float]]:
+    """Calls and total amount per key, sorted by key."""
+    totals: dict[str, tuple[int, float]] = defaultdict(lambda: (0, 0.0))
+    for row in rows:
+        count, total = totals[key(row)]
+        totals[key(row)] = (count + 1, total + amount(row))
+    return dict(sorted(totals.items()))
+
+
+def render_limit(report: Report, week: Week) -> str:
+    """Whether the reserve reached its weekly limit; if not, recorded spend against the estimate."""
+    caps = [cap for cap in report.caps(week) if cap.scope is None]
+    if caps:
+        first = min(caps, key=lambda cap: cap.created_at)
+        before = (week.end - first.created_at).total_seconds()
+        return (
+            f'Limit: the reserve reached its weekly limit at {when(first.created_at)} '
+            f'(cap seen by {first.store}), {before / 3600:.1f} h before the reset'
+        )
+    spent = sum(row.allowance_usd for row in report.invocations(week))
+    weights = ', '.join(f'{model} counted x{weight}' for model, weight in ALLOWANCE_WEIGHTS.items())
+    so_far = ' so far, the week in progress' if week.in_progress else ''
+    return (
+        f'Limit: not reached; recorded spend on {report.account} {usd(spent)}{so_far} ({weights}) '
+        f'against the ${WEEKLY_LIMIT_ESTIMATE_USD:,} weekly figure, {usd(WEEKLY_LIMIT_ESTIMATE_USD - spent)} left: '
+        'an estimate that omits consumers that record no spend'
+    )
+
+
+def render_spend_by_project(report: Report, week: Week) -> list[str]:
+    totals = _grouped(report.invocations(week), key=lambda row: row.project_id, amount=lambda row: row.cost_usd)
+    lines = [f'Recorded spend on {report.account} by project (dollars as billed):']
+    lines += [f'  {project}: {calls(count)}, {usd(total)}' for project, (count, total) in totals.items()]
+    return lines if totals else [*lines, '  none']
+
+
+def render_banners(report: Report, week: Week) -> list[str]:
+    resets = sorted({cap.resets_at for cap in report.caps(week) if cap.scope is None and cap.resets_at is not None})
+    banners = f'account-level resets at {", ".join(when(reset) for reset in resets)}' if resets else 'none'
+    lines = [f'Cap banners on {report.account}: {banners}']
+    drifts = report.drifts(week)
+    lines += [
+        f'Schedule drift: configured {when(row.configured)}, observed {when(row.observed)}, recorded by {row.store}'
+        for row in drifts
+    ]
+    return lines if drifts else [*lines, 'Schedule drift: none']
+
+
+def render_week(report: Report, week: Week) -> list[str]:
+    progress = ', in progress' if week.in_progress else ''
+    return [
+        '',
+        f'== Week {when(week.start)} to {when(week.end)}, release at {when(week.release_at)}{progress} ==',
+        render_limit(report, week),
+        *render_spend_by_project(report, week),
+        *render_banners(report, week),
+    ]
+
+
+def render_header(report: Report) -> list[str]:
+    calendar = report.choice.calendar
+    lines = [
+        f'Allowance reserve report: {len(report.weeks)} week(s) to {when(report.now)}',
+        f'Calendar: reserve {calendar.account}, weekly reset {calendar.weekly_reset_text()} UTC, '
+        f'release {calendar.release_hours} h before it; {report.choice.source}',
+    ]
+    lines += [f'Could not read {label}: {error}' for label, error in report.unreadable]
+    return lines
+
+
+def run_report(stores: Sequence[Store], weeks: int) -> int:
+    report = build_report(stores, weeks, datetime.now(UTC))
+    lines = render_header(report)
+    for week in report.weeks:
+        lines += render_week(report, week)
+    print('\n'.join(lines))
+    return 0
 
 
 # --- entry point ---------------------------------------------------------------------------------
@@ -284,7 +591,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return USAGE_ERROR
     if args.state:
         return run_state(stores, args.since)
-    return 0
+    return run_report(stores, args.weeks or DEFAULT_WEEKS)
 
 
 if __name__ == '__main__':
