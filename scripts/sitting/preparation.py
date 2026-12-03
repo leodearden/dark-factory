@@ -25,6 +25,7 @@ from typing import Any
 from shared.safe_io import atomic_write_text
 from sitting.gates import UNKNOWN, Fact
 from sitting.inventory import ESC_ID_RE, ItemKey, key_str, parse_key, parse_stamp
+from sitting.payloads import ResolveIntent
 
 DEFAULT_PREPARATION_PATH = Path('data', 'sitting', 'preparation.json')
 DEFAULT_INBOX_PATH = Path('data', 'sitting', 'inbox')
@@ -52,11 +53,14 @@ class Option:
     label: str
     text: str
     ramification: str
+    resolve: ResolveIntent | None = None
 
     def __post_init__(self) -> None:
         _require_text('option label', self.label)
         _require_text(f'option {self.label} text', self.text)
         _require_text(f'option {self.label} ramification', self.ramification)
+        if self.resolve is not None and not isinstance(self.resolve, ResolveIntent):
+            raise ValueError(f'option {self.label} resolve must be a ResolveIntent or None')
 
 
 @dataclass(frozen=True)
@@ -255,7 +259,10 @@ def to_json_payload(prep: Preparation) -> dict[str, Any]:
     return {
         'item': list(prep.item_key),
         'question': prep.question,
-        'options': [{'label': o.label, 'text': o.text, 'ramification': o.ramification} for o in prep.options],
+        'options': [
+            {'label': o.label, 'text': o.text, 'ramification': o.ramification, 'resolve': _resolve_payload(o.resolve)}
+            for o in prep.options
+        ],
         'recommendation': (
             {'no_lean': prep.recommendation.reason} if isinstance(prep.recommendation, NoLean)
             else {'option': prep.recommendation.option_label, 'evidence_chain': prep.recommendation.evidence_chain}
@@ -347,8 +354,15 @@ def _list(value: object, where: str) -> list:
 
 
 def _option(obj: object) -> Option:
-    data = _fields(obj, 'option', {'label', 'text', 'ramification'})
-    return Option(data['label'], data['text'], data['ramification'])
+    data = _fields(obj, 'option', {'label', 'text', 'ramification'}, {'resolve'})
+    return Option(data['label'], data['text'], data['ramification'], _resolve_intent(data.get('resolve')))
+
+
+def _resolve_intent(obj: object) -> ResolveIntent | None:
+    if obj is None:
+        return None
+    data = _fields(obj, 'option.resolve', {'action'}, {'recut'})
+    return ResolveIntent(data['action'], data.get('recut', False))
 
 
 def _recommendation(obj: object) -> Recommended | NoLean:
@@ -399,6 +413,10 @@ def _release(obj: object) -> ReleasePredicate:
     if kind == 'manual':
         return Manual(value)
     raise ValueError(f'unknown release predicate {kind!r}')
+
+
+def _resolve_payload(intent: ResolveIntent | None) -> dict[str, Any] | None:
+    return None if intent is None else {'action': intent.action, 'recut': intent.recut}
 
 
 def _fact_payload(fact: Fact) -> dict[str, Any]:
