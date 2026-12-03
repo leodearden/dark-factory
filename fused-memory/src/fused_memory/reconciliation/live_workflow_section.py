@@ -76,6 +76,16 @@ class LiveSignal(StrEnum):
 #: The signals a row can carry; ORCHESTRATOR belongs to the project line.
 PER_TASK_SIGNALS = (LiveSignal.WORKTREE, LiveSignal.RECENT_COMMIT)
 
+#: A registered worktree whose branch's newest own commit is past the detector's
+#: staleness threshold: a lingering registration, weaker evidence still.
+STALE_WORKTREE_TOKEN = f'{LiveSignal.WORKTREE} (stale)'
+
+_STALE_WORKTREE_DAYS = int(DEFAULT_MAX_WORKTREE_AGE_HOURS // 24)
+
+
+def _signal_token(signal: LiveSignal, *, worktree_stale: bool) -> str:
+    return STALE_WORKTREE_TOKEN if worktree_stale and signal is LiveSignal.WORKTREE else signal
+
 
 class LandedToken(StrEnum):
     """The ``landed=`` field of a row; a TRUE field also names its evidence."""
@@ -118,7 +128,11 @@ def render_live_workflow_authority_rules() -> str:
         f'that line is project context, never evidence about any one task. A row '
         f'reading `{NO_PER_TASK_SIGNAL_TOKEN}` is listed only through that lock. A '
         f'registered worktree survives task completion, so it does not prove a task '
-        f'is running either.\n\n'
+        f'is running either. `{STALE_WORKTREE_TOKEN}` is a registered worktree whose '
+        f"branch's newest own commit is older than the staleness threshold "
+        f'({_STALE_WORKTREE_DAYS} days unless reconfigured): a lingering registration '
+        f'and weaker evidence still, so apply the `get_task` test below before '
+        f'treating the task as running.\n\n'
         f'A listed row is a HINT that triggers the authoritative check. It never '
         f'substitutes for that check, and on its own it is never grounds for '
         f'suppressing a write. The authoritative per-task liveness test is '
@@ -198,7 +212,11 @@ def _project_line(project_orchestrator_live: bool | None) -> str | None:
 
 
 def _legend() -> str:
-    signals = ' | '.join(PER_TASK_SIGNALS)
+    signals = ' | '.join(dict.fromkeys(
+        _signal_token(signal, worktree_stale=stale)
+        for signal in PER_TASK_SIGNALS
+        for stale in (False, True)
+    ))
     claimants = ' | '.join(f'{CLAIMANT_FIELD}{label}' for label in ClaimantLabel)
     landed = ' | '.join(LandedToken)
     return (
@@ -226,6 +244,7 @@ class LiveWorkflowRow:
 
     *signals* are the per-task live signals that fired, and are empty for a row
     that is not live or is live only through the project-wide lock.
+    *worktree_stale* qualifies the worktree signal, so it requires it.
     """
 
     task_id: str
@@ -234,6 +253,14 @@ class LiveWorkflowRow:
     signals: tuple[LiveSignal, ...]
     claimant: ClaimantLabel
     landing: LandingVerdict
+    worktree_stale: bool = False
+
+    def __post_init__(self) -> None:
+        if self.worktree_stale and LiveSignal.WORKTREE not in self.signals:
+            raise ValueError(
+                f'task {self.task_id}: worktree_stale={self.worktree_stale} without '
+                f'{LiveSignal.WORKTREE!s} in signals={[str(s) for s in self.signals]}'
+            )
 
     def render(self) -> str:
         return (
@@ -244,7 +271,8 @@ class LiveWorkflowRow:
     def _state(self) -> str:
         if not self.is_live:
             return NOT_LIVE_TOKEN
-        return ', '.join(self.signals) or NO_PER_TASK_SIGNAL_TOKEN
+        tokens = (_signal_token(s, worktree_stale=self.worktree_stale) for s in self.signals)
+        return ', '.join(tokens) or NO_PER_TASK_SIGNAL_TOKEN
 
 
 @dataclass(frozen=True)
@@ -627,4 +655,5 @@ def _row(
         signals=_per_task_signals(live) if live is not None else (),
         claimant=claimant,
         landing=landing,
+        worktree_stale=live.worktree_stale if live is not None else False,
     )
