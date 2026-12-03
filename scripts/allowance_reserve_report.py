@@ -343,6 +343,40 @@ class WaitStart:
     created_at: datetime
 
 
+def _tally(details: Mapping[str, object], key: str) -> dict[str, int]:
+    value = details.get(key)
+    if not isinstance(value, dict):
+        return {}
+    return {str(name): count for name, count in value.items() if isinstance(count, int) and not isinstance(count, bool)}
+
+
+def _names(details: Mapping[str, object], key: str) -> tuple[str, ...]:
+    value = details.get(key)
+    return tuple(str(name) for name in value) if isinstance(value, list) else ()
+
+
+@dataclass(frozen=True)
+class HoldRow:
+    """One dispatch_reserve_hold event: the tasks one scheduler tick held back from dispatch."""
+
+    held: int
+    tiers: Mapping[str, int]
+    task_ids: tuple[str, ...]
+    release_at: datetime | None
+    at: datetime
+
+    @classmethod
+    def of(cls, data: Mapping[str, object], at: datetime) -> HoldRow:
+        task_ids = _names(data, 'task_ids')
+        return cls(
+            held=_count(data, 'held') or len(task_ids),
+            tiers=_tally(data, 'tiers'),
+            task_ids=task_ids,
+            release_at=_instant(data, 'release_at'),
+            at=at,
+        )
+
+
 @dataclass(frozen=True)
 class SlotWaitRow:
     """One reserve_slot_wait event: the run loop waited for a slot while calls waited on the reserve."""
@@ -415,6 +449,7 @@ def read_invocations(conn: sqlite3.Connection, store: Store, account: str, lower
 class SchedulerEvents:
     """The orchestrator's reserve events in one store; a store with no events table has none."""
 
+    holds: tuple[HoldRow, ...]
     slot_waits: tuple[SlotWaitRow, ...]
 
 
@@ -433,6 +468,9 @@ def read_scheduler_events(conn: sqlite3.Connection, lower: datetime) -> Schedule
     ).fetchall()
     parsed = [(event_type, task_id, _details(data), parse_instant(at)) for event_type, task_id, data, at in rows]
     return SchedulerEvents(
+        holds=tuple(
+            HoldRow.of(data, at) for event_type, _, data, at in parsed if event_type == OrchestratorEvent.DISPATCH_HOLD
+        ),
         slot_waits=tuple(
             SlotWaitRow.of(task_id, data, at)
             for event_type, task_id, data, at in parsed
@@ -907,6 +945,56 @@ def render_waits(report: Report, week: Week) -> list[str]:
     ]
 
 
+def render_tier_ticks(holds: Sequence[HoldRow]) -> str:
+    tiers: Counter[str] = Counter()
+    for hold in holds:
+        tiers.update(hold.tiers)
+    return ', '.join(f'{tier} {count}' for tier, count in sorted(tiers.items())) or '-'
+
+
+def render_holds(holds: Sequence[HoldRow]) -> str:
+    ticks = f'{plural(len(holds), "tick")} held tasks back'
+    if not holds:
+        return ticks
+    distinct = {task_id for hold in holds for task_id in hold.task_ids}
+    return (
+        f'{ticks}, {plural(len(distinct), "distinct task")}, largest hold {max(hold.held for hold in holds)}, '
+        f'task-ticks by tier: {render_tier_ticks(holds)}'
+    )
+
+
+def render_slot_waits(waits: Sequence[SlotWaitRow]) -> str:
+    counted = plural(len(waits), 'slot wait')
+    if not waits:
+        return counted
+    waited = [wait.waited_secs for wait in waits if wait.waited_secs is not None]
+    slots = max((wait.slots for wait in waits if wait.slots), default=None)
+    outcomes = Counter(wait.outcome or '-' for wait in waits)
+    return (
+        f'{counted}, total {hours(sum(waited))}, longest {hours(max(waited, default=0.0))}, '
+        f'slots {slots or "not recorded"}, '
+        f'outcomes: {", ".join(f"{outcome} {count}" for outcome, count in sorted(outcomes.items()))}'
+    )
+
+
+def render_store_scheduler(report: Report, reading: StoreReading, week: Week) -> str:
+    label = reading.store.label
+    if not report.active(reading):
+        return f'{label}: {NOT_ACTIVE}'
+    if reading.scheduler is None:
+        return f'{label}: records no scheduler events'
+    holds = [hold for hold in reading.scheduler.holds if week.holds(hold.at)]
+    waits = [wait for wait in reading.scheduler.slot_waits if week.holds(wait.at)]
+    return f'{label}: {render_holds(holds)}; {render_slot_waits(waits)}'
+
+
+def render_scheduler(report: Report, week: Week) -> list[str]:
+    return [
+        'Scheduler signals per store (dispatch_reserve_hold ticks; reserve_slot_wait):',
+        *(f'  {render_store_scheduler(report, reading, week)}' for reading in report.readings),
+    ]
+
+
 def render_week(report: Report, week: Week) -> list[str]:
     progress = ', in progress' if week.in_progress else ''
     return [
@@ -917,6 +1005,7 @@ def render_week(report: Report, week: Week) -> list[str]:
         *render_banners(report, week),
         *render_spend_by_window(report, week),
         *render_waits(report, week),
+        *render_scheduler(report, week),
     ]
 
 
