@@ -17,6 +17,7 @@ from enum import StrEnum
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
 from shared.timestamps import parse_timestamp_or_warn
 
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.models.reconciliation import FindingSeverity
 from fused_memory.models.scope import ProjectRoot
 from fused_memory.reconciliation.task_filter import (
@@ -287,10 +288,12 @@ async def render_live_workflow_section(
     *,
     now: datetime | None = None,
     claims_read_at: datetime | None = None,
+    max_worktree_age_hours: float | None = DEFAULT_MAX_WORKTREE_AGE_HOURS,
 ) -> str:
     """Render the section for *tasks*: :func:`build_live_workflow_snapshot`, rendered."""
     snapshot = await build_live_workflow_snapshot(
         tasks, project_root, now=now, claims_read_at=claims_read_at,
+        max_worktree_age_hours=max_worktree_age_hours,
     )
     return snapshot.render()
 
@@ -301,6 +304,7 @@ async def build_live_workflow_snapshot(
     *,
     now: datetime | None = None,
     claims_read_at: datetime | None = None,
+    max_worktree_age_hours: float | None = DEFAULT_MAX_WORKTREE_AGE_HOURS,
 ) -> LiveWorkflowSnapshot:
     """Probe *tasks* and return the '### Live-Workflow Signals' snapshot.
 
@@ -437,6 +441,8 @@ async def build_live_workflow_snapshot(
             render time whatever the truth (task 6027).  Defaults to *now*.
             Must be timezone-aware: a naive instant raises ``ValueError``
             rather than being silently read as UTC.
+        max_worktree_age_hours: The detector's stale-worktree threshold; the
+            stages pass ``reconciliation.live_workflow_max_worktree_age_hours``.
     """
     if claims_read_at is not None and claims_read_at.tzinfo is None:
         raise ValueError(
@@ -451,7 +457,7 @@ async def build_live_workflow_snapshot(
     ]
     claims_reference = claims_read_at or now or datetime.now(UTC)
     (project_orchestrator_live, livenesses), landings = await asyncio.gather(
-        _detect_liveness(probed, project_root, now, claims_reference),
+        _detect_liveness(probed, project_root, now, claims_reference, max_worktree_age_hours),
         _landing_verdicts(project_root, probed),
     )
     rows = (
@@ -518,10 +524,13 @@ async def _detect_liveness(
     project_root: ProjectRoot,
     now: datetime | None,
     claims_read_at: datetime,
+    max_worktree_age_hours: float | None,
 ) -> tuple[bool | None, list[WorkflowLiveness | None]]:
     """The hoisted project-wide lock check, and each probed task's liveness (None on error)."""
     project_orch_live, inputs = await asyncio.to_thread(_read_local_hoists, project_root)
-    kwargs: dict = {} if now is None else {'now': now}
+    kwargs: dict = {'max_worktree_age_hours': max_worktree_age_hours}
+    if now is not None:
+        kwargs['now'] = now
     if project_orch_live is not None:
         kwargs['_orchestrator_live'] = project_orch_live
     # worktree_index_kwargs owns the whole three-valued contract: fail-safe,

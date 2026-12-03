@@ -3938,6 +3938,7 @@ For cross-project routing see "Known Projects" above.
         """
         return await render_live_workflow_section(
             filtered.active_tasks, self.scope.project_root, claims_read_at=tree_read_at,
+            max_worktree_age_hours=self.config.live_workflow_max_worktree_age_hours,
         )
 
     async def _render_required_sections(
