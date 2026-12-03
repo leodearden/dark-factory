@@ -627,7 +627,7 @@ async def test_run_probe_never_runs_a_probe_whose_cwd_escapes_the_worktree(tmp_p
     outside.mkdir()
     (worktree / LANE_COMMAND.cwd).symlink_to(outside)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='outside the offline-deep worktree'):
         await run_probe(LANE_COMMAND.model_copy(update={'outage_probe': 'touch ran'}), worktree)
 
     assert not (outside / 'ran').exists()
