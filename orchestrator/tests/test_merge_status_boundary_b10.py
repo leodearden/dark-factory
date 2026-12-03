@@ -134,15 +134,25 @@ def _rows(start: datetime) -> Iterator[tuple[object, ...]]:
         )
 
 
+def _drop_durability(conn: sqlite3.Connection) -> None:
+    """Make the seed write the disposable store once, unsynced (test_b10_seeding_writes_the_store_once)."""
+    (journal_mode,) = conn.execute('PRAGMA journal_mode=OFF').fetchone()
+    assert journal_mode == 'off', (
+        f'seed connection read back journal_mode={journal_mode!r}, not off; '
+        'another connection may still hold the WAL'
+    )
+    conn.execute('PRAGMA synchronous=OFF')
+    (synchronous,) = conn.execute('PRAGMA synchronous').fetchone()
+    assert synchronous == 0, f'seed connection read back synchronous={synchronous}, not 0 (OFF)'
+
+
 @pytest.fixture(scope='module')
 def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededStore:
     db = tmp_path_factory.mktemp('merge_status_boundary_b10') / 'runs.db'
     before = _bytes_this_process_wrote()
     EventStore(db, 'run-seed')
     with closing(sqlite3.connect(db)) as conn:
-        # A disposable test file: written once, unsynced (test_b10_seeding_writes_the_store_once).
-        conn.execute('PRAGMA journal_mode=OFF')
-        conn.execute('PRAGMA synchronous=OFF')
+        _drop_durability(conn)
         with conn:
             conn.executemany(_INSERT, _rows(datetime(2026, 1, 1, tzinfo=UTC)))
         events, merge_finalized = conn.execute(
