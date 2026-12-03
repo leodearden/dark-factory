@@ -41,6 +41,10 @@ from fused_memory.reconciliation.live_workflow_section import (
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.services.landed_on_main import LandingEvidence, LandingVerdict
 from fused_memory.services.live_workflow_detector import ClaimantLabel
+from reconciliation.stage_fixtures import (
+    make_configured_task_knowledge_sync_stage,
+    mock_stage_deps,
+)
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
@@ -419,12 +423,10 @@ class TestLiveWorkflowSectionIsHonest:
 
     @pytest.mark.asyncio
     async def test_stage2_payload_delivers_the_honest_section(self, repo: Path) -> None:
-        from test_stages import _mock_stage_deps, make_configured_task_knowledge_sync_stage
-
         _hold_project_lock(repo)
         _pending_with_worktree(repo, 3254, when=datetime.now(UTC) - timedelta(hours=48))
         stage = make_configured_task_knowledge_sync_stage(
-            _mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
+            mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
         )
         stage.filtered_task_tree = _tree([_unclaimed(3254)])
 
@@ -521,13 +523,11 @@ class TestClaimsAreAgedAtTheTreeReadInstant:
     async def test_stage2_payload_ages_claims_at_the_injected_tree_read_instant(
         self, repo: Path,
     ) -> None:
-        from test_stages import _mock_stage_deps, make_configured_task_knowledge_sync_stage
-
         _pending_with_worktree(repo, 6027, when=datetime.now(UTC) - timedelta(hours=48))
         read_at = datetime.now(UTC) - timedelta(minutes=20)
         task = _heartbeating(6027, heartbeat_at=read_at - timedelta(minutes=1))
         stage = make_configured_task_knowledge_sync_stage(
-            _mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
+            mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
         )
         stage.filtered_task_tree = _tree([task])
         stage.filtered_task_tree_fetched_at = read_at
@@ -677,10 +677,8 @@ class TestTheWorktreeAgeThresholdIsConfigurable:
 
     @staticmethod
     def _stage2(repo: Path, task: dict):
-        from test_stages import _mock_stage_deps, make_configured_task_knowledge_sync_stage
-
         stage = make_configured_task_knowledge_sync_stage(
-            _mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
+            mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
         )
         stage.filtered_task_tree = _tree([task])
         return stage
