@@ -582,12 +582,28 @@ def gate_refusal_message(nodeid: str, cost_class: CostClass, role: str) -> str:
 
 @dataclass
 class _ItemCharge:
-    """One item's costful calls, each with the phase it came through (its *via*)."""
+    """One item's costful calls, each with the phase or fixture it came through (its *via*).
+
+    *parents* are the item's node ids, nearest first: pytest matches a fixture's
+    baseid against them.
+    """
 
     nodeid: str
     path: str
     enforcement: Enforcement
+    parents: tuple[str, ...]
+    param_indices: Mapping[str, int]
     observed: list[tuple[str, CostfulCall]] = field(default_factory=list)
+    fixtures_charged: set[str] = field(default_factory=set)
+
+    @classmethod
+    def of(cls, item: pytest.Item, mode: Mode) -> _ItemCharge:
+        callspec = getattr(item, 'callspec', None)
+        return cls(
+            item.nodeid, str(item.path), Enforcement(item_cost_class(item), mode, item.nodeid),
+            parents=tuple(node.nodeid for node in item.iter_parents()),
+            param_indices=MappingProxyType(dict(callspec.indices) if callspec is not None else {}),
+        )
 
     def observer(self, via: str) -> Observer:
         return functools.partial(self.observe, via=via)
@@ -626,14 +642,67 @@ def _recorder(calls: dict[CostfulCall, None]) -> Observer:
     return record
 
 
+@dataclass(frozen=True)
+class _FixtureDefinition:
+    """One definition of a fixture: where it is defined, and whether it requests the one it overrides."""
+
+    argname: str
+    baseid: str
+    extends: bool
+
+    @classmethod
+    def of(cls, fixturedef: pytest.FixtureDef[object]) -> _FixtureDefinition:
+        return cls(fixturedef.argname, fixturedef.baseid, fixturedef.argname in fixturedef.argnames)
+
+
+_ParamCalls = dict[int | None, dict[CostfulCall, None]]
+
+
+class _FixtureCosts:
+    """What each wide fixture definition cost while it was set up, per param, plus prebuilds by argname."""
+
+    def __init__(self) -> None:
+        self._definitions: dict[str, dict[_FixtureDefinition, _ParamCalls]] = {}
+        self._prebuilt: dict[str, dict[CostfulCall, None]] = {}
+
+    def calls_of(self, definition: _FixtureDefinition, param_index: int | None) -> dict[CostfulCall, None]:
+        by_definition = self._definitions.setdefault(definition.argname, {})
+        return by_definition.setdefault(definition, {}).setdefault(param_index, {})
+
+    def prebuilt(self, argname: str) -> dict[CostfulCall, None]:
+        return self._prebuilt.setdefault(argname, {})
+
+    def charged(self, argname: str, parents: Sequence[str], param_index: int | None) -> list[CostfulCall]:
+        """The calls of the *argname* definition nearest *parents*, and of each definition it extends."""
+        calls = list(self._prebuilt.get(argname, ()))
+        by_definition = self._definitions.get(argname, {})
+        visible = sorted((d for d in by_definition if d.baseid in parents), key=lambda d: parents.index(d.baseid))
+        indices = (None,) if param_index is None else (None, param_index)
+        for definition in visible:
+            calls.extend(call for index in indices for call in by_definition[definition].get(index, ()))
+            if not definition.extends:
+                break
+        return calls
+
+
 class _CostClassPlugin:
     def __init__(self, mode: Mode, census_dir: Path | None) -> None:
         self.mode = mode
         self.census_dir = census_dir
-        self.wide_calls: dict[str, dict[CostfulCall, None]] = {}
+        self.fixture_costs = _FixtureCosts()
+        self.running: _ItemCharge | None = None
 
-    def recording(self, argname: str) -> contextlib.AbstractContextManager[None]:
-        return observing(_recorder(self.wide_calls.setdefault(argname, {})))
+    def charge_fixture(self, charge: _ItemCharge, argname: str) -> None:
+        """Charge *charge*'s item, once, with what the *argname* definition it sees cost."""
+        if argname in charge.fixtures_charged:
+            return
+        charge.fixtures_charged.add(argname)
+        for call in self.fixture_costs.charged(argname, charge.parents, charge.param_indices.get(argname)):
+            charge.observe(call, via=f'fixture:{argname}')
+
+    def fixture_value_requested(self, argname: str) -> None:
+        if self.running is not None:
+            self.charge_fixture(self.running, argname)
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
@@ -653,21 +722,23 @@ class _CostClassPlugin:
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_setup(self, item: pytest.Item) -> Iterator[None]:
-        charge = _ItemCharge(item.nodeid, str(item.path), Enforcement(item_cost_class(item), self.mode, item.nodeid))
-        item.stash[_ITEM_CHARGE] = charge
+        charge = item.stash[_ITEM_CHARGE] = self.running = _ItemCharge.of(item, self.mode)
         with observing(charge.observer('setup')):
             result = yield
-        fixturenames = item.fixturenames if isinstance(item, pytest.Function) else ()
-        for argname in fixturenames:
-            for call in self.wide_calls.get(argname, ()):
-                charge.observe(call, via=f'fixture:{argname}')
+        for argname in item.fixturenames if isinstance(item, pytest.Function) else ():
+            self.charge_fixture(charge, argname)
         return result
 
     @pytest.hookimpl(wrapper=True)
-    def pytest_fixture_setup(self, fixturedef: pytest.FixtureDef[object]) -> Iterator[object]:
+    def pytest_fixture_setup(
+        self, fixturedef: pytest.FixtureDef[object], request: pytest.FixtureRequest,
+    ) -> Iterator[object]:
+        definition = _FixtureDefinition.of(fixturedef)
         if fixturedef.scope == 'function':
+            self.fixture_costs.calls_of(definition, None)
             return (yield)
-        with self.recording(fixturedef.argname):
+        param_index = getattr(request, 'param_index', None) if hasattr(request, 'param') else None
+        with observing(_recorder(self.fixture_costs.calls_of(definition, param_index))):
             return (yield)
 
     @pytest.hookimpl(wrapper=True)
@@ -681,6 +752,7 @@ class _CostClassPlugin:
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_teardown(self, item: pytest.Item) -> Iterator[None]:
+        self.running = None
         try:
             with observing():
                 return (yield)
@@ -710,7 +782,27 @@ def arm_cost_class_enforcement(config: pytest.Config) -> None:
     if census_dir is not None:
         census_dir.mkdir(parents=True, exist_ok=True)
     install_interception()
+    _install_fixture_value_interception()
     config.pluginmanager.register(_CostClassPlugin(mode, census_dir), _PLUGIN_NAME)
+
+
+_GETFIXTUREVALUE = 'getfixturevalue'
+
+
+@functools.cache
+def _install_fixture_value_interception() -> None:
+    """Charge a fixture got with ``request.getfixturevalue`` like a requested one, cached or not."""
+    original = getattr(pytest.FixtureRequest, _GETFIXTUREVALUE)
+
+    @functools.wraps(original)
+    def getfixturevalue(request: pytest.FixtureRequest, argname: str) -> Any:
+        value = original(request, argname)
+        plugin = request.config.pluginmanager.get_plugin(_PLUGIN_NAME)
+        if isinstance(plugin, _CostClassPlugin):
+            plugin.fixture_value_requested(argname)
+        return value
+
+    setattr(pytest.FixtureRequest, _GETFIXTUREVALUE, getfixturevalue)
 
 
 def charge_to_fixture(config: pytest.Config, argname: str) -> contextlib.AbstractContextManager[None]:
@@ -720,4 +812,6 @@ def charge_to_fixture(config: pytest.Config, argname: str) -> contextlib.Abstrac
     *config*'s session is not armed.
     """
     plugin = config.pluginmanager.get_plugin(_PLUGIN_NAME)
-    return plugin.recording(argname) if isinstance(plugin, _CostClassPlugin) else contextlib.nullcontext()
+    if not isinstance(plugin, _CostClassPlugin):
+        return contextlib.nullcontext()
+    return observing(_recorder(plugin.fixture_costs.prebuilt(argname)))

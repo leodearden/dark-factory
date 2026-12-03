@@ -93,10 +93,15 @@ Stated residuals, which the raiser does not see:
 ## Fixtures
 
 The cost of a class-, module- or session-scoped fixture is recorded during its
-setup, under its argname, and charged to EVERY test that requests it. Charging
-only the test that happened to trigger the setup would make the verdict depend
-on test order and xdist scheduling. Not charging it at all would let a
-`uv run` hide in a module fixture.
+setup, per definition and per param. It is charged to EVERY test that resolves
+that definition, at that test's param. Resolution follows pytest's rule: a
+definition's baseid must be one of the test's parent node ids, and the nearest
+wins. A definition that requests the same-named fixture it overrides is
+charged that one's cost too. A fixture got with `request.getfixturevalue` is
+charged the same way, whether its setup runs then or its value is cached.
+Charging only the test that happened to trigger the setup would make the
+verdict depend on test order and xdist scheduling. Not charging it at all would
+let a `uv run` hide in a module fixture.
 
 Work done outside every fixture and test is charged with
 `charge_to_fixture(config, argname)`. `tests/repo_guards/session_prebuild.py`

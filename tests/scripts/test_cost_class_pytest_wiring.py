@@ -104,6 +104,70 @@ class TestRaiseMode:
         ])
         assert result.stdout.str().count('fixture:shared_tree') >= 2
 
+    @pytest.mark.parametrize('order', [('test_a.py', 'test_b.py'), ('test_b.py', 'test_a.py')])
+    def test_same_named_module_fixtures_charge_only_their_own_modules_tests(
+        self, inner: pytest.Pytester, order: tuple[str, str],
+    ) -> None:
+        inner.makepyfile(
+            test_a=_module(
+                'pytestmark = pytest.mark.medium',
+                f"@pytest.fixture(scope='module')\ndef built():\n    {_SPAWN}",
+                'def test_a(built):\n    pass',
+            ),
+            test_b=_module(
+                "@pytest.fixture(scope='module')\ndef built():\n    return 'quiet'",
+                'def test_b(built):\n    pass',
+            ),
+        )
+        inner.runpytest_inprocess(*order).assert_outcomes(passed=2)
+
+    def test_each_param_of_a_wide_fixture_charges_only_its_own_items(self, inner: pytest.Pytester) -> None:
+        inner.makepyfile(test_inner=_module(
+            "@pytest.fixture(scope='module', params=['spawns', 'quiet'])\n"
+            f"def built(request):\n    if request.param == 'spawns':\n        {_SPAWN}",
+            'def test_built(built):\n    pass',
+        ))
+        result = inner.runpytest_inprocess()
+        result.assert_outcomes(passed=1, errors=1)
+        result.stdout.fnmatch_lines(['*ERROR at setup of test_built?spawns?*'])
+
+    def test_an_override_is_charged_its_overridden_fixture_only_when_it_requests_it(
+        self, inner: pytest.Pytester,
+    ) -> None:
+        inner.makeconftest(
+            _ARMING_CONFTEST + '\n\nimport subprocess\n\nimport pytest\n\n\n'
+            f"@pytest.fixture(scope='session')\ndef built():\n    {_SPAWN}\n    return 'base'\n"
+        )
+        inner.makepyfile(
+            test_extends=_module(
+                "@pytest.fixture(scope='module')\ndef built(built):\n    return built + '+'",
+                'def test_extends(built):\n    pass',
+            ),
+            test_overrides=_module(
+                "@pytest.fixture(scope='module')\ndef built():\n    return 'own'",
+                'def test_overrides(built):\n    pass',
+            ),
+        )
+        result = inner.runpytest_inprocess('test_extends.py', 'test_overrides.py')
+        result.assert_outcomes(passed=1, errors=1)
+        result.stdout.fnmatch_lines(['*ERROR at setup of test_extends*'])
+
+    @pytest.mark.parametrize('order', [('test_marked', 'test_unmarked'), ('test_unmarked', 'test_marked')])
+    def test_a_wide_fixture_got_mid_test_charges_every_getter_whatever_the_order(
+        self, inner: pytest.Pytester, order: tuple[str, str],
+    ) -> None:
+        bodies = {
+            'test_marked': "@pytest.mark.medium\ndef test_marked(request):\n    request.getfixturevalue('built')",
+            'test_unmarked': "def test_unmarked(request):\n    request.getfixturevalue('built')",
+        }
+        inner.makepyfile(test_inner=_module(
+            f"@pytest.fixture(scope='module')\ndef built():\n    {_SPAWN}",
+            *(bodies[name] for name in order),
+        ))
+        result = inner.runpytest_inprocess()
+        result.assert_outcomes(passed=1, failed=1)
+        result.stdout.fnmatch_lines(['*test_unmarked via fixture:built is small*'])
+
     def test_teardown_calls_are_not_charged(self, inner: pytest.Pytester) -> None:
         inner.makepyfile(test_inner=_module(
             f'@pytest.fixture\ndef tidies():\n    yield\n    {_SPAWN}',
