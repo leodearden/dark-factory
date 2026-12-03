@@ -220,7 +220,7 @@ MODE_ENV = 'DF_COST_CLASS_MODE'
 CENSUS_ENV = 'DF_COST_CLASS_CENSUS'
 VERIFY_ROLE_ENV = 'DF_VERIFY_ROLE'
 GATE_ROLES = frozenset({'task', 'merge'})
-DEFAULT_MODE = Mode.WARN
+DEFAULT_MODE = Mode.RAISE
 
 
 def resolve_mode(environ: Mapping[str, str]) -> Mode:
