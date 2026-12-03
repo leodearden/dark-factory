@@ -17,7 +17,7 @@ from pathlib import Path
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
 from orchestrator.reserve_slot_wait import SlotWait, SlotWaitOutcome, slot_wait_event_data
-from shared.account_reserve import ReserveEvent, WorkClass, WorkKind
+from shared.account_reserve import ReserveEvent, WeeklyReset, WorkClass, WorkKind
 from shared.cost_store import CostStore
 from shared.invocation_outcome import AuthFailed
 from shared.project_layout import runs_db
@@ -33,7 +33,6 @@ from shared.usage_gate import InvokeSlot, PoolFrozen, UsageGate
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'allowance_reserve_report.py'
 WRITE_TIMEOUT_SECS = 5.0
-_WEEKDAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
 
 
 class RecordingCostStore(CostStore):
@@ -86,7 +85,7 @@ def current_reset(now: datetime) -> datetime:
 def protected_block(now: datetime) -> dict[str, object]:
     """The default reserve block, its weekly reset two hours before *now*: *now* is protected."""
     reset = current_reset(now)
-    return {**DEFAULT_RESERVE_BLOCK, 'weekly_reset_utc': f'{_WEEKDAYS[reset.weekday()]} {reset:%H:%M}'}
+    return {**DEFAULT_RESERVE_BLOCK, 'weekly_reset_utc': str(WeeklyReset(reset.weekday(), reset.time()))}
 
 
 def real_now() -> datetime:

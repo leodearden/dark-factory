@@ -4,10 +4,12 @@ read from stores the real producers wrote."""
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import re
 import subprocess
 import sys
+import warnings
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -489,6 +491,32 @@ class TestReportStates:
         assert 'reached its weekly limit' in _line_with(current, 'Limit:')
         assert _block(current, 'Waits per store')
         assert _line_with(current, 'Interactive proxy requests').startswith('Interactive proxy requests to max-h: 2 ')
+
+    async def test_a_store_reached_twice_is_read_once(self, tmp_path: Path):
+        delta = tmp_path / 'delta'
+        await project_store_without_reserve(delta, tmp_path, now=real_now(), spent_usd=3.0)
+
+        result = run_report(
+            ['--weeks', '1', '--project-root', str(delta), '--project-root', str(delta), '--store', str(runs_db(delta))],
+            {'HOME': str(tmp_path)},
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _store_line(_block(_header(result.stdout), 'Stores'), delta) == f'{delta}: {report.NOT_ACTIVE}'
+        assert str(runs_db(delta)) not in result.stdout
+        assert _block(_weeks(result.stdout)[-1], 'Recorded spend on max-h by project') == ['delta: 1 call, $3.00']
+
+    def test_a_file_that_is_not_a_store_is_left_closed(self, tmp_path: Path):
+        not_a_db = tmp_path / 'not_a_database.db'
+        not_a_db.write_text('this is not sqlite\n')
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            with pytest.raises(report.UnreadableStore):
+                report.config_rows_of(report.Store(str(not_a_db), not_a_db))
+            gc.collect()
+
+        assert [str(w.message) for w in caught if str(w.message).startswith('unclosed database')] == []
 
     async def test_before_switch_on_the_defaults_still_give_limit_and_spend(self, tmp_path: Path):
         now = real_now()

@@ -18,6 +18,7 @@ import sqlite3
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from enum import StrEnum
@@ -178,15 +179,22 @@ class ConfigRow:
         return self.state == 'active'
 
 
-def open_read_only(path: Path) -> sqlite3.Connection:
-    if not path.is_file():
-        raise UnreadableStore(f'no such file: {path}')
+@contextmanager
+def read_only(store: Store) -> Iterator[sqlite3.Connection]:
+    """A read-only connection to *store*, closed on leaving; any failure to read it is UnreadableStore."""
+    if not store.path.is_file():
+        raise UnreadableStore(f'no such file: {store.path}')
     try:
-        conn = sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro', uri=True)
-        conn.execute('SELECT 1 FROM account_events LIMIT 1').fetchall()
+        conn = sqlite3.connect(f'{store.path.resolve().as_uri()}?mode=ro', uri=True)
     except (sqlite3.Error, OSError) as exc:
         raise UnreadableStore(str(exc)) from exc
-    return conn
+    try:
+        conn.execute('SELECT 1 FROM account_events LIMIT 1').fetchall()
+        yield conn
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        raise UnreadableStore(str(exc)) from exc
+    finally:
+        conn.close()
 
 
 def read_config_rows(conn: sqlite3.Connection, store: Store) -> list[ConfigRow]:
@@ -512,15 +520,10 @@ class StoreReading:
 
 
 def read_store(store: Store, configs: Sequence[ConfigRow], account: str, lower: datetime) -> StoreReading:
-    conn = open_read_only(store.path)
-    try:
+    with read_only(store) as conn:
         events = read_account_events(conn, store, lower)
         invocations = read_invocations(conn, store, account, lower)
         scheduler = read_scheduler_events(conn, lower)
-    except (sqlite3.Error, ValueError) as exc:
-        raise UnreadableStore(str(exc)) from exc
-    finally:
-        conn.close()
     reserve = [row for row in events if row.account == account]
     return StoreReading(
         store=store,
@@ -540,13 +543,8 @@ def read_store(store: Store, configs: Sequence[ConfigRow], account: str, lower: 
 
 
 def config_rows_of(store: Store) -> list[ConfigRow]:
-    conn = open_read_only(store.path)
-    try:
+    with read_only(store) as conn:
         return read_config_rows(conn, store)
-    except (sqlite3.Error, ValueError) as exc:
-        raise UnreadableStore(str(exc)) from exc
-    finally:
-        conn.close()
 
 
 # --- the proxy's log ------------------------------------------------------------------------------
@@ -598,11 +596,15 @@ def proxy_log_path() -> Path:
 def discover_stores(
     roots: Sequence[Path] | None, stores: Sequence[Path] | None, environ: Mapping[str, str]
 ) -> list[Store]:
+    """Each store named, once: a store reached a second time, by any spelling of its path, keeps its first label."""
     if roots is None:
         roots = [Path(entry.strip()) for entry in environ.get(ROOTS_ENV, '').split(',') if entry.strip()]
-    found = [Store(label=str(root), path=project_store(root)) for root in roots]
-    found += [Store(label=str(path), path=path) for path in stores or ()]
-    return found
+    named = [Store(label=str(root), path=project_store(root)) for root in roots]
+    named += [Store(label=str(path), path=path) for path in stores or ()]
+    found: dict[Path, Store] = {}
+    for store in named:
+        found.setdefault(store.path.resolve(), store)
+    return list(found.values())
 
 
 # --- rendering -----------------------------------------------------------------------------------
@@ -772,11 +774,12 @@ def choose_calendar(configs: Iterable[ConfigRow]) -> CalendarChoice:
 
 @dataclass(frozen=True)
 class Report:
-    """The rows of every readable store, and what the report could not read."""
+    """The rows of every readable store, read from *lower* on, and what the report could not read."""
 
     now: datetime
     choice: CalendarChoice
     weeks: tuple[Week, ...]
+    lower: datetime
     readings: tuple[StoreReading, ...]
     proxy: ProxyCounts | None
     unreadable: tuple[tuple[str, str], ...]
@@ -802,14 +805,6 @@ class Report:
     def waits(self, week: Week) -> list[WaitRow]:
         return [row for reading in self.readings for row in reading.waits if week.holds(row.ended_at)]
 
-    @property
-    def since(self) -> datetime:
-        return self.weeks[0].start
-
-    @property
-    def lower(self) -> datetime:
-        return self.since - SQL_SLACK
-
 
 def build_report(stores: Sequence[Store], weeks: int, now: datetime) -> Report:
     configs: dict[Store, list[ConfigRow]] = {}
@@ -833,7 +828,7 @@ def build_report(stores: Sequence[Store], weeks: int, now: datetime) -> Report:
         proxy = count_proxy_requests(proxy_log_path(), choice.calendar.account, reported)
     except OSError as exc:
         unreadable.append((f'proxy log {proxy_log_path()}', exc.strerror or str(exc)))
-    return Report(now, choice, reported, tuple(readings), proxy, tuple(unreadable))
+    return Report(now, choice, reported, lower, tuple(readings), proxy, tuple(unreadable))
 
 
 @dataclass(frozen=True)
