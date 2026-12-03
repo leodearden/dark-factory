@@ -4,8 +4,8 @@ plans/allowance-reserve-by-account-prd.md §6.4 and open question 8 (task
 10431). A task whose agent call waits on the reserve keeps its run slot, so a
 long reserve wait can leave the loop with no slot for work the reserve would
 admit. A wait is recorded once it lasts more than :data:`RECORD_AFTER` with a
-reserve waiter seen, and escalated once, at :data:`ESCALATE_AFTER`, keyed on
-the protected window so one window files one escalation.
+reserve waiter seen, and escalated at :data:`ESCALATE_AFTER`, keyed on the
+protected window so a window has at most one open escalation.
 """
 from __future__ import annotations
 
@@ -117,8 +117,8 @@ def slot_wait_escalation(
             f'slots stay held until then or until another account reopens; work the '
             f'reserve would admit cannot start meanwhile.\n\n'
             f'Options: wait for the release; pin or raise the tier of the waiting '
-            f'tasks if they matter now; or stop them to free their slots. This '
-            f'escalation is filed once per protected window.'
+            f'tasks if they matter now; or stop them to free their slots. At '
+            f'most one of these escalations is open per protected window.'
         ),
         suggested_action='review_reserve_slot_wait',
         filing_claimant_run_id=filing_claimant_run_id,

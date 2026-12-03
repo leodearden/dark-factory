@@ -1633,7 +1633,7 @@ class UsageGate:
 
     @property
     def reserve_state(self) -> ReserveState | None:
-        """Whether the accounts file's reserve is active or invalid; None without a block."""
+        """Whether the reserve this process uses (the accounts file's, unless made inert) is active or invalid; None without a block."""
         reserve = self._reserve()
         return None if reserve is None else reserve.state
 

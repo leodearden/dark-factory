@@ -1030,9 +1030,10 @@ class EventType(StrEnum):
 
     # The allowance reserve held back dispatch this tick (task 10431,
     # plans/allowance-reserve-by-account-prd.md §6.4): every task that passed
-    # every other dispatch gate but whose agent calls the gate would refuse
-    # now, because the only open account is the reserve in its protected
-    # window.  Emitted at most once per ``acquire_next`` tick, and only when
+    # every eligibility gate but whose agent calls the gate would refuse now,
+    # because the only open account is the reserve in its protected window.
+    # A held task the landed consults gate is driven to done instead, and is
+    # not counted.  Emitted at most once per ``acquire_next`` tick, and only when
     # the tick held at least one task; scheduler-scoped, so task_id is None.
     # data keys: {held, tiers, task_ids, release_at}
     #   held:       the number of distinct tasks held (int)
