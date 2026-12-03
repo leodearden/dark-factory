@@ -12,8 +12,10 @@ plan), tickets would otherwise sit or terminalise silently in
 1. **Reap.** The ``pending`` tickets of a project whose curator worker is gone
    are recovered by the store's one rule (re-parked if already deferred, else
    ``failed/worker_dead``) and their waiters woken.
-2. **Dedup outage.** A blocking ``infra_issue`` for the curator dedup-outage
-   signature (see ``plans/curator-dedup-outage-2026-08-15-rca.md``).
+2. **Dedup outage.** A blocking ``infra_issue`` when enough of a project's
+   curated tickets in the window were created with no curator verdict behind
+   them (``tickets.fail_open_mode``; see §10 of
+   ``plans/curator-dedup-outage-2026-08-15-rca.md``).
 3. **Failed tickets.** Failures are batched by
    ``(project_id, task_id, escalation_id)`` into one info-severity
    ``ticket_failure`` escalation per batch, so the next steward loop can
@@ -433,36 +435,45 @@ class TicketJanitor:
     async def _check_project_dedup_outage(
         self, pid: str, cfg: DedupOutageDetectorConfig,
     ) -> None:
-        since = datetime.now(UTC) - timedelta(seconds=cfg.window_seconds)
-        health = await self._store.dedup_health(pid, since=since)
+        window_start = datetime.now(UTC) - timedelta(seconds=cfg.window_seconds)
+        health = await self._store.dedup_health(pid, since=window_start)
         if not is_dedup_outage(health, cfg):
             return
         now = time.monotonic()
         key = (pid, _DEDUP_OUTAGE, _DEDUP_OUTAGE)
         if self._cooldown_blocks(key, now, cooldown_secs=cfg.window_seconds):
             return
-        median = health.median_resolve_seconds
-        submitted = await self._submit_infra_escalation(
+        if await self._file_dedup_outage(pid, health, cfg, evidence_since=window_start):
+            self._escalation_log[key].append(now)
+
+    async def _file_dedup_outage(
+        self, pid: str, evidence: DedupHealth, cfg: DedupOutageDetectorConfig, *, evidence_since: datetime,
+    ) -> bool:
+        """File the blocking record for *evidence*, the tickets resolved since *evidence_since*."""
+        modes = sorted(mode.value for mode in evidence.fail_open_modes)
+        return await self._submit_infra_escalation(
             pid,
             severity='blocking',
             summary=(
                 f'curator dedup outage signature for project {pid}: '
-                f'{health.resolved} tickets resolved, {health.combined} combined, '
-                f'median resolve {median:.1f}s'
+                f'{evidence.fail_open} of {evidence.resolved} tickets created with no curator verdict '
+                f'({", ".join(modes)}), {evidence.combined} combined'
             ),
             detail=json.dumps({
                 'project_id': pid,
                 'window_seconds': cfg.window_seconds,
-                'resolved': health.resolved,
-                'combined': health.combined,
-                'median_resolve_seconds': median,
+                'evidence_since': evidence_since.isoformat(),
+                'resolved': evidence.resolved,
+                'combined': evidence.combined,
+                'fail_open': evidence.fail_open,
+                'fail_open_modes': modes,
+                'min_fail_open_share': cfg.min_fail_open_share,
+                'median_resolve_seconds': evidence.median_resolve_seconds,
                 'top_create_reasons': [
-                    [reason, count] for reason, count in health.top_create_reasons
+                    [reason, count] for reason, count in evidence.top_create_reasons
                 ],
             }),
         )
-        if submitted:
-            self._escalation_log[key].append(now)
 
     async def _drain_awaiting_curation(self, requeue_ticket: Callable[[str, str], Awaitable[bool]]) -> None:
         try:
