@@ -239,8 +239,7 @@ class TestResolveIntent:
     def test_it_is_frozen(self):
         intent = mod.ResolveIntent('restart', recut=True)
 
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            intent.recut = False  # type: ignore[misc]
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, intent, 'recut', False)
 
 
 class TestUpdateTaskPayload:

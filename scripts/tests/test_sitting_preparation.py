@@ -55,7 +55,7 @@ class TestOption:
     @pytest.mark.parametrize('resolve', [{'action': 'restart'}, 'restart'])
     def test_a_resolve_that_is_not_a_resolve_intent_is_refused(self, resolve):
         with pytest.raises(ValueError, match='resolve'):
-            mod.Option('A', 'restart', 'task re-plans', resolve=resolve)  # type: ignore[arg-type]
+            mod.Option('A', 'restart', 'task re-plans', resolve=resolve)
 
 
 class TestPreparationInvariants:
