@@ -10,6 +10,7 @@ import itertools
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 import uuid
@@ -19,6 +20,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import startup_completion_fixtures as scf
 from _transcript_fixtures import assistant_record, bash_launch, bg_launch_result
 
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
@@ -59,6 +61,7 @@ from shared.testing_stdin import (
     make_starving_exec,
 )
 from shared.vllm_bridge_route import VLLM_BRIDGE_ENV, BridgeSettings, bridge_off_env
+from shared.watchdog_bounds import KillRegime
 
 
 class TestToTokenCount:
@@ -4448,6 +4451,207 @@ class TestRunSubprocessWatchdog:
 
         # The CancelledError path must have called terminate_process_group.
         terminate_pg_mock.assert_called_once()
+
+
+_KILL_STDERR_RE = re.compile(r'after (\d+\.\d)s: (\w+) timeout \(bound=([^)]+)\)')
+_ELAPSED_ROUNDING_SECS = 0.05
+
+
+def _parse_kill_stderr(stderr: str) -> tuple[float, str, str]:
+    match = _KILL_STDERR_RE.search(stderr)
+    assert match is not None, f'stderr names no attributed watchdog kill: {stderr!r}'
+    return float(match.group(1)), match.group(2), match.group(3)
+
+
+@pytest.mark.asyncio
+class TestWatchdogKillAttribution:
+    """Each watchdog kill tier names its own regime, bound and real elapsed time in stderr.
+
+    Drives ``run_cli_subprocess`` with ``TestRunSubprocessWatchdog``'s fake
+    proc: communicate hangs on call 1 until the watchdog cancels it, and its
+    call 2 (inside the SIGTERM grace) either raises TimeoutError (the SIGKILL
+    branch) or returns output (the SIGTERM-flush branch).
+    """
+
+    @staticmethod
+    def _make_flushing_proc():
+        call_count = [0]
+
+        async def communicate_side_effect(input=None):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                await asyncio.Event().wait()
+            return b'', b'cli tail'
+
+        proc = MagicMock()
+        proc.communicate = communicate_side_effect
+        proc.terminate = MagicMock()
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock()
+        proc.returncode = None
+        proc.pid = 12345
+        return proc
+
+    @staticmethod
+    async def _run(tmp_path, proc, *, timeout_seconds, transcript, turns_patch):
+        async def fake_exec(*args, **kwargs):
+            return proc
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                patch('shared.cli_invoke.asyncio.create_subprocess_exec', side_effect=fake_exec)
+            )
+            stack.enter_context(patch('shared.cli_invoke.terminate_process_group', AsyncMock()))
+            stack.enter_context(
+                patch('shared.cli_invoke.snapshot_process_group', return_value='stubbed tree')
+            )
+            stack.enter_context(patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02))
+            stack.enter_context(patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02))
+            if turns_patch is not None:
+                stack.enter_context(turns_patch)
+            return await run_cli_subprocess(
+                ['fake'], cwd=tmp_path, env={},
+                backend='claude', model='opus', timeout_seconds=timeout_seconds,
+                transcript=transcript,
+            )
+
+    @staticmethod
+    def _assert_attributed(result, *, regime, bound, timeout_seconds):
+        assert result.timed_out is True
+        elapsed, named_regime, named_bound = _parse_kill_stderr(result.stderr)
+        assert named_regime == regime.value
+        assert named_bound == bound
+        if regime is not KillRegime.ROLE_CEILING:
+            assert f'bound={timeout_seconds}s' not in result.stderr
+        bound_secs = float(bound.removesuffix('s'))
+        assert elapsed + _ELAPSED_ROUNDING_SECS >= bound_secs, (
+            f'kill reported at {elapsed}s, before its own {bound} bound'
+        )
+        assert elapsed - _ELAPSED_ROUNDING_SECS <= result.duration_ms / 1000, (
+            f'kill reported at {elapsed}s, after the run ended ({result.duration_ms}ms)'
+        )
+
+    @staticmethod
+    def _watch(tmp_path, **bounds):
+        cfg_dir = tmp_path / 'cfg'
+        cfg_dir.mkdir()
+        return TranscriptWatch(session_id=str(uuid.uuid4()), config_dir=cfg_dir, **bounds)
+
+    async def test_startup_grace_sigkill_names_the_grace_not_the_ceiling(self, tmp_path):
+        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=12.0,
+            transcript=self._watch(tmp_path, startup_grace_secs=0.05),
+            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=0),
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.STARTUP_GRACE, bound='0.05s', timeout_seconds=12.0
+        )
+        assert 'SIGTERM+SIGKILL' in result.stderr
+
+    async def test_startup_grace_sigterm_flush_keeps_the_cli_tail(self, tmp_path):
+        result = await self._run(
+            tmp_path, self._make_flushing_proc(), timeout_seconds=12.0,
+            transcript=self._watch(tmp_path, startup_grace_secs=0.05),
+            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=0),
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.STARTUP_GRACE, bound='0.05s', timeout_seconds=12.0
+        )
+        assert result.stderr.startswith('Process terminated after')
+        assert result.stderr.endswith('cli tail')
+
+    async def test_working_idle_names_the_idle_bound(self, tmp_path):
+        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=0.05,
+            transcript=self._watch(
+                tmp_path, startup_grace_secs=0.02, working_idle_secs=0.1, absolute_cap_secs=30.0
+            ),
+            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=1),
+        )
+
+        # idle_bound = max(working_idle_secs, timeout_seconds)
+        self._assert_attributed(
+            result, regime=KillRegime.WORKING_IDLE, bound='0.1s', timeout_seconds=0.05
+        )
+
+    async def test_absolute_cap_names_the_cap(self, tmp_path):
+        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=0.05,
+            transcript=self._watch(
+                tmp_path, startup_grace_secs=0.02, working_idle_secs=30.0, absolute_cap_secs=0.2
+            ),
+            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=1),
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.ABSOLUTE_CAP, bound='0.2s', timeout_seconds=0.05
+        )
+
+    async def test_unreadable_transcript_kill_names_the_role_ceiling(self, tmp_path):
+        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=0.3,
+            transcript=self._watch(tmp_path, startup_grace_secs=0.05),
+            turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=None),
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.ROLE_CEILING, bound='0.3s', timeout_seconds=0.3
+        )
+
+    async def test_flat_path_without_transcript_names_the_role_ceiling(self, tmp_path):
+        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=0.2, transcript=None, turns_patch=None,
+        )
+
+        self._assert_attributed(
+            result, regime=KillRegime.ROLE_CEILING, bound='0.2s', timeout_seconds=0.2
+        )
+        assert 'SIGTERM+SIGKILL' in result.stderr
+
+    @pytest.mark.parametrize(
+        'row', scf.load_startup_completion_corpus(), ids=lambda row: row['id']
+    )
+    async def test_real_watchdog_over_the_corpus_pins_ruling_a(self, tmp_path, row):
+        """Ruling (a) on #3808, as behaviour of the REAL watchdog over every corpus row.
+
+        Only a row whose transcript reads 0 turns is killed at the startup
+        grace. The ``wedge_from_source_build_t5/t60`` and
+        ``wedge_uv_resolving_t5/t60`` rows write no transcript, so their kill is
+        attributed to ``role_ceiling``, never ``startup_grace``
+        (``docs/startup-completion-artifact-matrix.md`` F2).
+        """
+        config_dir, sid = scf.materialize_config_dir(row, tmp_path / row['id'])
+        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+        startup_killable = row['substrate_returns']['count_transcript_turns'] == 0
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=0.3,
+            transcript=TranscriptWatch(
+                session_id=sid, config_dir=config_dir, startup_grace_secs=0.05
+            ),
+            turns_patch=None,
+        )
+
+        if startup_killable:
+            self._assert_attributed(
+                result, regime=KillRegime.STARTUP_GRACE, bound='0.05s', timeout_seconds=0.3
+            )
+        else:
+            self._assert_attributed(
+                result, regime=KillRegime.ROLE_CEILING, bound='0.3s', timeout_seconds=0.3
+            )
 
 
 _EXTENSION_READS_VALVE_SECS = 2.0
