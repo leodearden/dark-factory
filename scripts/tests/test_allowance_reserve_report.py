@@ -70,7 +70,6 @@ def _wait(task_id: str, waited_secs: float, ended_at: datetime) -> report.WaitRo
         task_id=task_id,
         unclassified=False,
         waited_secs=waited_secs,
-        ended_by='deadline',
         ended_at=ended_at,
     )
 

@@ -278,7 +278,6 @@ class ServedRow:
     tier: str | None
     kind: str | None
     role: str | None
-    task_id: str | None
     cost_usd: float | None
     created_at: datetime
 
@@ -290,7 +289,6 @@ class ServedRow:
             tier=_text(row.details, 'tier'),
             kind=_text(row.details, 'kind'),
             role=_text(row.details, 'role'),
-            task_id=_text(row.details, 'task_id'),
             cost_usd=_number(row.details, 'cost_usd'),
             created_at=row.created_at,
         )
@@ -313,7 +311,6 @@ class WaitRow:
     task_id: str | None
     unclassified: bool
     waited_secs: float
-    ended_by: str | None
     ended_at: datetime
 
     @classmethod
@@ -328,7 +325,6 @@ class WaitRow:
             task_id=_text(row.details, 'task_id'),
             unclassified=_flag(row.details, 'unclassified'),
             waited_secs=_number(row.details, 'waited_secs') or 0.0,
-            ended_by=_text(row.details, 'ended_by'),
             ended_at=row.created_at,
         )
 
@@ -371,7 +367,6 @@ class HoldRow:
     held: int
     tiers: Mapping[str, int]
     task_ids: tuple[str, ...]
-    release_at: datetime | None
     at: datetime
 
     @classmethod
@@ -381,7 +376,6 @@ class HoldRow:
             held=_count(data, 'held') or len(task_ids),
             tiers=_tally(data, 'tiers'),
             task_ids=task_ids,
-            release_at=_instant(data, 'release_at'),
             at=at,
         )
 
@@ -391,22 +385,16 @@ class SlotWaitRow:
     """One reserve_slot_wait event: the run loop waited for a slot while calls waited on the reserve."""
 
     waited_secs: float | None
-    reserve_waiters: int | None
     slots: int | None
-    tier: str | None
     outcome: str | None
-    task_id: str | None
     at: datetime
 
     @classmethod
-    def of(cls, task_id: str | None, data: Mapping[str, object], at: datetime) -> SlotWaitRow:
+    def of(cls, data: Mapping[str, object], at: datetime) -> SlotWaitRow:
         return cls(
             waited_secs=_number(data, 'waited_secs'),
-            reserve_waiters=_count(data, 'reserve_waiters'),
             slots=_count(data, 'slots'),
-            tier=_text(data, 'tier'),
             outcome=_text(data, 'outcome'),
-            task_id=task_id,
             at=at,
         )
 
@@ -426,15 +414,21 @@ class InvocationRow:
         return self.cost_usd * ALLOWANCE_WEIGHTS.get(self.model, 1)
 
 
-_READ_EVENT_TYPES: Final = (*(event.value for event in AccountEvent), CAP_HIT)
+_REPORTED_EVENT_TYPES: Final = (
+    AccountEvent.WAIT_STARTED.value,
+    AccountEvent.WAIT_ENDED.value,
+    AccountEvent.SERVED.value,
+    AccountEvent.SCHEDULE_DRIFT.value,
+    CAP_HIT,
+)
 
 
 def read_account_events(conn: sqlite3.Connection, store: Store, lower: datetime) -> list[EventRow]:
-    marks = ', '.join('?' for _ in _READ_EVENT_TYPES)
+    marks = ', '.join('?' for _ in _REPORTED_EVENT_TYPES)
     rows = conn.execute(
         'SELECT account_name, event_type, project_id, run_id, details, created_at FROM account_events '
         f'WHERE created_at >= ? AND event_type IN ({marks})',
-        (lower.isoformat(), *_READ_EVENT_TYPES),
+        (lower.isoformat(), *_REPORTED_EVENT_TYPES),
     ).fetchall()
     return [
         EventRow(store.label, account, event_type, project_id, run_id, _details(details), parse_instant(created_at))
@@ -472,18 +466,16 @@ def read_scheduler_events(conn: sqlite3.Connection, lower: datetime) -> Schedule
         return None
     types = tuple(event.value for event in OrchestratorEvent)
     rows = conn.execute(
-        'SELECT event_type, task_id, data, timestamp FROM events WHERE timestamp >= ? AND event_type IN (?, ?)',
+        'SELECT event_type, data, timestamp FROM events WHERE timestamp >= ? AND event_type IN (?, ?)',
         (lower.isoformat(), *types),
     ).fetchall()
-    parsed = [(event_type, task_id, _details(data), parse_instant(at)) for event_type, task_id, data, at in rows]
+    parsed = [(event_type, _details(data), parse_instant(at)) for event_type, data, at in rows]
     return SchedulerEvents(
         holds=tuple(
-            HoldRow.of(data, at) for event_type, _, data, at in parsed if event_type == OrchestratorEvent.DISPATCH_HOLD
+            HoldRow.of(data, at) for event_type, data, at in parsed if event_type == OrchestratorEvent.DISPATCH_HOLD
         ),
         slot_waits=tuple(
-            SlotWaitRow.of(task_id, data, at)
-            for event_type, task_id, data, at in parsed
-            if event_type == OrchestratorEvent.SLOT_WAIT
+            SlotWaitRow.of(data, at) for event_type, data, at in parsed if event_type == OrchestratorEvent.SLOT_WAIT
         ),
     )
 

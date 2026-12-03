@@ -19,7 +19,6 @@ from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
 from orchestrator.reserve_slot_wait import SlotWait, SlotWaitOutcome, slot_wait_event_data
 from shared.account_reserve import ReserveEvent, WeeklyReset, WorkClass, WorkKind
 from shared.cost_store import CostStore
-from shared.invocation_outcome import AuthFailed
 from shared.project_layout import runs_db
 from shared.testing_reserve import (
     DEFAULT_RESERVE_BLOCK,
@@ -29,7 +28,7 @@ from shared.testing_reserve import (
     cap_all_but_reserve,
     reserve_gate,
 )
-from shared.usage_gate import InvokeSlot, PoolFrozen, UsageGate
+from shared.usage_gate import PoolFrozen, UsageGate
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'allowance_reserve_report.py'
 WRITE_TIMEOUT_SECS = 5.0
@@ -308,12 +307,7 @@ async def _write_curator(fleet: Fleet, tmp: Path) -> None:
     ) as (gate, store):
         cap_all_but_reserve(gate)
         await _call(gate, WorkClass(kind=WorkKind.ESSENTIAL, project_id='dark_factory', role='curator'), CURATOR_CALL_USD)
-        others = [name for name in gate.account_names if name != RESERVE_ACCOUNT]
-        lease = gate.try_lease(exclude=others, work_class=WorkClass(kind=WorkKind.ESSENTIAL))
-        assert lease is not None and lease.name == RESERVE_ACCOUNT, lease
-        InvokeSlot(gate, lease).report(AuthFailed(status=401))
-        await store.written(ReserveEvent.ACCOUNT_UNAVAILABLE)
-        await store.written(ReserveEvent.SERVED, 2)
+        await store.written(ReserveEvent.SERVED)
         await store.written(CAP_HIT, OTHER_ACCOUNTS)
 
 
