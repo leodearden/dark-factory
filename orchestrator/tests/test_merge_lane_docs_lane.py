@@ -9,21 +9,20 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import time
 import typing
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 from _landing_git_scenarios import LandingRepo
-from _merge_lane_fakes import FakeVerifier, lane_scene_config
+from _merge_lane_fakes import FakeClock, FakeVerifier, lane_scene_config
 from _poll_responsive import poll_responsive
-from test_merge_lane_intake import RecordingEvents
+from _recording_event_store import _RecordingEventStore
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
-from orchestrator.merge_lane import MergeLane, MergeOutcome, intake, types, worker
+from orchestrator.merge_lane import ClockPort, MergeLane, MergeOutcome, intake, types, worker
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch, TerminalOutcomeRetention
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
@@ -97,11 +96,15 @@ def _request(
     )
 
 
-async def _enqueue(req: MergeRequest, events: RecordingEvents) -> tuple[MergeRequest, dict]:
+def _data_of(store: _RecordingEventStore, kind: EventType) -> list[dict]:
+    return [record['data'] for name, record in store.events if name == str(kind)]
+
+
+async def _enqueue(req: MergeRequest, events: _RecordingEventStore) -> tuple[MergeRequest, dict]:
     queue: asyncio.Queue = asyncio.Queue()
     await intake.enqueue_merge_request(queue, req, events)
     queued = queue.get_nowait()
-    (row,) = [data for data in events.data_of(EventType.merge_queued) if data['request_id'] == req.request_id]
+    (row,) = [data for data in _data_of(events, EventType.merge_queued) if data['request_id'] == req.request_id]
     return queued, row
 
 
@@ -109,11 +112,11 @@ async def _enqueue(req: MergeRequest, events: RecordingEvents) -> tuple[MergeReq
 class TestTheQueueAssignsTheDocsLaneAtIntake:
 
     async def test_a_docs_only_normal_request_is_placed_in_the_docs_lane(
-        self, repo: LandingRepo, tmp_path: Path,
+        self, repo: LandingRepo,
     ) -> None:
         tip = _branch(repo, '1', {'docs/a.md': 'reworded\n'})
 
-        queued, row = await _enqueue(_request(_config(repo), '1', tip=tip), RecordingEvents(tmp_path))
+        queued, row = await _enqueue(_request(_config(repo), '1', tip=tip), _RecordingEventStore())
 
         assert queued.lane == 'docs'
         assert queued.lane_assignment is not None
@@ -121,33 +124,33 @@ class TestTheQueueAssignsTheDocsLaneAtIntake:
         assert queued.lane_assignment.submitted == 'normal'
         assert (row['lane'], row['lane_assigned_by'], row['submitted_lane']) == ('docs', 'queue', 'normal')
 
-    async def test_a_docs_only_high_request_stays_high(self, repo: LandingRepo, tmp_path: Path) -> None:
+    async def test_a_docs_only_high_request_stays_high(self, repo: LandingRepo) -> None:
         _branch(repo, '2', {'README.md': 'reworded\n'})
 
-        queued, row = await _enqueue(_request(_config(repo), '2', lane='high'), RecordingEvents(tmp_path))
+        queued, row = await _enqueue(_request(_config(repo), '2', lane='high'), _RecordingEventStore())
 
         assert queued.lane == 'high'
         assert (row['lane'], row['lane_assigned_by'], row['submitted_lane']) == ('high', 'submitter', 'high')
 
-    async def test_a_comments_only_py_request_stays_normal(self, repo: LandingRepo, tmp_path: Path) -> None:
+    async def test_a_comments_only_py_request_stays_normal(self, repo: LandingRepo) -> None:
         _branch(repo, '3', {_PY: '"""Module."""\nx = 1  # why\n'})
 
-        queued, row = await _enqueue(_request(_config(repo), '3'), RecordingEvents(tmp_path))
+        queued, row = await _enqueue(_request(_config(repo), '3'), _RecordingEventStore())
 
         assert queued.lane == 'normal'
         assert queued.lane_assignment is not None
         assert queued.lane_assignment.docs_only is False
         assert row['lane_assigned_by'] == 'submitter'
 
-    async def test_a_code_request_stays_normal(self, repo: LandingRepo, tmp_path: Path) -> None:
+    async def test_a_code_request_stays_normal(self, repo: LandingRepo) -> None:
         _branch(repo, '4', {_PY: '"""Module."""\nx = 2\n'})
 
-        queued, _row = await _enqueue(_request(_config(repo), '4'), RecordingEvents(tmp_path))
+        queued, _row = await _enqueue(_request(_config(repo), '4'), _RecordingEventStore())
 
         assert queued.lane == 'normal'
 
     async def test_with_the_gate_off_no_git_is_read_and_the_lane_is_unchanged(
-        self, repo: LandingRepo, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, repo: LandingRepo, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _branch(repo, '5', {'docs/a.md': 'reworded\n'})
 
@@ -156,7 +159,7 @@ class TestTheQueueAssignsTheDocsLaneAtIntake:
 
         monkeypatch.setattr('orchestrator.narrow_gate_delta.run_git', no_git)
         config = _config(repo, enabled=False)
-        events = RecordingEvents(tmp_path)
+        events = _RecordingEventStore()
 
         queued, row = await _enqueue(_request(config, '5'), events)
         restored, _ = await _enqueue(_request(config, '5', lane='docs'), events)
@@ -166,18 +169,18 @@ class TestTheQueueAssignsTheDocsLaneAtIntake:
         assert restored.lane == 'normal'
 
     async def test_an_unresolvable_branch_stays_in_its_submitted_lane(
-        self, repo: LandingRepo, tmp_path: Path,
+        self, repo: LandingRepo,
     ) -> None:
-        queued, row = await _enqueue(_request(_config(repo), 'absent'), RecordingEvents(tmp_path))
+        queued, row = await _enqueue(_request(_config(repo), 'absent'), _RecordingEventStore())
 
         assert queued.lane == 'normal'
         assert row['lane'] == 'normal'
 
     async def test_a_resubmission_on_a_tip_that_adds_code_is_placed_normal(
-        self, repo: LandingRepo, tmp_path: Path,
+        self, repo: LandingRepo,
     ) -> None:
         config = _config(repo)
-        events = RecordingEvents(tmp_path)
+        events = _RecordingEventStore()
         docs_tip = _branch(repo, '7', {'docs/a.md': 'reworded\n'})
         first, _ = await _enqueue(_request(config, '7', tip=docs_tip), events)
         repo.git('checkout', '-q', 'task/7')
@@ -191,36 +194,36 @@ class TestTheQueueAssignsTheDocsLaneAtIntake:
 
 
 async def _finalized(
-    req: MergeRequest, events: RecordingEvents, retention: TerminalOutcomeRetention,
+    req: MergeRequest, events: _RecordingEventStore, retention: TerminalOutcomeRetention,
 ) -> dict:
     """*req* enqueued, then resolved done: its merge_finalized row."""
     await intake.enqueue_merge_request(asyncio.Queue(), req, events, retention=retention)
     req.result.set_result(MergeOutcome('done', merge_sha='a' * 40))
     await asyncio.sleep(0)
-    (row,) = [data for data in events.data_of(EventType.merge_finalized) if data['request_id'] == req.request_id]
+    (row,) = [data for data in _data_of(events, EventType.merge_finalized) if data['request_id'] == req.request_id]
     return row
 
 
 @pytest.mark.asyncio
 class TestTheTerminalRecordCarriesTheLane:
 
-    async def test_a_docs_lane_request_finalizes_with_lane_docs(self, repo: LandingRepo, tmp_path: Path) -> None:
+    async def test_a_docs_lane_request_finalizes_with_lane_docs(self, repo: LandingRepo) -> None:
         tip = _branch(repo, '1', {'docs/a.md': 'reworded\n'})
         req = _request(_config(repo), '1', tip=tip)
         retention = TerminalOutcomeRetention()
 
-        row = await _finalized(req, RecordingEvents(tmp_path), retention)
+        row = await _finalized(req, _RecordingEventStore(), retention)
 
         assert row['lane'] == 'docs'
         record = retention.get(req.request_id)
         assert record is not None and record.lane == 'docs'
 
-    async def test_a_normal_request_finalizes_with_lane_normal(self, repo: LandingRepo, tmp_path: Path) -> None:
+    async def test_a_normal_request_finalizes_with_lane_normal(self, repo: LandingRepo) -> None:
         tip = _branch(repo, '4', {_PY: '"""Module."""\nx = 2\n'})
         req = _request(_config(repo), '4', tip=tip)
         retention = TerminalOutcomeRetention()
 
-        row = await _finalized(req, RecordingEvents(tmp_path), retention)
+        row = await _finalized(req, _RecordingEventStore(), retention)
 
         assert row['lane'] == 'normal'
         record = retention.get(req.request_id)
@@ -231,9 +234,11 @@ _SETTLE_SECS = 30.0
 
 
 @contextlib.asynccontextmanager
-async def _running_lane(repo: LandingRepo, events: RecordingEvents) -> AsyncIterator[tuple[MergeLane, asyncio.Queue]]:
+async def _running_lane(
+    repo: LandingRepo, events: _RecordingEventStore, *, clock: ClockPort = worker.PRODUCTION_CLOCK,
+) -> AsyncIterator[tuple[MergeLane, asyncio.Queue]]:
     queue: asyncio.Queue = asyncio.Queue()
-    lane = MergeLane(GitOps(_GIT, repo.root), queue, verifier=FakeVerifier(), event_store=events)
+    lane = MergeLane(GitOps(_GIT, repo.root), queue, verifier=FakeVerifier(), event_store=events, clock=clock)
     running = asyncio.ensure_future(lane.run())
     try:
         yield lane, queue
@@ -252,13 +257,13 @@ def _buffered(lane: MergeLane, *reqs: MergeRequest) -> bool:
 class TestARunningLaneShowsAndHaltsTheDocsLane:
 
     async def test_a_buffered_docs_request_is_listed_between_high_and_normal(
-        self, repo: LandingRepo, tmp_path: Path,
+        self, repo: LandingRepo,
     ) -> None:
         config = _config(repo)
         normal_tip = _branch(repo, 'n', {_PY: '"""Module."""\nx = 2\n'})
         docs_tip = _branch(repo, 'd', {'docs/a.md': 'reworded\n'})
         high_tip = _branch(repo, 'h', {'README.md': 'reworded\n'})
-        events = RecordingEvents(tmp_path)
+        events = _RecordingEventStore()
         async with _running_lane(repo, events) as (lane, queue):
             lane.halt_admission('hold every request in its lane buffer')
             reqs = [
@@ -275,27 +280,27 @@ class TestARunningLaneShowsAndHaltsTheDocsLane:
 
         assert listed == [('h', 'high'), ('d', 'docs'), ('n', 'normal')]
 
-    async def test_the_heartbeat_names_the_head_of_lines_lane(self, repo: LandingRepo, tmp_path: Path) -> None:
+    async def test_the_heartbeat_names_the_head_of_lines_lane(self, repo: LandingRepo) -> None:
         tip = _branch(repo, 'd', {'docs/a.md': 'reworded\n'})
-        events = RecordingEvents(tmp_path)
-        async with _running_lane(repo, events) as (lane, queue):
+        events = _RecordingEventStore()
+        async with _running_lane(repo, events, clock=FakeClock()) as (lane, queue):
             lane.halt_admission('hold the request in its lane buffer')
             req = _request(_config(repo), 'd', tip=tip)
             await intake.enqueue_merge_request(queue, req, events)
-            await poll_responsive(lambda: _buffered(lane, req), timeout=_SETTLE_SECS, label='the docs request to be buffered')
+            beats = await poll_responsive(
+                lambda: _data_of(events, EventType.merge_heartbeat), timeout=_SETTLE_SECS,
+                label='the running lane to emit a heartbeat',
+            )
 
-            assert lane._maybe_log_queue_heartbeat(time.time())
-
-        [beat] = events.data_of(EventType.merge_heartbeat)
-        assert beat['head_of_line']['lane'] == 'docs'
+        assert beats[0]['head_of_line']['lane'] == 'docs'
 
     async def test_the_operator_halt_holds_a_docs_request_until_unhalt(
-        self, repo: LandingRepo, tmp_path: Path,
+        self, repo: LandingRepo,
     ) -> None:
         config = _config(repo)
         tip = _branch(repo, 'd', {'docs/a.md': 'reworded\n'})
         probe_tip = _branch(repo, 'p', {'docs/b.md': 'added\n'})
-        events = RecordingEvents(tmp_path)
+        events = _RecordingEventStore()
         async with _running_lane(repo, events) as (lane, queue):
             lane.operator_halt('operator holds the queue')
             req = _request(config, 'd', tip=tip)
@@ -310,14 +315,14 @@ class TestARunningLaneShowsAndHaltsTheDocsLane:
                 lambda: _buffered(lane, req, probe), timeout=_SETTLE_SECS,
                 label='a later arrival to be buffered behind the held docs request',
             )
-            held = events.data_of(EventType.merge_dequeued)
+            held = _data_of(events, EventType.merge_dequeued)
 
             lane.unhalt_all_lanes('operator releases the queue')
             await poll_responsive(
-                lambda: bool(events.data_of(EventType.merge_dequeued)), timeout=_SETTLE_SECS,
+                lambda: bool(_data_of(events, EventType.merge_dequeued)), timeout=_SETTLE_SECS,
                 label='the docs request to be picked',
             )
 
         assert held == []
-        first = events.data_of(EventType.merge_dequeued)[0]
+        first = _data_of(events, EventType.merge_dequeued)[0]
         assert (first['branch'], first['lane']) == ('d', 'docs')

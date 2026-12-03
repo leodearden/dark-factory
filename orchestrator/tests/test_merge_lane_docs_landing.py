@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
-from _merge_lane_fakes import FakeVerifier, VerifyScript, delegates_to, passes
+from _merge_lane_fakes import FakeRemoteRunner, FakeVerifier, VerifyScript, delegates_to, passes
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _narrow_gate_fixtures import (
     REGISTERED_MODULE,
@@ -27,9 +27,8 @@ from _narrow_gate_fixtures import (
 )
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
+from _recording_event_store import _RecordingEventStore
 from _reverify_gate_fixtures import GIT_CONFIG, git, merge_request
-from test_merge_queue_concurrent_verify import _gated_runner, _inject_two_host_allocator
-from test_merge_speculation import _LateArrivalFakeEventStore
 
 from orchestrator.config import MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
@@ -425,14 +424,14 @@ _CODE_CHANGE = {'pkg/src/pkg/added.py': 'added = 1\n'}
 
 @dataclasses.dataclass
 class _Lane:
-    """A running lane on the scene's repo: local plus one remote host, every request submitted through the intake."""
+    """A running lane on the scene's repo: local plus one remote host held until *remote_release*, every request submitted through the intake."""
 
     lane: MergeLane
     queue: asyncio.Queue[MergeRequest]
     repo: Path
     git_ops: GitOps
     config: OrchestratorConfig
-    store: _LateArrivalFakeEventStore
+    store: _RecordingEventStore
     recorder: NarrowGateRecorder
     remote_release: asyncio.Event
 
@@ -444,7 +443,10 @@ class _Lane:
         return req
 
     def rows(self, kind: EventType, req: MergeRequest) -> list[dict[str, Any]]:
-        return [e['data'] for e in self.store.events if e['type'] is kind and e['task_id'] == req.task_id]
+        return [
+            record['data'] for name, record in self.store.events
+            if name == str(kind) and record['task_id'] == req.task_id
+        ]
 
     def state_of(self, req: MergeRequest) -> str | None:
         states = [e['state'] for e in self.lane.snapshot()['entries'] if e['request_id'] == req.request_id]
@@ -505,11 +507,12 @@ async def _running_lane(
         for task_id, release in held.items()
     })
     remote_release = asyncio.Event()
-    remote = _gated_runner(remote_release, name='remote-docs-lane')
-    store = _LateArrivalFakeEventStore()
+    remote = FakeRemoteRunner('remote-docs-lane', release=remote_release)
+    store = _RecordingEventStore()
     queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-    lane = MergeLane(scene.git_ops, queue, verifier=verifier, event_store=store, **lane_options)
-    _inject_two_host_allocator(lane, remote)
+    lane = MergeLane(
+        scene.git_ops, queue, verifier=verifier, event_store=store, remote_runners=[remote], **lane_options,
+    )
     config = scene.config(
         enabled=enabled, merge_deep=MergeDeepConfig(chain_cap=0), merge_verify_breadth='full',
     )
