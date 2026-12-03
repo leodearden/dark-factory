@@ -56,6 +56,11 @@ from orchestrator.merge_lane.reverify_gate_decision import (
     ReverifyGateReason,
     emit_reverify_gate_decision,
 )
+from orchestrator.merge_lane.typecheck_coverage import (
+    PostLandingTypecheck,
+    TypecheckCoverage,
+    post_landing_typecheck,
+)
 from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
@@ -65,6 +70,7 @@ from orchestrator.merge_lane.types import (
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.rebase_drops import DroppedCommit, RebaseDropLedger
 from orchestrator.verify import VerifyResult, rebase_docs_gate_decision, run_verification
+from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_evidence import GREEN_OUTCOMES, Leg, module_leg_name, units_from_wire
 from orchestrator.verify_plan import full_suite_type_check_modules, merge_breadth_is_full
 
@@ -131,15 +137,16 @@ async def _run_unscoped_typechecks(
 
     Returns:
         :class:`PostMergePyrightResult` with the classification of each
-        module's type-check outcome.
+        module's type-check outcome, and the tree it checked.
     """
+    checked_tree = await _tree_or_none('HEAD', worktree)
     covered = _type_covered_modules(executed, config)
     active = [
         mc for mc in module_configs
         if mc.type_check_command is not None and mc.prefix not in covered
     ]
     if not active:
-        return PostMergePyrightResult()
+        return PostMergePyrightResult(checked_tree=checked_tree)
 
     async def _run_one(mc: ModuleConfig) -> tuple[ModuleConfig, VerifyResult]:
         # Run only the type-check command verbatim (unscoped).
@@ -182,7 +189,21 @@ async def _run_unscoped_typechecks(
         failing_subprojects=failing_subprojects,
         timed_out_subprojects=timed_out_subprojects,
         detail=detail,
+        checked_tree=checked_tree,
     )
+
+
+async def _tree_or_none(rev: str, cwd: Path) -> str | None:
+    """The tree *rev* names in *cwd*, or None, logged, when git cannot answer.
+
+    None leaves a landing uncovered, so its post-landing check runs; the
+    WARNING keeps a systematic read failure from silently giving the skip back.
+    """
+    try:
+        return await tree_objects.tree_of(cwd, rev)
+    except tree_objects.TreeReadError as exc:
+        logger.warning('no type-gate coverage: the tree of %s in %s is unreadable: %s', rev, cwd, exc)
+        return None
 
 
 def _type_covered_modules(executed: VerifyResult | None, config: OrchestratorConfig) -> frozenset[str]:
@@ -242,6 +263,7 @@ def _emit_merge_attempt(
     skew_evidence: SkewEvidence | None = None,
     gate_clearance: GateClearance | None = None,
     conflict_evidence: ConflictEvidence | None = None,
+    post_landing_typecheck: PostLandingTypecheck | None = None,
 ) -> None:
     """Emit a ``merge_attempt`` event for the given outcome.
 
@@ -305,6 +327,11 @@ def _emit_merge_attempt(
     When omitted (every non-conflict call site), no key is added -- existing
     callers' payloads stay byte-identical.
 
+    *post_landing_typecheck* is what a ``done`` landing did about the
+    post-landing type-check (task 10998), written under
+    ``'post_landing_typecheck'``.  When omitted (every other row), no key is
+    added.
+
     This helper is deliberately disposition-AGNOSTIC about evidence: it writes
     whatever bundle it is handed, and deciding *when* to emit at all is the
     caller's guard. That is what lets one code path serve both the
@@ -326,6 +353,8 @@ def _emit_merge_attempt(
             data['probe_host'] = probe_host
         if gate_clearance is not None:
             data['gate_clearance'] = gate_clearance.value
+        if post_landing_typecheck is not None:
+            data['post_landing_typecheck'] = post_landing_typecheck.value
         if skew_evidence is not None:
             for key, items in (
                 ('failing_tests', skew_evidence.failing_tests),
@@ -724,7 +753,9 @@ ran), so we do NOT revert.  We skip ``push_main`` (same as the equivalence
 check), emit an L1 blocked outcome, and route to human / auto-watcher for a
 fix-forward task.  Consistent with ``POST_MERGE_EQUIVALENCE_FAILED_REASON_PREFIX``:
 a landed merge must never be blocked by a flaky hang or infra error, so the
-check fails open on timeouts and worktree-create exceptions."""
+check fails open on timeouts and worktree-create exceptions.  Whether a landing
+runs it at all is decided by
+``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``."""
 
 
 @dataclass
@@ -742,11 +773,14 @@ class PostMergePyrightResult:
             (post-advance fail-open path).  Empty list means no timeouts.
         detail: Bounded human-readable detail from the first failing
             subproject's output, for inclusion in the escalation reason.
+        checked_tree: The tree of the worktree the check ran in, or None
+            when git could not name it.
     """
 
     failing_subprojects: list[str] = field(default_factory=list)
     timed_out_subprojects: list[str] = field(default_factory=list)
     detail: str = ''
+    checked_tree: str | None = None
 
     @property
     def broken(self) -> bool:
@@ -939,6 +973,7 @@ class _PostAdvanceContext:
     chain_ctx: _GenerationChainContext | None
     merged_branch_tip: str | None
     log_label: str
+    post_landing_typecheck: PostLandingTypecheck = PostLandingTypecheck.ran
 
 
 async def _run_equivalence_gate(ctx: _PostAdvanceContext) -> GateVerdict:
@@ -1010,7 +1045,13 @@ async def _auto_chain_on_equivalence_blocked(ctx: _PostAdvanceContext) -> MergeO
 
 
 async def _run_pyright_gate(ctx: _PostAdvanceContext) -> GateVerdict:
-    """Decision-3 post-merge unscoped type-check gate."""
+    """Decision-3 post-merge unscoped type-check gate, skipped for a covered landing."""
+    if ctx.post_landing_typecheck is not PostLandingTypecheck.ran:
+        logger.info(
+            'Task %s%s: post-merge unscoped type-check skipped on %s (%s)',
+            ctx.req.task_id, ctx.log_label, ctx.advanced_sha[:12], ctx.post_landing_typecheck,
+        )
+        return GateVerdict.ok()
     pyright_result = await _check_post_merge_pyright(
         ctx.advanced_sha, ctx.git_ops, ctx.req.config, ctx.req.module_configs,
         task_id=ctx.req.task_id,
@@ -1064,6 +1105,7 @@ async def _finalize_advanced_merge(
     chain_ctx: _GenerationChainContext | None = None,
     merged_branch_tip: str | None = None,
     advanced_sha: str | None = None,
+    typecheck_coverage: TypecheckCoverage | None = None,
 ) -> MergeOutcome:
     """Post-advance success block shared by MergeWorker and SpeculativeMergeWorker.
 
@@ -1104,6 +1146,11 @@ async def _finalize_advanced_merge(
     itself: ``worker.py::SpeculativeMergeWorker._finalize_landed_by_successor``
     passes a verified commit a later landing already carried onto main, so
     there *advanced_sha* is on main but behind its tip (task 7196).
+
+    *typecheck_coverage* is the passed merge verify's type gate this landing
+    may rest on; ``typecheck_coverage.py::post_landing_typecheck`` decides
+    from it whether the pyright gate runs (task 10998).  ``None`` (trains,
+    and every landing whose verify reported no tree) runs it.
     """
     cas_retries.pop(req.task_id, None)
     timeouts.pop(req.task_id, None)
@@ -1140,6 +1187,7 @@ async def _finalize_advanced_merge(
     if resolved_merged_tip is None and await _commit_is_linear(git_ops, advanced_sha):
         allow_worktree_head_fallback = False
 
+    typecheck = await _decide_post_landing_typecheck(git_ops, advanced_sha, typecheck_coverage)
     ctx = _PostAdvanceContext(
         git_ops=git_ops,
         req=req,
@@ -1154,6 +1202,7 @@ async def _finalize_advanced_merge(
         chain_ctx=chain_ctx,
         merged_branch_tip=merged_branch_tip,
         log_label=log_label,
+        post_landing_typecheck=typecheck,
     )
 
     # Declarative post-advance gate chain (task λ): iterate the registered
@@ -1214,6 +1263,7 @@ async def _finalize_advanced_merge(
         duration_ms=_elapsed_ms(started_monotonic),
         train_id=train_id,
         member_task_ids=member_task_ids,
+        post_landing_typecheck=ctx.post_landing_typecheck,
     )
     # γ2: clean landing — reset the per-branch generation chain counter
     # so consecutive tip-advances count is cleared for this branch.
@@ -1232,6 +1282,30 @@ async def _finalize_advanced_merge(
     note_queue_verified_main_tip(git_ops.project_root, advanced_sha)
     push_status = await git_ops.push_main()
     return MergeOutcome('done', merge_sha=advanced_sha, push_status=push_status)
+
+
+async def _decide_post_landing_typecheck(
+    git_ops: GitOps, advanced_sha: str, coverage: TypecheckCoverage | None,
+) -> PostLandingTypecheck:
+    """Read the git facts ``post_landing_typecheck`` decides *advanced_sha* on.
+
+    Without a *coverage* nothing is read.  The gated commit's tree and the
+    ancestry are read only when the landed tree is not the gate's own.
+    """
+    if coverage is None:
+        return PostLandingTypecheck.ran
+    landed_tree = await _tree_or_none(advanced_sha, git_ops.project_root)
+    gate_commit_tree: str | None = None
+    landed_below_gate = False
+    if landed_tree != coverage.gate_tree:
+        gate_commit_tree = await _tree_or_none(coverage.gate_commit, git_ops.project_root)
+        landed_below_gate = await git_ops.is_ancestor(advanced_sha, coverage.gate_commit)
+    return post_landing_typecheck(
+        coverage,
+        landed_tree=landed_tree,
+        gate_commit_tree=gate_commit_tree,
+        landed_below_gate=landed_below_gate,
+    )
 
 
 async def _map_advance_failure(
@@ -4181,7 +4255,9 @@ async def _check_post_merge_pyright(
       treat as clean.
 
     The merge has already landed via ``update-ref`` before this runs; we NEVER
-    block a landed merge on a flaky hang or transient infra error.
+    block a landed merge on a flaky hang or transient infra error.  A covered
+    landing never reaches it; see
+    ``orchestrator/src/orchestrator/merge_lane/typecheck_coverage.py::post_landing_typecheck``.
 
     .. note::
         **Pre-condition**: This check has no baseline. If a subproject's

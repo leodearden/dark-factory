@@ -207,6 +207,7 @@ from orchestrator.merge_lane.tip_relation import (
     resolve_divergent,
 )
 from orchestrator.merge_lane.train_selection import select_train_members
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
     CHAIN_FAULT_REASONS,
     NO_DEEP_PLACEMENT,
@@ -253,6 +254,7 @@ from orchestrator.merge_lane.types import (
     VerifyInFlightKind,
     fell_to_main,
     item_merge_wt,
+    landing_typecheck_coverage,
     lease_activity,
     own_verify_passed,
     tip_vouch_of,
@@ -6239,8 +6241,8 @@ class SpeculativeMergeWorker:
                 requeue_from_verify=lambda item, slot: self._requeue_from_verify(item, slot),
                 bench_from_verify=lambda slot, exc: self._bench_from_verify(slot, exc),
                 bench_unavailable_runner=lambda name, exc: self.bench_unavailable_runner(name, exc),
-                adopt_head_on_tip_authority=lambda item, verdict: self._adopt_head_on_tip_authority(
-                    item, verdict,
+                adopt_head_on_tip_authority=lambda item, verdict, coverage: (
+                    self._adopt_head_on_tip_authority(item, verdict, coverage)
                 ),
                 admission_halted=lambda: self.is_admission_halted,
                 requeue_built_item=lambda item: self._requeue_built_item(item),
@@ -13679,7 +13681,10 @@ class SpeculativeMergeWorker:
         return head
 
     async def _adopt_head_on_tip_authority(
-        self, tip: RealMergeItem, verdict: VouchingVerdict,
+        self,
+        tip: RealMergeItem,
+        verdict: VouchingVerdict,
+        tip_coverage: TypecheckCoverage | None = None,
     ) -> InflightEntry | None:
         """Claim the HEAD I0 for a green chain tip and tear its verify down
         (task 3186, PRD δ; decision #3).  The head then lands on the tip's
@@ -13815,6 +13820,7 @@ class SpeculativeMergeWorker:
         # than a shutdown.  No await intervenes, so the window is not
         # observable.
         head.vouched_by = verdict
+        head.tip_typecheck_coverage = tip_coverage
 
         if not head.verify_task.done():
             # ── tasks 3186 (PRD δ) and 11485: TAKE THE LIVE WORKTREE ──
@@ -13860,7 +13866,12 @@ class SpeculativeMergeWorker:
         return head
 
     async def _land_chain_prefix(
-        self, entry: InflightEntry, head_sha: str, verdict: VouchingVerdict | None,
+        self,
+        entry: InflightEntry,
+        head_sha: str,
+        verdict: VouchingVerdict | None,
+        *,
+        tip_coverage: TypecheckCoverage | None = None,
     ) -> None:
         """Land ``entry.chain.links`` on main, in order, by CAS (task 3186, PRD δ).
         Each link lands on the green tip's *verdict* and names it (task 7810).
@@ -14029,6 +14040,7 @@ class SpeculativeMergeWorker:
                     chain_ctx=None,
                     merged_branch_tip=branch_tip,
                     advanced_sha=adv_outcome.advanced_sha,
+                    typecheck_coverage=tip_coverage,
                 )
                 # Same ONE-per-landed-item unit as the head's stamp, and the same
                 # placement rule: before the resolve, because the resolve is what
@@ -14192,6 +14204,7 @@ class SpeculativeMergeWorker:
         spec_warm: bool,
         landed_sha: str,
         main_sha: str,
+        typecheck_coverage: TypecheckCoverage | None = None,
     ) -> None:
         """Finalize *item* as landed by its own verified commit, which a later landing carried onto main.
 
@@ -14221,6 +14234,7 @@ class SpeculativeMergeWorker:
             log_label=' (already on main)',
             merged_branch_tip=item.merged_branch_tip,
             advanced_sha=landed_sha,
+            typecheck_coverage=typecheck_coverage,
         )
         self._resolve_or_drop_abandoned(req, outcome)
         if outcome.status == 'done':
@@ -14908,6 +14922,9 @@ class SpeculativeMergeWorker:
                 verified_commit=merge_commit,
                 own_verify_passed=own_verify_passed(vr, chain_adopted=entry.chain_adopted),
                 chain_vouch=tip_vouch_of(vr),
+                typecheck_coverage=landing_typecheck_coverage(
+                    vr, tip_coverage=entry.tip_typecheck_coverage,
+                ),
             ))
             return advanced
 
@@ -15100,6 +15117,7 @@ class SpeculativeMergeWorker:
             ),
             merged_branch_tip=item.merged_branch_tip,
             advanced_sha=advanced_sha,
+            typecheck_coverage=candidate.typecheck_coverage,
         )
         # ── task 3186 (PRD δ), task 7810: the deep verify's yield ──
         # Stamped BEFORE the resolve, because the resolve is what
@@ -15173,6 +15191,7 @@ class SpeculativeMergeWorker:
         # precisely for this consumer (`types.py::InflightEntry`).
         await self._land_chain_prefix(
             entry, advanced_sha or merge_commit, candidate.chain_vouch,
+            tip_coverage=candidate.typecheck_coverage,
         )
 
     async def _land_rebased_or_park_gate(
@@ -15201,6 +15220,7 @@ class SpeculativeMergeWorker:
             await self._finalize_landed_by_successor(
                 item, candidate.merge_wt, spec_warm=candidate.spec_warm,
                 landed_sha=current_sha, main_sha=rebased_onto,
+                typecheck_coverage=candidate.typecheck_coverage,
             )
             return True
         # INV-3 (task 6273): the rebase superseded current_sha; it will never be on main.

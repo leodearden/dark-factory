@@ -32,6 +32,7 @@ from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvi
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.vouching_verdict import (
     LandingAttribution,
     VouchingVerdict,
@@ -2006,6 +2007,8 @@ class LandingCandidate:
     ``built_commit`` to offer the warm base (task 6696).
     ``chain_vouch`` is the green chain tip's verdict the chain links land on,
     or ``None`` when the verify chained nothing (task 7810).
+    ``typecheck_coverage`` is the passed type gate this landing may rest on,
+    which decides its post-landing type-check (task 10998).
     """
 
     item: RealMergeItem
@@ -2017,6 +2020,7 @@ class LandingCandidate:
     docs_superseded: tuple[str, ...] = ()
     own_verify_passed: bool = False
     chain_vouch: VouchingVerdict | None = None
+    typecheck_coverage: TypecheckCoverage | None = None
 
     @property
     def built_commit(self) -> str | None:
@@ -2230,6 +2234,11 @@ class InflightEntry:
                      names the verdict on the head's outcome.  Never set on a
                      chain LINK — links are landed by the walk and never had
                      an ``InflightEntry`` at all.
+    tip_typecheck_coverage: the green tip's type-gate coverage, written only
+                     together with ``vouched_by`` (task 10998).  Should the two
+                     ever disagree the result is fail-safe: a coverage without
+                     a vouch is still checked by ancestry, and a vouch without
+                     a coverage runs the post-landing type-check.
     verify_base    : the :class:`VerifyBaseFacts` this entry's verify forwarded
                      to classification, published by the verify itself
                      through :class:`InflightEntrySlot` (task 5447).  ``None``
@@ -2265,6 +2274,7 @@ class InflightEntry:
     permit: SpecPermit | None = None        # ζ: speculation-slot token owned by PermitLedger; threaded/released by η
     chain: ChainResult | None = None        # γ (task 3185): the deep chain this verify was redirected onto
     vouched_by: VouchingVerdict | None = None  # δ (task 3186): the green tip's verdict this HEAD lands on
+    tip_typecheck_coverage: TypecheckCoverage | None = None  # task 10998: the green tip's type gate
     verify_wt: VerifyWorktreeHandle | None = None  # the worktree the verify holds until taken (3186, 11485)
     spec_warm: bool = False                 # δ (task 3186): warmth of an ADOPTED head's published merge_wt
     verify_base: VerifyBaseFacts | None = None
@@ -2640,6 +2650,9 @@ class InflightVerifyResult:
                   is InflightStatus.RUNNER_UNAVAILABLE; the defaults elsewhere.
     tip_vouch   : the verdict a green chain tip renders for the requests it
                   adopts (task 7810); ``None`` on every other exit.
+    typecheck_coverage: the passed verify's type gate, on the commit it
+                  verified (the tip on a chain), when its runner reported the
+                  tree; ``None`` otherwise (task 10998).
     """
 
     outcome: MergeOutcome | None
@@ -2651,6 +2664,7 @@ class InflightVerifyResult:
     kind: RunnerUnavailableKind = 'transport'
     identity: GateIdentityPair | None = None
     tip_vouch: VouchingVerdict | None = None
+    typecheck_coverage: TypecheckCoverage | None = None
 
     def __post_init__(self) -> None:
         """Enforce status is restricted to the 3 verify-result sentinels (task
@@ -2688,6 +2702,14 @@ def own_verify_passed(vr: InflightVerifyResult | None, *, chain_adopted: bool) -
 def tip_vouch_of(vr: InflightVerifyResult | None) -> VouchingVerdict | None:
     """The green chain tip's verdict *vr* carries, if any (task 7810)."""
     return vr.tip_vouch if vr is not None else None
+
+
+def landing_typecheck_coverage(
+    vr: InflightVerifyResult | None, *, tip_coverage: TypecheckCoverage | None,
+) -> TypecheckCoverage | None:
+    """The landing's type-gate coverage: its own verify's, else the adopting tip's (task 10998)."""
+    own = vr.typecheck_coverage if vr is not None else None
+    return own if own is not None else tip_coverage
 
 
 @dataclasses.dataclass(frozen=True)

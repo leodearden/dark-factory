@@ -46,7 +46,7 @@ from _orch_helpers import (
     wait_responsive,
 )
 from _resolution_merges import resolution_merge
-from _verify_result_doubles import fake_verify_result
+from _verify_result_doubles import fake_verify_result, real_verify_result
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
@@ -202,8 +202,18 @@ def _gated_verify(
             if gate_entered is not None:
                 gate_entered.set()
             await gate_release.wait()
-        return fake_verify_result(passed=True, summary='')
+        return _real_pass(summary='')
     return AsyncMock(side_effect=_side_effect)
+
+
+def _real_pass(**overrides: Any) -> VerifyResult:
+    """A real passing VerifyResult, as production's scoped verify returns.
+
+    LocalRunner copies a passing scoped result with ``dataclasses.replace``
+    to carry its type gate's tree (task 10998), which a MagicMock double
+    cannot be.
+    """
+    return dataclasses.replace(real_verify_result(True), **overrides)
 
 
 def _mock_verify_pass(*, failing_test_ids: frozenset[str] | None = None):
@@ -211,9 +221,7 @@ def _mock_verify_pass(*, failing_test_ids: frozenset[str] | None = None):
 
     Only a non-None *failing_test_ids* lets the pass seed main's baseline.
     """
-    return AsyncMock(return_value=fake_verify_result(
-        passed=True, summary='', failing_test_ids=failing_test_ids,
-    ))
+    return AsyncMock(return_value=_real_pass(summary='', failing_test_ids=failing_test_ids))
 
 
 # ---------------------------------------------------------------------------
@@ -1960,7 +1968,7 @@ class TestSpeculativeMergeWorker:
                 return fake_verify_result(passed=False, summary='N tests failed')
             else:
                 verify_calls['n1'] = verify_calls.get('n1', 0) + 1
-                return fake_verify_result(passed=True, summary='')
+                return _real_pass(summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -3030,7 +3038,7 @@ class TestSpeculativeMergeWorker:
         ):
             if (merge_wt / 'file_chain_n.py').exists():
                 return fake_verify_result(passed=False, summary='N tainted: file_chain_n.py present')
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -3669,7 +3677,7 @@ class TestSpeculativeMergeWorker:
             n_present = (merge_wt / 'rmp_n.py').exists()
             if n_present:
                 return fake_verify_result(passed=False, summary='N failed intentionally')
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
@@ -3929,7 +3937,7 @@ class TestSpeculativeMergeWorker:
         async def blocking_verify(merge_wt, cfg, module_configs, task_files=None, **kwargs):  # type: ignore[no-untyped-def]
             verify_started.set()
             await release.wait()
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -4440,7 +4448,7 @@ class TestSpeculativeMergeWorker:
             if (merge_wt / 'file_cap_n.py').exists() and not gate_open.is_set():
                 n_verify_entered.set()
                 await gate_open.wait()
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         # Record whether N+2's git merge is ever ATTEMPTED.  With a working cap the
         # merger blocks at _merge_ahead_cap.acquire() before merging N+2, so this
@@ -4564,7 +4572,7 @@ class TestSpeculativeMergeWorker:
         async def tracking_verify(merge_wt, cfg, module_configs, task_files=None, **_kw):
             files_present = frozenset(f.name for f in merge_wt.iterdir() if f.is_file())
             verify_worktrees.append(files_present)
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
@@ -4668,7 +4676,7 @@ class TestSpeculativeMergeWorker:
         async def tracking_verify(merge_wt, cfg, module_configs, task_files=None, **_kw):
             files_present = frozenset(f.name for f in merge_wt.iterdir() if f.is_file())
             verify_worktrees.append(files_present)
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, event_store=event_store)
@@ -4771,7 +4779,7 @@ class TestSpeculativeMergeWorker:
             # catches what the task-level verify missed — the 4502 scenario).
             if 'file_mg_spec.py' in {f.name for f in merge_wt.iterdir() if f.is_file()}:
                 return fake_verify_result(passed=False, timed_out=False, summary='merge-gate RED')
-            return fake_verify_result(passed=True, timed_out=False, summary='')
+            return _real_pass(timed_out=False, summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -4863,7 +4871,7 @@ class TestSpeculativeMergeWorker:
             if 'file_sf_n.py' in files and 'file_sf_n1.py' not in files and not gate_open.is_set():
                 n_verify_entered.set()
                 await gate_open.wait()
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         # K=2: allow a genuine two-deep speculative prefetch (N+1 and N+2 both
@@ -4989,7 +4997,7 @@ class TestSpeculativeMergeWorker:
             if 'file_pr_n.py' in files and 'file_pr_n1.py' not in files and not gate_open.is_set():
                 n_verify_entered.set()
                 await gate_open.wait()
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         # K=2: two-deep prefetch so N+2 (pre_rebased) attaches behind N+1.
@@ -5106,7 +5114,7 @@ class TestSpeculativeMergeWorker:
                 await gate_open.wait()
             if 'file_prb_n2.py' in files:
                 return fake_verify_result(passed=False, summary='tsc RED in N+2 tree', timed_out=False)
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         # K=2: two-deep prefetch so N+2 (pre_rebased) attaches behind N+1.
@@ -5326,7 +5334,7 @@ class TestSpeculativeMergeWorker:
                 await gate_open.wait()
                 # Fail N's verify
                 return fake_verify_result(passed=False, summary='intentional failure')
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue)
@@ -8808,7 +8816,7 @@ class TestEnospcTransientInfraRetry:
         worker_task = asyncio.create_task(worker.run())
 
         # First verify hits ENOSPC; the retry (after prune) passes.
-        passing = fake_verify_result(passed=True, summary='', timed_out=False)
+        passing = _real_pass(summary='', timed_out=False)
         mock_verify = AsyncMock(
             side_effect=[_enospc_verify_result(), passing],
         )
@@ -8915,7 +8923,7 @@ class TestSpeculativeMergeWorkerLedgerAwarePrune:
         worker._register_owned_merge_worktree(keep_a)
         worker._register_owned_merge_worktree(keep_b)
 
-        passing = fake_verify_result(passed=True, summary='', timed_out=False)
+        passing = _real_pass(summary='', timed_out=False)
         mock_verify = AsyncMock(return_value=passing)
 
         with (
@@ -9010,7 +9018,7 @@ class TestSpeculativeMergeWorkerLedgerAwarePrune:
             captured_kw.update(kwargs)
             return MergeOutcome('blocked', reason='gate-reverify captured by test')
 
-        passing = fake_verify_result(passed=True, summary='', timed_out=False)
+        passing = _real_pass(summary='', timed_out=False)
         with (
             patch(
                 'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -12729,7 +12737,7 @@ class TestSpeculationRaceRetry:
 
         # Behavioural check: _verify_and_advance must invoke run_scoped_verification
         # (verification is never skipped).
-        mock_verify = AsyncMock(return_value=fake_verify_result(passed=True, summary=''))
+        mock_verify = AsyncMock(return_value=_real_pass(summary=''))
         with patch('orchestrator.merge_lane.worker.run_scoped_verification', mock_verify):
             advanced = await drive_verify_and_advance(worker, item)
 
@@ -12814,7 +12822,7 @@ class TestRemergeAlwaysVerifies:
         # all, so this is now a structural guarantee rather than a runtime flag.
 
         # Behavioural check: _verify_and_advance must invoke run_scoped_verification.
-        mock_verify = AsyncMock(return_value=fake_verify_result(passed=True, summary=''))
+        mock_verify = AsyncMock(return_value=_real_pass(summary=''))
         with patch('orchestrator.merge_lane.worker.run_scoped_verification', mock_verify):
             advanced = await drive_verify_and_advance(worker, item)
 
@@ -13303,7 +13311,7 @@ class TestRunPostMergeVerify:
         timeouts: dict[str, int] = {}
         enospc_retries: dict[str, int] = {}
 
-        passed_result = fake_verify_result(passed=True, summary='', timed_out=False)
+        passed_result = _real_pass(summary='', timed_out=False)
         verifier = _AnswerListVerifier(answers=[VerifyScript(result=passed_result)])
         result = await run_post_merge_verify(
             git_ops, req, merge_wt,
@@ -13730,7 +13738,7 @@ class TestRunPostMergeVerify:
         l1 = Path('/fake/_merge-l1')
         l2 = Path('/fake/_merge-l2')
 
-        passed_result = fake_verify_result(passed=True, summary='', timed_out=False)
+        passed_result = _real_pass(summary='', timed_out=False)
         verifier = _AnswerListVerifier(answers=[VerifyScript(result=passed_result)])
         result = await run_post_merge_verify(
             git_ops, req, merge_wt,
@@ -14309,7 +14317,7 @@ class TestUnscopedTypecheckGate:
         req.module_configs = [mc]
         req.config = config
 
-        scoped_pass = fake_verify_result(passed=True, summary='', timed_out=False)
+        scoped_pass = _real_pass(summary='', timed_out=False)
         # Only the scoped verify and the disk guard are injected: the unscoped
         # gate under test must run the real `type_check_command`.
         outcome = await run_post_merge_verify(
@@ -14360,7 +14368,7 @@ class TestUnscopedTypecheckGate:
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         lane = SpeculativeMergeWorker(git_ops, queue)
 
-        scoped_pass = fake_verify_result(passed=True, summary='', timed_out=False)
+        scoped_pass = _real_pass(summary='', timed_out=False)
         with patch('orchestrator.merge_lane.worker.run_scoped_verification', AsyncMock(return_value=scoped_pass)):
             req = _make_request_with_module_configs(
                 'gate-test-b', branch, wt, config, module_configs=[mc],
@@ -14417,7 +14425,7 @@ class TestUnscopedTypecheckGate:
         req.module_configs = [mc]
         req.config = config
 
-        scoped_pass = fake_verify_result(passed=True, summary='', timed_out=False)
+        scoped_pass = _real_pass(summary='', timed_out=False)
         # Simulate a timed-out unscoped type-check
         timeout_result = fake_verify_result(passed=False, timed_out=True)
 
@@ -16649,7 +16657,7 @@ class TestSpeculativeMergeWorkerGate:
             verify_calls.append(n)
             if n == 1:
                 # Initial verify (step-4): pass
-                return fake_verify_result(passed=True, summary='')
+                return _real_pass(summary='')
             # Gate re-verify (2nd call): fail
             gate_failed = fake_verify_result(passed=False, summary='gate re-verify failed')
             gate_failed.failure_report.return_value = None
@@ -16713,7 +16721,7 @@ class TestSpeculativeMergeWorkerGate:
 
         async def _verify_side_effect(*args: Any, **kwargs: Any) -> Any:
             verify_calls.append(len(verify_calls) + 1)
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -16782,7 +16790,7 @@ class TestSpeculativeMergeWorkerGate:
 
         async def _verify_side_effect(*args: Any, **kwargs: Any) -> Any:
             verify_calls.append(len(verify_calls) + 1)
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -16841,7 +16849,7 @@ class TestSpeculativeMergeWorkerGate:
 
         async def _verify_side_effect(*args: Any, **kwargs: Any) -> Any:
             verify_calls.append(len(verify_calls) + 1)
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -16879,7 +16887,7 @@ class TestSpeculativeMergeWorkerGate:
 
         async def _verify_side_effect(*args: Any, **kwargs: Any) -> Any:
             verify_calls.append(len(verify_calls) + 1)
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -19834,7 +19842,7 @@ class TestSoftCancelMidVerify:
             verify_started.set()
             await release_event.wait()
             completed = True
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         with (
             patch(
@@ -20434,7 +20442,7 @@ class TestLanePickIntegration:
         req_high = _make_request('ln-high', 'ln-high', wt_high, config, lane='high')
 
         async def _tracking_side_effect(*args, **kwargs):
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         done_order: list[str] = []
 
@@ -20788,7 +20796,7 @@ class TestOperatorHalt:
             verify_started.set()
             await release_event.wait()
             completed = True
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         with (
             patch(
@@ -20882,7 +20890,7 @@ class TestOperatorHalt:
             verify_started.set()
             await release_event.wait()
             completed = True
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
@@ -21591,7 +21599,7 @@ class TestSpeculationSlotSemaphoreDepth:
                 with contextlib.suppress(TimeoutError):
                     # noqa: wall-clock-deadline — runs inside the lane, where wait_responsive's pytest.fail must not raise
                     await asyncio.wait_for(k2_reached.wait(), timeout=MERGE_RESULT_TIMEOUT)
-            return fake_verify_result(passed=True, summary='')
+            return _real_pass(summary='')
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
         worker = SpeculativeMergeWorker(git_ops, queue, speculation_depth=2)
@@ -23163,7 +23171,7 @@ class TestRefreshWarmBaseWiring:
 
         with patch(
             'orchestrator.merge_lane.worker.run_scoped_verification',
-            return_value=fake_verify_result(passed=True, summary=''),
+            return_value=_real_pass(summary=''),
         ):
             advanced = await drive_verify_and_advance(worker, item)
 

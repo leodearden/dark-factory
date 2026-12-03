@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
     build_warm_shadow_results,
 )
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.types import (
     ChainPlan,
     ChainResult,
@@ -271,6 +273,7 @@ class InflightVerifyRun:
         self._dispatch_facts = with_chain_members(call.dispatch_facts, self._req, call.chain)
         self._apply_target(self._resolve_target())
         self._warm_capture: list[VerifyResult] = []
+        self._final_result: VerifyResult | None = None
         self._attempt0_shadow: dict[str, str] = {}
         self._spec_warm = False
         self._verify_wt = (
@@ -422,6 +425,7 @@ class InflightVerifyRun:
         lane, call = self._lane, self._call
         budgets = lane.retry_budgets()
         warm = self._is_warm_path
+        self._final_result = None
         return lane.post_merge_verify(
             lane.git_ops(), self._req, self._merge_wt,
             timeouts=budgets.timeouts,
@@ -429,7 +433,7 @@ class InflightVerifyRun:
             max_timeouts=budgets.max_timeouts,
             max_enospc=budgets.max_enospc,
             merge_sha=self._merge_commit,
-            on_result=self._warm_capture.append if warm else None,
+            on_result=functools.partial(self._capture_result, warm=warm),
             shadow_baseline_sink=self._attempt0_shadow if warm else None,
             keep_worktrees=lane.worktrees.owned(),
             runner=None if self._lease.is_local else self._lease.runner,
@@ -441,6 +445,20 @@ class InflightVerifyRun:
             main_sha=verify_base.main_sha,
             dispatch_facts=self._dispatch_facts,
             narrow_gate_base=self._item.base_sha,
+        )
+
+    def _capture_result(self, result: VerifyResult, *, warm: bool) -> None:
+        """Keep the verify's final whole-tree result; on the warm path it is also the shadow baseline."""
+        self._final_result = result
+        if warm:
+            self._warm_capture.append(result)
+
+    def _typecheck_coverage(self) -> TypecheckCoverage | None:
+        """The type gate the final result passed, on the commit this run verified."""
+        if self._final_result is None:
+            return None
+        return TypecheckCoverage.reported(
+            self._merge_commit, self._final_result.typecheck_gate_passed_tree,
         )
 
     def _progress_probe_secs(self) -> float:
@@ -898,9 +916,11 @@ class InflightVerifyRun:
             verdict = VouchingVerdict(
                 request_id=req.request_id, merge_sha=self._merge_commit, host=self._lease.name,
             )
-            await lane.custody.adopt_head_on_tip_authority(self._item, verdict)
+            coverage = self._typecheck_coverage()
+            await lane.custody.adopt_head_on_tip_authority(self._item, verdict, coverage)
             return InflightVerifyResult(
                 outcome=None, merge_wt=self._item.merge_wt, spec_warm=False, tip_vouch=verdict,
+                typecheck_coverage=coverage,
             )
         logger.info(
             'Task %s: deep tip verify end (tip=%s, items=%d, passed=False) '
@@ -925,6 +945,7 @@ class InflightVerifyRun:
             return InflightVerifyResult(
                 outcome=None, merge_wt=self._merge_wt,
                 warm_results=self._warm_shadow_results(), spec_warm=self._spec_warm,
+                typecheck_coverage=self._typecheck_coverage(),
             )
         if out.verify_skipped:
             logger.info(f'Task {task_id}: verify skipped: low disk (merge={merge})')

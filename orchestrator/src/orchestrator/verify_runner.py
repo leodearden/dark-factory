@@ -940,7 +940,8 @@ class LocalRunner:
         Scoped phase runs first; unscoped gate only runs if scoped passed
         (preserving today's short-circuit). An unscoped-gate-broken outcome is
         encoded into a VerifyResult via a sentinel category so callers can branch
-        byte-identically.
+        byte-identically. A passed gate's checked tree rides the result as
+        ``typecheck_gate_passed_tree`` (task 10998).
 
         NOTE: ``spec`` is accepted for VerifyRunner protocol conformance.
         LocalRunner drives execution from its injected callables + live config,
@@ -1038,7 +1039,9 @@ class LocalRunner:
                 cache_record=scoped.cache_record,
                 cache_mode=scoped.cache_mode,
             )
-
+        checked_tree = getattr(gate, 'checked_tree', None)
+        if isinstance(checked_tree, str):
+            return dataclasses.replace(scoped, typecheck_gate_passed_tree=checked_tree)
         return scoped
 
 

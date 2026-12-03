@@ -1,0 +1,36 @@
+{
+  "task_id": "10998",
+  "reason": "Task 10998 adds net-additive policy: a structured type-gate coverage fact carried from the merge verify to the landing, and one decision in the shared finalize that skips the redundant post-landing type-check for a covered landing. gates.py::_emit_merge_attempt +2 (one optional post_landing_typecheck payload key, the file's established key-only-when-set pattern); gates.py::_run_pyright_gate +1 (the skip arm for a covered landing); gates.py file +8 (those, plus the new _decide_post_landing_typecheck reading git facts only with a coverage and only past the tree-verified arm, and the fail-soft _tree_of helper); inflight_verify.py file +2 (the new _capture_result keeping the final whole-tree result while gating the warm shadow baseline exactly as before, and _typecheck_coverage returning none without a captured result). The cluster total also absorbs the new merge_lane/typecheck_coverage.py (cognitive 7), which holds the coverage value and the pure decision so gates.py and types.py, both over the 2,000-line alarm, do not grow by it.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/gates.py",
+      "baseline": 422,
+      "current": 430
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/gates.py::_emit_merge_attempt",
+      "baseline": 22,
+      "current": 24
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/gates.py::_run_pyright_gate",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py",
+      "baseline": 69,
+      "current": 71
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5618,
+      "current": 5635
+    }
+  ]
+}

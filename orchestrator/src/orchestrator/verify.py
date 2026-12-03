@@ -5597,6 +5597,10 @@ class VerifyResult:
     host_lane: str = ''
     host_lane_kept: bool = False
     host_lane_note: str = ''
+    # Task 10998: the tree the merge verify's fail-closed unscoped type gate PASSED
+    # on; None when the gate failed, did not run (narrow or trivial verdict) or did
+    # not report. Plain JSON-native, so the generic codec round-trips it.
+    typecheck_gate_passed_tree: str | None = None
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(

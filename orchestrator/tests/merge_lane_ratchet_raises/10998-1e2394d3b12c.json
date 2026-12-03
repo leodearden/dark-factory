@@ -1,0 +1,12 @@
+{
+  "task_id": "10998",
+  "reason": "Review amendment on task 10998: types.py::landing_typecheck_coverage (+2 cognitive in types.py) is the own-verify-else-adopting-tip coverage rule, which the reviewer asked to move out of worker.py::_finalize_inflight's PASS arm into a named helper beside tip_vouch_of. It is offset in the same cluster: gates.py fell 2 (_tree_of 3 -> _tree_or_none 1, now delegating to verify_cache/tree_objects.py::tree_of), so total cognitive holds.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 110,
+      "current": 112
+    }
+  ]
+}

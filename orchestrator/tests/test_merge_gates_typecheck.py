@@ -11,9 +11,30 @@ from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import FakeVerifier, lane_scene_config, make_lane, merge_through_lane
+from _merge_lane_fakes import (
+    FakeRemoteRunner,
+    FakeVerifier,
+    TreeReportingVerifier,
+    delegates_to,
+    hangs_until,
+    lane_scene_config,
+    make_lane,
+    merge_through_lane,
+    passes,
+    running_lane,
+)
+from _orch_helpers import wait_responsive
+from _typecheck_scene import (
+    landing_decision,
+    merge_attempts,
+    runs_store,
+    scene_git,
+    traced_checks,
+    traced_type_module,
+)
 
-from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, MergeDeepConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import (
     POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX,
@@ -21,8 +42,12 @@ from orchestrator.merge_lane import (
     MergeRequest,
     QueuedBranch,
 )
-from orchestrator.merge_lane.gates import PostMergePyrightResult
+from orchestrator.merge_lane.gates import PostMergePyrightResult, note_queue_verified_main_tip
 from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache import tree_objects
+from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
+from orchestrator.verify_plan import derive_verify_plan
 
 GIT_CONFIG = GitConfig(
     main_branch='main',
@@ -284,3 +309,260 @@ async def test_a_timed_out_post_advance_check_lands_and_names_the_sha_and_task(
         'failing open' in m and f'on {landed[:12]}' in m and f'task_id={task_id}' in m
         for m in messages
     ), messages
+
+
+def _type_checked_green_by_the_scoped_leg(
+    module: ModuleConfig, config: OrchestratorConfig,
+) -> VerifyResult:
+    """A passing scoped verify whose FULL_SUITE pyright of *module* ran green."""
+    plan = derive_verify_plan(
+        [f'{module.prefix}/mod.py'], [module], config, lambda _path: None, 'merge',
+    )
+    green = VerifyUnit(
+        unit=module_leg_name(module.prefix, Leg.TYPE), tier=UnitTier.MODULE,
+        key=None, outcome=UnitOutcome.RAN_GREEN,
+    )
+    return VerifyResult(
+        passed=True, test_output='', lint_output='', type_output='', summary='ok',
+        plan=plan.to_dict(), units=(green,),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_passing_gate_reports_the_tree_it_checked(
+    git_ops: GitOps, trace: Path,
+) -> None:
+    worktree = await _branch_with(git_ops, 'tc10998-tree', 'mod.txt')
+    module = _module('pkg', type_cmd=f'echo ran >> {_at(trace, "runs")}')
+
+    result = await _typecheck(
+        worktree, _config(git_ops.project_root), [module], block_on_timeout=True,
+    )
+
+    assert (trace / 'runs').read_text().splitlines() == ['ran']
+    assert not result.broken
+    assert result.checked_tree == await tree_objects.tree_of(worktree, 'HEAD')
+
+
+@pytest.mark.asyncio
+async def test_a_gate_with_no_type_command_still_reports_the_tree(git_ops: GitOps) -> None:
+    worktree = await _branch_with(git_ops, 'tc10998-untyped', 'mod.txt')
+    untyped = ModuleConfig(
+        prefix='pkg', test_command=None, lint_command=None, type_check_command=None,
+    )
+
+    result = await _typecheck(
+        worktree, _config(git_ops.project_root), [untyped], block_on_timeout=True,
+    )
+
+    assert result == PostMergePyrightResult(checked_tree=await tree_objects.tree_of(worktree, 'HEAD'))
+
+
+@pytest.mark.asyncio
+async def test_a_gate_the_scoped_leg_already_covered_still_reports_the_tree(
+    git_ops: GitOps, trace: Path,
+) -> None:
+    worktree = await _branch_with(git_ops, 'tc10998-covered', 'mod.txt')
+    config = _config(git_ops.project_root, merge_verify_breadth='full')
+    module = _module('pkg', type_cmd=f'echo ran >> {_at(trace, "runs")}')
+
+    result = await PRODUCTION_VERIFIER.run_unscoped_typechecks(
+        worktree, config, [module], block_on_timeout=True,
+        executed=_type_checked_green_by_the_scoped_leg(module, config),
+    )
+
+    assert not (trace / 'runs').exists()
+    assert not result.broken
+    assert result.checked_tree == await tree_objects.tree_of(worktree, 'HEAD')
+
+
+@pytest.mark.asyncio
+async def test_a_gate_outside_a_git_worktree_reports_no_tree_and_says_why(
+    tmp_path: Path, worktree: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = _config(tmp_path)
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+        passing = await _typecheck(
+            worktree, config, [_module('pkg', type_cmd='true')], block_on_timeout=True,
+        )
+        failing = await _typecheck(
+            worktree, config, [_module('pkg', type_cmd='exit 1')], block_on_timeout=True,
+        )
+
+    assert (passing.checked_tree, passing.failing_subprojects) == (None, [])
+    assert (failing.checked_tree, failing.failing_subprojects) == (None, ['pkg'])
+    unreadable = [
+        r.getMessage() for r in caplog.records
+        if r.name == 'orchestrator.merge_lane' and 'no type-gate coverage' in r.getMessage()
+    ]
+    assert len(unreadable) == 2, unreadable
+    assert all(f'HEAD in {worktree}' in m and 'rc=' in m for m in unreadable), unreadable
+
+
+# ─── Whether a landing re-runs the check (task 10998) ───────────────────────
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> EventStore:
+    return runs_store(tmp_path)
+
+
+async def _land(
+    git_ops: GitOps,
+    request: MergeRequest,
+    store: EventStore,
+    *,
+    verifier: FakeVerifier,
+    remote: FakeRemoteRunner | None = None,
+) -> MergeOutcome:
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(
+        git_ops, queue, verifier=verifier, event_store=store,
+        remote_runners=None if remote is None else [remote],
+    )
+    return await merge_through_lane(lane, queue, request)
+
+
+@pytest.mark.asyncio
+async def test_a_front_request_verified_on_the_laptop_skips_the_check(
+    git_ops: GitOps, trace: Path, store: EventStore,
+) -> None:
+    task_id = 'tc10998-laptop'
+    worktree = await _branch_with(git_ops, task_id, 'mod.txt')
+    config = _config(git_ops.project_root, verify_host_policy='prefer_remote')
+    remote = FakeRemoteRunner('laptop', gate_tree_repo=git_ops.project_root)
+
+    outcome = await _land(
+        git_ops, _request(task_id, worktree, config, [traced_type_module(trace)]), store,
+        verifier=FakeVerifier(), remote=remote,
+    )
+
+    assert outcome.status == 'done', outcome
+    assert remote.calls == [await git_ops.get_main_sha()]
+    assert traced_checks(trace) == []
+    assert landing_decision(store, task_id) == 'skipped_tree_verified'
+
+
+@pytest.mark.asyncio
+async def test_a_front_request_verified_on_the_workstation_skips_the_check(
+    git_ops: GitOps, trace: Path, store: EventStore,
+) -> None:
+    task_id = 'tc10998-workstation'
+    worktree = await _branch_with(git_ops, task_id, 'mod.txt')
+    config = _config(git_ops.project_root, verify_host_policy='prefer_local')
+    verifier = TreeReportingVerifier()
+
+    outcome = await _land(
+        git_ops, _request(task_id, worktree, config, [traced_type_module(trace)]), store,
+        verifier=verifier,
+    )
+
+    assert outcome.status == 'done', outcome
+    assert verifier.verified == [task_id]
+    assert traced_checks(trace) == []
+    assert landing_decision(store, task_id) == 'skipped_tree_verified'
+
+
+@pytest.mark.asyncio
+async def test_a_verify_that_reports_no_tree_leaves_the_check_running(
+    git_ops: GitOps, trace: Path, store: EventStore,
+) -> None:
+    task_id = 'tc10998-no-tree'
+    worktree = await _branch_with(git_ops, task_id, 'mod.txt')
+    config = _config(git_ops.project_root, verify_host_policy='prefer_remote')
+    remote = FakeRemoteRunner('laptop')
+
+    outcome = await _land(
+        git_ops, _request(task_id, worktree, config, [traced_type_module(trace)]), store,
+        verifier=FakeVerifier(), remote=remote,
+    )
+
+    assert outcome.status == 'done', outcome
+    assert len(remote.calls) == 1
+    assert traced_checks(trace) == ['ran']
+    assert landing_decision(store, task_id) == 'ran'
+
+
+@pytest.mark.asyncio
+async def test_a_check_that_runs_and_fails_records_its_row_as_before(
+    git_ops: GitOps, store: EventStore,
+) -> None:
+    task_id = 'tc10998-broken'
+    worktree = await _branch_with(git_ops, task_id, '.BROKEN_UNION')
+    config = _config(git_ops.project_root)
+    request = _request(task_id, worktree, config, [_module('pkg', type_cmd=BROKEN_CMD)])
+
+    outcome = await _land(git_ops, request, store, verifier=FakeVerifier())
+
+    assert outcome.status == 'blocked', outcome
+    assert outcome.push_status is None
+    assert merge_attempts(store, task_id) == [{'outcome': 'post_merge_pyright_broken'}]
+
+
+@pytest.mark.asyncio
+async def test_a_front_rebased_and_cleared_without_a_verify_runs_the_check(
+    git_ops: GitOps, trace: Path, store: EventStore,
+) -> None:
+    task_id = 'tc10998-rebased'
+    repo = git_ops.project_root
+    worktree = await _branch_with(git_ops, task_id, 'mod.txt')
+    config = _config(
+        repo, merge_verify_breadth='scoped', merge_deep=MergeDeepConfig(chain_cap=0),
+        verify_host_policy='prefer_local',
+    )
+    request = _request(task_id, worktree, config, [traced_type_module(trace)])
+    release, entered = asyncio.Event(), asyncio.Event()
+    verifier = TreeReportingVerifier(scripts={task_id: hangs_until(release, entered=entered)})
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(git_ops, queue, verifier=verifier, event_store=store)
+
+    async with running_lane(lane) as run:
+        await queue.put(request)
+        await wait_responsive(entered.wait(), label='the front verify under way')
+        (repo / 'foreign.txt').write_text('landed elsewhere\n')
+        await scene_git(repo, 'add', 'foreign.txt')
+        await scene_git(repo, 'commit', '-m', 'Foreign landing')
+        note_queue_verified_main_tip(repo, await scene_git(repo, 'rev-parse', 'HEAD'))
+        release.set()
+        outcome = await run.outcome(request)
+
+    assert outcome.status == 'done', outcome
+    assert verifier.verified == [task_id]
+    assert [row.get('gate_clearance') for row in merge_attempts(store, task_id)
+            if row['outcome'] == 'gate_retry'] == ['disjoint']
+    assert traced_checks(trace) == ['ran']
+    assert landing_decision(store, task_id) == 'ran'
+
+
+@pytest.mark.asyncio
+async def test_a_front_request_a_successor_carried_onto_main_skips_the_check(
+    git_ops: GitOps, trace: Path, store: EventStore,
+) -> None:
+    task_id = 'tc10998-carried'
+    repo = git_ops.project_root
+    worktree = await _branch_with(git_ops, task_id, 'mod.txt')
+    config = _config(
+        repo, merge_verify_breadth='full', merge_deep=MergeDeepConfig(chain_cap=0),
+        verify_host_policy='prefer_local',
+    )
+    verified: list[str] = []
+
+    async def a_successor_carries_it(merge_wt: Path, *_: Any, **__: Any) -> VerifyResult:
+        verified.append(await scene_git(merge_wt, 'rev-parse', 'HEAD'))
+        await scene_git(repo, 'merge', '--ff-only', verified[0])
+        (repo / 'successor.txt').write_text('successor\n')
+        await scene_git(repo, 'add', 'successor.txt')
+        await scene_git(repo, 'commit', '-m', 'A successor carrying it lands')
+        return passes().result
+
+    outcome = await _land(
+        git_ops, _request(task_id, worktree, config, [traced_type_module(trace)]), store,
+        verifier=TreeReportingVerifier(scripts={task_id: delegates_to(a_successor_carries_it)}),
+    )
+
+    assert outcome.status == 'done', outcome
+    assert outcome.merge_sha == verified[0]
+    assert 'gate_retry' not in [row['outcome'] for row in merge_attempts(store, task_id)]
+    assert traced_checks(trace) == []
+    assert landing_decision(store, task_id) == 'skipped_tree_verified'
