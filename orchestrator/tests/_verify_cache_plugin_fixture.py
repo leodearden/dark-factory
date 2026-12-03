@@ -13,6 +13,7 @@ import df_verify_cache_plugin
 from _git_fixtures import RepoSeed, build_repo
 from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
+from shared.testing_own_time import run_on_own_time
 
 _ROOT_CONFTEST = '''\
 import sys
@@ -26,6 +27,9 @@ from df_verify_cache_plugin import arm_verify_cache_plugin
 def pytest_configure(config):
     arm_verify_cache_plugin(config)
 '''
+
+#: CPU seconds one fixture pytest session may spend before it is called hung.
+_PYTEST_SESSION_OWN_TIME_BUDGET_SECS = 120.0
 
 #: Variables of the outer session a fixture session must not inherit.
 _OUTER_SESSION_PREFIXES = ('DF_VERIFY_', 'PYTEST_', 'COV_CORE_')
@@ -63,9 +67,9 @@ class PluginRepo:
             name: value for name, value in os.environ.items() if not name.startswith(_OUTER_SESSION_PREFIXES)
         }
         child_env.update(env)
-        return subprocess.run(
+        return run_on_own_time(
             [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', f'--basetemp={self.root}.basetemp', *args],
-            cwd=self.root, env=child_env, capture_output=True, text=True, timeout=120, check=False,
+            budget=_PYTEST_SESSION_OWN_TIME_BUDGET_SECS, cwd=self.root, env=child_env,
         )
 
     def _git(self, *args: str) -> str:
