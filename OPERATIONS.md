@@ -3229,7 +3229,8 @@ allowlist over `fused-memory/config/config.yaml`, applied by
 `mcp__fused-memory__reload_config` — same tier discipline, different
 process, different file. Do not look for one config's leaves in the
 other's list. Its green tier currently covers several `reconciliation.*`
-leaves (the near-dup/topic-guard knobs and `stale_run_recovery_seconds`),
+leaves (the near-dup/topic-guard knobs, `stale_run_recovery_seconds` and
+the `live_workflow_max_worktree_age_hours` leaf below),
 `write_triage.*`, and the in-place-update (`mem0_update.*`) and entity-mint
 (`entity_mint.*`) leaves below — read
 `RELOADABLE_FIELDS` in `fused-memory/src/fused_memory/config/reload.py` as
@@ -3312,6 +3313,17 @@ a bind change is restart-only in both processes (the orchestrator's
   wait for the per-`group_id` write-identity lock. On expiry the tool
   returns an `EntityMintLockBusy` refusal and mints nothing. Read per call,
   so a reload applies from the next mint.
+- `reconciliation.live_workflow_max_worktree_age_hours` — the age (default
+  168 h, 7 days) past which a registered task worktree whose branch has no
+  recent own commit counts as stale (task 4341). Staleness downgrades
+  `is_live` when the project lock is not live-evidence for the task, so this
+  knob moves recon write-guard rejections (`recon_write_policy` Gate 2),
+  stranded-escalation eligibility (the harness integrity gate) and the rows
+  of the Stage 1/2 Live-Workflow Signals section. The incident move: set it
+  to `null` in `fused-memory/config/config.yaml` to disable the gate, or
+  raise it to retune, then run `mcp__fused-memory__reload_config` and read
+  `applied`. No restart is needed: every reader takes the leaf per call. A
+  non-positive value is rejected; `null` is the one way to disable.
 - `consolidation_auto.*` — the adjudicated auto-consolidation executor
   (`plans/consolidation-adjudicator-prd.md`). `enabled` is **the kill
   switch**: `false` stops its writes within one cycle. Removing a project
