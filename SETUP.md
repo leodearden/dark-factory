@@ -541,7 +541,8 @@ multi-line reason at every load, an orchestrator start included.
 `check_verify_host.py` and the provisioning script's render refuse an id that
 names no contract requirement. The checker then reports that row's `fail` as
 `waived`, with the reason and what it observed. A waiver never turns an `ok`
-or a `warn` into `waived`, and never hides another row's `fail`.
+or a `warn` into `waived`, never hides another row's `fail`, and never covers
+a row whose host went unobserved: that row still fails.
 
 Add `waived` to the roster only once every orchestrator on this workstation
 runs a commit whose parser knows the key. An older one refuses the whole

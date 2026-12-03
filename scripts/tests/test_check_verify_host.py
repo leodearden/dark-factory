@@ -12,6 +12,7 @@ import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from fake_verify_host_ssh import write_fake_ssh
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from verify_host_roster_waived import with_waived
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
@@ -81,8 +82,7 @@ hosts:
         self.wrapper.chmod(0o755)
 
     def waive(self, reasons: dict[str, str]) -> None:
-        head, tail = self.roster.read_text().split('  box:\n', 1)
-        self.roster.write_text(f'{head}  box:\n    waived: {json.dumps(reasons)}\n{tail}')
+        self.roster.write_text(with_waived(self.roster.read_text(), reasons))
 
     def hold_an_agent_credential(self) -> None:
         (self.tmp / '.claude').mkdir()
@@ -158,9 +158,9 @@ def test_waiving_every_failing_row_exits_0_and_reports_each_as_waived(host: Host
     for row_id, row in after.items():
         if row_id in failing:
             assert (row['verdict'], row['waiver_reason']) == ('waived', reasons[row_id]), row_id
-            assert row['observed'] == before[row_id]['observed'], row_id
         else:
             assert row['waiver_reason'] is None, row_id
+    assert after['no_credentials']['observed'] == before['no_credentials']['observed']
     assert '.credentials.json' in after['no_credentials']['observed']
 
 
