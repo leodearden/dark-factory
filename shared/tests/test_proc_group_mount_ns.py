@@ -330,6 +330,7 @@ class TestNamespaceTranslationAgainstASyntheticProc:
 class TestCpuTicksThroughARealMountNamespace:
     """PRD row 19's CPU signal: a namespaced process with no visible parent counts, by cwd only."""
 
+    @pytest.mark.large
     def test_a_busy_cwd_through_a_bind_counts_and_an_open_file_does_not(
         self, tmp_path: Path
     ) -> None:

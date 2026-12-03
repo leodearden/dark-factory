@@ -18,7 +18,6 @@ import df_pytest_cost_class
 import pytest
 from _orch_helpers import env_resolving_running_interpreter
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from orchestrator.config import LaneCommand, OrchestratorConfig, _discover_module_configs
 from orchestrator.pytest_markers import (
@@ -34,7 +33,7 @@ from orchestrator.verify_plan import pytest_config_path_for_command
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DF_CONFIG_PATH = REPO_ROOT / 'dark-factory-orchestrator.yaml'
-pytestmark = [pytest.mark.medium, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = pytest.mark.medium
 
 _DEFAULT_TARGETS = ('tests/',)
 
@@ -183,14 +182,19 @@ def test_off_gate_marks_run_on_exactly_one_lane_entry(monkeypatch: pytest.Monkey
 
 @pytest.mark.large
 def test_every_cost_class_lane_entry_collects_something(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The entries collect concurrently, so the test costs the slowest one rather than their sum."""
     env = env_resolving_running_interpreter({k: v for k, v in os.environ.items() if k != 'PYTEST_ADDOPTS'})
-    for entry, lane in _cost_class_lane_entries(_load_committed_config(monkeypatch)):
-        result = subprocess.run(
+    probes = {
+        entry.name: subprocess.Popen(
             [*shlex.split(entry.command), '--collect-only', '-q'],
-            cwd=REPO_ROOT / lane.directory, env=env, capture_output=True, text=True,
+            cwd=REPO_ROOT / lane.directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        assert result.returncode == 0, f'{entry.name}: {result.stdout}\n{result.stderr}'
-        assert '::' in result.stdout, f'{entry.name} collected nothing:\n{result.stdout}'
+        for entry, lane in _cost_class_lane_entries(_load_committed_config(monkeypatch))
+    }
+    for name, probe in probes.items():
+        stdout, stderr = probe.communicate()
+        assert probe.returncode == 0, f'{name}: {stdout}\n{stderr}'
+        assert '::' in stdout, f'{name} collected nothing:\n{stdout}'
 
 
 def test_the_plugin_mirrors_the_verify_role_vocabulary() -> None:

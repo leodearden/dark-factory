@@ -12771,6 +12771,7 @@ class TestDoneWriteJournalNamesTheCaller:
             assert row['agent_id'] == 'task-interceptor'
             assert 'done_provenance_kind' not in json.loads(row['params'])
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_an_update_task_row_is_byte_unchanged(
         self, taskmaster, reconciler, event_buffer, tmp_path,

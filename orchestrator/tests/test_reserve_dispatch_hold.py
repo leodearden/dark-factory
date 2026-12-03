@@ -297,6 +297,7 @@ def _loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *tasks: dict) -> _Loo
 
 
 class TestTheRunLoop:
+    @pytest.mark.host
     async def test_c4b_a_loop_whose_every_task_is_held_does_not_drain(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -316,6 +317,7 @@ class TestTheRunLoop:
 
         assert loop.board.started('L')
 
+    @pytest.mark.host
     async def test_c5_a_task_picked_just_before_the_reserve_refuses_it_is_put_back(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -352,6 +354,7 @@ class TestTheRunLoop:
 
         await loop.drive_then_release(drive)
 
+    @pytest.mark.host
     async def test_a_gate_whose_reserve_query_raises_holds_nothing_back(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -399,6 +402,7 @@ def _slot_waits(h: Harness) -> list[dict]:
 class TestTheSlotWait:
     """Row C6: a run slot held while its task's calls wait on the reserve is recorded, and escalated once."""
 
+    @pytest.mark.host
     async def test_c6_a_long_wait_is_recorded_per_wait_and_escalated_once_per_window(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -454,6 +458,7 @@ class TestTheSlotWait:
 
         await loop.drive_then_release(drive)
 
+    @pytest.mark.host
     async def test_a_wait_ended_by_a_tick_that_picks_nothing_is_recorded_as_nothing_picked(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -482,6 +487,7 @@ class TestTheSlotWait:
 
         await loop.drive_then_release(drive)
 
+    @pytest.mark.host
     async def test_a_wait_ended_by_a_put_back_is_recorded_as_put_back(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -529,6 +535,7 @@ class TestTheSlotWait:
 
         await loop.drive_then_release(drive)
 
+    @pytest.mark.host
     async def test_a_wait_whose_event_cannot_be_recorded_does_not_stop_the_loop(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -604,6 +611,7 @@ class TestTierNamesAtStartUp:
             await store.close()
         return [json.loads(row['details']) for row in rows]
 
+    @pytest.mark.host
     async def test_c7_an_unknown_tier_makes_the_reserve_inert_and_files_one_escalation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -619,6 +627,7 @@ class TestTierNamesAtStartUp:
         [escalation] = self._tier_l2s(tmp_path)
         assert 'urgent' in escalation.detail
 
+    @pytest.mark.host
     async def test_a_valid_block_leaves_the_reserve_active_and_heals_the_escalation(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -631,6 +640,7 @@ class TestTierNamesAtStartUp:
         assert (await self._config_rows(tmp_path))[-1]['state'] == 'active'
         assert self._tier_l2s(tmp_path) == []
 
+    @pytest.mark.host
     async def test_a_tier_check_that_raises_leaves_the_reserve_alone_and_the_process_starts(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
