@@ -90,6 +90,7 @@ _CANONICAL_ORDER = [
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures('code_default_config')
 class TestLifecycleRegistrationOrder:
     """harness._build_lifecycle_registry() wires the canonical name order."""
 
