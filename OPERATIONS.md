@@ -5620,13 +5620,13 @@ Both are `LaneCommand` entries on `git.offline_lane_commands`, run by the
 offline lane at idle nice against the latest landed head. The lane coalesces:
 heads that land while a pass runs collapse into one re-run at the then-current
 head, so an intermediate head gets no pass of its own
-(`orchestrator/src/orchestrator/offline_lane.py::OfflineLaneWorker`). Both
-commands arrive with the tasks named.
+(`orchestrator/src/orchestrator/offline_lane.py::OfflineLaneWorker`). The
+table names the task that landed each command.
 
 | Lane command | Task | What it does |
 |---|---|---|
 | `verify-cache-audit` | 5655 (ε) | Runs every module's test leg uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). Lint and type legs are not audited until task 9094. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once |
-| the separate recording lane command | 5656 (ζ1) | Records per-test input sets from green runs for the per-test tier. It consumes green runs' coverage only, so it does not wait for the audit |
+| `verify-cache-record` | 5656 (ζ1) | Runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module is reported `not recorded` and left to the audit. It exits 1 only when recording itself failed (no verdict, no shard, a malformed shard, or an unreadable tree or registry), never for a red test. It consumes green runs only, so it does not wait for the audit |
 
 The audit plugs into the offline lane's red path through the `on_pass_outcome`
 hook ([`plans/offline-lane-red-path-prd.md`](plans/offline-lane-red-path-prd.md)
@@ -5635,6 +5635,26 @@ PRD (D5, D11); the runbook is "The offline lane's red path" above. A red not
 attributable to a replay (main was red anyway) returns no notes and takes that
 path untouched. The blocker the audit files itself when it trips the kill switch
 is under "Kill switch and re-enabling".
+
+### Per-test recordings
+
+The `verify-cache-record` report prints, per module, one
+`# <module>: recorded N` line, ending `, refused <reason>=<n> …` when any test
+was refused; then, per test whose run saw an unkeyable input, one
+`# unkeyable <module> <nodeid>: <reason>` line.
+Node ids are printed with `::` as `:`, so the lane lifts none of them.
+`orchestrator verify-cache status` prints `recordings: <total> (<module>=<n> …)`.
+A recording keys its test only while it is at most 30 days old and was
+recorded under the current interpreter and uv.lock blob
+(`orchestrator/src/orchestrator/verify_cache/recording.py::liveness`). The
+inputs come from the root plugin `df_verify_cache_plugin.py`, which every
+test-root conftest arms. Setting `DF_VERIFY_CACHE_ENFORCE_REPO_STATE: "1"` in
+`verify_env` makes a **task-role** verify fail an unmarked test that reads
+outside the tracked tree, runs a subprocess in the repository or opens a
+network connection. It is OFF until the tests the record report flags carry
+`@pytest.mark.repo_state`. Design:
+[`plans/verify-result-cache-prd.md`](plans/verify-result-cache-prd.md)
+§ Per-test tier (DF), amendments A3 and A4.
 
 ### Kill switch and re-enabling
 
@@ -5675,9 +5695,9 @@ blocker. `orchestrator verify-cache status` shows the switch meanwhile
 - A remote dispatch that carries no view decides nothing; its cacheable units
   report `unavailable`.
 - An entry recorded under a different spec hash never serves another spec's unit.
-- Per-test tier (arrives with tasks 5656 and 5657, ζ1/ζ2; neither the tier nor
-  the `repo_state` marker exists yet):
-  - Tests marked `repo_state`.
+- Per-test tier (recordings from task 5656, ζ1; replay arrives with task 5657, ζ2):
+  - Tests marked `repo_state`, and tests whose recorded run saw an unkeyable
+    input: neither has a recording.
   - A test whose file or conftest chain differs in object id from the one it
     was recorded against has no recording and runs.
 
