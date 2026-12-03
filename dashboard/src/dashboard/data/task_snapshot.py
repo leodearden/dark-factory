@@ -126,27 +126,47 @@ for a paged ids read is the only place its total cost is capped. The two
 layers are complementary rather than redundant, the same idiom
 ``task_runtime.py`` and ``collect_tasks_with_counts`` already use.
 
-MEASURED 2026-12-02 against the live fused-memory (localhost:8002), on a host
-at load average ~150 on 32 cores: all 12 configured roots x 5 repetitions,
-then dark-factory (12,420 tasks, 4,757 active rows, 516 referenced ids) and
-reify (10,942 tasks, 3,092 active rows, 542 referenced ids) x 10 more. Reads
-were issued in :data:`UNIT_MCP_STAGES` order with the per-call timeout raised
-to 10.0 so a slow read reported its real latency. Medians on the two big
-trees: rows ~1.2 s, counts ~0.4 s, referenced read ~0.03 s. Per-CALL max:
-rows 9.12 s, counts 5.15 s, referenced 3.64 s. Per-ROOT stage wall
-(``max(rows, counts) + referenced``) max 10.42 s, p95 over every repetition
-2.80 s. The worst repetitions were slow in every read at once.
+CALIBRATION: 4.4 is 1.5 x the 2026-09-07 per-root wall max (2.876 s;
+dark-factory 5,128 tasks, reify 7,279), rounded up. That derivation is the
+one fact the value rests on.
+
+RE-MEASURED 2026-12-03 (task 12458) against the live fused-memory, at 1-min
+load 116-329 (median 159) on 32 cores. That is this host's normal range: its
+sar median over the ten days before was ~132 on 32 cores, under 32 in ~6% of
+samples, so oversubscription is the steady state, not an outlier. The run
+issued its reads one root at a time with the per-call timeout lifted to 15 s,
+while production fans roots out ``active_tasks.TASKS_BUDGET.root_concurrency``
+at a time; the full per-refresh table is in the docs(12458) commit message.
+Rows-read medians: dark-factory (12,497 tasks) 1.54 s, reify (11,008 tasks)
+1.09 s, not rising with load across that range. Stage wall
+(``max(rows, counts) + referenced``) p95 4.46 s, max 6.09 s, leaving out the
+2 refreshes a fused-memory restart caught. 4 of 76 big-root refreshes overran
+the bound: those 2, and 2 in one minute in which every read of both trees ran
+about 3-14x its median at once. Every overrun fell in a window
+where all reads in flight were slow together; none was one slow read amid
+normal ones. The PRD confirmation read (``prd_population.ids_to_confirm``),
+with lineage aged up to ``task_lineage.LINEAGE_TTL_SECONDS``, asked 0 ids in
+all 66 refreshes, so it issued no call.
+
+DECISION: unchanged. The bound clears the measured service time with the 1.5x
+margin it was calibrated on. A rows-read overrun is served as
+``SnapshotFailure.BUDGET``, a degraded root showing its last good rows, aged.
+A counts or referenced overrun degrades only its own half: the census is
+served aged (``SnapshotHealth.COUNT_STALE``, or ``COUNT_UNKNOWN`` before any
+count was measured), or the outside dependency chips and carrier verdicts go
+unknown. Each is retried at the next :data:`SNAPSHOT_TTL_SECONDS` refresh: the
+designed outcome for a stall. No value the shipped budgets admit reaches a
+stall's tail: ``test_tasks_budget.py`` assertion (a) caps this term at
+``active_tasks.TASKS_PER_PROJECT_BUDGET / len(PER_PROJECT_MCP_STAGES)``, and
+that per-root budget must stay under
+``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS``. Reopen the decision when the
+rows-read median at this host's normal load reaches ``PER_CALL_TIMEOUT / 1.5``.
 
 THE BINDING READ is the active rows read. The count read that replaced the
-full status walk is the cheap one: task 9310's ruling measured it at
-0.01-0.08 s typical and 1.7 s worst, against 0.8-8.1 s for the walk.
-
-4.4 IS NOT RE-DERIVED from that measurement. It is 1.5 x the 2026-09-07
-per-root wall max (2.876 s; dark-factory 5,128 tasks, reify 7,279), rounded
-up. The loaded-host tail above is past it, but a value derived from that tail
-would break ``PER_CALL_TIMEOUT * len(PER_PROJECT_MCP_STAGES) <=
-active_tasks.TASKS_PER_PROJECT_BUDGET``, so the re-calibration is task 12458's
-rather than made here.
+full status walk is the cheap one: issued beside the rows read, it finished
+first in all 76 big-root refreshes of the 2026-12-03 run, at median 0.63 s
+and p95 2.66 s outside the restart, against the 0.8-8.1 s task 9310's ruling
+measured for the walk.
 
 WHY 2.0 IS TOO SMALL, on evidence rather than on principle: at
 ``tasks.DEFAULT_PER_CALL_TIMEOUT`` the 2026-09-07 measurement's truly-cold render
