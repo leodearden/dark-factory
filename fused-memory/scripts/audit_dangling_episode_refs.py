@@ -34,6 +34,7 @@ import os
 import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -255,6 +256,13 @@ def build_report(
     }
 
 
+def _non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f'must be 0 or more, not {value}')
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--graph', action='append', default=None,
@@ -262,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_graph_arguments(parser)
     parser.add_argument('--json', action='store_true', help='Print the report as JSON.')
     parser.add_argument('--out-dir', default=None, help='Directory to write report.json into.')
-    parser.add_argument('--limit-listing', type=int, default=None,
+    parser.add_argument('--limit-listing', type=_non_negative_int, default=None,
                         help='Cap the findings listing; counts are never capped.')
     parser.add_argument('--fail-on-finding', action='store_true', help='Exit 2 when any finding exists.')
     return parser
@@ -278,21 +286,17 @@ def _print_summary(report: Mapping[str, Any]) -> None:
 
 
 async def _sweep_all(graphs: Sequence[str], reader_factory: ReaderFactory) -> list[GraphSweep]:
-    readers: list[ReadOnlyGraphReader] = []
-    try:
+    async with AsyncExitStack() as readers:
         sweeps = []
         for graph in graphs:
             reader = reader_factory(graph)
-            readers.append(reader)
+            readers.push_async_callback(reader.aclose)
             sweeps.append(await sweep_graph(graph, reader))
         return sweeps
-    finally:
-        for reader in readers:
-            await reader.aclose()
 
 
 async def run(args: argparse.Namespace, reader_factory: ReaderFactory) -> int:
-    graphs = args.graph or [DEFAULT_GRAPH]
+    graphs = list(dict.fromkeys(args.graph or [DEFAULT_GRAPH]))
     swept_at = datetime.now(UTC).isoformat()
     try:
         sweeps = await _sweep_all(graphs, reader_factory)

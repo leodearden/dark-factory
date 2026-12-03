@@ -173,7 +173,7 @@ class _FakeReader:
     def __init__(
         self, graph: str, log: list, *, edges: Sequence[list] = (), episodes: Sequence[str] = (),
         present_on_lookup: frozenset[str] = frozenset(), incomplete: frozenset[str] = frozenset(),
-        unavailable: bool = False,
+        unavailable: bool = False, close_error: Exception | None = None,
     ) -> None:
         self.graph_name = graph
         self.log = log
@@ -182,6 +182,7 @@ class _FakeReader:
         self.present_on_lookup = present_on_lookup
         self.incomplete = incomplete
         self.unavailable = unavailable
+        self.close_error = close_error
         self.closed = False
 
     async def read_paged(self, query: PagedQuery, *, params: dict | None = None) -> PagedRead:
@@ -198,6 +199,8 @@ class _FakeReader:
 
     async def aclose(self) -> None:
         self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
 
 
 def _args(**over: Any) -> Any:
@@ -284,10 +287,43 @@ class TestReads:
         await _run_json(capsys, readers, graph=['reify', 'dark_factory'])
         assert all(reader.closed for reader in readers.values())
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('failing', ['reify', 'dark_factory'])
+    async def test_every_reader_is_closed_even_when_a_close_fails(self, capsys, failing):
+        readers = {
+            graph: _FakeReader(graph, [], close_error=OSError('close failed') if graph == failing else None)
+            for graph in ('reify', 'dark_factory')
+        }
+        await _run_json(capsys, readers, graph=['reify', 'dark_factory'])
+        assert all(reader.closed for reader in readers.values())
+
 
 class TestRunAndReport:
     def test_graph_is_repeatable(self):
         assert build_parser().parse_args(['--graph', 'a', '--graph', 'b']).graph == ['a', 'b']
+
+    @pytest.mark.asyncio
+    async def test_a_repeated_graph_is_swept_once_in_first_seen_order(self, capsys):
+        log: list = []
+        readers = {
+            'reify': _FakeReader('reify', log, edges=[['e1', ['x'], 'f']]),
+            'dark_factory': _FakeReader('dark_factory', log),
+        }
+        _code, report = await _run_json(capsys, readers, graph=['reify', 'dark_factory', 'reify'])
+        assert report['graphs'] == ['reify', 'dark_factory']
+        assert [entry[0] for entry in log if entry[1] == 'edges'] == ['reify', 'dark_factory']
+        assert report['findings_total'] == 1
+        assert len(report['dangling_uuids']) == 1
+
+    @pytest.mark.parametrize('value', ['0', '3'])
+    def test_limit_listing_accepts_a_non_negative_count(self, value):
+        assert build_parser().parse_args(['--limit-listing', value]).limit_listing == int(value)
+
+    def test_limit_listing_rejects_a_negative_count(self, capsys):
+        with pytest.raises(SystemExit) as raised:
+            build_parser().parse_args(['--limit-listing', '-1'])
+        assert raised.value.code == 2
+        assert '--limit-listing' in capsys.readouterr().err
 
     @pytest.mark.asyncio
     async def test_the_graph_defaults_to_dark_factory(self, capsys):
