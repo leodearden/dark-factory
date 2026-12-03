@@ -49,6 +49,13 @@ whose fold into the pending record under its anchor survives restarts, and it
 does not wait for a live orchestrator. After the record is resolved, the
 cooldown spaces a refile.
 
+The dedup-outage signature uses no cooldown either. Its re-file decision is
+durable in ``tickets.db`` (:meth:`TicketStore.last_dedup_outage_filing`), so
+neither a restart nor closing the record re-files a reported signature; only
+window turnover, a fail-open mode the filing did not name, or a fresh
+signature after a model-verdict combine re-arms it
+(:func:`dedup_outage_evidence_start`).
+
 Notes:
     * ``failed/server_restart`` rows from
       :meth:`TicketStore.flush_pending_on_startup` are picked up the same
@@ -79,6 +86,7 @@ from fused_memory.middleware.curation_deferral import (
     backlog_remediation,
     backlog_severity,
 )
+from fused_memory.middleware.ticket_store import DedupOutageFiling
 from fused_memory.models.scope import build_known_projects_map
 from fused_memory.services.orchestrator_detector import is_orchestrator_lock_held
 
@@ -116,9 +124,6 @@ _NO_ESCALATION = '_no_escalation_'
 # _UNPARSEABLE_PROJECT; cannot collide with real (project_id, task_id,
 # escalation_id) triples derived from candidate metadata.
 _PROBE_DEFECT = '_probe_defect_'
-
-# Cooldown-key sentinel for dedup-outage escalations, in the same style.
-_DEDUP_OUTAGE = '_dedup_outage_'
 
 # The curator-bucket SUBJECT pseudo-task id, shared deliberately with curator_escalator;
 # pinned equal by tests/test_folded_escalation.py::_DELIBERATE_ALIASES.
@@ -172,6 +177,25 @@ def _curation_backlog_summary(backlog: CurationBacklog) -> str:
 def is_dedup_outage(health: DedupHealth, cfg: DedupOutageDetectorConfig) -> bool:
     """True when enough of a window's curated tickets were created with no curator verdict behind them."""
     return health.resolved >= cfg.min_samples and health.fail_open >= cfg.min_fail_open_share * health.resolved
+
+
+def dedup_outage_evidence_start(
+    filing: DedupOutageFiling | None, health: DedupHealth, *, window_start: datetime,
+) -> datetime | None:
+    """Where the evidence *filing* has not reported begins in the window *health* covers, or None when it holds none.
+
+    The whole window is unreported when nothing was filed, the filing predates
+    the window, or the window holds a fail-open mode the filing did not name.
+    A model-verdict combine resolved after the filing shows the curator
+    recovered, so only the tickets resolved since that combine are unreported.
+    """
+    if filing is None or filing.filed_at < window_start:
+        return window_start
+    if health.fail_open_modes - filing.fail_open_modes:
+        return window_start
+    if health.last_model_combine_at is not None and health.last_model_combine_at > filing.filed_at:
+        return health.last_model_combine_at
+    return None
 
 
 def _file_janitor_escalation(
@@ -271,7 +295,8 @@ class TicketJanitor:
         )
         # group_key → monotonic timestamps of recent escalations, used for
         # rolling-window cooldown. group_key is (project_id, task_id,
-        # escalation_id). Reset on process restart by design.
+        # escalation_id). Reset on process restart by design; the dedup-outage
+        # signature keeps its durable filing in the store instead.
         self._escalation_log: dict[tuple[str, str, str], list[float]] = defaultdict(list)
         if not TicketJanitor._registry_log_emitted:
             TicketJanitor._registry_log_emitted = True
@@ -328,21 +353,22 @@ class TicketJanitor:
 
     async def _submit_infra_escalation(
         self, pid: str, *, severity: str, summary: str, detail: str,
-    ) -> bool:
+    ) -> str | None:
         """Route one janitor ``infra_issue`` escalation to *pid*'s queue.
 
         The routing ladder used by tick() step 4:
         HAS_ESCALATION → _known_projects → is_orchestrator_lock_held → submit.
-        Returns True only on a successful ``queue.submit``. A caller records its
-        rate limit only on True, so every bail-out (no escalation package,
-        unresolved root, no orchestrator, submit failure) retries next tick.
+        Returns the filed escalation id only on a successful ``queue.submit``,
+        else None. A caller records its rate limit only on an id, so every
+        bail-out (no escalation package, unresolved root, no orchestrator,
+        submit failure) retries next tick.
         """
         if not HAS_ESCALATION:
             logger.warning(
                 'ticket_janitor: escalation package unavailable; not surfaced '
                 'for %s: %s', pid, summary,
             )
-            return False
+            return None
 
         project_root = self._known_projects.get(pid)
         if project_root is None:
@@ -350,14 +376,14 @@ class TicketJanitor:
                 'ticket_janitor: cannot resolve project_root for %s; not '
                 'surfaced: %s', pid, summary,
             )
-            return False
+            return None
 
         if not await asyncio.to_thread(is_orchestrator_lock_held, project_root):
             logger.info(
                 'ticket_janitor: orchestrator not running for %s; will retry '
                 'on next tick: %s', pid, summary,
             )
-            return False
+            return None
 
         try:
             escalation_id = await asyncio.to_thread(
@@ -374,12 +400,12 @@ class TicketJanitor:
                 'ticket_janitor: failed to submit infra escalation for %s; '
                 'will retry next tick: %s', pid, summary,
             )
-            return False
+            return None
         logger.warning(
             'ticket_janitor: surfaced infra escalation %s for %s: %s',
             escalation_id, pid, summary,
         )
-        return True
+        return escalation_id
 
     async def _surface_probe_defect(self, pid: str, count: int) -> None:
         """Surface an infra_issue escalation when the liveness probe has raised consecutively.
@@ -423,8 +449,10 @@ class TicketJanitor:
     async def _check_dedup_outage(self, cfg: DedupOutageDetectorConfig) -> None:
         """Escalate each known project whose recent tickets show the dedup-outage signature.
 
-        Rate-limited per project on ``cfg.window_seconds``, so a sustained
-        outage yields at most one escalation per window of fresh evidence.
+        The re-file decision is durable in ``tickets.db``: a signature already
+        reported is not re-filed across restarts or after its record closes,
+        until window turnover, a new fail-open mode, or a fresh signature after
+        a model-verdict combine re-arms it (:func:`dedup_outage_evidence_start`).
         """
         for pid in self._known_projects:
             try:
@@ -435,20 +463,28 @@ class TicketJanitor:
     async def _check_project_dedup_outage(
         self, pid: str, cfg: DedupOutageDetectorConfig,
     ) -> None:
-        window_start = datetime.now(UTC) - timedelta(seconds=cfg.window_seconds)
-        health = await self._store.dedup_health(pid, since=window_start)
-        if not is_dedup_outage(health, cfg):
+        now = datetime.now(UTC)
+        window_start = now - timedelta(seconds=cfg.window_seconds)
+        window = await self._store.dedup_health(pid, since=window_start)
+        if not is_dedup_outage(window, cfg):
             return
-        now = time.monotonic()
-        key = (pid, _DEDUP_OUTAGE, _DEDUP_OUTAGE)
-        if self._cooldown_blocks(key, now, cooldown_secs=cfg.window_seconds):
+        filing = await self._store.last_dedup_outage_filing(pid)
+        start = dedup_outage_evidence_start(filing, window, window_start=window_start)
+        if start is None:
+            logger.info('ticket_janitor: dedup outage signature for %s already reported: %s', pid, filing)
             return
-        if await self._file_dedup_outage(pid, health, cfg, evidence_since=window_start):
-            self._escalation_log[key].append(now)
+        evidence = window if start == window_start else await self._store.dedup_health(pid, since=start)
+        if not is_dedup_outage(evidence, cfg):
+            return
+        escalation_id = await self._file_dedup_outage(pid, evidence, cfg, evidence_since=start)
+        if escalation_id is not None:
+            await self._store.record_dedup_outage_filing(pid, DedupOutageFiling(
+                filed_at=now, fail_open_modes=window.fail_open_modes, escalation_id=escalation_id,
+            ))
 
     async def _file_dedup_outage(
         self, pid: str, evidence: DedupHealth, cfg: DedupOutageDetectorConfig, *, evidence_since: datetime,
-    ) -> bool:
+    ) -> str | None:
         """File the blocking record for *evidence*, the tickets resolved since *evidence_since*."""
         modes = sorted(mode.value for mode in evidence.fail_open_modes)
         return await self._submit_infra_escalation(
