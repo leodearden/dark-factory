@@ -53,15 +53,24 @@ _INSERT = (
     '(timestamp, run_id, task_id, event_type, phase, role, data, cost_usd, duration_ms) '
     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
 )
+_WRITE_AMPLIFICATION_BOUND = 1.25
 
 
 @dataclass(frozen=True)
 class _SeededStore:
-    """A restarted run's view of the seeded store, with the sizes B10's premise names."""
+    """A restarted run's view of the seeded store, with the sizes B10's premise names and what seeding it wrote."""
 
     store: EventStore
     events: int
     merge_finalized: int
+    written_bytes: int
+    store_bytes: int
+
+
+def _bytes_this_process_wrote() -> int:
+    """The ``write_bytes`` counter of ``/proc/self/io``: bytes this process has sent toward storage."""
+    counters = dict(line.split(': ') for line in Path('/proc/self/io').read_text().splitlines())
+    return int(counters['write_bytes'])
 
 
 def _task_id(n: int) -> str:
@@ -126,6 +135,7 @@ def _rows(start: datetime) -> Iterator[tuple[object, ...]]:
 @pytest.fixture(scope='module')
 def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededStore:
     db = tmp_path_factory.mktemp('merge_status_boundary_b10') / 'runs.db'
+    before = _bytes_this_process_wrote()
     EventStore(db, 'run-seed')
     conn = sqlite3.connect(db)
     try:
@@ -142,8 +152,19 @@ def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededS
         f'seeded {events} and {merge_finalized}'
     )
     assert merge_finalized == _MERGE_FINALIZED_ROWS, (merge_finalized, _MERGE_FINALIZED_ROWS)
+    store = EventStore(db, 'run-current')
     return _SeededStore(
-        store=EventStore(db, 'run-current'), events=events, merge_finalized=merge_finalized,
+        store=store, events=events, merge_finalized=merge_finalized,
+        written_bytes=_bytes_this_process_wrote() - before, store_bytes=db.stat().st_size,
+    )
+
+
+def test_b10_seeding_writes_the_store_once(production_sized_store: _SeededStore) -> None:
+    seeded = production_sized_store
+    ratio = seeded.written_bytes / seeded.store_bytes
+    assert seeded.written_bytes <= _WRITE_AMPLIFICATION_BOUND * seeded.store_bytes, (
+        f'seeding wrote {seeded.written_bytes} bytes for a {seeded.store_bytes}-byte store, '
+        f'{ratio:.2f}x against a bound of {_WRITE_AMPLIFICATION_BOUND}x'
     )
 
 
