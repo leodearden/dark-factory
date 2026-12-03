@@ -350,6 +350,33 @@ class TestWeeklyReport:
         assert 'peak 2 waiting tasks against a slot count not recorded' in line
         assert re.search(r'against \d+ slot', line) is None
 
+    def test_dispatch_holds_and_slot_waits_per_store(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        alpha = _store_line(_block(current, 'Scheduler signals per store'), fleet.alpha)
+        holds, slot_waits = alpha.split('; ')
+        assert holds.startswith(f'{fleet.alpha}: 2 ticks held tasks back')
+        assert '2 distinct tasks' in holds
+        assert 'task-ticks by tier: low 2, medium 2' in holds
+        assert slot_waits.startswith('1 slot wait, ')
+        assert 'longest 0.05 h' in slot_waits
+        assert 'slots 2' in slot_waits
+        assert 'outcomes: started 1' in slot_waits
+
+    def test_a_store_with_no_events_table_records_no_scheduler_events(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        curator = _store_line(_block(current, 'Scheduler signals per store'), fleet.curator_store)
+        assert curator == f'{fleet.curator_store}: records no scheduler events'
+        assert str(fleet.curator_store) not in _lines_with(_header(fleet_report.stdout), 'Could not read')
+
+    def test_a_store_with_no_reserve_has_no_scheduler_counts(self, fleet: Fleet, fleet_report):
+        current = _weeks(fleet_report.stdout)[-1]
+        beta = _store_line(_block(current, 'Scheduler signals per store'), fleet.beta)
+        assert beta == f'{fleet.beta}: reserve not active in this process'
+
+
+def _lines_with(section: str, text: str) -> str:
+    return '\n'.join(line for line in section.splitlines() if text in line)
+
 
 def _hours_in(line: str) -> float:
     return float(line.rsplit(', ', 1)[1].removesuffix(' h'))
