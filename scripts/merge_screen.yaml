@@ -43,3 +43,7 @@ checks:
     module: tests/scripts
     node_ids:
       - tests/scripts/test_atomic_write_regrowth.py::TestNoRegrownAtomicWriters::test_no_unapproved_renamers_in_source_trees
+  - id: killpg_frozen_pgid  # task 11478
+    module: orchestrator
+    node_ids:
+      - tests/test_killpg_frozen_pgid_guard.py::test_no_killpg_over_getpgid_in_repo
