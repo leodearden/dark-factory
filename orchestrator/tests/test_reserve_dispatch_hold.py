@@ -8,6 +8,7 @@ state B2: every account but the reserve capped, the clock protected.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -188,6 +189,17 @@ class _Loop:
     def release(self) -> None:
         self.clock.now = RELEASE_AT + timedelta(minutes=1)
 
+    async def drive_then_release(self, drive: Callable[[], Awaitable[None]]) -> None:
+        """Run the loop while *drive* steers it; the reserve releases after, so held work drains."""
+
+        async def steer() -> None:
+            try:
+                await drive()
+            finally:
+                self.release()
+
+        await run_driven(self.h, self.board, steer)
+
 
 def _loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *tasks: dict) -> _Loop:
     fleet_dir_env(monkeypatch, tmp_path, 'orchestrator-reserve-hold-test.service')
@@ -206,19 +218,21 @@ class TestTheRunLoop:
     ) -> None:
         loop = _loop(tmp_path, monkeypatch, plain('L', 'low'))
         cap_all_but_reserve(loop.gate)
-        drained = loop.h._reconcile_stranded_in_progress
-        assert isinstance(drained, AsyncMock)
+        sweep = loop.h._reconcile_stranded_in_progress
+        assert isinstance(sweep, AsyncMock)
+
+        def drained_sweeps() -> int:
+            return sum(1 for call in sweep.await_args_list if call.kwargs.get('mid_run'))
 
         async def drive() -> None:
             await loop.board.settle()
             assert not loop.board.started('L')
-            drained.assert_not_awaited()
+            assert drained_sweeps() == 0
 
             loop.release()
             await loop.board.until(lambda: loop.board.started('L'), 'L starts once the reserve releases')
-            loop.board.gates['L'].set()
 
-        await run_driven(loop.h, loop.board, drive)
+        await loop.drive_then_release(drive)
 
         assert loop.board.started('L')
 
@@ -228,15 +242,15 @@ class TestTheRunLoop:
         loop = _loop(tmp_path, monkeypatch, plain('L', 'low'))
         board = loop.board
         recorded = board.scheduler.acquire_next
+        picked: list[str] = []
 
         async def cap_once_l_is_picked(scope: DispatchScope = DispatchScope.ANY) -> TaskAssignment | None:
             assignment = await recorded(scope)
             if assignment is not None and assignment.task_id == 'L' and not picked:
-                picked.append(len(board.ticks))
+                picked.append('L')
                 cap_all_but_reserve(loop.gate)
             return assignment
 
-        picked: list[int] = []
         monkeypatch.setattr(board.scheduler, 'acquire_next', cap_once_l_is_picked)
 
         async def drive() -> None:
@@ -256,4 +270,4 @@ class TestTheRunLoop:
             loop.release()
             await board.until(lambda: board.started('L'), 'L starts once the reserve releases')
 
-        await run_driven(loop.h, board, drive)
+        await loop.drive_then_release(drive)

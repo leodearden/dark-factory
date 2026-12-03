@@ -31,7 +31,7 @@ from escalation.grant_delivery import (
 from escalation.models import DeliveredCheckOwner, Escalation, cascade_parent_id
 from escalation.pins import classify_pins
 from shared import delivered_check_polarity
-from shared.account_reserve import WorkClass, WorkKind
+from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
 from shared.cli_invoke import (
     AllAccountsCappedException,
@@ -240,6 +240,7 @@ from orchestrator.recovery_emission import (
 )
 from orchestrator.recovery_pins import records_pin_recovery
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.routing import RoleDefaults
 from orchestrator.routing_dispatch import resolve_and_record_route
@@ -251,6 +252,7 @@ from orchestrator.scheduler import (
     SchedulerCallbacks,
     SetTaskStatusRejected,
     StaleEvidenceRejection,
+    TaskAssignment,
 )
 from orchestrator.sentinel_l1 import file_sentinel_l1, resolve_sentinel_l1
 from orchestrator.service_restart import (
@@ -1775,6 +1777,9 @@ class Harness:
         #   - read_pending_escalations_by_task (task 8073): one pending
         #     escalation-store read per consult, through the bound method so
         #     the late-wired self._escalation_queue is honoured.
+        #   - allowance_reserve_refusal (task 10431): the usage gate's reserve
+        #     refusal of a task's class, through the bound method so the gate
+        #     built below (and a test-replaced self.usage_gate) is honoured.
         self.scheduler = Scheduler(
             config,
             callbacks=SchedulerCallbacks(
@@ -1790,6 +1795,7 @@ class Harness:
                 suppress_blocked_write=self._is_action_teardown_task,
                 read_already_landed_tick_view=self._read_already_landed_tick_view,
                 read_pending_escalations_by_task=self._read_pending_escalations_by_task,
+                allowance_reserve_refusal=self._allowance_reserve_refusal,
             ),
             override_store=OverrideStore.from_config(config),
             park_eviction_store=ParkEvictionRequestStore.from_config(config),
@@ -2042,6 +2048,10 @@ class Harness:
         # "Idle — polling" INFO emitted when a drained queue produced no work.
         self._until_idle: bool = False
         self._last_idle_poll_log: float = 0.0
+        # Allowance-reserve throttles (task 10431): the "dispatch held" INFO
+        # and the WARNING for a gate whose reserve query raised.
+        self._last_reserve_hold_log: float = float('-inf')
+        self._last_reserve_query_warning: float = float('-inf')
         # Reason captured by _load_persisted_scheduler_pause() at run() startup,
         # filed as a (deduped) L1 escalation once the escalation queue exists.
         self._restored_pause_reason: str | None = None
@@ -3129,6 +3139,8 @@ class Harness:
                                 self._last_paused_idle_log = now
                             await asyncio.sleep(_PAUSED_IDLE_POLL_SECS)
                             continue
+                        if await self._idle_while_reserve_holds():
+                            continue
                         # Before treating as "all done", sweep stranded
                         # in-progress.  Tasks stranded by transient backend
                         # failures may unblock pending dependents; a clean
@@ -3201,16 +3213,18 @@ class Harness:
                         await self._wait_for_slot_turnover()
                     continue
 
-                sem = await slots.claim(scope, assignment.task)
+                lease = SlotLease(
+                    assignment.task_id, self.scheduler, await slots.claim(scope, assignment.task),
+                )
+                if self._put_back_if_reserve_holds(assignment, lease):
+                    continue
                 if scope is DispatchScope.MAIN_HEALTH_FIX:
                     logger.info(
                         'Task %s dispatched on the main-health-fix reserved run '
                         'slot: every general run slot is held',
                         assignment.task_id,
                     )
-                self._launch_slot(
-                    assignment, SlotLease(assignment.task_id, self.scheduler, sem), task_reports,
-                )
+                self._launch_slot(assignment, lease, task_reports)
 
             self._compute_tallies(task_reports)
 
@@ -14046,6 +14060,28 @@ class Harness:
     async def _read_already_landed_tick_view(self) -> AlreadyLandedTickView:
         return await read_already_landed_tick_view(self.git_ops)
 
+    def _allowance_reserve_refusal(self, work_class: WorkClass) -> ReserveRefusal | None:
+        """The usage gate's reserve refusal of *work_class* now: the scheduler's dispatch hold (task 10431).
+
+        Fail-open: a gate that cannot answer holds nothing back, and it still
+        refuses the task's calls when they are made.
+        """
+        gate = self.usage_gate
+        if gate is None:
+            return None
+        try:
+            refused = gate.reserve_refusal(work_class)
+        except Exception:
+            now = time.monotonic()
+            if now - self._last_reserve_query_warning >= _PAUSED_IDLE_LOG_SECS:
+                self._last_reserve_query_warning = now
+                logger.warning(
+                    'Allowance reserve query raised — dispatch holds nothing back; '
+                    'the gate still refuses at call time', exc_info=True,
+                )
+            return None
+        return refused if isinstance(refused, ReserveRefusal) else None
+
     async def _read_pending_escalations_by_task(self) -> PendingEscalationsByTask | None:
         if self._escalation_queue is None:
             return None
@@ -14984,6 +15020,44 @@ class Harness:
             causes = {}
             self._workflow_cancel_causes = causes
         return causes
+
+    async def _idle_while_reserve_holds(self) -> bool:
+        """Wait one poll when the last tick held every candidate back for the allowance reserve (task 10431).
+
+        Held work is not a drained queue: no stranded sweep, summary, full
+        review or --until-idle exit. A scheduler that reports no
+        :class:`ReserveHoldTick` (a mocked one included) keeps the drained path.
+        """
+        hold = self.scheduler.last_tick_reserve_hold
+        if not isinstance(hold, ReserveHoldTick):
+            return False
+        now = time.monotonic()
+        if now - self._last_reserve_hold_log >= _PAUSED_IDLE_LOG_SECS:
+            self._last_reserve_hold_log = now
+            logger.info(
+                'Dispatch held by the allowance reserve: %d task(s) until %s',
+                len(hold.holds), hold.release_at.isoformat(),
+            )
+        await self._wait_for_slot_turnover()
+        return True
+
+    def _put_back_if_reserve_holds(self, assignment: TaskAssignment, lease: SlotLease) -> bool:
+        """Release *lease* when the allowance reserve now refuses *assignment*'s task (task 10431).
+
+        The second check, with the run slot in hand: the gate can reach its
+        reserve state while the tick runs. The task's locks go first, then the
+        permit, with no requeue cooldown, so it is picked again as soon as the
+        reserve admits it.
+        """
+        hold = self.scheduler.reserve_hold(assignment.task_id, assignment.task)
+        if not isinstance(hold, ReserveHold):
+            return False
+        lease.release(requeued=False)
+        logger.info(
+            'Task %s (tier %s) put back: the allowance reserve refuses it until %s',
+            hold.task_id, hold.tier, hold.release_at.isoformat(),
+        )
+        return True
 
     async def _wait_for_slot_turnover(self) -> None:
         """Wait for a live slot to end, at most idle_poll_secs, so newly filed work is still seen every poll."""
