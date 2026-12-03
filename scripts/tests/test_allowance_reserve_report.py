@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import allowance_reserve_report as report
@@ -52,6 +52,62 @@ class TestLocalCopies:
         assert calendar.account == DEFAULT_RESERVE_BLOCK['account']
         assert calendar.weekly_reset_text() == DEFAULT_RESERVE_BLOCK['weekly_reset_utc']
         assert calendar.release_hours == DEFAULT_RESERVE_BLOCK['release_hours']
+
+
+T = datetime(2026, 11, 30, 21, 0, tzinfo=UTC)
+
+
+def _wait(task_id: str, waited_secs: float, ended_at: datetime) -> report.WaitRow:
+    return report.WaitRow(
+        store='store',
+        run_id='run-1',
+        project_id='project',
+        tier='low',
+        kind='task',
+        role=None,
+        task_id=task_id,
+        unclassified=False,
+        waited_secs=waited_secs,
+        ended_by='deadline',
+        ended_at=ended_at,
+    )
+
+
+def _spans(periods: Sequence[report.Period]) -> list[tuple[datetime, float]]:
+    return [(period.start, period.seconds) for period in periods]
+
+
+class TestWaitSweep:
+    def test_a_wait_that_lasted_no_time_holds_no_slot(self):
+        waits = [
+            _wait('t1', 0.0, T),
+            _wait('t2', 10.0, T + timedelta(seconds=110)),
+            _wait('t3', 10.0, T + timedelta(seconds=210)),
+        ]
+
+        assert report.peak_waiting(waits) == 1
+        assert report.full_periods(waits, 2) == []
+        assert _spans(report.full_periods(waits, 1)) == [
+            (T + timedelta(seconds=100), 10.0),
+            (T + timedelta(seconds=200), 10.0),
+        ]
+
+    def test_a_wait_that_lasted_no_time_inside_another_adds_no_waiter(self):
+        waits = [_wait('t1', 0.0, T + timedelta(seconds=105)), _wait('t2', 10.0, T + timedelta(seconds=110))]
+
+        assert report.peak_waiting(waits) == 1
+        assert report.full_periods(waits, 2) == []
+
+    def test_overlapping_waits_of_two_tasks_fill_two_slots_for_their_overlap(self):
+        waits = [_wait('t1', 10.0, T + timedelta(seconds=10)), _wait('t2', 10.0, T + timedelta(seconds=15))]
+
+        assert report.peak_waiting(waits) == 2
+        assert _spans(report.full_periods(waits, 2)) == [(T + timedelta(seconds=5), 5.0)]
+
+    def test_touching_waits_never_wait_at_once(self):
+        waits = [_wait('t1', 10.0, T + timedelta(seconds=10)), _wait('t2', 10.0, T + timedelta(seconds=20))]
+
+        assert report.peak_waiting(waits) == 1
 
 
 
