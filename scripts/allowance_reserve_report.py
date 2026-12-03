@@ -494,10 +494,15 @@ class StoreReading:
     wait_starts: tuple[WaitStart, ...]
     scheduler: SchedulerEvents | None
 
-    def reported_since(self, since: datetime) -> ConfigRow | None:
-        """The newest reserve_config row at or after *since*."""
-        rows = [row for row in self.configs if row.created_at >= since]
+    def last_reported(self, before: datetime) -> ConfigRow | None:
+        """The newest reserve_config row created before *before*."""
+        rows = [row for row in self.configs if row.created_at < before]
         return rows[-1] if rows else None
+
+    def active_in(self, week: Week) -> bool:
+        """Whether the reserve the store's process had last reported by the end of *week* is active."""
+        reported = self.last_reported(week.end)
+        return reported is not None and reported.active
 
     @property
     def slots(self) -> int | None:
@@ -805,10 +810,6 @@ class Report:
     def lower(self) -> datetime:
         return self.since - SQL_SLACK
 
-    def active(self, reading: StoreReading) -> bool:
-        reported = reading.reported_since(self.since)
-        return reported is not None and reported.active
-
 
 def build_report(stores: Sequence[Store], weeks: int, now: datetime) -> Report:
     configs: dict[Store, list[ConfigRow]] = {}
@@ -960,7 +961,7 @@ def render_slots_held(waits: Sequence[WaitRow], slots: int | None, configs: Sequ
 
 def render_store_waits(report: Report, reading: StoreReading, week: Week) -> str:
     label = reading.store.label
-    if not report.active(reading):
+    if not reading.active_in(week):
         return f'{label}: {NOT_ACTIVE}'
     waits = [wait for wait in reading.waits if week.holds(wait.ended_at)]
     unended = [
@@ -1026,9 +1027,9 @@ def render_slot_waits(waits: Sequence[SlotWaitRow]) -> str:
     )
 
 
-def render_store_scheduler(report: Report, reading: StoreReading, week: Week) -> str:
+def render_store_scheduler(reading: StoreReading, week: Week) -> str:
     label = reading.store.label
-    if not report.active(reading):
+    if not reading.active_in(week):
         return f'{label}: {NOT_ACTIVE}'
     if reading.scheduler is None:
         return f'{label}: records no scheduler events'
@@ -1040,7 +1041,7 @@ def render_store_scheduler(report: Report, reading: StoreReading, week: Week) ->
 def render_scheduler(report: Report, week: Week) -> list[str]:
     return [
         'Scheduler signals per store (dispatch_reserve_hold ticks; reserve_slot_wait):',
-        *(f'  {render_store_scheduler(report, reading, week)}' for reading in report.readings),
+        *(f'  {render_store_scheduler(reading, week)}' for reading in report.readings),
     ]
 
 
@@ -1073,9 +1074,9 @@ def render_week(report: Report, week: Week) -> list[str]:
 
 
 def render_store_state(report: Report, reading: StoreReading) -> str:
-    """What the store's process last reported about its reserve in the report period."""
+    """What the store's process last reported about its reserve."""
     label = reading.store.label
-    row = reading.reported_since(report.since)
+    row = reading.last_reported(report.now)
     if row is None:
         return f'{label}: {NOT_ACTIVE}'
     reported = f'(run {row.run_id}, reported {when(row.created_at)})'
@@ -1090,7 +1091,7 @@ def render_header(report: Report) -> list[str]:
         f'Allowance reserve report: {len(report.weeks)} week(s) to {when(report.now)}',
         f'Calendar: reserve {calendar.account}, weekly reset {calendar.weekly_reset_text()} UTC, '
         f'release {calendar.release_hours} h before it; {report.choice.source}',
-        f'Stores (the reserve each process reported since {when(report.since)}):',
+        'Stores (the reserve each process last reported):',
         *(f'  {render_store_state(report, reading)}' for reading in report.readings),
         *(f'  {consumer}: not recorded (keeps no store)' for consumer in NOT_RECORDED),
         *(f'Could not read {label}: {error}' for label, error in report.unreadable),
