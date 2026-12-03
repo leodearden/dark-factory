@@ -13,12 +13,13 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 
-import _merge_lane_fakes
 import pytest
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
     LaneRun,
+    LaneStoppedBeforeBarrier,
+    RequestResolvedBeforeBarrier,
     ScopedVerifyCall,
     VerifyScript,
     delegates_to,
@@ -425,6 +426,22 @@ async def _lane_run(
         await asyncio.gather(task, return_exceptions=True)
 
 
+def _with_a_value(future: asyncio.Future[Any]) -> Callable[[object], bool]:
+    future.set_result('blocked')
+    return lambda outcome: outcome == 'blocked'
+
+
+def _with_an_exception(future: asyncio.Future[Any]) -> Callable[[object], bool]:
+    error = RuntimeError('rejected')
+    future.set_exception(error)
+    return lambda outcome: outcome is error
+
+
+def _by_cancelling(future: asyncio.Future[Any]) -> Callable[[object], bool]:
+    future.cancel()
+    return lambda outcome: isinstance(outcome, asyncio.CancelledError)
+
+
 @contextlib.contextmanager
 def _leaves_no_task_pending() -> Iterator[None]:
     before = asyncio.all_tasks()
@@ -467,14 +484,17 @@ class TestLaneRunReachesABarrier:
                     barrier, label='H under way', unresolved=(request,),
                 ) is None
 
+    @pytest.mark.parametrize('resolve', [_with_a_value, _with_an_exception, _by_cancelling])
     @pytest.mark.asyncio
-    async def test_a_watched_request_resolved_first_fails_naming_it_and_its_outcome(self):
+    async def test_a_watched_request_resolved_first_fails_naming_it_and_its_outcome(
+        self, resolve: Callable[[asyncio.Future[Any]], Callable[[object], bool]],
+    ):
         barrier = asyncio.Event()
         pending, resolved = _request('H'), _request('S')
-        resolved.result.set_result('blocked')
+        is_its_outcome = resolve(resolved.result)
         async with _lane_run() as run:
             with _leaves_no_task_pending():
-                with pytest.raises(_merge_lane_fakes.RequestResolvedBeforeBarrier) as raised:
+                with pytest.raises(RequestResolvedBeforeBarrier) as raised:
                     await run.reaches(
                         barrier, label="S's tip verify under way",
                         unresolved=(pending, resolved),
@@ -482,7 +502,7 @@ class TestLaneRunReachesABarrier:
 
         assert raised.value.label == "S's tip verify under way"
         assert raised.value.task_id == 'S'
-        assert raised.value.outcome == 'blocked'
+        assert is_its_outcome(raised.value.outcome)
         assert isinstance(raised.value, AssertionError)
 
     @pytest.mark.asyncio
@@ -490,7 +510,7 @@ class TestLaneRunReachesABarrier:
         barrier = asyncio.Event()
         async with _lane_run(_returns) as run:
             with _leaves_no_task_pending():
-                with pytest.raises(_merge_lane_fakes.LaneStoppedBeforeBarrier) as raised:
+                with pytest.raises(LaneStoppedBeforeBarrier) as raised:
                     await run.reaches(barrier, label='H under way', unresolved=(_request('H'),))
 
         assert raised.value.label == 'H under way'
