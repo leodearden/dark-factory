@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import socket
+import subprocess
 from pathlib import Path
 
 import df_verify_cache_plugin as plugin
 import pytest
+from _verify_cache_plugin_fixture import PluginRepo, outcomes
 
 ReadClass = plugin.ReadClass
 
@@ -186,3 +188,132 @@ class TestModesFromEnviron:
 
         with pytest.raises(pytest.UsageError, match=plugin.RECORD_DIR_ENV):
             plugin.modes_from_environ(environ)
+
+
+_GIT_IN_REPO = """\
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+{marker}def test_git_in_repo():
+    subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=REPO, check=True, capture_output=True)
+"""
+_GIT_IN_TMP_REPO = """\
+import subprocess
+
+
+def test_git_in_tmp_repo(tmp_path):
+    subprocess.run(['git', 'init', '-q'], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(['git', 'status'], cwd=tmp_path, check=True, capture_output=True)
+"""
+_READ = """\
+from pathlib import Path
+
+
+def test_read():
+    (Path(__file__).resolve().parent.parent / {relpath!r}).read_text()
+"""
+_CONNECT = """\
+import socket
+
+
+def test_connect():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.connect(('127.0.0.1', {port}))
+        except ConnectionRefusedError:
+            pass
+"""
+
+_UNMARKED_GIT = 'tests/test_git_unmarked.py::test_git_in_repo'
+_MARKED_GIT = 'tests/test_git_marked.py::test_git_in_repo'
+_TMP_GIT = 'tests/test_git_tmp.py::test_git_in_tmp_repo'
+_TRACKED_READ = 'tests/test_tracked_read.py::test_read'
+_UNTRACKED_READ = 'tests/test_untracked_read.py::test_read'
+_CONNECT_NODE = 'tests/test_connect.py::test_connect'
+_ENFORCE = {plugin.ROLE_ENV: 'task', plugin.ENFORCE_ENV: '1'}
+
+
+def _closed_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+class EnforcementRepo:
+    def __init__(self, root: Path) -> None:
+        self.port = _closed_port()
+        self.repo = PluginRepo.create(root, {
+            '.gitignore': 'data/\n',
+            'plans/x.yaml': 'x: 1\n',
+            'tests/test_git_unmarked.py': _GIT_IN_REPO.format(marker=''),
+            'tests/test_git_marked.py': _GIT_IN_REPO.format(marker='@pytest.mark.repo_state\n'),
+            'tests/test_git_tmp.py': _GIT_IN_TMP_REPO,
+            'tests/test_tracked_read.py': _READ.format(relpath='plans/x.yaml'),
+            'tests/test_untracked_read.py': _READ.format(relpath='data/state.json'),
+            'tests/test_connect.py': _CONNECT.format(port=self.port),
+        })
+        (root / 'data').mkdir()
+        (root / 'data' / 'state.json').write_text('{}\n')
+        self._runs: dict[str, subprocess.CompletedProcess[str]] = {}
+
+    def run(self, name: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        if name not in self._runs:
+            self._runs[name] = self.repo.run(env, '-rA', '-W', 'error::pytest.PytestUnknownMarkWarning')
+        return self._runs[name]
+
+
+@pytest.fixture(scope='class')
+def enforcement(tmp_path_factory: pytest.TempPathFactory) -> EnforcementRepo:
+    return EnforcementRepo(tmp_path_factory.mktemp('enforcement') / 'repo')
+
+
+def _message_line(output: str, nodeid: str) -> str:
+    lines = [line for line in output.splitlines() if line.startswith(f'{nodeid}: unkeyable input')]
+    assert len(lines) == 1, output
+    return lines[0]
+
+
+class TestEnforcement:
+    def test_task_role_enforcement_fails_exactly_the_unmarked_unkeyable_tests(self, enforcement):
+        done = enforcement.run('task', _ENFORCE)
+
+        assert outcomes(done.stdout) == {
+            _UNMARKED_GIT: 'FAILED',
+            _MARKED_GIT: 'PASSED',
+            _TMP_GIT: 'PASSED',
+            _TRACKED_READ: 'PASSED',
+            _UNTRACKED_READ: 'FAILED',
+            _CONNECT_NODE: 'FAILED',
+        }, done.stdout + done.stderr
+
+    def test_an_unmarked_subprocess_in_the_repo_names_its_cwd_and_the_marker(self, enforcement):
+        line = _message_line(enforcement.run('task', _ENFORCE).stdout, _UNMARKED_GIT)
+
+        assert f'subprocess {enforcement.repo.root}:' in line
+        assert '@pytest.mark.repo_state' in line
+
+    def test_an_untracked_existing_read_names_its_path(self, enforcement):
+        line = _message_line(enforcement.run('task', _ENFORCE).stdout, _UNTRACKED_READ)
+
+        assert 'data/state.json' in line
+
+    def test_a_connection_to_a_port_it_did_not_bind_names_host_and_port(self, enforcement):
+        line = _message_line(enforcement.run('task', _ENFORCE).stdout, _CONNECT_NODE)
+
+        assert f'127.0.0.1:{enforcement.port}' in line
+
+    @pytest.mark.parametrize(('name', 'env'), [
+        ('merge', {plugin.ROLE_ENV: 'merge', plugin.ENFORCE_ENV: '1'}),
+        ('inert', {}),
+    ])
+    def test_without_task_role_enforcement_every_test_passes_and_the_marker_is_known(self, enforcement, name, env):
+        done = enforcement.run(name, env)
+
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert set(outcomes(done.stdout).values()) == {'PASSED'}, done.stdout
+        assert len(outcomes(done.stdout)) == 6, done.stdout
