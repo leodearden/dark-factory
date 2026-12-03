@@ -20,6 +20,7 @@ import re
 import threading
 import time
 from collections import deque
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -28,6 +29,7 @@ from _orch_helpers import _init_harness_state_for_test
 from _roles_helpers import tool_is_granted
 from escalation.models import RESOLUTION_CLASSES
 from escalation.queue import EscalationQueue
+from escalation.triage_ack import TRIAGE_ACK_STALENESS
 from shared.project_layout import escalation_queue_dir
 from shared.repo_paths import DARK_FACTORY_ROOT_ENV
 
@@ -3767,13 +3769,50 @@ def _submit_sample_l2(
     return esc.id
 
 
+def _submit_triaged_l1(
+    queue: EscalationQueue,
+    task_id: str,
+    *,
+    triaged_at: str,
+    updated_at: str | None = None,
+    category: str = 'infra_issue',
+) -> str:
+    """Submit a pending L1 carrying an explicit triage stamp and return its id."""
+    from escalation.models import Escalation
+    esc = Escalation(
+        id=queue.make_id(task_id),
+        task_id=task_id,
+        agent_role='test-agent',
+        severity='blocking',
+        category=category,
+        summary='sample triaged L1 for actionable-L1 precheck test',
+        level=1,
+        triaged_at=triaged_at,
+        triage_note='left pending on purpose',
+        updated_at=updated_at,
+    )
+    queue.submit(esc)
+    return esc.id
+
+
+def _stamped_triaged_at(queue: EscalationQueue, escalation_id: str) -> datetime:
+    stamped = queue.get(escalation_id)
+    assert stamped is not None and stamped.triaged_at
+    return datetime.fromisoformat(stamped.triaged_at)
+
+
+_TRIAGED_AT = datetime(2026, 12, 2, 10, 4, 40, tzinfo=UTC)
+
+
 class TestWatcherHasActionableL1:
     """Harness._watcher_has_actionable_l1() — pre-boot empty-queue precheck.
 
     "Actionable L1" = at least one pending level-1 escalation whose id is
-    NOT already a member of a pending level-2 cluster.  Fails OPEN (returns
-    True) whenever the escalation queue is unset or unreadable — a precheck
-    bug must never silently drop L1 handling.
+    NOT already a member of a pending level-2 cluster and whose triage ack is
+    not current (escalation.triage_ack.triage_ack_is_current).  Fails OPEN
+    (returns True) whenever the escalation queue is unset or unreadable, or
+    the precheck itself fails — a precheck bug must never silently drop L1
+    handling.
     """
 
     def test_empty_queue_returns_false(self, tmp_path: Path) -> None:
@@ -3884,6 +3923,99 @@ class TestWatcherHasActionableL1:
         )
         assert h._watcher_has_actionable_l1() is False
 
+    def test_triaged_unchanged_l1_outside_any_l2_returns_false(
+        self, tmp_path: Path,
+    ) -> None:
+        """A rotation stamped the L1 and left it pending; nothing changed since.
+
+        The next rotation would drop it at drain step 5, so launching one for
+        it only feeds the watcher_misconfigured guard.
+        """
+        h, queue = _make_harness_with_queue(tmp_path)
+        l1_id = _submit_sample_l1(queue, 'task-acked')
+        queue.stamp_triage(l1_id, triage_note='held by another record')
+        triaged = _stamped_triaged_at(queue, l1_id)
+        assert h._watcher_has_actionable_l1(
+            wall_clock=lambda: triaged + timedelta(hours=1),
+        ) is False
+
+    def test_veto_streak_sentinel_held_by_unrelated_l2_returns_false(
+        self, tmp_path: Path,
+    ) -> None:
+        """The 2026-12-02 scoping-intake shape: the stamped veto-streak alarm
+        is held by an L2 whose members name a different L1.
+        """
+        h, queue = _make_harness_with_queue(tmp_path)
+        covered_id = _submit_sample_l1(queue, '1130')
+        _submit_sample_l2(queue, '1130', members=[covered_id])
+        _submit_triaged_l1(
+            queue,
+            '__recovery_veto_streak__1130',
+            triaged_at=_TRIAGED_AT.isoformat(),
+            category='risk_identified',
+        )
+        assert h._watcher_has_actionable_l1(
+            wall_clock=lambda: _TRIAGED_AT + timedelta(hours=1),
+        ) is False
+
+    def test_triaged_l1_changed_since_triage_returns_true(self, tmp_path: Path) -> None:
+        """updated_at moved past triaged_at — the stamp no longer covers it."""
+        h, queue = _make_harness_with_queue(tmp_path)
+        l1_id = _submit_sample_l1(queue, 'task-reframed')
+        queue.stamp_triage(l1_id, triage_note='left pending on purpose')
+        triaged = _stamped_triaged_at(queue, l1_id)
+        queue.amend(l1_id, summary='reframed')
+        amended = queue.get(l1_id)
+        assert amended is not None and amended.updated_at
+        assert datetime.fromisoformat(amended.updated_at) > triaged
+        assert h._watcher_has_actionable_l1(
+            wall_clock=lambda: triaged + timedelta(minutes=1),
+        ) is True
+
+    def test_triaged_l1_older_than_staleness_window_returns_true(
+        self, tmp_path: Path,
+    ) -> None:
+        h, queue = _make_harness_with_queue(tmp_path)
+        _submit_triaged_l1(queue, 'task-stale-ack', triaged_at=_TRIAGED_AT.isoformat())
+        assert h._watcher_has_actionable_l1(
+            wall_clock=lambda: _TRIAGED_AT + TRIAGE_ACK_STALENESS + timedelta(seconds=1),
+        ) is True
+
+    def test_untriaged_l1_beside_a_triaged_one_returns_true(self, tmp_path: Path) -> None:
+        h, queue = _make_harness_with_queue(tmp_path)
+        _submit_triaged_l1(queue, 'task-acked', triaged_at=_TRIAGED_AT.isoformat())
+        _submit_sample_l1(queue, 'task-fresh-l1')
+        assert h._watcher_has_actionable_l1(
+            wall_clock=lambda: _TRIAGED_AT + timedelta(hours=1),
+        ) is True
+
+    def test_wall_clock_raising_fails_open_true(self, tmp_path: Path) -> None:
+        """A failing clock must not hide the only L1 — fail open, launch anyway."""
+        h, queue = _make_harness_with_queue(tmp_path)
+        _submit_triaged_l1(queue, 'task-acked', triaged_at=_TRIAGED_AT.isoformat())
+
+        def broken_clock() -> datetime:
+            raise RuntimeError('clock unavailable')
+
+        assert h._watcher_has_actionable_l1(wall_clock=broken_clock) is True
+
+    def test_actionable_launch_logs_the_l1_ids(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Each launch names the L1s it was launched for, and only those."""
+        h, queue = _make_harness_with_queue(tmp_path)
+        acked_id = _submit_triaged_l1(
+            queue, 'task-acked', triaged_at=_TRIAGED_AT.isoformat(),
+        )
+        fresh_id = _submit_sample_l1(queue, 'task-fresh-l1')
+        with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
+            assert h._watcher_has_actionable_l1(
+                wall_clock=lambda: _TRIAGED_AT + timedelta(hours=1),
+            ) is True
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(fresh_id in m for m in messages), messages
+        assert not any(acked_id in m for m in messages), messages
+
 
 # ---------------------------------------------------------------------------
 # task 2629 step-5: _watcher_supervisor_loop consults the empty-queue precheck
@@ -3974,6 +4106,23 @@ class TestWatcherSupervisorLoopEmptyQueueSkip:
         resolved = queue.get(l2_id)
         assert resolved is not None
         assert resolved.resolution == WatcherRecoveryEvidence.DRAINED_QUEUE
+
+    @pytest.mark.asyncio
+    async def test_skip_when_only_l1_is_triaged_and_unchanged(self, tmp_path: Path) -> None:
+        """The only pending L1 carries a fresh, unchanged triage stamp ->
+        no rotation launch; the loop takes the empty-queue poll sleep.
+        """
+        h, queue = _make_loop_harness_with_queue(tmp_path)
+        l1_id = _submit_sample_l1(queue, 'task-acked')
+        queue.stamp_triage(l1_id, triage_note='left pending on purpose')
+
+        rotation_spy, sleep_durations = await _run_one_drained_supervisor_iteration(h)
+
+        rotation_spy.assert_not_called()
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs], (
+            f'Expected exactly one recorded sleep of watcher_empty_queue_poll_secs '
+            f'({h.config.watcher_empty_queue_poll_secs}); got {sleep_durations}'
+        )
 
     @pytest.mark.asyncio
     async def test_launch_when_actionable_l1_present(self, tmp_path: Path) -> None:
