@@ -738,6 +738,10 @@ extent is **not** scoped by this sweep and is filed as **task 4779**
 cited uuids, over the 181 findings that run produced); the *same seven* uuids
 are still the dangling set here, so only the denominator moved.
 
+*(2026-12-03: the corpus-wide census is
+`docs/dangling-episode-refs-sweep-2026-12/investigation.md`. All seven are
+relocated, not deleted: each exists in another project's graph.)*
+
 *(The `add_memory:*` census in §3.4 holds over the **113** cited episodes
 that still exist — 120 cited minus these 7, all 113 `add_memory:*`. The
 figures reconcile exactly. The same seven uuids were dangling on the
