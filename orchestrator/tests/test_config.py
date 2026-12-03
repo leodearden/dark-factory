@@ -3425,6 +3425,24 @@ class TestLaneCommandValidation:
 
         assert [c.name for c in config.git.offline_lane_commands] == ['qdrant-integration', 'warm-lane-bash']
 
+    @pytest.mark.parametrize(
+        'cwd', ['/', '/home/leo/src/dark-factory', '..', '../sibling', 'fused-memory/../..', 'a/../b'],
+    )
+    def test_a_cwd_that_can_leave_the_worktree_is_rejected(self, cwd):
+        with pytest.raises(ValidationError) as excinfo:
+            LaneCommand(name='q', command='pytest', cwd=cwd)
+
+        assert repr(cwd) in str(excinfo.value)
+
+    @pytest.mark.parametrize('cwd', ['.', 'fused-memory', 'orchestrator/tests'])
+    def test_relative_cwds_inside_the_worktree_are_accepted(self, cwd):
+        assert LaneCommand(name='q', command='pytest', cwd=cwd).cwd == cwd
+
+    def test_the_committed_config_lane_commands_load(self, monkeypatch):
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(_DF_CONFIG_PATH))
+
+        assert OrchestratorConfig().git.offline_lane_commands
+
 
 @pytest.mark.usefixtures("code_default_config")
 class TestApplyReload:
