@@ -1517,6 +1517,27 @@ class TestDedupOutageDetector:
         assert len(self._escalations(tmp_path)) == 1
 
     @pytest.mark.asyncio
+    async def test_a_filing_the_store_cannot_record_is_logged_with_its_escalation_id(
+        self, store, tmp_path, pid, lock, monkeypatch, caplog,
+    ):
+        import sqlite3
+        from unittest.mock import AsyncMock
+
+        caplog.set_level(logging.ERROR, logger='fused_memory.middleware.ticket_janitor')
+        await self._seed(store, tmp_path, pid, fail_open=10)
+        monkeypatch.setattr(
+            store, 'record_dedup_outage_filing',
+            AsyncMock(side_effect=sqlite3.OperationalError('disk I/O error')),
+        )
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        [record] = self._escalations(tmp_path)
+        [logged] = [r for r in caplog.records if r.levelno == logging.ERROR and record['id'] in r.getMessage()]
+        assert pid in logged.getMessage()
+        assert logged.exc_info is not None and isinstance(logged.exc_info[1], sqlite3.OperationalError)
+
+    @pytest.mark.asyncio
     async def test_raising_health_read_leaves_the_failure_sweep_running(
         self, store, tmp_path, pid, lock, monkeypatch,
     ):

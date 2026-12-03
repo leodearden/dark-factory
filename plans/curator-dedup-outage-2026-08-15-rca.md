@@ -345,6 +345,12 @@ print('after 08-19:', sum(x >= datetime(2026, 8, 19, tzinfo=UTC) for ts in fires
   escalation; the streak restarts its count. The detector's re-file state is
   now durable in tickets.db (task 11620, §10), so a restart no longer
   re-files; 4448's streak still restarts its count.
+- **A filing the store cannot record is filed again.** The janitor records a
+  dedup-outage filing only after its escalation is submitted
+  (`ticket_janitor.py::TicketJanitor._check_project_dedup_outage`). While
+  tickets.db refuses that write, every tick files another blocking record for
+  the same signature, and logs at ERROR the id of each record it could not
+  record (task 11620).
 
 ## 10. Recalibration (task 11620, 2026-12-01)
 

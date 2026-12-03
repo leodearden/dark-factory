@@ -477,10 +477,18 @@ class TicketJanitor:
         if not is_dedup_outage(evidence, cfg):
             return
         escalation_id = await self._file_dedup_outage(pid, evidence, cfg, evidence_since=start)
-        if escalation_id is not None:
+        if escalation_id is None:
+            return
+        try:
             await self._store.record_dedup_outage_filing(pid, DedupOutageFiling(
                 filed_at=now, fail_open_modes=window.fail_open_modes, escalation_id=escalation_id,
             ))
+        except Exception:
+            logger.exception(
+                'ticket_janitor: filed dedup-outage escalation %s for %s but could not record the '
+                'filing; the next tick refiles the same signature',
+                escalation_id, pid,
+            )
 
     async def _file_dedup_outage(
         self, pid: str, evidence: DedupHealth, cfg: DedupOutageDetectorConfig, *, evidence_since: datetime,
