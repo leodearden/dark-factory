@@ -611,10 +611,6 @@ def usd(amount: float) -> str:
     return f'${amount:,.2f}'
 
 
-def calls(count: int) -> str:
-    return f'{count} call' if count == 1 else f'{count} calls'
-
-
 def hours(seconds: float) -> str:
     return f'{seconds / 3600:.4g} h'
 
@@ -851,7 +847,7 @@ class Tally:
 
     def __str__(self) -> str:
         unknown = f' ({self.unknown} with no recorded cost)' if self.unknown else ''
-        return f'{calls(self.calls)}, {usd(self.usd)}{unknown}'
+        return f'{plural(self.calls, "call")}, {usd(self.usd)}{unknown}'
 
 
 def tally_by(rows: Iterable[Row], key: Callable[[Row], str], cost: Callable[[Row], float | None]) -> dict[str, Tally]:
@@ -864,7 +860,7 @@ def tally_by(rows: Iterable[Row], key: Callable[[Row], str], cost: Callable[[Row
 
 def render_tallies(heading: str, tallies: Mapping[str, Tally]) -> list[str]:
     if not tallies:
-        return [heading, f'  {calls(0)}']
+        return [heading, f'  {plural(0, "call")}']
     return [heading, *(f'  {key}: {tally}' for key, tally in tallies.items())]
 
 
