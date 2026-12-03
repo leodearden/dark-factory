@@ -134,7 +134,9 @@ flight is built on the live in-flight tip, not on main.
      time the re-merge returns. The case behind it: a head's planned chain (task 7824) publishes during the
      re-merge, so the head's own commit the claim read is no longer `entry_successor_base`. The replacement
      is re-checked once, against INV-3 and the stacking rule only, never Mechanism 2 (task 12567,
-     `verify_dispatch.py::VerifyDispatcher._remerge_stale`).
+     `verify_dispatch.py::VerifyDispatcher._remerge_stale`). A merger holding the original build's commit
+     (D2) is re-pointed once, at the final replacement, so it never stacks on a replacement the re-check
+     discards; when a re-merge raises, it is told the original commit is dead.
    - Residual: an item dispatched wholly inside a head's pending-build window, with no re-merge, still
      launches on the head's provisional own commit (task 12568).
    - With no free permit the item verifies as built, and its `merge_verify` row carries
