@@ -202,12 +202,19 @@ async def _frozen_wait(gate: UsageGate, work_class: WorkClass | None, max_wait_s
 
 
 async def _save_reserve_invocation(
-    store: CostStore, *, model: str, model_id: str, cost_usd: float, completed_at: datetime
+    store: CostStore,
+    *,
+    model: str,
+    model_id: str,
+    cost_usd: float,
+    completed_at: datetime,
+    project_id: str = 'alpha',
+    run_id: str = 'run-a1',
 ) -> None:
     await store.save_invocation(
-        run_id='run-a1',
+        run_id=run_id,
         task_id='t7',
-        project_id='alpha',
+        project_id=project_id,
         account_name=RESERVE_ACCOUNT,
         model=model,
         role='implementer',
@@ -370,6 +377,19 @@ async def project_store_with_waits(root: Path, tmp: Path, *, now: datetime, task
               for task_id in task_ids)
         )
         await store.written(ReserveEvent.WAIT_ENDED, len(task_ids))
+    return runs_db(root)
+
+
+async def project_store_without_reserve(root: Path, tmp: Path, *, now: datetime, spent_usd: float) -> Path:
+    """*root*'s store from a process with no reserve block that spent *spent_usd* on the reserve account an hour ago."""
+    async with attached_gate(
+        runs_db(root), tmp / f'gate-none-{root.name}', now=now, block=None, run_id=f'run-{root.name}',
+        project_id=root.name,
+    ) as (_, store):
+        await _save_reserve_invocation(
+            store, model='opus', model_id='claude-opus-5-5', cost_usd=spent_usd,
+            completed_at=now - timedelta(hours=1), project_id=root.name, run_id=f'run-{root.name}',
+        )
     return runs_db(root)
 
 

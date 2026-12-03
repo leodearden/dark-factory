@@ -21,6 +21,7 @@ from allowance_reserve_report_fixtures import (
     fleet_args,
     project_store_with_config,
     project_store_with_waits,
+    project_store_without_reserve,
     protected_block,
     real_now,
     report_env,
@@ -403,6 +404,63 @@ class TestWeeklyReport:
         assert result.returncode == 0, result.stdout + result.stderr
         oldest = _weeks(result.stdout)[0]
         assert 'does not cover' in _line_with(oldest, 'Interactive proxy requests')
+
+
+class TestReportStates:
+    def test_the_header_keeps_the_three_states_apart(self, fleet: Fleet, fleet_report):
+        stores = _block(_header(fleet_report.stdout), 'Stores')
+        assert _store_line(stores, fleet.alpha).startswith(f'{fleet.alpha}: active')
+        assert _store_line(stores, fleet.curator_store).startswith(f'{fleet.curator_store}: active')
+        assert _store_line(stores, fleet.beta) == f'{fleet.beta}: reserve not active in this process'
+        for consumer in ('reconciliation', 'the nightly census', 'evals'):
+            assert f'{consumer}: not recorded (keeps no store)' in stores
+
+    def test_unreadable_stores_are_named_and_the_rest_still_prints(self, fleet: Fleet, tmp_path: Path):
+        not_a_db = tmp_path / 'not_a_database.db'
+        not_a_db.write_text('this is not sqlite\n')
+        missing = tmp_path / 'missing' / 'runs.db'
+
+        result = run_report(
+            [*fleet_args(fleet), '--store', str(not_a_db), '--store', str(missing)], {'HOME': str(fleet.home)}
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        unread = _lines_with(_header(result.stdout), 'Could not read')
+        assert str(not_a_db) in unread
+        assert str(missing) in unread
+        previous, current = _weeks(result.stdout)
+        assert 'not reached' in _line_with(previous, 'Limit:')
+        assert 'reached its weekly limit' in _line_with(current, 'Limit:')
+        assert _block(current, 'Waits per store')
+        assert _line_with(current, 'Interactive proxy requests').startswith('Interactive proxy requests to max-h: 2 ')
+
+    async def test_before_switch_on_the_defaults_still_give_limit_and_spend(self, tmp_path: Path):
+        now = real_now()
+        delta, epsilon = tmp_path / 'delta', tmp_path / 'epsilon'
+        await project_store_without_reserve(delta, tmp_path, now=now, spent_usd=3.0)
+        await project_store_without_reserve(epsilon, tmp_path, now=now, spent_usd=2.0)
+
+        result = run_report(
+            ['--weeks', '2', '--project-root', str(delta), '--project-root', str(epsilon)], {'HOME': str(tmp_path)}
+        )
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        header = _header(result.stdout)
+        calendar = _line_with(header, 'Calendar:')
+        assert 'defaults: no store has an active reserve_config row' in calendar
+        assert report.DEFAULT_CALENDAR.weekly_reset_text() in calendar
+        stores = _block(header, 'Stores')
+        for root in (delta, epsilon):
+            assert _store_line(stores, root) == f'{root}: reserve not active in this process'
+        weeks = _weeks(result.stdout)
+        for week in weeks:
+            assert _line_with(week, 'Limit:')
+            assert _block(week, 'Recorded spend on max-h by project')
+            for root in (delta, epsilon):
+                assert _store_line(_block(week, 'Waits per store'), root) == f'{root}: {report.NOT_ACTIVE}'
+        current = _block(weeks[-1], 'Recorded spend on max-h by project')
+        assert current == ['delta: 1 call, $3.00', 'epsilon: 1 call, $2.00']
+        assert '$5.00' in _line_with(weeks[-1], 'Limit:')
 
 
 def _lines_with(section: str, text: str) -> str:
