@@ -43,7 +43,12 @@ from fused_memory.middleware.ticket_janitor import (
     TicketJanitor,
     curation_backlog_anchor,
 )
-from fused_memory.middleware.ticket_store import FailOpenMode, TicketStatus, TicketStore
+from fused_memory.middleware.ticket_store import (
+    DedupOutageFiling,
+    FailOpenMode,
+    TicketStatus,
+    TicketStore,
+)
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
@@ -1217,10 +1222,10 @@ class TestDedupOutageDetector:
     @classmethod
     async def _seed(
         cls, store, tmp_path, pid, *, fail_open=0, reasoned=0, combined=0, latency_s=2.0,
-        fail_open_mode=FailOpenMode.DEGRADED_DECISION, reason=None,
+        fail_open_mode=FailOpenMode.DEGRADED_DECISION, reason=None, resolved_ago=timedelta(minutes=5),
     ):
         """Seed *fail_open* creates of *fail_open_mode*, *reasoned* creates a verdict judged, and *combined* model combines."""
-        resolved_at = datetime.now(UTC) - timedelta(minutes=5)
+        resolved_at = datetime.now(UTC) - resolved_ago
         for _ in range(fail_open):
             await seed_resolved_ticket(
                 store, tmp_path / 'tickets.db', pid, status='created', latency_s=latency_s,
@@ -1350,31 +1355,126 @@ class TestDedupOutageDetector:
 
         assert self._escalations(tmp_path) == []
 
+    @staticmethod
+    async def _model_combine(store, tmp_path, pid, *, resolved_at, model_verdict=True, reason='combine: same as 7'):
+        await seed_resolved_ticket(
+            store, tmp_path / 'tickets.db', pid, status='combined', latency_s=90.0,
+            resolved_at=resolved_at, reason=reason, model_verdict=model_verdict,
+        )
+
+    async def _filed_after_a_recovery(self, store, tmp_path, pid, *, model_verdict=True, reason='combine: same as 7'):
+        """A filing an hour ago over fail-open creates two hours old, then a combine 50 minutes ago."""
+        now = datetime.now(UTC)
+        await store.record_dedup_outage_filing(pid, DedupOutageFiling(
+            filed_at=now - timedelta(hours=1),
+            fail_open_modes=frozenset({FailOpenMode.DEGRADED_DECISION}),
+            escalation_id='esc-ticket-janitor-1',
+        ))
+        await self._seed(store, tmp_path, pid, fail_open=10, resolved_ago=timedelta(hours=2))
+        combine_at = now - timedelta(minutes=50)
+        await self._model_combine(
+            store, tmp_path, pid, resolved_at=combine_at, model_verdict=model_verdict, reason=reason,
+        )
+        return combine_at
+
     @pytest.mark.asyncio
-    async def test_rate_limited_on_its_own_window_length(
-        self, store, tmp_path, pid, lock, monkeypatch,
-    ):
-        import types
-
-        clock = [1_000_000.0]
-        monkeypatch.setattr(
-            ticket_janitor, 'time', types.SimpleNamespace(monotonic=lambda: clock[0]),
-        )
+    async def test_a_sustained_signature_is_filed_once(self, store, tmp_path, pid, lock):
         await self._seed(store, tmp_path, pid, fail_open=10)
-        janitor = self._janitor(store, tmp_path, pid, cooldown_secs=3600.0)
+        janitor = self._janitor(store, tmp_path, pid)
 
         await janitor.tick()
         await janitor.tick()
-        clock[0] += 3601.0
-        await janitor.tick()
-        assert len(self._escalations(tmp_path)) == 1, (
-            'a sustained outage must not re-escalate inside window_seconds, '
-            'even past the janitor-wide cooldown'
+
+        [record] = self._escalations(tmp_path)
+        filing = await store.last_dedup_outage_filing(pid)
+        assert filing is not None
+        assert filing.escalation_id == record['id']
+        assert filing.fail_open_modes == frozenset({FailOpenMode.DEGRADED_DECISION})
+
+    @pytest.mark.asyncio
+    async def test_a_restarted_janitor_does_not_refile_the_reported_window(self, store, tmp_path, pid, lock):
+        await self._seed(store, tmp_path, pid, fail_open=10)
+        await self._janitor(store, tmp_path, pid).tick()
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        assert len(self._escalations(tmp_path)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_benign_closed_signature_is_not_refiled(self, store, tmp_path, pid, lock):
+        await self._seed(store, tmp_path, pid, fail_open=10)
+        await self._janitor(store, tmp_path, pid).tick()
+        [record] = self._escalations(tmp_path)
+        EscalationQueue(escalation_queue_dir(tmp_path)).resolve(
+            record['id'], 'benign: reasoned creates', resolution_class='benign',
         )
 
-        clock[0] += 21600.0
+        await self._janitor(store, tmp_path, pid).tick()
+
+        assert [body['id'] for body in self._escalations(tmp_path) if body['id'] != record['id']] == []
+
+    @pytest.mark.asyncio
+    async def test_window_turnover_rearms(self, store, tmp_path, pid, lock):
+        window_seconds = 21600.0
+        await store.record_dedup_outage_filing(pid, DedupOutageFiling(
+            filed_at=datetime.now(UTC) - timedelta(seconds=window_seconds + 60),
+            fail_open_modes=frozenset({FailOpenMode.DEGRADED_DECISION}),
+            escalation_id='esc-ticket-janitor-1',
+        ))
+        await self._seed(store, tmp_path, pid, fail_open=10)
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        assert len(self._escalations(tmp_path)) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_new_failure_mode_rearms(self, store, tmp_path, pid, lock):
+        await self._seed(store, tmp_path, pid, fail_open=10)
+        janitor = self._janitor(store, tmp_path, pid)
         await janitor.tick()
-        assert len(self._escalations(tmp_path)) == 2
+        await self._seed(store, tmp_path, pid, fail_open=1, fail_open_mode=FailOpenMode.ZERO_OUTPUT_HANG)
+
+        await janitor.tick()
+
+        both = [FailOpenMode.DEGRADED_DECISION.value, FailOpenMode.ZERO_OUTPUT_HANG.value]
+        first, second = self._escalations(tmp_path)
+        assert json.loads(second['detail'])['fail_open_modes'] == sorted(both)
+        filing = await store.last_dedup_outage_filing(pid)
+        assert filing is not None
+        assert filing.escalation_id == second['id']
+        assert sorted(mode.value for mode in filing.fail_open_modes) == sorted(both)
+
+    @pytest.mark.asyncio
+    async def test_a_recovery_does_not_rereport_old_evidence(self, store, tmp_path, pid, lock):
+        await self._filed_after_a_recovery(store, tmp_path, pid)
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        assert self._escalations(tmp_path) == []
+
+    @pytest.mark.asyncio
+    async def test_a_fresh_signature_after_a_recovery_rearms(self, store, tmp_path, pid, lock):
+        combine_at = await self._filed_after_a_recovery(store, tmp_path, pid)
+        await self._seed(store, tmp_path, pid, fail_open=10, resolved_ago=timedelta(minutes=10))
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        [record] = self._escalations(tmp_path)
+        detail = json.loads(record['detail'])
+        assert datetime.fromisoformat(detail['evidence_since']) == combine_at
+        assert detail['resolved'] == 11
+        assert detail['fail_open'] == 10
+
+    @pytest.mark.asyncio
+    async def test_a_deterministic_combine_is_not_a_recovery(self, store, tmp_path, pid, lock):
+        await self._filed_after_a_recovery(
+            store, tmp_path, pid, model_verdict=False, reason='idempotency_hit',
+        )
+        await self._seed(store, tmp_path, pid, fail_open=10, resolved_ago=timedelta(minutes=10))
+
+        await self._janitor(store, tmp_path, pid).tick()
+
+        assert self._escalations(tmp_path) == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('bail_out', ['no-escalation-package', 'submit-raises'])
@@ -1394,6 +1494,7 @@ class TestDedupOutageDetector:
                 m.setattr(ticket_janitor.EscalationQueue, 'submit', _raise)
             await janitor.tick()
         assert self._escalations(tmp_path) == []
+        assert await store.last_dedup_outage_filing(pid) is None
 
         await janitor.tick()
         assert len(self._escalations(tmp_path)) == 1
@@ -1406,6 +1507,7 @@ class TestDedupOutageDetector:
 
         await janitor.tick()
         assert self._escalations(tmp_path) == []
+        assert await store.last_dedup_outage_filing(pid) is None
 
         handle = _make_orchestrator_layout(tmp_path, hold_lock=True)
         try:
