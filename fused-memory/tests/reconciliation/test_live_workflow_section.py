@@ -639,3 +639,83 @@ class TestAnUnknownCorroborationKeepsTheRow:
         assert snapshot.row_for('2963') is None, (
             'every input read and none corroborates, so the 2963 gate downgrades the task'
         )
+
+
+class TestTheWorktreeAgeThresholdIsConfigurable:
+    """A deferred task's 30-day-old worktree is stale under the 168 h default; null disables the gate.
+
+    No lock is held, and rule 1 drops it for a deferred task anyway, so the
+    stale-worktree gate is the only thing between the task and a live row.
+    """
+
+    _TASK_ID = 4341
+
+    def _stale_deferred(self, repo: Path, *, now: datetime) -> dict:
+        _pending_with_worktree(repo, self._TASK_ID, when=now - timedelta(days=30))
+        return _task(self._TASK_ID, status='deferred')
+
+    @pytest.mark.asyncio
+    async def test_the_default_threshold_drops_a_stale_registration(self, repo: Path) -> None:
+        task = self._stale_deferred(repo, now=NOW)
+
+        snapshot = await build_live_workflow_snapshot([task], ProjectRoot(str(repo)), now=NOW)
+
+        assert snapshot.row_for(str(self._TASK_ID)) is None
+
+    @pytest.mark.asyncio
+    async def test_a_null_threshold_keeps_the_registration_live(self, repo: Path) -> None:
+        task = self._stale_deferred(repo, now=NOW)
+
+        snapshot = await build_live_workflow_snapshot(
+            [task], ProjectRoot(str(repo)), now=NOW, max_worktree_age_hours=None,
+        )
+
+        row = snapshot.row_for(str(self._TASK_ID))
+        assert row is not None and row.is_live is True
+        assert LiveSignal.WORKTREE in row.signals
+
+    @staticmethod
+    def _stage2(repo: Path, task: dict):
+        from test_stages import _mock_stage_deps, make_configured_task_knowledge_sync_stage
+
+        stage = make_configured_task_knowledge_sync_stage(
+            _mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
+        )
+        stage.filtered_task_tree = _tree([task])
+        return stage
+
+    @staticmethod
+    def _stage1(repo: Path, task: dict):
+        from reconciliation.consolidator_fixtures import make_consolidator
+
+        stage = make_consolidator(project_root=str(repo))
+        stage.filtered_task_tree = _tree([task])
+        return stage
+
+    @staticmethod
+    async def _stage2_payload(stage) -> str:
+        return await stage.assemble_payload([], Watermark(project_id='dark_factory'), [])
+
+    @staticmethod
+    async def _stage1_payload(stage) -> str:
+        return await stage.assemble_payload(
+            events=[], watermark=Watermark(project_id='dark_factory'), prior_reports=[],
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('stage_name', ['stage1', 'stage2'])
+    async def test_the_stage_reads_the_threshold_live(self, repo: Path, stage_name: str) -> None:
+        task = self._stale_deferred(repo, now=datetime.now(UTC))
+        build = self._stage1 if stage_name == 'stage1' else self._stage2
+        assemble = self._stage1_payload if stage_name == 'stage1' else self._stage2_payload
+        row_prefix = f'- task/{self._TASK_ID}:'
+
+        default_payload = await assemble(build(repo, task))
+        stage = build(repo, task)
+        stage.config.live_workflow_max_worktree_age_hours = None
+        disabled_payload = await assemble(stage)
+
+        assert row_prefix not in default_payload, 'the 168 h default drops the stale registration'
+        assert row_prefix in disabled_payload, (
+            'a threshold set after construction must reach the render: a live read, not a captured value'
+        )
