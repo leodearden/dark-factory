@@ -235,7 +235,9 @@ class TestJsonPayload:
         with pytest.raises(ValueError) as refused:
             mod.from_json_payload(payload)
 
-        assert recut_action_conflict('resume', True) in str(refused.value)
+        conflict = recut_action_conflict('resume', True)
+
+        assert conflict is not None and conflict in str(refused.value)
 
     def test_an_unknown_key_inside_resolve_is_named(self):
         payload = mod.to_json_payload(_prep())

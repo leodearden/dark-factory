@@ -195,7 +195,9 @@ class TestResolveIssuePayload:
             mod.resolve_issue_payload('esc-1-1', 'r', action, recut=True, resolved_by='leo', resolution_turns=1,
                                       **PROVENANCE)
 
-        assert recut_action_conflict(action, True) in str(refused.value)
+        conflict = recut_action_conflict(action, True)
+
+        assert conflict is not None and conflict in str(refused.value)
 
     def test_an_omitted_recut_is_stated_false(self):
         payload = mod.resolve_issue_payload('esc-1-1', 'r', 'restart', resolved_by='leo', resolution_turns=1,
@@ -224,7 +226,9 @@ class TestResolveIntent:
         with pytest.raises(ValueError) as refused:
             mod.ResolveIntent('resume', recut=True)
 
-        assert recut_action_conflict('resume', True) in str(refused.value)
+        conflict = recut_action_conflict('resume', True)
+
+        assert conflict is not None and conflict in str(refused.value)
 
     def test_an_unknown_action_is_refused_naming_the_legal_actions(self):
         with pytest.raises(ValueError) as refused:
