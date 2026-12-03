@@ -944,16 +944,16 @@ class TestAttributiveMarkersBindForwardOnly:
                 'task 1750 (run-spanning landed-check) correctly deferred gated on 1749',
                 id='mem0-a5b25b8c-title-gloss',
             ),
-            # The rule's accepted cost: a hyphenated noun heading the parenthetical reads as a
-            # modifier. It had zero occurrences in the 83k-record Mem0 replay.
-            pytest.param(
-                'task 5422 (follow-up merged) fixed it',
-                id='hyphenated-noun-subject-accepted-residual',
-            ),
         ],
     )
     def test_a_marker_after_a_parenthesised_compound_modifier_is_attributive(self, text):
         assert _triples(text, 'dark_factory') == []
+
+    def test_a_hyphenated_noun_heading_a_parenthetical_is_an_accepted_residual(self):
+        # Accepted residual (task 12600): 'merged' is predicative here, but the hyphenated noun
+        # heading the parenthetical reads as a modifier. It had zero occurrences in the
+        # 83k-record Mem0 replay.
+        assert _triples('task 5422 (follow-up merged) fixed it', 'dark_factory') == []
 
     @pytest.mark.parametrize(
         ('text', 'claim'),
