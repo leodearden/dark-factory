@@ -42,7 +42,7 @@ import json
 import logging
 import re
 import sys
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -63,6 +63,7 @@ from orchestrator.artifacts import Plan, PlanConfirmation, PlanState, TaskArtifa
 from orchestrator.mcp import (
     branch_probes,
     foreign_task_meta,
+    host_config_paths,
     markup_journal,
     markup_sink,
     plan_markup_repair,
@@ -514,6 +515,16 @@ def _create_plan(
     return {'status': 'ok', 'task_id': task_id}
 
 
+def _annotate_entry_paths(
+    response: dict[str, Any], artifacts: TaskArtifacts, entries: Sequence[object],
+) -> dict[str, Any]:
+    """Attach every authoring-time path advisory *entries* earn to *response*."""
+    if not entries:
+        return response
+    foreign_task_meta.annotate(response, foreign_task_meta.step_findings(artifacts, entries))
+    return host_config_paths.annotate(response, host_config_paths.step_findings(entries))
+
+
 @_plan_mutation
 def _add_plan_step(
     artifacts: TaskArtifacts,
@@ -552,9 +563,10 @@ def _add_plan_step(
     plan.setdefault('steps', []).append(step)
     artifacts.write_plan_model(_step_set_edit(plan), mutex_held=True)
     return _with_markup_repairs(
-        foreign_task_meta.annotate(
+        _annotate_entry_paths(
             {'status': 'ok', 'step_id': step_id, 'total_steps': len(plan['steps'])},
-            foreign_task_meta.step_findings(artifacts, [step]),
+            artifacts,
+            [step],
         ),
         markup_facts,
     )
@@ -592,10 +604,7 @@ def _add_prerequisite(
     plan.setdefault('prerequisites', []).append(prerequisite)
     artifacts.write_plan_model(_step_set_edit(plan), mutex_held=True)
     return _with_markup_repairs(
-        foreign_task_meta.annotate(
-            {'status': 'ok', 'prereq_id': prereq_id},
-            foreign_task_meta.step_findings(artifacts, [prerequisite]),
-        ),
+        _annotate_entry_paths({'status': 'ok', 'prereq_id': prereq_id}, artifacts, [prerequisite]),
         markup_facts,
     )
 
@@ -1089,10 +1098,7 @@ def _replace_plan_step(
                 item['description'] = description
                 artifacts.write_plan_model(_step_set_edit(plan), mutex_held=True)
                 return _with_markup_repairs(
-                    foreign_task_meta.annotate(
-                        {'status': 'ok', 'replaced': step_id},
-                        foreign_task_meta.step_findings(artifacts, [item]),
-                    ),
+                    _annotate_entry_paths({'status': 'ok', 'replaced': step_id}, artifacts, [item]),
                     markup_facts,
                 )
 
@@ -1137,9 +1143,9 @@ def _confirm_plan(
     # what this session has REFUSED) and neither should be able to suppress
     # the other.
     rejections = plan_markup_stamp.session_summary(plan)
-    findings = foreign_task_meta.step_findings(
-        artifacts, [*(plan.get('prerequisites') or []), *(plan.get('steps') or [])],
-    ) if plan else {}
+    entries = [
+        *(plan.get('prerequisites') or []), *(plan.get('steps') or []),
+    ] if plan else []
 
     def _respond(payload: dict[str, Any]) -> dict[str, Any]:
         """The ONE place that decides what a confirm_plan response carries.
@@ -1153,7 +1159,9 @@ def _confirm_plan(
         """
         if rejections is not None:
             payload['markup_rejections'] = rejections
-        return _with_markup_repairs(foreign_task_meta.annotate(payload, findings), markup_facts)
+        return _with_markup_repairs(
+            _annotate_entry_paths(payload, artifacts, entries), markup_facts,
+        )
 
     if not plan:
         return _respond({'status': 'error', 'message': 'No plan exists.'})
@@ -1712,7 +1720,10 @@ def _server_with_every_tool(
         """Add a TDD step to the plan. Steps execute in the order added.
 
         The response may carry ``foreign_task_meta``, naming
-        paths in the description that no lane of this task can write.
+        paths in the description that no lane of this task can write. It
+        may also carry ``host_config_paths``, naming host configuration
+        paths (~/.config, /etc) the description names, which no lane can
+        write.
 
         Args:
             step_id: Unique step ID (e.g. "step-1", "step-2").
@@ -1734,7 +1745,10 @@ def _server_with_every_tool(
 
         Use for setup work like config files, fixtures, etc.
         The response may carry ``foreign_task_meta``, naming
-        paths in the description that no lane of this task can write.
+        paths in the description that no lane of this task can write. It
+        may also carry ``host_config_paths``, naming host configuration
+        paths (~/.config, /etc) the description names, which no lane can
+        write.
 
         Args:
             prereq_id: Unique prerequisite ID (e.g. "pre-1").
@@ -2021,7 +2035,10 @@ def _server_with_every_tool(
         Use during plan revalidation when a step needs revision due
         to changes on main. Cannot replace steps with status "done".
         The response may carry ``foreign_task_meta``, naming
-        paths in the description that no lane of this task can write.
+        paths in the description that no lane of this task can write. It
+        may also carry ``host_config_paths``, naming host configuration
+        paths (~/.config, /etc) the description names, which no lane can
+        write.
 
         Args:
             step_id: The step ID to replace (e.g. "step-2").
