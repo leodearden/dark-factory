@@ -14,6 +14,7 @@ from test_daemon_connect_consolidation import assert_connection_thread_is_daemon
 from fused_memory.middleware.curation_deferral import BacklogKind, CurationRetryPolicy, DeferReason
 from fused_memory.middleware.ticket_store import (
     CurationBacklog,
+    FailOpenMode,
     OrphanedPendingRecovery,
     TicketStatus,
     TicketStore,
@@ -93,6 +94,7 @@ async def test_initialize_creates_schema_and_reinit_after_close_is_safe(tmp_path
             'last_deferred_at',
             'first_deferred_at',
             'model_verdict',
+            'fail_open_mode',
         }
         assert expected_columns == col_names, (
             f"Missing columns: {expected_columns - col_names}; "
@@ -265,7 +267,7 @@ async def test_get_returns_row_or_none(store):
         'task_id', 'reason', 'result_json', 'created_at', 'resolved_at',
         'expires_at', 'escalated_at', 'attempts', 'next_attempt_at', 'defer_reason',
         'last_defer_error', 'reason_attempts', 'reason_first_deferred_at', 'last_deferred_at',
-        'first_deferred_at', 'model_verdict',
+        'first_deferred_at', 'model_verdict', 'fail_open_mode',
     }
     assert expected_keys == set(row.keys())
     assert row['ticket_id'] == ticket_id
@@ -1035,6 +1037,7 @@ class TestCurationParking:
             assert legacy['defer_reason'] is None
             assert _history(legacy) == (None, 0, None, None)
             assert legacy['model_verdict'] == 0
+            assert legacy['fail_open_mode'] is None
             assert await _park(store, 'tkt_legacy') == 1
         finally:
             await store.close()
@@ -1042,7 +1045,10 @@ class TestCurationParking:
         with sqlite3.connect(db_path) as conn:
             columns = {row[1] for row in conn.execute('PRAGMA table_info(tickets)')}
             indexes = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
-        assert {'attempts', 'next_attempt_at', 'defer_reason', 'model_verdict', *_HISTORY_COLUMNS} <= columns
+        assert {
+        'attempts', 'next_attempt_at', 'defer_reason', 'model_verdict', 'fail_open_mode',
+        *_HISTORY_COLUMNS,
+    } <= columns
         assert 'ix_tickets_status_next_attempt' in indexes
 
     @pytest.mark.asyncio
@@ -1394,6 +1400,61 @@ class TestModelVerdictColumn:
 
         assert 'model_verdict' in str(raised.value)
         assert status in str(raised.value)
+        assert (await store.get(tid))['status'] == TicketStatus.PENDING
+
+
+class TestFailOpenModeColumn:
+    def test_the_modes_are_the_four_fail_open_families(self):
+        assert {mode.name: mode.value for mode in FailOpenMode} == {
+            'ZERO_OUTPUT_HANG': 'zero-output-hang',
+            'DEGRADED_DECISION': 'degraded-decision',
+            'NO_CURATOR_DECISION': 'no-curator-decision',
+            'CURATOR_UNAVAILABLE': 'curator-unavailable',
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('mode', list(FailOpenMode), ids=lambda mode: mode.value)
+    async def test_a_created_resolve_persists_its_fail_open_mode(self, store, mode):
+        tid = await store.submit('p', '{}')
+
+        assert await store.mark_resolved(tid, status=TicketStatus.CREATED, task_id='7', fail_open_mode=mode)
+
+        assert (await store.get(tid))['fail_open_mode'] == mode.value
+
+    @pytest.mark.asyncio
+    async def test_a_resolve_without_a_mode_stores_null(self, store):
+        tid = await store.submit('p', '{}')
+
+        assert await store.mark_resolved(tid, status=TicketStatus.CREATED, task_id='7')
+
+        assert (await store.get(tid))['fail_open_mode'] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('status', ['combined', 'failed', 'refused', 'cancelled'])
+    async def test_a_resolve_that_created_nothing_refuses_a_fail_open_mode(self, store, status):
+        tid = await store.submit('p', '{}')
+
+        with pytest.raises(ValueError) as raised:
+            await store.mark_resolved(tid, status=status, fail_open_mode=FailOpenMode.DEGRADED_DECISION)
+
+        assert tid in str(raised.value)
+        assert status in str(raised.value)
+        assert FailOpenMode.DEGRADED_DECISION.value in str(raised.value)
+        assert (await store.get(tid))['status'] == TicketStatus.PENDING
+
+    @pytest.mark.asyncio
+    async def test_a_fail_open_mode_never_stands_beside_a_model_verdict(self, store):
+        tid = await store.submit('p', '{}')
+
+        with pytest.raises(ValueError) as raised:
+            await store.mark_resolved(
+                tid, status=TicketStatus.CREATED, task_id='7', model_verdict=True,
+                fail_open_mode=FailOpenMode.ZERO_OUTPUT_HANG,
+            )
+
+        assert 'model_verdict' in str(raised.value)
+        assert 'fail_open_mode' in str(raised.value)
+        assert tid in str(raised.value)
         assert (await store.get(tid))['status'] == TicketStatus.PENDING
 
 
