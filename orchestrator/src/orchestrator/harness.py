@@ -1776,8 +1776,9 @@ class Harness:
         # construction time — no post-construction install window where the
         # Scheduler exists but a subset of its callbacks are still unset.
         #   - on_park_stop_trip: Scheduler trips → Harness.pause_scheduler, the
-        #     full pause bundle (persistence + event + log).  Sibling tasks
-        #     (cost-ceiling 1323, EWA digest 1327) call pause_scheduler() directly.
+        #     full pause bundle (persistence + event + log).  The cost-ceiling
+        #     sibling (task 1323) calls pause_scheduler() directly; the EWA
+        #     digest (task 1327) escalates and never pauses (task 4687).
         #   - on_external_dep_block: an external dep is cancelled or persistently
         #     unresolvable → Harness._block_and_escalate_external_dep (needs the
         #     harness's EscalationQueue and set_task_status).
@@ -2469,8 +2470,9 @@ class Harness:
         _last_digest_submit_count:
             Snapshot of the submissions count at the last digest write.
         _ewa_value:
-            Current EWA state.  Persisted on the scheduler_state pause row and
-            restored on startup (task 4559); otherwise process-local.
+            Current EWA state, process-local, 0.0 on process start.  Recorded
+            on the scheduler_state pause row as evidence only; never restored
+            (task 4687).
         _last_digest_window_end_iso:
             ISO timestamp of the last digest window's end.  '' here; seeded at
             startup from runs.db digest_window by _restore_digest_window_end
@@ -15912,10 +15914,11 @@ class Harness:
             # branch.
             #
             # It used to sit after the rotation, which made it unreachable
-            # exactly when it matters most: once the EWA breaker halts
-            # dispatch the L1 queue drains, the precheck below starts
-            # returning False, and its `continue` returns to the loop top —
-            # never reaching the digest.  A paused fleet could therefore never
+            # exactly when it matters most: once a pause halts dispatch the
+            # L1 queue drains, the precheck below starts returning False, and
+            # its `continue` returns to the loop top — never reaching the
+            # digest.  While the EWA breaker still halted (until task 4687
+            # retired the halt), a fleet it had paused could therefore never
             # re-evaluate the EWA that paused it, which is why both 2026
             # paused windows produced zero digests.
             #
@@ -19037,8 +19040,8 @@ class Harness:
         Backs the ``resume_scheduler`` escalation MCP tool.  Mirrors
         ``force_unhalt_merge_queue``: a structured-return, audit-logged wrapper
         over the existing ``resume_scheduler()`` (which clears the in-memory
-        pause, resets the EWA if the trip was EWA-driven, clears the persisted
-        pause in runs.db, and emits ``scheduler_resumed``).
+        pause, clears the persisted pause in runs.db, and emits
+        ``scheduler_resumed``).
 
         Unlike resolving the scheduler-pause L1 (which now auto-resumes via
         ``_on_escalation_resolved``), this works even when the pause has no open

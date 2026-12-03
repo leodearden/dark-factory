@@ -640,8 +640,8 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
     set_by_run_id  TEXT NOT NULL,
     -- Task 4559: the live EWA value at pause time, recorded for EVERY pause
     -- class as operator evidence.  Nullable on purpose: NULL means "row
-    -- predates task 4559", which the restart predicate treats as unknowable
-    -- and therefore restores the halt blind.
+    -- predates task 4559".  Evidence only: nothing restores or re-tests it
+    -- (task 4687).
     ewa_value      REAL,
     -- Task 4686: the hold's pause_policy.PauseClass value, its owner and its
     -- ISO expiry.  Declared last because ALTER can only append (migrated by

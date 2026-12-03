@@ -3038,13 +3038,14 @@ class TestConfigReload:
 
         Closes an asymmetry that is worse than inert: `recovery_emission.*` is
         already green-tier, so an operator can silence a noisy alarm live — but
-        the breaker that alarm competes with HALTS FLEET-WIDE DISPATCH and,
-        until this entry existed, could only be retuned by restarting every
-        orchestrator.
+        the breaker that alarm competes with HALTED FLEET-WIDE DISPATCH until
+        task 4687 retired the halt and, until this entry existed, could only
+        be retuned by restarting every orchestrator.
 
-        Safe by construction: all five are read FRESH inside
-        `_maybe_write_digest` (harness.py:15036, 15046, 15106, 15110, 15125),
-        so no in-flight state can be split by a mid-process change.
+        Safe by construction: all seven are read FRESH on each digest check,
+        inside `harness.py::Harness._maybe_write_digest` and the trip filer it
+        calls, `harness.py::Harness._escalate_ewa_rate_trip`, so no in-flight
+        state can be split by a mid-process change.
 
         Reload TIER only — `digest_ewa_threshold`'s VALUE is untouched.
         """

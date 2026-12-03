@@ -5920,21 +5920,24 @@ class OrchestratorConfig(BaseSettings):
     #     window now has numerator 0, so the EWA decays — draining HEALS the
     #     breaker instead of re-tripping it.
     #
-    # The EWA of submissions/done is updated each digest step; when it exceeds
-    # digest_ewa_threshold, Harness.pause_scheduler('ewa_trip_<value>') is called.
+    # The EWA of submissions/done is updated each digest step.  A step at or
+    # above digest_ewa_threshold files one level-1 `ewa_rate_exceeded`
+    # escalation on the sentinel __ewa_rate__, with its facts on
+    # Escalation.ewa_rate_trip.  It is deduped while that record is open, and
+    # the trips the dedup suppressed feed a streak record on
+    # __ewa_rate_streak__, capped by digest_ewa_streak_threshold /
+    # digest_ewa_streak_window_secs.  THE THRESHOLD NO LONGER GATES A HALT: the
+    # EWA escalates and never pauses dispatch
+    # (plans/scheduler-pause-halt-retirement-prd.md decision 1, task 4687).
     # digest_ewa_alpha: smoothing factor for EWA(t+1) = alpha*(subs/max(done,1)) + (1-alpha)*EWA(t).
     # digest_ewa_threshold default: reify 23-day baseline mean+2σ ≈ 24.6 — that
     # provenance is NOT reproducible; see the field's own comment below.
     #
-    # EWA state is process-local EXCEPT across an ewa_trip_ pause (task 4559):
-    # pause_scheduler persists the tripping value on the scheduler_state row, and
-    # _load_persisted_scheduler_pause restores it and RE-TESTS the predicate before
-    # re-asserting the halt — a stored value now below the (possibly retuned)
-    # threshold is not re-asserted, and the row is cleared.  A NULL value (a row
-    # predating the migration) or any non-ewa_trip pause reason is restored blind,
-    # exactly as before.  With no pause row the EWA still starts at 0.0 on process
-    # start.
-    # EWA is also reset to 0.0 on resume_scheduler() when pause was caused by ewa_trip.
+    # EWA state is process-local and starts at 0.0 on process start.
+    # scheduler_state.ewa_value records the live EWA at pause time for any held
+    # class, as evidence only; nothing restores or re-tests it.  (The digest
+    # WINDOW END is restored from runs.db since task 8560; that is a different
+    # value from the EWA.)
     digest_enabled: bool = Field(
         default=True,
         description=(
@@ -5994,15 +5997,16 @@ class OrchestratorConfig(BaseSettings):
         # as empirically derived; treat it as a held-constant while the
         # corrected series accumulates.  The knob is now hot-reloadable
         # (RELOADABLE_FIELDS), so a future retune needs no fleet restart.
+        # Since task 4687 the threshold gates an escalation, never a halt.
         default=24.6,
         gt=0.0,
         description=(
-            'EWA threshold above which the scheduler is paused via '
-            'pause_scheduler(\'ewa_trip_<value>\'). The recorded provenance of '
+            'EWA threshold at or above which a digest step files an '
+            'ewa_rate_exceeded escalation; it no longer gates a halt (task '
+            '4687). The recorded provenance of '
             'the 24.6 default (reify 23-day escalation/done history, mean+2σ) '
             'is not reproducible and a retune was deliberately declined — see '
-            'the comment above the default. EWA starts at 0.0 on process start '
-            '(unless restored from a persisted ewa_trip pause row, task 4559); '
+            'the comment above the default. EWA starts at 0.0 on process start; '
             'reaching 24.6 from a cold start requires sustained high ratios '
             'across multiple digest steps. Task 1327.'
         ),
@@ -7530,12 +7534,15 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # zero_progress_requeue and recovery_emission above: a detector you can
         # only retune by restarting is one that gets silenced by ignoring it.
         # Here the asymmetry was worse than inert — recovery_emission.* let an
-        # operator quiet a noisy ALARM live, while the BREAKER that halts
-        # fleet-wide dispatch could only be retuned by restarting every
-        # orchestrator.  This changes the reload TIER only:
-        # digest_ewa_threshold's VALUE stays at its default (a retune was
-        # deliberately declined — see the field's own docstring).
-        # Operator-facing: OPERATIONS.md §"Config reload vs restart" names these five.
+        # operator quiet a noisy ALARM live, while the BREAKER that halted
+        # fleet-wide dispatch until task 4687 retired the halt could only be
+        # retuned by restarting every orchestrator.  This changes the reload
+        # TIER only: digest_ewa_threshold's VALUE stays at its default (a
+        # retune was deliberately declined — see the field's own docstring).
+        # Task 4687's two streak knobs (digest_ewa_streak_threshold,
+        # digest_ewa_streak_window_secs) joined the group: they are read fresh
+        # on every trip, the same way.
+        # Operator-facing: OPERATIONS.md §"Config reload vs restart" lists this group.
         'digest_enabled',
         'digest_every_n_escalations',
         'digest_dir',

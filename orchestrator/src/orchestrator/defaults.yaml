@@ -870,7 +870,7 @@ usage_cap:
 #
 # Sibling tasks:
 #   task 1323 — cost-ceiling watcher (calls Harness.pause_scheduler directly)
-#   task 1327 — EWA escalation/done digest (calls Harness.pause_scheduler directly)
+#   task 1327 — EWA escalation/done digest (files an ewa_rate_exceeded escalation; never pauses — task 4687)
 #
 # park_stop_enabled: set to false to disable trip detection entirely.  Blocked
 #   transitions are still recorded in the in-process deque so flipping back to
