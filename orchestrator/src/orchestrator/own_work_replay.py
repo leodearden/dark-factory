@@ -22,10 +22,11 @@ from orchestrator.branch_stack import (
     StackBaseLedger,
     StackBaseRead,
     StackRecordState,
+    abort_recovery_hint,
     conflicted_paths,
 )
 from orchestrator.rebase_drops import run_rebase_reporting_drops
-from orchestrator.rebase_recovery import operation_still_in_progress
+from orchestrator.rebase_recovery import guarded_abort, operation_still_in_progress
 from orchestrator.ref_ledger import GitReadError, GitRunner, git_out
 
 
@@ -140,10 +141,71 @@ async def _range_to_replay(
     return _Range(branch=branch, worktree=worktree, onto=onto, base=record.base, old_tip=old_tip)
 
 
+async def continue_own_work_replay(
+    run: GitRunner, paused: OwnWorkReplay, *, ledger: StackBaseLedger,
+) -> OwnWorkReplay:
+    """Continue a PAUSED replay once its conflict is resolved and staged."""
+    replay = _paused_range(paused, 'continue')
+    rc, _, err = await run(
+        ['git', '-c', 'core.editor=true', 'rebase', '--continue'], cwd=replay.worktree,
+    )
+    if rc == 0:
+        return await _finish(run, ledger, replay)
+    if await asyncio.to_thread(operation_still_in_progress, replay.worktree):
+        return await _paused(run, replay, err)
+    return replay.result(
+        ReplayOutcome.CHECK_FAILED, detail=f'the replay ended without completing: {err.strip()}',
+    )
+
+
+async def abort_own_work_replay(run: GitRunner, paused: OwnWorkReplay) -> OwnWorkReplay:
+    """Abort a PAUSED replay.  The record is written only at completion, so it
+    is left as it was; ABORTED means the branch is back on its old tip."""
+    replay = _paused_range(paused, 'abort')
+    rc, _, err = await guarded_abort('rebase', replay.worktree, run)
+    problem = await _left_after_abort(run, replay)
+    if problem is None:
+        return replay.result(ReplayOutcome.ABORTED)
+    return replay.result(
+        ReplayOutcome.ABORT_FAILED,
+        detail=(
+            f'{problem} (git rebase --abort exited {rc}: {err.strip() or "no output"}). '
+            f'{abort_recovery_hint(replay.worktree)}'
+        ),
+    )
+
+
+def _paused_range(replay: OwnWorkReplay, verb: str) -> _Range:
+    onto, base, old_tip = replay.onto, replay.base, replay.old_tip
+    if replay.outcome is not ReplayOutcome.PAUSED or onto is None or base is None or old_tip is None:
+        raise ValueError(f'only a paused replay can {verb}; {replay.branch} is {replay.outcome}')
+    return _Range(
+        branch=replay.branch, worktree=replay.worktree, onto=onto, base=base, old_tip=old_tip,
+    )
+
+
+async def _left_after_abort(run: GitRunner, replay: _Range) -> str | None:
+    """What is wrong after an abort, or None when nothing is in progress and
+    HEAD is back on the old tip."""
+    if await asyncio.to_thread(operation_still_in_progress, replay.worktree):
+        return f'the rebase is still in progress in {replay.worktree}'
+    try:
+        head = await _head(run, replay.worktree)
+    except GitReadError as exc:
+        return f'HEAD of {replay.worktree} is unreadable after the abort: {exc}'
+    if head != replay.old_tip:
+        return f'after the abort HEAD is {head}, not the old tip {replay.old_tip}'
+    return None
+
+
 async def _stopped(run: GitRunner, replay: _Range, stderr: str) -> OwnWorkReplay:
     """A replay git did not finish: PAUSED while its rebase is in progress, never aborted."""
     if not await asyncio.to_thread(operation_still_in_progress, replay.worktree):
         return replay.result(ReplayOutcome.REFUSED, detail=f'git refused the replay: {stderr.strip()}')
+    return await _paused(run, replay, stderr)
+
+
+async def _paused(run: GitRunner, replay: _Range, stderr: str) -> OwnWorkReplay:
     return replay.result(
         ReplayOutcome.PAUSED, conflicted=await conflicted_paths(run, replay.worktree),
         detail=stderr.strip(),

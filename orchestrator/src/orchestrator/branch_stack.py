@@ -474,12 +474,17 @@ class RestackResult:
             clauses.append(f'conflicted paths: {", ".join(self.conflicted_paths)};')
         clauses.append(f'{self.detail}.' if self.detail else 'no further detail.')
         if self.outcome is RestackOutcome.ABORT_FAILED:
-            clauses.append(
-                'Recovery: python -m orchestrator.rebase_recovery preflight --worktree '
-                f'{self.worktree}, then git -C {self.worktree} {" ".join(RECOVERY_GIT[1:])} '
-                'rebase --abort',
-            )
+            clauses.append(abort_recovery_hint(self.worktree))
         return ' '.join(clauses)
+
+
+def abort_recovery_hint(worktree: Path) -> str:
+    """How an operator recovers *worktree* when a guarded rebase abort left it mid-rebase."""
+    return (
+        'Recovery: python -m orchestrator.rebase_recovery preflight --worktree '
+        f'{worktree}, then git -C {worktree} {" ".join(RECOVERY_GIT[1:])} '
+        'rebase --abort'
+    )
 
 
 class RestackFailed(Exception):
