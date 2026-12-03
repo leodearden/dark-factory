@@ -18,6 +18,7 @@ from _git_fixtures import (
     RepoSeed,
     RepoTemplates,
     build_repo,
+    copy_repo,
     seed_repo,
 )
 from _orch_helpers import git_env_with_ceiling
@@ -327,6 +328,51 @@ def test_seed_repo_max_git_spawns_is_the_costliest_seed_path(
 
     assert max(costs.values()) == SEED_REPO_MAX_GIT_SPAWNS, costs
     assert costs['cold copy'] == SEED_REPO_MAX_GIT_SPAWNS, costs
+
+
+def test_copy_repo_carries_untracked_files_and_is_stat_clean_to_plumbing(
+    templates: RepoTemplates, tmp_path: Path,
+) -> None:
+    source = templates.seed(tmp_path / 'source', README_SEED)
+    notes = source / 'scratch' / 'notes.txt'
+    notes.parent.mkdir()
+    notes.write_text('untracked\n')
+
+    copy = copy_repo(source, tmp_path / 'copy')
+
+    assert copy == tmp_path / 'copy'
+    assert _out(copy, 'rev-parse', 'HEAD') == _out(source, 'rev-parse', 'HEAD')
+    copied_notes = copy / 'scratch' / 'notes.txt'
+    assert copied_notes.read_text() == 'untracked\n'
+    assert _git(copy, 'diff-files', '--quiet').returncode == 0
+    assert _git(copy, 'diff-index', '--quiet', 'HEAD').returncode == 0
+    copied_notes.write_text('changed in the copy\n')
+    assert notes.read_text() == 'untracked\n'
+
+
+def test_copy_repo_costs_exactly_one_git_spawn(
+    templates: RepoTemplates, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = templates.seed(tmp_path / 'source', README_SEED)
+    log = _install_git_spawn_counter(monkeypatch, tmp_path / 'shim')
+
+    copy_repo(source, tmp_path / 'copy')
+
+    assert _spawns(log) == 1
+
+
+def test_copy_repo_refuses_a_non_empty_destination(
+    templates: RepoTemplates, tmp_path: Path,
+) -> None:
+    source = templates.seed(tmp_path / 'source', README_SEED)
+    dest = tmp_path / 'occupied'
+    dest.mkdir()
+    (dest / 'resident.txt').write_text('already here\n')
+
+    with pytest.raises(ValueError, match=re.escape(str(dest))):
+        copy_repo(source, dest)
+
+    assert sorted(path.name for path in dest.iterdir()) == ['resident.txt']
 
 
 def test_seed_repo_uses_the_session_templates(tmp_path: Path) -> None:
