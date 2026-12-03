@@ -5335,6 +5335,47 @@ underlying cause is understood and addressed. Check `get_pending_escalations`
 first — a park-and-stop trip is usually accompanied by a cluster of related
 escalations worth triaging before you resume, not just resuming blind.
 
+### The allowance reserve (`reserve:` in `config/usage-accounts.yaml`)
+
+The shared accounts file names one account, `max-h`, as a reserve (design:
+`plans/allowance-reserve-by-account-prd.md`; rulings Leo 2026-11-16, amended
+2026-11-17). Until 36 hours before its Monday 21:00 UTC reset, `max-h` serves
+only `pinned`, `critical` and `high` tasks and essential calls. From then
+until the reset it serves everyone, and is tried first. `max-b` stays listed
+too (ruling 2026-10-06: never disabled or commented out).
+
+- **It takes effect per process.** The accounts file is read only at process
+  start, so each orchestrator, the memory service's curator and the nightly
+  jobs pick the block up at their next restart. Until the next redeploy
+  ([§8](#8-fleet-redeploy--watchdog)) the fleet is mixed.
+- **Turning it off.** Remove the `reserve:` block from the accounts file and
+  restart. `max-h` stays listed and returns to being an ordinary last-in-order
+  account. To stop admitting pinned work only, remove `pinned` from
+  `admit_tiers`.
+- **What is admitted.** A task with an operator pin and, once task 9939 lands,
+  the unfinished prerequisites of one. A pin set by the starvation watchdog
+  does not admit a task, because that pin is dropped the moment the task
+  starts; such a task is judged by its own tier.
+- **A held task** keeps its fairness parks. A held pinned task loses its pin
+  reservation.
+- **Report.** `scripts/allowance_reserve_report.py` prints one section per
+  reserve week (reset to reset). `--state --since TIME` prints only the state
+  each store's process last reported, and exits non-zero if any store has no
+  `active` row newer than `--since`: use it to see which processes have picked
+  the block up.
+- **Events.** In each caller's `account_events`: `reserve_config` (`active` or
+  `invalid`, with the next reset and release), `reserve_wait_started` and
+  `reserve_wait_ended`, `reserve_served`, `reserve_schedule_drift` and
+  `reserve_account_unavailable`. In the orchestrator's event store:
+  `dispatch_reserve_hold` and `reserve_slot_wait`.
+
+Check what the live file says (prints the state and the next release time;
+from a Wednesday the release is a Sunday at 09:00 UTC):
+
+```bash
+uv run --project shared python -c "from datetime import UTC, datetime; from shared.config_models import UsageCapConfig; r = UsageCapConfig(accounts_file='config/usage-accounts.yaml').reserve; print(r.state.value, r.config.release_at(datetime.now(UTC)) if r.state.value == 'active' else r.reason)"
+```
+
 ### Per-write telemetry (duration + tokens)
 
 Every Layer-2 `backend_ops` row in the fused-memory write journal records how

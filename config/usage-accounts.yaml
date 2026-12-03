@@ -8,14 +8,12 @@
 # reserve. Evals have NO dedicated account: they share this same pool
 # and must be robust to cap/429 events (ruling 2026-08-30, task 4741).
 
-# max-b and max-h are switched off on the Anthropic side by Leo's deliberate
-# choice (ruling 2026-10-06, task 5944). They stay listed, at the end of the
-# order, so switching them back on there is the whole restore: a long-running
-# gate re-probes an auth-failed account (usage_cap.auth_reprobe_secs) and
-# re-admits it once a probe is served, and the nightly legibility trickle
-# starts each run afresh.
-# Do not comment them out. max-c was off too on 2026-09-29 and was measured
-# served again on 2026-09-30.
+# max-b and max-h both stay listed, at the end of the order (ruling
+# 2026-10-06, task 5944: never disabled or commented out). max-h is last and
+# is the reserve named by the reserve: block below: until shortly before its
+# weekly reset it serves only the work that block admits, then everyone, tried
+# first. Removing the reserve: block turns the reserve off.
+# max-c was off too on 2026-09-29 and was measured served again on 2026-09-30.
 accounts:
   - name: max-d
     oauth_token_env: CLAUDE_OAUTH_TOKEN_D
@@ -31,6 +29,17 @@ accounts:
     oauth_token_env: CLAUDE_OAUTH_TOKEN_C
   - name: max-h
     oauth_token_env: CLAUDE_OAUTH_TOKEN_H
+
+# The allowance reserve (plans/allowance-reserve-by-account-prd.md, section 6.2;
+# rulings Leo 2026-11-16, amended 2026-11-17). OPERATIONS.md section 11 says
+# how to read and turn it off.
+reserve:
+  account: max-h
+  weekly_reset_utc: "mon 21:00"
+  release_hours: 36
+  admit_tiers:
+    default: [pinned, critical, high]
+
 # max-b previously believed permanently dead (HTTP 403 since 2026-04-20);
 # re-tested 2026-04-26 with a haiku probe and found alive (real tokens consumed).
 # max-a remains reserved for interactive use only — NOT an eval account,
