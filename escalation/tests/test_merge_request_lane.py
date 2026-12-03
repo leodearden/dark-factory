@@ -30,7 +30,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from _merge_tool_calls import call_merge_request
+from _merge_tool_calls import call_merge_request, call_merge_status
 from shared.task_read import TaskFound
 
 from escalation.queue import EscalationQueue
@@ -302,6 +302,18 @@ class TestTheQueueAssignedDocsLane:
         result = await _submit_nonblocking(tmp_path, _make_harness(), lane='high')
 
         assert (result['lane'], result['lane_assigned_by']) == ('high', 'submitter'), result
+
+    async def test_merge_status_reports_a_queued_docs_request_s_lane(self, tmp_path: Path):
+        harness = _make_harness()
+        harness._merge_worker = types.SimpleNamespace(snapshot=lambda: {'entries': [{
+            'request_id': 'mr-docs', 'branch': '4888', 'task_id': '4888', 'state': 'queued',
+            'position': 0, 'enqueued_at': 1_700_000_100.0, 'waiter_alive': True, 'lane': 'docs',
+        }]})
+        server = _make_server(tmp_path, harness, asyncio.Queue())
+
+        result = await call_merge_status(server, branch='4888')
+
+        assert (result['source'], result['state'], result.get('lane')) == ('live', 'queued', 'docs'), result
 
 
 # ---------------------------------------------------------------------------

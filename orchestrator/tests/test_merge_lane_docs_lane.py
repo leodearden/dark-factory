@@ -1,24 +1,29 @@
 """The docs merge lane: a docs-only request is picked after high and before normal (task 10996).
 
 The queue, not the submitter, places a request in the docs lane. These tests drive the
-public doors: the lane vocabulary, the metadata normaliser, and the intake chokepoint.
+public doors: the lane vocabulary, the metadata normaliser, the intake chokepoint, the
+terminal record, and a running lane's snapshot, heartbeat and halts.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
+import time
 import typing
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 import pytest
 from _landing_git_scenarios import LandingRepo
-from _merge_lane_fakes import lane_scene_config
+from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from test_merge_lane_intake import RecordingEvents
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
-from orchestrator.merge_lane import intake, types, worker
-from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane import MergeLane, MergeOutcome, intake, types, worker
+from orchestrator.merge_lane.types import MergeRequest, QueuedBranch, TerminalOutcomeRetention
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
 DOCS_PATHS = ['*.md', 'docs/**']
@@ -182,3 +187,132 @@ class TestTheQueueAssignsTheDocsLaneAtIntake:
 
         assert first.lane == 'docs'
         assert again.lane == 'normal'
+
+
+async def _finalized(
+    req: MergeRequest, events: RecordingEvents, retention: TerminalOutcomeRetention,
+) -> dict:
+    """*req* enqueued, then resolved done: its merge_finalized row."""
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events, retention=retention)
+    req.result.set_result(MergeOutcome('done', merge_sha='a' * 40))
+    await asyncio.sleep(0)
+    (row,) = [data for data in events.data_of(EventType.merge_finalized) if data['request_id'] == req.request_id]
+    return row
+
+
+@pytest.mark.asyncio
+class TestTheTerminalRecordCarriesTheLane:
+
+    async def test_a_docs_lane_request_finalizes_with_lane_docs(self, repo: LandingRepo, tmp_path: Path) -> None:
+        tip = _branch(repo, '1', {'docs/a.md': 'reworded\n'})
+        req = _request(_config(repo), '1', tip=tip)
+        retention = TerminalOutcomeRetention()
+
+        row = await _finalized(req, RecordingEvents(tmp_path), retention)
+
+        assert row['lane'] == 'docs'
+        record = retention.get(req.request_id)
+        assert record is not None and record.lane == 'docs'
+
+    async def test_a_normal_request_finalizes_with_lane_normal(self, repo: LandingRepo, tmp_path: Path) -> None:
+        tip = _branch(repo, '4', {_PY: '"""Module."""\nx = 2\n'})
+        req = _request(_config(repo), '4', tip=tip)
+        retention = TerminalOutcomeRetention()
+
+        row = await _finalized(req, RecordingEvents(tmp_path), retention)
+
+        assert row['lane'] == 'normal'
+        record = retention.get(req.request_id)
+        assert record is not None and record.lane == 'normal'
+
+
+_SETTLE_SECS = 30.0
+
+
+async def _until(predicate: Callable[[], bool], *, what: str) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _SETTLE_SECS
+    while not predicate():
+        if loop.time() > deadline:
+            raise AssertionError(f'timed out after {_SETTLE_SECS}s waiting for {what}')
+        await asyncio.sleep(0.05)
+
+
+@contextlib.asynccontextmanager
+async def _running_lane(repo: LandingRepo, events: RecordingEvents) -> AsyncIterator[tuple[MergeLane, asyncio.Queue]]:
+    queue: asyncio.Queue = asyncio.Queue()
+    lane = MergeLane(GitOps(_GIT, repo.root), queue, verifier=FakeVerifier(), event_store=events)
+    running = asyncio.ensure_future(lane.run())
+    try:
+        yield lane, queue
+    finally:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(lane.stop(), timeout=_SETTLE_SECS)
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+def _buffered(lane: MergeLane, *reqs: MergeRequest) -> bool:
+    return {req.request_id for req in reqs} <= set(lane.unfrozen_suffix())
+
+
+@pytest.mark.asyncio
+class TestARunningLaneShowsAndHaltsTheDocsLane:
+
+    async def test_a_buffered_docs_request_is_listed_between_high_and_normal(
+        self, repo: LandingRepo, tmp_path: Path,
+    ) -> None:
+        config = _config(repo)
+        normal_tip = _branch(repo, 'n', {_PY: '"""Module."""\nx = 2\n'})
+        docs_tip = _branch(repo, 'd', {'docs/a.md': 'reworded\n'})
+        high_tip = _branch(repo, 'h', {'README.md': 'reworded\n'})
+        events = RecordingEvents(tmp_path)
+        async with _running_lane(repo, events) as (lane, queue):
+            lane.halt_admission('hold every request in its lane buffer')
+            reqs = [
+                _request(config, 'n', tip=normal_tip),
+                _request(config, 'd', tip=docs_tip),
+                _request(config, 'h', lane='high', tip=high_tip),
+            ]
+            for req in reqs:
+                await intake.enqueue_merge_request(queue, req, events)
+            await _until(lambda: _buffered(lane, *reqs), what='all three requests to be buffered')
+
+            mine = {req.request_id for req in reqs}
+            listed = [(e['task_id'], e['lane']) for e in lane.snapshot()['entries'] if e['request_id'] in mine]
+
+        assert listed == [('h', 'high'), ('d', 'docs'), ('n', 'normal')]
+
+    async def test_the_heartbeat_names_the_head_of_lines_lane(self, repo: LandingRepo, tmp_path: Path) -> None:
+        tip = _branch(repo, 'd', {'docs/a.md': 'reworded\n'})
+        events = RecordingEvents(tmp_path)
+        async with _running_lane(repo, events) as (lane, queue):
+            lane.halt_admission('hold the request in its lane buffer')
+            req = _request(_config(repo), 'd', tip=tip)
+            await intake.enqueue_merge_request(queue, req, events)
+            await _until(lambda: _buffered(lane, req), what='the docs request to be buffered')
+
+            assert lane._maybe_log_queue_heartbeat(time.time())
+
+        [beat] = events.data_of(EventType.merge_heartbeat)
+        assert beat['head_of_line']['lane'] == 'docs'
+
+    async def test_the_operator_halt_holds_a_docs_request_until_unhalt(
+        self, repo: LandingRepo, tmp_path: Path,
+    ) -> None:
+        tip = _branch(repo, 'd', {'docs/a.md': 'reworded\n'})
+        events = RecordingEvents(tmp_path)
+        async with _running_lane(repo, events) as (lane, queue):
+            lane.operator_halt('operator holds the queue')
+            req = _request(_config(repo), 'd', tip=tip)
+            await intake.enqueue_merge_request(queue, req, events)
+            assert req.lane == 'docs'
+            await _until(lambda: _buffered(lane, req), what='the docs request to be buffered')
+            await asyncio.sleep(0.2)
+            held = events.data_of(EventType.merge_dequeued)
+
+            lane.unhalt_all_lanes('operator releases the queue')
+            await _until(lambda: bool(events.data_of(EventType.merge_dequeued)), what='the docs request to be picked')
+
+        assert held == []
+        assert [row['lane'] for row in events.data_of(EventType.merge_dequeued)] == ['docs']
