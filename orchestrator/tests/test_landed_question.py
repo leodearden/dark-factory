@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from _git_fault_shim import fail_git
+from _git_fault_shim import answer_git, fail_git
 from _stacked_repo import add_worktree, commit_files, git, make_repo, rev_parse
 
 from orchestrator.git_ops import GitOps, _run
@@ -148,6 +148,33 @@ class TestRow18ContainmentUnreadable:
 
 
 @pytest.mark.asyncio
+class TestMainIsResolvedOnce:
+    async def test_every_read_asks_of_the_one_resolution_of_main(
+        self, scene: Scene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        landed = await _merge_into_main(scene, 'task/S')
+        answer_git(
+            monkeypatch, tmp_path / 'bin', 'rev-parse --verify refs/heads/main*',
+            scene.start.main_tip,
+        )
+
+        verdict = await _ask(scene, scene.s1, (_after_start(landed),))
+
+        assert verdict.answer is LandedAnswer.NOT_LANDED
+
+    async def test_an_unresolvable_main_is_unknown(
+        self, scene: Scene, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        await _merge_into_main(scene, 'task/S')
+        fail_git(monkeypatch, tmp_path / 'bin', 'rev-parse --verify refs/heads/main*')
+
+        verdict = await _ask(scene, scene.s1)
+
+        assert verdict.answer is LandedAnswer.UNKNOWN
+        assert 'main' in verdict.detail
+
+
+@pytest.mark.asyncio
 class TestTwoTipsOfOneBaseAskedIndependently:
     async def test_only_the_merged_tip_landed(self, scene: Scene) -> None:
         t1 = await _two_tips_of_one_base(scene)
@@ -263,6 +290,13 @@ class TestRow18LandingsUnreadable:
 
         assert verdict.answer is LandedAnswer.UNKNOWN
         assert verdict.detail
+
+
+@pytest.mark.asyncio
+class TestTipIsACommit:
+    async def test_a_tip_that_is_not_a_full_sha_is_refused(self, scene: Scene) -> None:
+        with pytest.raises(ValueError, match='task/S'):
+            await _ask(scene, 'task/S')
 
 
 class TestValueInvariants:

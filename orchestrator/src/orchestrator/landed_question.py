@@ -79,23 +79,31 @@ async def answer_landed_question(
     start: BuiltOnStart,
     landings: Sequence[RecordedLanding],
 ) -> LandedVerdict:
-    main = git_ops.config.main_branch
-    containment = await classify_containment(git_ops, tip=tip, target=main)
+    """Every read asks of one resolution of main, so a main that moves while
+    the question is asked cannot answer it from two different commits."""
+    if not is_valid_sha_40(tip):
+        raise ValueError(f'answer_landed_question: tip is not a 40-hex sha: {tip!r}')
+    main_branch = git_ops.config.main_branch
+    main_sha = await git_ops.resolve_branch_sha(main_branch)
+    if main_sha is None:
+        return LandedVerdict(LandedAnswer.UNKNOWN, f'git could not resolve {main_branch}')
+    containment = await classify_containment(git_ops, tip=tip, target=main_sha)
     if containment is Containment.CONTAINED:
         return LandedVerdict(LandedAnswer.LANDED_AS_BUILT_ON)
     if containment is Containment.UNKNOWN:
         return LandedVerdict(
-            LandedAnswer.UNKNOWN, f'git could not tell whether {tip} is contained in {main}',
+            LandedAnswer.UNKNOWN,
+            f'git could not tell whether {tip} is contained in {main_branch} at {main_sha}',
         )
-    return await _count_landings(git_ops, landings, start, main)
+    return await _count_landings(git_ops, landings, start, main_sha)
 
 
 async def _count_landings(
-    git_ops: GitOps, landings: Sequence[RecordedLanding], start: BuiltOnStart, main: str,
+    git_ops: GitOps, landings: Sequence[RecordedLanding], start: BuiltOnStart, main_sha: str,
 ) -> LandedVerdict:
     unplaced: list[RecordedLanding] = []
     for landing in landings:
-        after = await _came_after_start(git_ops, landing, start, main)
+        after = await _came_after_start(git_ops, landing, start, main_sha)
         if after:
             return LandedVerdict(
                 LandedAnswer.LANDED_CHANGED, f'{_label(landing)} came after the start',
@@ -105,19 +113,19 @@ async def _count_landings(
     if unplaced:
         return LandedVerdict(
             LandedAnswer.UNKNOWN,
-            f'git could not place {_label(unplaced[0])} against {main} '
+            f'git could not place {_label(unplaced[0])} against main {main_sha} '
             f'and the start\'s main tip {start.main_tip}',
         )
     return LandedVerdict(LandedAnswer.NOT_LANDED)
 
 
 async def _came_after_start(
-    git_ops: GitOps, landing: RecordedLanding, start: BuiltOnStart, main: str,
+    git_ops: GitOps, landing: RecordedLanding, start: BuiltOnStart, main_sha: str,
 ) -> bool | None:
     """None when git could not place the landing's commit."""
     if landing.commit is None:
         return landing.at > start.at
-    on_main = await git_ops.is_ancestor_checked(landing.commit, main)
+    on_main = await git_ops.is_ancestor_checked(landing.commit, main_sha)
     if not on_main:
         return on_main
     on_start = await git_ops.is_ancestor_checked(landing.commit, start.main_tip)
