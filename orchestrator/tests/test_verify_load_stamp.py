@@ -754,52 +754,85 @@ _CHAIN_TEST_COMMAND = (
 )
 
 
-def _module_config(*, test_command, type_check_command=None):
-    """A `__fallback__` module config; type is left SKIPPED by default."""
+def _module_config(
+    *,
+    segmented: bool,
+    lint_command: str | None = 'uv run ruff check src/',
+    type_check_command: str | None = None,
+):
+    """A `__fallback__` module config; type is left SKIPPED by default.
+
+    *segmented* picks a TEST command that `segment_chained_test` splits into
+    segments (an `&&` chain) or one it runs whole.
+    """
     from orchestrator.config import ModuleConfig
 
     return ModuleConfig(
         prefix='__fallback__',
-        test_command=test_command,
-        lint_command='uv run ruff check src/',
+        test_command=_CHAIN_TEST_COMMAND if segmented else 'uv run pytest tests/ -n 8',
+        lint_command=lint_command,
         type_check_command=type_check_command,
     )
 
 
-async def _run_and_read_summary(tmp_path, *, segmented, reader):
-    """Drive the REAL `run_verification` and return (result, parsed summary.json).
+async def _drive_run_verification(
+    tmp_path, module_config, *, segmented, reader,
+    on_load_sample=None, on_run_cmd=None, admission_slot=None,
+):
+    """Drive the REAL `run_verification` with only `_run_cmd` and the /proc read faked.
+
+    Every command returns rc 0 at once. *on_run_cmd* is called with each
+    command's `capture` (None for a spawn that takes none), and
+    *on_load_sample* before each sample is drawn.
 
     *reader* is handed to the REAL `_load_sample`, so its never-raise wrapper
-    and its read_ok -> None mapping are the ones under test here — only the
-    /proc read itself is replaced. Patching `verify.read_psi_sample` would NOT
-    work: `_load_sample`'s `read=` default is bound at def time, so a later
-    patch of the module attribute never reaches it.
+    and its read_ok -> None mapping are the ones under test here. Patching
+    `verify.read_psi_sample` would NOT work: `_load_sample`'s `read=` default is
+    bound at def time, so a later patch of the module attribute never reaches
+    it. And the real function is bound BEFORE the patch: inside the `with`, the
+    module attribute IS the mock, so calling through it would re-enter it.
+
+    *admission_slot*, when given, turns admission on and stands in for
+    `_admission_slot`; otherwise admission is off.
     """
+    import contextlib
     from unittest.mock import patch
 
     from orchestrator import verify as verify_mod
     from orchestrator.config import OrchestratorConfig
 
-    (tmp_path / '.task').mkdir(parents=True, exist_ok=True)
     real_load_sample = verify_mod._load_sample
 
     def scripted_load_sample():
+        if on_load_sample is not None:
+            on_load_sample()
         return real_load_sample(read=reader)
 
-    async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **_kw):
+    async def fake_run_cmd(
+        cmd, cwd, timeout, env=None, log_path=None, capture=None, **_kw,
+    ):
+        if on_run_cmd is not None:
+            on_run_cmd(capture)
         return 0, 'ok', False
 
+    (tmp_path / '.task').mkdir(parents=True, exist_ok=True)
     config = OrchestratorConfig(
-        project_root=tmp_path, verify_admission_enabled=False,
+        project_root=tmp_path, verify_admission_enabled=admission_slot is not None,
     )
-    with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd), \
-         patch('orchestrator.verify._load_sample', side_effect=scripted_load_sample):
-        result = await verify_mod.run_verification(
+    with contextlib.ExitStack() as patches:
+        patches.enter_context(patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd))
+        patches.enter_context(
+            patch('orchestrator.verify._load_sample', side_effect=scripted_load_sample),
+        )
+        if admission_slot is not None:
+            patches.enter_context(patch('orchestrator.verify._admission_slot', admission_slot))
+            patches.enter_context(
+                patch('orchestrator.verify._verify_admission_active', return_value=True),
+            )
+        return await verify_mod.run_verification(
             tmp_path,
             config,
-            _module_config(
-                test_command=_CHAIN_TEST_COMMAND if segmented else 'uv run pytest tests/ -n 8',
-            ),
+            module_config,
             attempt_id=1,
             # Load-bearing, not decoration: run_verification persists only when
             # attempt_id AND task_id are both set.
@@ -807,6 +840,13 @@ async def _run_and_read_summary(tmp_path, *, segmented, reader):
             max_retries=0,
             segment_chained_test=segmented,
         )
+
+
+async def _run_and_read_summary(tmp_path, *, segmented, reader):
+    """Drive the REAL `run_verification` and return (result, parsed summary.json)."""
+    result = await _drive_run_verification(
+        tmp_path, _module_config(segmented=segmented), segmented=segmented, reader=reader,
+    )
 
     summary_path = tmp_path / '.task' / 'verify' / 'attempt-1.__fallback__.summary.json'
     assert summary_path.exists(), (
@@ -1094,45 +1134,16 @@ class TestTheWindowClosesWhenTheCommandDoes:
         are one leg's and cannot interleave with a concurrent leg's under the
         gather.
         """
-        from unittest.mock import patch
-
-        from orchestrator import verify as verify_mod
-        from orchestrator.config import ModuleConfig, OrchestratorConfig
-
         events: list[str] = []
-        reader = _rising_reader()
-        # Bound BEFORE the patch below, for the same reason
-        # `_run_and_read_summary` does it: inside the `with`, the module
-        # attribute IS the mock, so calling through it re-enters this recorder.
-        real_load_sample = verify_mod._load_sample
-
-        def recording_load_sample():
-            events.append('load-sample')
-            return real_load_sample(read=reader)
-
-        async def fake_run_cmd(cmd, cwd, timeout, env=None, log_path=None, **_kw):
-            events.append('command')
-            return 0, 'ok', False
-
-        (tmp_path / '.task').mkdir(parents=True, exist_ok=True)
-        config = OrchestratorConfig(project_root=tmp_path, verify_admission_enabled=True)
-        with patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd), \
-             patch('orchestrator.verify._load_sample', side_effect=recording_load_sample), \
-             patch('orchestrator.verify._admission_slot', self._slot_recorder(events)), \
-             patch('orchestrator.verify._verify_admission_active', return_value=True):
-            await verify_mod.run_verification(
-                tmp_path,
-                config,
-                ModuleConfig(
-                    prefix='__fallback__',
-                    test_command='uv run pytest tests/ -n 8',
-                    lint_command=None,
-                    type_check_command=None,
-                ),
-                attempt_id=1,
-                task_id='3353',
-                max_retries=0,
-            )
+        await _drive_run_verification(
+            tmp_path,
+            _module_config(segmented=False, lint_command=None),
+            segmented=False,
+            reader=_rising_reader(),
+            on_load_sample=lambda: events.append('load-sample'),
+            on_run_cmd=lambda _capture: events.append('command'),
+            admission_slot=self._slot_recorder(events),
+        )
 
         # A fresh tmp_path worktree has no `.venv`, so `is_cold` is True and
         # the shared-venv pre-provision spawns its own `_run_cmd` before any
@@ -1186,4 +1197,42 @@ class TestTheWindowClosesWhenTheCommandDoes:
             'the lint leg spent 0.5s in a post-run DIAGNOSTIC that its '
             'duration_secs must not describe; the command itself returned '
             f"instantly. Measured {lint['duration_secs']}s"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('segmented', [False, True], ids=['unsegmented', 'segmented'])
+    async def test_the_window_closes_before_the_capture_directories_are_removed(
+        self, tmp_path, segmented,
+    ):
+        """The clock and the load window close at one instant, and it must come
+        before the capture teardown: `allocate_command_capture`'s exit spawns an
+        `rm -rf` child (orchestrator/tree_removal.py::remove_tree) whose cost on
+        a loaded host is not the command's (task 12091).
+        """
+        capture_dirs: list = []
+        samples: list[tuple[bool, ...]] = []
+
+        def record_capture(capture):
+            if capture is not None:
+                assert capture.directory is not None, 'no capture directory was allocated'
+                capture_dirs.append(capture.directory)
+
+        await _drive_run_verification(
+            tmp_path,
+            _module_config(segmented=segmented, lint_command=None),
+            segmented=segmented,
+            reader=_rising_reader(),
+            on_load_sample=lambda: samples.append(tuple(d.exists() for d in capture_dirs)),
+            on_run_cmd=record_capture,
+        )
+
+        assert len(capture_dirs) == (2 if segmented else 1), capture_dirs
+        assert samples[-1] == (True,) * len(capture_dirs), (
+            "the leg's closing load sample, and the duration_secs taken beside "
+            'it, were drawn after its capture directory was removed, so both '
+            'describe an `rm -rf` spawn rather than the command. Samples, as '
+            f'existence of {capture_dirs}: {samples}'
+        )
+        assert not any(d.exists() for d in capture_dirs), (
+            f'capture directories outlived the verify: {capture_dirs}'
         )

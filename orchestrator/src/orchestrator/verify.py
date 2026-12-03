@@ -8422,7 +8422,7 @@ async def run_verification(
         async with (
             _admission_slot(role, config, admission_request) if admission
             else contextlib.nullcontext()
-        ) as grant:
+        ) as grant, contextlib.AsyncExitStack() as captures:
             # The queueing half of the leg, which `load_start` below excludes.
             slot_taken = time.monotonic()
             slot_wait_secs = slot_taken - slot_requested if slot_gated else None
@@ -8579,24 +8579,24 @@ async def run_verification(
                                 f'{shlex.join(seg_prefix)} /bin/bash -c {shlex.quote(governed)}'
                             )
                     segment_started_at = datetime.now(UTC).isoformat()
-                    async with allocate_command_capture() as capture:
-                        segment_outcome = await _run_cmd(
-                            governed,
-                            segment_cwd,
-                            segment_timeout,
-                            env=leg_env or None,
-                            log_path=_stream_log_path(
-                                f'{label}.{segment_label}', current_attempt,
-                            ),
-                            **_scope_kw,
-                            **_clock_kw,
-                            **segment_plugin_kw,
-                            capture=capture,
-                        )
-                        segment_resources[segment_label] = _command_resources(
-                            capture, label=label, segment=segment_label,
-                            started_at=segment_started_at,
-                        ).to_dict()
+                    capture = await captures.enter_async_context(allocate_command_capture())
+                    segment_outcome = await _run_cmd(
+                        governed,
+                        segment_cwd,
+                        segment_timeout,
+                        env=leg_env or None,
+                        log_path=_stream_log_path(
+                            f'{label}.{segment_label}', current_attempt,
+                        ),
+                        **_scope_kw,
+                        **_clock_kw,
+                        **segment_plugin_kw,
+                        capture=capture,
+                    )
+                    segment_resources[segment_label] = _command_resources(
+                        capture, label=label, segment=segment_label,
+                        started_at=segment_started_at,
+                    ).to_dict()
                     return segment_outcome
 
                 rc, out, timed_out_flag, segment_dicts = await _run_segmented(
@@ -8623,21 +8623,21 @@ async def run_verification(
                 resources = None
             else:
                 segment_dicts = None
-                async with allocate_command_capture() as capture:
-                    outcome = await _run_cmd(
-                        cmd,
-                        worktree,
-                        timeout,
-                        env=leg_env or None,
-                        log_path=_stream_log_path(label, current_attempt),
-                        **_scope_kw,
-                        **_clock_kw,
-                        **_plugin_kw,
-                        capture=capture,
-                    )
-                    resources = _command_resources(
-                        capture, label=label, segment=None, started_at=started_at,
-                    )
+                capture = await captures.enter_async_context(allocate_command_capture())
+                outcome = await _run_cmd(
+                    cmd,
+                    worktree,
+                    timeout,
+                    env=leg_env or None,
+                    log_path=_stream_log_path(label, current_attempt),
+                    **_scope_kw,
+                    **_clock_kw,
+                    **_plugin_kw,
+                    capture=capture,
+                )
+                resources = _command_resources(
+                    capture, label=label, segment=None, started_at=started_at,
+                )
                 rc, out, timed_out_flag = outcome
                 scope_launch_refused = isinstance(outcome, ScopeLaunchRefused)
             # Both branches converge here, still INSIDE the slot and one
@@ -8653,7 +8653,10 @@ async def run_verification(
             # sits inside the slot to avoid, in the opposite direction. It
             # also swept in the post-run DIAGNOSTICS below — a lint leg's
             # `_report_ruff_config_escape` spawns a subprocess — which belong
-            # to no command's duration.
+            # to no command's duration. The window also closes before
+            # `captures` removes the capture directories, a removal that spawns
+            # an `rm -rf` child (orchestrator/tree_removal.py::remove_tree):
+            # tests/test_verify_load_stamp.py::TestTheWindowClosesWhenTheCommandDoes::test_the_window_closes_before_the_capture_directories_are_removed.
             elapsed = time.monotonic() - t0
             load_end = _load_sample()
         slot_released = time.monotonic()
