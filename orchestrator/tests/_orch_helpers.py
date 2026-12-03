@@ -774,19 +774,18 @@ RESPONSIVE_WAIT_WALL_CAP = int(RESPONSIVE_WAIT_STRETCH * MERGE_RESULT_TIMEOUT)  
 # THIS process is scheduled normally but its child `git`/verify subprocesses
 # are starved, the stretch buys a gate barrier nothing at all (see the helper's
 # "Limitation" section), so is 15 still right?  Yes, on two grounds:
-#   1. No gate-barrier failure had been MEASURED when this was decided: all
-#      three archived failures were result-future waits (45s, 45s, 25s).
-#      Raising a nominal that has not been observed to fail is a plain
-#      widening, which this repo forbids as a flake fix
-#      (plans/flake-ledger-prd.md:216-223).  Task 12518 has since measured
-#      one: a barrier behind ~42 sequential git children whose 30s cap ran
-#      out at 3.8x loop starvation while those children were starved ~20-50x.
+#   1. A bigger number fixes no measured failure.  The three archived failures
+#      were result-future waits (45s, 45s, 25s), not gate barriers.  The one
+#      measured gate-barrier failure (task 12518) was a wait on child-process
+#      work that the wall cap ended while the lane was healthy; a bigger cap
+#      only makes that rarer, a plain widening, which this repo forbids as a
+#      flake fix (plans/flake-ledger-prd.md §5.5).
 #   2. It is not tight.  Every barrier in the LateArrival suite resolves inside
 #      a test that completes in ~5s end to end, against a 15s nominal and a 30s
 #      ceiling.
 # When a gate barrier's progress is child-process work, the fix is to wait on
-# lane state with no clock (`_merge_lane_fakes.py::LaneRun.reaches`, as task
-# 12518 did), not to grow this number.  Never-narrow.
+# lane state with no clock (`_merge_lane_fakes.py::LaneRun.reaches`), not to
+# grow this number.  Never-narrow.
 MERGE_GATE_BARRIER_TIMEOUT = MERGE_RESULT_TIMEOUT // 3  # 15s
 
 # Default worker-task join of _merge_worker_drive.py::stop_merge_worker,
