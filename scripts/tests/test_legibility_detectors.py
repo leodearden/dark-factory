@@ -114,6 +114,21 @@ class TestRecordHitsPerClass:
         assert hit.column == 5
         assert hit.line[hit.column:hit.column + len(hit.pattern)].lower() == hit.pattern
 
+    def test_column_survives_a_carrier_that_lowercasing_lengthens(self):
+        # U+0130 lowercases to two code points, once per occurrence.
+        text = 'İ' * 100 + ' x\n' + 'İİİ ' + 'a' * 300 + ' Blocked: the stated reason ' + 'b' * 300
+
+        [hit] = detectors.record_hits(tool_result_record('tu-1', text)).patterns[SignalClass.DF_GUARD]
+
+        assert hit.column == 4 + 300 + 1
+        assert hit.line[hit.column:hit.column + len(hit.pattern)].lower() == hit.pattern
+
+    def test_a_column_that_does_not_index_the_pattern_is_rejected(self):
+        with pytest.raises(ValueError, match="'blocked:'"):
+            detectors.PatternHit(
+                pattern='blocked:', carrier=CarrierKind.TOOL_RESULT, line='x blocked: y', column=0,
+            )
+
     def test_not_found_in_a_tool_result(self):
         hits = detectors.record_hits(
             tool_result_record('tu-1', 'cat: x.py: No such file or directory'),

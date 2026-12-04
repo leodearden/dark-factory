@@ -209,9 +209,18 @@ def _line_context(text: str, pos: int) -> tuple[str, int]:
     if end == -1:
         end = len(text)
     raw = text[start:end]
-    line = raw.strip()
     leading = len(raw) - len(raw.lstrip())
-    return line, min(max(pos - start - leading, 0), len(line))
+    return raw.strip(), pos - start - leading
+
+
+def _offset_preserving_lower(text: str) -> str:
+    """*text* lowercased so that every offset still names the same character.
+    str.lower() can lengthen text (U+0130 becomes two code points), so where
+    it does, each character whose lowercase is not one code point is kept."""
+    lowered = text.lower()
+    if len(lowered) == len(text):
+        return lowered
+    return ''.join(char.lower() if len(char.lower()) == 1 else char for char in text)
 
 
 SELF_CORRECTION_PATTERNS: tuple[str, ...] = (
@@ -540,6 +549,14 @@ class PatternHit:
     line: str
     column: int
 
+    def __post_init__(self) -> None:
+        at_column = self.line[self.column:self.column + len(self.pattern)]
+        if self.column < 0 or at_column.lower() != self.pattern:
+            raise ValueError(
+                f'PatternHit.column must index pattern {self.pattern!r} in its line; '
+                f'column {self.column} holds {at_column!r}'
+            )
+
 
 @dataclass(frozen=True)
 class RecordHits:
@@ -567,7 +584,7 @@ def record_hits(record: Mapping[str, Any]) -> RecordHits:
         if is_non_dialogue_carrier(record, text):
             continue
         stripped = _strip_decoy_lines(text)
-        lowered = stripped.lower()
+        lowered = _offset_preserving_lower(stripped)
         for signal, table in TEXT_SIGNALS.items():
             if carrier not in table.carriers:
                 continue
