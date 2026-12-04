@@ -28,6 +28,7 @@ from click.testing import CliRunner
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.cli import main
+from orchestrator.config import FlakeLedgerConfig
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
     DebtRow,
@@ -48,11 +49,13 @@ from orchestrator.flake_report import (
     SystemicCounter,
     _parse_stamp,
     build_chains,
+    build_configured_report,
     build_report,
     compute_gate_blind,
     compute_non_convergence,
     compute_systemic,
     format_age,
+    is_over_age,
     probe_ledger,
     render_report,
 )
@@ -810,6 +813,66 @@ class TestThresholdPlumbing:
         db_path = self._seeded(tmp_path)
         assert build_report(db_path, now=_NOW).non_convergence.over_age_tests == 1
         assert self._custom_report(db_path).non_convergence.over_age_tests == 0
+
+
+class TestConfiguredReport:
+    """``build_configured_report`` is the ONE mapping from ``FlakeLedgerConfig`` leaves to
+    ``build_report``'s keywords, shared by the health sweep and the CLI, so the operator
+    report and the sweep can never disagree about what "over threshold" means."""
+
+    _CFG = FlakeLedgerConfig(
+        debt_age_escalate_days=1,
+        gate_blind_rate_threshold=0.5,
+        gate_blind_min_observations=2,
+        gate_blind_window_hours=24,
+        systemic_distinct_tests=2,
+        systemic_window_minutes=30,
+    )
+
+    def _seeded(self, tmp_path: Path) -> Path:
+        db_path = tmp_path / 'runs.db'
+        ensure_schema(db_path)
+        seed_debt(db_path, test_id='tests/test_a.py::test_one',
+                  opened_at=(_NOW - timedelta(days=2)).isoformat())
+        seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
+                        observed_at=(_NOW - timedelta(hours=1)).isoformat())
+        seed_occurrence(db_path, test_id='tests/test_b.py::test_two',
+                        observed_at=(_NOW - timedelta(hours=30)).isoformat())
+        return db_path
+
+    def test_every_leaf_reaches_its_counter(self, tmp_path):
+        report = build_configured_report(self._seeded(tmp_path), self._CFG, now=_NOW)
+        assert report.non_convergence.age_threshold_days == 1
+        assert report.non_convergence.over_age_tests == 1
+        gate_blind = report.gate_blind_by_call_site['merge_gate']
+        assert (gate_blind.threshold, gate_blind.min_observations, gate_blind.window_hours) == (
+            0.5, 2, 24,
+        )
+        systemic = report.systemic_by_call_site['merge_gate']
+        assert (systemic.threshold, systemic.window_minutes) == (2, 30)
+
+    def test_the_read_is_bounded_by_the_configured_window(self, tmp_path):
+        report = build_configured_report(self._seeded(tmp_path), self._CFG, now=_NOW)
+        assert report.gate_blind_by_call_site['merge_gate'].total == 1
+        assert report.window_since == (_NOW - timedelta(hours=24)).isoformat()
+
+    def test_a_window_override_replaces_the_configured_window_for_the_read(self, tmp_path):
+        report = build_configured_report(
+            self._seeded(tmp_path), self._CFG, now=_NOW, window_hours=48,
+        )
+        assert report.gate_blind_by_call_site['merge_gate'].total == 2
+        assert report.gate_blind_by_call_site['merge_gate'].window_hours == 48
+
+
+class TestIsOverAge:
+    """The public class-2 age predicate the health sweep shares with the renderer."""
+
+    def test_strictly_greater_than_the_threshold(self):
+        assert is_over_age(timedelta(days=3), 3) is False
+        assert is_over_age(timedelta(days=3, seconds=1), 3) is True
+
+    def test_an_unknown_age_is_never_over_age(self):
+        assert is_over_age(None, 0) is False
 
 
 class TestDegradeBranches:
@@ -1658,6 +1721,22 @@ class TestFlakeLedgerCommand:
         assert [
             (c['name'], c['arguments']['project_root'], c['arguments']['ids']) for c in calls
         ] == [('get_statuses', str(project), ['4242'])]
+
+    def test_it_reports_against_the_configured_thresholds(self, tmp_path):
+        import yaml
+
+        cfg, project = self._project(tmp_path, seed=False)
+        cfg.write_text(yaml.dump({
+            'project_root': str(project),
+            'flake_ledger': {'debt_age_escalate_days': 5, 'gate_blind_rate_threshold': 0.4},
+        }))
+        db_path = project / 'data' / 'orchestrator' / 'runs.db'
+        db_path.parent.mkdir(parents=True)
+        ensure_schema(db_path)
+        result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
+        assert result.exit_code == 0, result.output
+        assert 'age backstop 5d' in result.output, result.output
+        assert 'threshold=0.40' in result.output, result.output
 
     @pytest.mark.real_mcp_session
     def test_an_unreachable_fused_memory_reads_as_read_failed(self, tmp_path):
