@@ -8638,6 +8638,13 @@ entries:
     manifested_phase: unknown
     note: 'Digest carries a non-zero severity score (4.0) while its evidence body is empty: both guard-trip lines end at ''blocked:'' with no matched text, and n_user_turns is 0.'
     evidence_quote: '- (turn 46) blocked:'
+  - date: '2026-12-03'
+    project: dark_factory
+    session: 94066761-99c2-43f3-89da-5482d7388a9e
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Digest score is 7.0 with df_guard=3, but all three Guard Trips entries are blank ('blocked:' with no body), so the high severity score has no evidence text behind it.
+    evidence_quote: '- (record 147) blocked:'
 - id: entry-cand-20260722-21
   title: Digest-extraction pipeline embeds recursive/self-referential trickle-coder prompt content as a session's own 'User Correction'
   severity: medium
@@ -14509,6 +14516,23 @@ entries:
     manifested_phase: unknown
     note: Guard trip lines render as the bare template 'blocked:' with no matched substring, matching the title's 'bare templates, dropping the matched substring' mechanism. Phase is unknown because the digest gives no evidence of which task phase produced the guard trip.
     evidence_quote: '- (record 63) blocked:'
+  - date: '2026-12-03'
+    project: dark_factory
+    session: 391a3df3-dbf1-4379-902c-13d9b9abb2b0/subagents/agent-a8deacc39d309ee19
+    origin_phase: unknown
+    manifested_phase: unknown
+    invariant_violated: structured-facts-at-failure
+    note: The digest renders the guard trip as 'blocked:' with no reason, and the not-found signals as bare phrases with no matched substring, so the failure detail is dropped. The digest generator is the source of the loss. Session phase cannot be determined from the digest.
+    evidence_quote: '- (record 124) blocked:
+
+      - (record 35) no such file or directory'
+  - date: '2026-12-03'
+    project: dark_factory
+    session: 5d718c57-a4f3-42af-b54e-8432a3c731ff
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The df_guard signal fired on record 125, but the digest renders only a bare template ('blocked:') with no matched substring, so the guard's trigger is dropped.
+    evidence_quote: '- (record 125) blocked:'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -25353,6 +25377,27 @@ entries:
     manifested_phase: unknown
     note: Orchestrated-task session in a worktree shows seven not_found signals, including repeated 'no such file or directory' and 'does not exist', with tool_error at 0 and no other diagnostic signal. The digest does not show the phase, so both phases are unknown.
     evidence_quote: 'not_found: 7 ... (record 31) no such file or directory ... (record 548) no such file or directory ... tool_error: 0'
+  - date: '2026-12-03'
+    project: dark_factory
+    session: 6982f201-7948-4ed6-8948-46ea9059ada1
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated worktree task (cwd .worktrees/10474) repeatedly hits 'No such file or directory' on a path it expects to exist (.task/iterations.jsonl), with no further diagnostic. The digest's not_found bucket shows five such signals. Phase is not supportable from the digest, so it is unknown.
+    evidence_quote: 'wc: .task/iterations.jsonl: No such file or directory'
+  - date: '2026-12-03'
+    project: dark_factory
+    session: 7a998aaf-bf69-44dd-9ccc-6d2124b27341
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated-agent session (cwd is a .worktrees/ task worktree) with eight not_found signals of 'no such file or directory' and 'modulenotfounderror', and no other signal counts firing. This matches the entry's repeated worktree not-found pattern with no other diagnostic. The digest does not show a phase, so both phases are unknown.
+    evidence_quote: '- (record 31) no such file or directory'
+  - date: '2026-12-03'
+    project: dark_factory
+    session: 868c122c-e978-4005-a659-2ab30cf5ce86
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated worktree session (cwd .worktrees/11478) logged three not-found signals (no such file or directory, does not exist) with no other diagnostic signal in the digest; signal_counts show tool_error 0 and no other failure signals.
+    evidence_quote: '- (record 229) no such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -26300,6 +26345,26 @@ entries:
       - mcp__escalation__get_pending_escalations x3: {"compact": true, "level": 2}
 
       - Bash x5 (3 designed-outcome results: [exit 124] [watcher-rearm-declared]): {"command": "cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/escalations --level 1 --timeout 3600", "timeout": 3660000}'
+  - date: '2026-12-03'
+    project: dark_factory
+    session: 0eb099c0-e768-48f8-9217-c315845fc953
+    origin_phase: ops
+    manifested_phase: unknown
+    note: The Retry Loops bucket lists the watcher's designed once-per-rotation re-arm call (watcher-rearm.sh at --level 1, x7) and a deadline date check (date +%s, x8) as retry loops, which is the mislabel this entry names.
+    evidence_quote: 'Bash x7: {"command": "cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/escalations --level 1 --timeout 3600", "description": "Wait up to an hour for next L1", "timeout": 3660000}'
+  - date: '2026-12-03'
+    project: dark_factory
+    session: 5eb56788-5da1-4d80-b040-7829c1c54304
+    origin_phase: ops
+    manifested_phase: ops
+    note: The digest's Retry Loops bucket flags the escalation watcher's designed re-arm calls (watcher-rearm.sh, run in background with a 3600s timeout) as retries. The digest does not show the date-check component named in the title, so the match rests on the re-arm flagging alone.
+    evidence_quote: '## Retry Loops
+
+      - mcp__escalation__get_pending_escalations x3: {"compact": true, "level": 2}
+
+      - mcp__escalation__get_merge_queue x3: {}
+
+      - Bash x26: {"command": "export DARK_FACTORY_ROOT=/home/leo/src/dark-factory && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/escalations --level 2 --timeout 3600"'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -48756,6 +48821,23 @@ candidates:
     origin_phase: ops
     manifested_phase: ops
     evidence_quote: 'echo ''esc-12504-4'' >> /home/leo/src/dark-factory/data/escalations/.watcher-rearm-exclude-l1; cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/... -> [exit 137] Exit code 137 watcher-rearm.sh: level=1 exclude-file=/home/leo/src/dark-factory/data/escalations/.watcher-rearm-exclude-l1 (append a deliberately-pending esc-id here to suppress it)'
+- id: cand-20261203-1
+  title: Guard trips surface as bare 'blocked:' lines with no stated reason, so the agent cannot tell why a call was refused
+  cause: The df_guard blocked outcome is recorded without its reason text, leaving the agent to rediscover the refusal by retrying or guessing.
+  area: guards
+  first_seen: '2026-12-03'
+  disposition: pending
+  sightings:
+  - date: '2026-12-03'
+    project: dark_factory
+    session: b150cda8-ab52-4100-941f-b10c56fe3e70/subagents/agent-a60bd85ee996dd35b
+    origin_phase: recon
+    manifested_phase: recon
+    evidence_quote: '## Guard Trips
+
+      - (record 16) blocked:
+
+      - (record 253) blocked:'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
