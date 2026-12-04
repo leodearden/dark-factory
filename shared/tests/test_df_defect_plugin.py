@@ -3,7 +3,9 @@
 Every case runs a fixture project in a subprocess with ``-p _df_defect_plugin``
 and the plugin directory on ``PYTHONPATH``, which is how verify injects it
 (plans/defect-tests-prd.md decision 19). Nothing here imports the plugin: its
-contract is the files it writes and the markers it registers.
+contract is the files it writes and the markers it registers. Each child runs
+with plugin autoload off and loads only the plugin and xdist, so no other plugin
+installed in this venv runs in it; TestNoInstalledPluginButXdistLoads holds that.
 
 Decision 19 also requires the plugin to load in a target that has no ``shared``
 installed. The interpreter running these cases DOES have it, so every run puts a
@@ -118,10 +120,11 @@ def _unimportable_shared_beside(project: Path) -> Path:
 
 
 def _run_pytest(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {k: v for k, v in os.environ.items() if k not in ('PYTEST_ADDOPTS', 'PYTHONPATH')}
+    env = {k: v for k, v in os.environ.items() if k not in ('PYTEST_ADDOPTS', 'PYTEST_PLUGINS', 'PYTHONPATH')}
     env['PYTHONPATH'] = os.pathsep.join([str(_unimportable_shared_beside(project)), str(DEFECT_PLUGIN_DIR)])
+    env['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     return run_on_own_time(
-        [sys.executable, '-m', 'pytest', '-p', '_df_defect_plugin', '-p', 'no:cacheprovider', *args],
+        [sys.executable, '-m', 'pytest', '-p', '_df_defect_plugin', '-p', 'xdist', '-p', 'no:cacheprovider', *args],
         budget=_PYTEST_RUN_BUDGET_S,
         cwd=project,
         env=env,
