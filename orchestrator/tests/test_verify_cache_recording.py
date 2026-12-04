@@ -20,6 +20,7 @@ from _orch_helpers import git_env_with_ceiling
 from _verify_cache_plugin_fixture import (
     RECORD_FIXTURE_FILES,
     RECORD_FIXTURE_TEST_FILE,
+    SESSION_FIXTURE_FILES,
     PluginRepo,
     record_env,
 )
@@ -421,28 +422,33 @@ _RUN = PlannedRun('tests', parse_config_command('pytest tests -q'), ScopeKind.FU
 
 @dataclass(frozen=True)
 class _RoundTrip:
-    """One record-mode session of the plugin fixture repository, and the trees of
-    three later commits: pkg/a.py edited, then plans/x.yaml, then the test file."""
+    """One record-mode session of a plugin fixture repository's tests, and the
+    tree of its base commit and of each later edit, by name."""
 
     repo: Path
     observations: tuple[recording.TestObservation, ...]
     trees: Mapping[str, str]
 
 
-@pytest.fixture(scope='class')
-def round_trip(tmp_path_factory: pytest.TempPathFactory) -> _RoundTrip:
-    root = tmp_path_factory.mktemp('round-trip')
-    repo = PluginRepo.create(root / 'repo', RECORD_FIXTURE_FILES)
+def _round_trip(root: Path, files: Mapping[str, str], edits: Mapping[str, Mapping[str, str]]) -> _RoundTrip:
+    """Record ``pytest tests`` over *files*, then commit each of *edits* in turn."""
+    repo = PluginRepo.create(root / 'repo', files)
     record_dir = root / 'record'
-    done = repo.run({**record_env(repo, record_dir), 'PYTHONDONTWRITEBYTECODE': '1'})
+    done = repo.run({**record_env(repo, record_dir), 'PYTHONDONTWRITEBYTECODE': '1'}, 'tests')
     assert done.returncode == 0, done.stdout + done.stderr
     trees = {'base': _git(repo.root, 'rev-parse', 'HEAD^{tree}')}
-    trees['code'] = repo.commit({'pkg/a.py': 'def f():\n    return 1  # edited\n'})
-    trees['data'] = repo.commit({'plans/x.yaml': 'x: 2\n'})
-    trees['test'] = repo.commit({
-        RECORD_FIXTURE_TEST_FILE: RECORD_FIXTURE_FILES[RECORD_FIXTURE_TEST_FILE] + '\n# edited\n',
-    })
+    for name, edit in edits.items():
+        trees[name] = repo.commit(edit)
     return _RoundTrip(repo.root, recording.read_shards(record_dir), trees)
+
+
+@pytest.fixture(scope='class')
+def round_trip(tmp_path_factory: pytest.TempPathFactory) -> _RoundTrip:
+    return _round_trip(tmp_path_factory.mktemp('round-trip'), RECORD_FIXTURE_FILES, {
+        'code': {'pkg/a.py': 'def f():\n    return 1  # edited\n'},
+        'data': {'plans/x.yaml': 'x: 2\n'},
+        'test': {RECORD_FIXTURE_TEST_FILE: RECORD_FIXTURE_FILES[RECORD_FIXTURE_TEST_FILE] + '\n# edited\n'},
+    })
 
 
 async def _keys_at(round_trip: _RoundTrip, store: registry.Registry, tree_name: str) -> dict[str, str | None]:
@@ -455,8 +461,10 @@ async def _keys_at(round_trip: _RoundTrip, store: registry.Registry, tree_name: 
     for nodeid, stored in (await store.test_recordings('fixture')).items():
         live = recording.liveness(stored, _TOOLCHAIN, _NOW + timedelta(days=1))
         assert live.inputs is not None, live.reason
-        oids = await tree_objects.object_ids(round_trip.repo, round_trip.trees[tree_name], live.inputs.paths)
-        unit = keys.test_unit_key(nodeid, live.inputs, oids, {}, _RUN, _TOOLCHAIN)
+        tree = round_trip.trees[tree_name]
+        oids = await tree_objects.object_ids(round_trip.repo, tree, live.inputs.paths)
+        prints = await keys.read_import_prints(round_trip.repo, tree, live.inputs.import_paths)
+        unit = keys.test_unit_key(nodeid, live.inputs, oids, prints, _RUN, _TOOLCHAIN)
         keyed[nodeid] = None if unit is None else unit.key
     return keyed
 
@@ -496,6 +504,55 @@ class TestRoundTrip:
 
         assert after[f'{_T}2'] != before[f'{_T}2']
         assert after[f'{_T}1'] == before[f'{_T}1']
+
+
+_LIMIT = 'tests/test_limit.py::test_limit'
+_D = 'tests/test_limit.py::test_d'
+_C_BODY_EDITED = SESSION_FIXTURE_FILES['pkg/c.py'].replace('return 1', 'return 0 + 1')
+
+
+@pytest.fixture(scope='class')
+def import_round_trip(tmp_path_factory: pytest.TempPathFactory) -> _RoundTrip:
+    return _round_trip(tmp_path_factory.mktemp('import-round-trip'), SESSION_FIXTURE_FILES, {
+        'cbody': {'pkg/c.py': _C_BODY_EDITED},
+        'limit': {'pkg/c.py': _C_BODY_EDITED.replace('LIMIT = 3', 'LIMIT = 4')},
+        'dbody': {'pkg/d.py': 'def build():\n    return 2 + 3\n'},
+        'yaml': {'plans/y.yaml': 'y: 2\n'},
+    })
+
+
+async def _moved(round_trip: _RoundTrip, store: registry.Registry, before: str, after: str) -> dict[str, bool]:
+    """Whether each test keyed in both trees has a different key in *after*."""
+    keyed_before = await _keys_at(round_trip, store, before)
+    keyed_after = await _keys_at(round_trip, store, after)
+    assert None not in (*keyed_before.values(), *keyed_after.values()), (keyed_before, keyed_after)
+    return {nodeid: keyed_after[nodeid] != keyed_before[nodeid] for nodeid in keyed_before}
+
+
+class TestImportTimeRoundTrip:
+    @pytest.mark.asyncio
+    async def test_a_body_only_edit_to_a_function_no_test_ran_moves_no_key(self, import_round_trip, store):
+        moved = await _moved(import_round_trip, store, 'base', 'cbody')
+
+        assert (moved[_LIMIT], moved[_D]) == (False, False)
+
+    @pytest.mark.asyncio
+    async def test_an_edit_to_a_module_level_line_moves_the_key_of_a_test_whose_session_imported_it(
+        self, import_round_trip, store,
+    ):
+        assert (await _moved(import_round_trip, store, 'cbody', 'limit'))[_LIMIT]
+
+    @pytest.mark.asyncio
+    async def test_an_edit_to_a_function_body_that_ran_at_import_moves_every_key(self, import_round_trip, store):
+        moved = await _moved(import_round_trip, store, 'limit', 'dbody')
+
+        assert (moved[_LIMIT], moved[_D]) == (True, True)
+
+    @pytest.mark.asyncio
+    async def test_an_edit_to_a_file_read_at_collection_moves_every_key(self, import_round_trip, store):
+        moved = await _moved(import_round_trip, store, 'dbody', 'yaml')
+
+        assert (moved[_LIMIT], moved[_D]) == (True, True)
 
 
 _RC_PROBE = '''\

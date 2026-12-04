@@ -5,11 +5,19 @@ from __future__ import annotations
 import json
 import socket
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 import df_verify_cache_plugin as plugin
 import pytest
-from _verify_cache_plugin_fixture import RECORD_FIXTURE_FILES, PluginRepo, outcomes, record_env
+from _verify_cache_plugin_fixture import (
+    RECORD_FIXTURE_FILES,
+    SESSION_FIXTURE_FILES,
+    UNTRACKED_MODULE,
+    PluginRepo,
+    outcomes,
+    record_env,
+)
 
 from orchestrator.verify_cache import recording
 
@@ -323,6 +331,7 @@ class TestEnforcement:
 
 
 _T = 'tests/test_x.py::test_t'
+_RECORD_NODEIDS = {f'{_T}{n}' for n in range(1, 6)}
 
 #: A test that re-runs its own node in a pytest child inheriting os.environ,
 #: as fused-memory/tests/test_worker_id_fixture.py does; the child prints
@@ -349,8 +358,8 @@ _NESTED = 'tests/test_nested.py::test_nested'
 
 
 class RecordRepo:
-    def __init__(self, root: Path) -> None:
-        self.repo = PluginRepo.create(root / 'repo', RECORD_FIXTURE_FILES)
+    def __init__(self, root: Path, files: Mapping[str, str]) -> None:
+        self.repo = PluginRepo.create(root / 'repo', files)
         self._scratch = root
         self._runs: dict[str, tuple[subprocess.CompletedProcess[str], Path]] = {}
 
@@ -365,16 +374,21 @@ class RecordRepo:
         assert done.returncode == 0, done.stdout + done.stderr
         return [(path.name, json.loads(path.read_text())) for path in sorted(record_dir.glob('shard-*.json'))]
 
+    def shard(self, name: str, *args: str) -> dict:
+        (shard,) = [shard for _name, shard in self.shards(name, *args)]
+        return shard
+
     def tests(self, name: str, *args: str) -> dict[str, dict]:
+        """Every recorded test by nodeid, each recorded once."""
         records = [test for _name, shard in self.shards(name, *args) for test in shard['tests']]
         nodeids = [record['nodeid'] for record in records]
-        assert sorted(nodeids) == [f'{_T}{n}' for n in range(1, 6)], nodeids
+        assert len(nodeids) == len(set(nodeids)), nodeids
         return {record['nodeid']: record for record in records}
 
 
 @pytest.fixture(scope='class')
 def recorded(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
-    return RecordRepo(tmp_path_factory.mktemp('record'))
+    return RecordRepo(tmp_path_factory.mktemp('record'), RECORD_FIXTURE_FILES)
 
 
 class TestRecordMode:
@@ -385,7 +399,7 @@ class TestRecordMode:
         assert {shard['format'] for _name, shard in shards} == {plugin.SHARD_FORMAT}
 
     def test_each_test_is_recorded_once_under_its_repo_nodeid(self, recorded):
-        assert set(recorded.tests('serial')) == {f'{_T}{n}' for n in range(1, 6)}
+        assert set(recorded.tests('serial')) == _RECORD_NODEIDS
 
     def test_each_test_covers_only_the_code_it_ran(self, recorded):
         tests = recorded.tests('serial')
@@ -429,7 +443,7 @@ class TestRecordMode:
 
         assert shards
         assert all(name.startswith(('shard-gw0-', 'shard-gw1-')) for name, _shard in shards), shards
-        assert set(recorded.tests('xdist', '-p', 'xdist', '-n', '2')) == {f'{_T}{n}' for n in range(1, 6)}
+        assert set(recorded.tests('xdist', '-p', 'xdist', '-n', '2')) == _RECORD_NODEIDS
 
     def test_recording_without_startup_coverage_is_a_usage_error_naming_its_variable(self, recorded, tmp_path):
         env = record_env(recorded.repo, tmp_path / 'record')
@@ -466,3 +480,57 @@ class TestRecordMode:
         observations = recording.read_shards(record_dir)
         assert len(list(record_dir.glob('shard-*.json'))) == 1
         assert [observation.nodeid for observation in observations] == [_NESTED]
+
+
+_LIMIT = 'tests/test_limit.py::test_limit'
+_SERIAL = ('tests', '-n', '0')
+
+
+@pytest.fixture(scope='class')
+def session_recorded(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
+    recorded = RecordRepo(tmp_path_factory.mktemp('session'), SESSION_FIXTURE_FILES)
+    (recorded.repo.root / UNTRACKED_MODULE).write_text('X = 1\n')
+    return recorded
+
+
+class TestSessionInputs:
+    def test_import_time_names_imported_modules_and_conftests_but_no_collected_test_module(self, session_recorded):
+        import_time = set(session_recorded.shard('serial', *_SERIAL)['import_time'])
+
+        assert {'pkg/__init__.py', 'pkg/c.py', 'pkg/d.py', 'tests/conftest.py'} <= import_time, import_time
+        assert 'tests/test_limit.py' not in import_time
+
+    def test_session_reads_name_collection_reads_and_files_whose_function_bodies_ran(self, session_recorded):
+        session_reads = set(session_recorded.shard('serial', *_SERIAL)['session_reads'])
+
+        assert {'plans/y.yaml', 'pkg/d.py'} <= session_reads, session_reads
+        assert 'pkg/c.py' not in session_reads
+
+    def test_a_test_covers_none_of_the_code_its_session_ran(self, session_recorded):
+        covered = set(session_recorded.tests('serial', *_SERIAL)[_LIMIT]['covered'])
+
+        assert not covered & {'pkg/c.py', 'pkg/d.py'}, covered
+
+    def test_a_session_with_no_unkeyable_access_at_collection_has_no_session_unkeyable(self, session_recorded):
+        assert session_recorded.shard('serial', *_SERIAL)['session_unkeyable'] == []
+
+    def test_every_xdist_worker_shard_has_the_same_import_time(self, session_recorded):
+        shards = session_recorded.shards('xdist', 'tests', '-p', 'xdist', '-n', '2')
+
+        assert len(shards) == 2, shards
+        import_times = {tuple(shard['import_time']) for _name, shard in shards}
+        assert len(import_times) == 1, import_times
+        assert 'pkg/c.py' in next(iter(import_times))
+
+    def test_a_subprocess_in_the_repo_at_collection_is_session_unkeyable_for_every_test(self, session_recorded):
+        shard = session_recorded.shard('git', 'tests/collect_git_check.py', '-n', '0')
+        _done, record_dir = session_recorded.run('git')
+
+        assert any(str(session_recorded.repo.root) in entry for entry in shard['session_unkeyable']), shard
+        (observed,) = recording.read_shards(record_dir)
+        assert observed.unkeyable
+
+    def test_an_import_of_an_untracked_repository_file_is_session_unkeyable_naming_it(self, session_recorded):
+        shard = session_recorded.shard('untracked', 'tests/untracked_import_check.py', '-n', '0')
+
+        assert any(UNTRACKED_MODULE in entry for entry in shard['session_unkeyable']), shard

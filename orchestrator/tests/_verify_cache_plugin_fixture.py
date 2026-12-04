@@ -110,6 +110,11 @@ def outcomes(output: str) -> dict[str, str]:
     return found
 
 
+_TESTS_CONFTEST = (
+    'import sys\nfrom pathlib import Path\n\n'
+    'sys.path.insert(0, str(Path(__file__).resolve().parent.parent))\n'
+)
+
 #: A repository whose tests each exercise one recorded input: t1 runs pkg.a,
 #: t2 runs pkg.b and reads plans/x.yaml, t3 spawns git in the repo, t4 is
 #: marked repo_state and t5 is skipped.
@@ -118,10 +123,7 @@ RECORD_FIXTURE_FILES = {
     'pkg/a.py': 'def f():\n    return 1\n',
     'pkg/b.py': 'def g():\n    return 2\n',
     'plans/x.yaml': 'x: 1\n',
-    'tests/conftest.py': (
-        'import sys\nfrom pathlib import Path\n\n'
-        'sys.path.insert(0, str(Path(__file__).resolve().parent.parent))\n'
-    ),
+    'tests/conftest.py': _TESTS_CONFTEST,
     'tests/test_x.py': '''\
 import subprocess
 from pathlib import Path
@@ -158,3 +160,54 @@ def test_t5():
 ''',
 }
 RECORD_FIXTURE_TEST_FILE = 'tests/test_x.py'
+
+#: A repository whose session, not its tests, runs code and reads files.
+#: Collecting tests/test_limit.py imports pkg.c (only its module lines run),
+#: runs pkg.d's build() and reads plans/y.yaml. The two *_check.py files match
+#: no default test-file pattern, so only a run naming one collects it: one
+#: spawns git in the repository at import, the other imports UNTRACKED_MODULE,
+#: which the recording test writes after the commit.
+SESSION_FIXTURE_FILES = {
+    'pkg/__init__.py': '',
+    'pkg/c.py': 'LIMIT = 3\n\n\ndef f():\n    return 1\n',
+    'pkg/d.py': 'def build():\n    return 5\n',
+    'plans/y.yaml': 'y: 1\n',
+    'tests/conftest.py': _TESTS_CONFTEST,
+    'tests/test_limit.py': '''\
+from pathlib import Path
+
+import pkg.c
+import pkg.d
+
+REPO = Path(__file__).resolve().parent.parent
+D = pkg.d.build()
+Y = (REPO / 'plans' / 'y.yaml').read_text()
+
+
+def test_limit():
+    assert pkg.c.LIMIT == 3
+
+
+def test_d():
+    assert D == 5
+''',
+    'tests/collect_git_check.py': '''\
+import subprocess
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=REPO, check=True, capture_output=True)
+
+
+def test_collected():
+    pass
+''',
+    'tests/untracked_import_check.py': '''\
+import pkg.untracked_mod
+
+
+def test_imported():
+    assert pkg.untracked_mod.X == 1
+''',
+}
+UNTRACKED_MODULE = 'pkg/untracked_mod.py'
