@@ -23,6 +23,14 @@ The ledger's record lifetime (pruning a deleted branch's records, and
 carrying a record across a branch rename) is the shared
 ``orchestrator/src/orchestrator/ref_ledger.py`` mechanics.
 
+The ledger also keeps the edges of a base made from main and several branch
+tips: which task's tip it was built on, and why (task 12587).  They are keyed
+by the base commit, in the sibling namespace
+:data:`BASE_EDGES_REF_NAMESPACE`, and written once by
+``orchestrator/src/orchestrator/stack_base_builder.py::build_base``; a
+branch's edges are the edges of its recorded base (PRD
+``plans/start-on-queued-work-prd.md`` section 5.3).
+
 Layering: this module sits BELOW ``orchestrator/src/orchestrator/git_ops.py``,
 which imports it, and above ``orchestrator/src/orchestrator/rebase_drops.py``,
 which it imports so the un-stack rebase reports the commits it drops.  The
@@ -36,6 +44,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -60,12 +69,35 @@ logger = logging.getLogger(__name__)
 
 STACK_BASE_REF_NAMESPACE = 'refs/dark-factory/stack-base/'
 
+#: ``<namespace><base>/base`` names the base; ``<namespace><base>/edges/<kind>/<task>``
+#: names the tip of *task* the base was built on.  A sibling of
+#: :data:`STACK_BASE_REF_NAMESPACE`, whose every ref is read as a branch record.
+BASE_EDGES_REF_NAMESPACE = 'refs/dark-factory/stack-base-edges/'
+
+_BASE_REF = 'base'
+_EDGES_DIR = 'edges'
+
 STACKED_ON_UNLANDED_BASE_REASON_PREFIX = 'Branch is stacked on an unlanded base'
 
 #: A git read needed to decide the foreign-commit cut failed.
 StackInspectionError = GitReadError
 
 _FULL_SHA = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
+
+_REF_COMPONENT = re.compile(r'[0-9A-Za-z][0-9A-Za-z._-]*')
+
+
+def _is_one_ref_component(name: str) -> bool:
+    return (
+        _REF_COMPONENT.fullmatch(name) is not None
+        and '..' not in name
+        and not name.endswith(('.', '.lock'))
+    )
+
+
+def _require_full_sha(sha: str, what: str) -> None:
+    if not _FULL_SHA.fullmatch(sha):
+        raise ValueError(f'{what} must be a full hex sha, got {sha!r}')
 
 
 @dataclass(frozen=True)
@@ -105,6 +137,58 @@ class StackBaseRead:
 
     def names(self, sha: str) -> bool:
         return self.base == sha
+
+
+class EdgeKind(StrEnum):
+    """Why a base was built on a task's tip: it holds a key the task takes,
+    or the task depends on it."""
+
+    LOCK = 'lock'
+    DEPENDENCY = 'dependency'
+
+
+@dataclass(frozen=True)
+class BaseEdge:
+    """A base was built on *task*'s branch tip *tip*, for *kind*."""
+
+    task: str
+    tip: str
+    kind: EdgeKind
+
+    def __post_init__(self) -> None:
+        if not _is_one_ref_component(self.task):
+            raise ValueError(f'an edge task must be one ref-name component, got {self.task!r}')
+        _require_full_sha(self.tip, 'an edge tip')
+        if not isinstance(self.kind, EdgeKind):
+            raise ValueError(f'an edge kind must be an EdgeKind, got {self.kind!r}')
+
+
+@dataclass(frozen=True)
+class BaseEdgesRead:
+    """What the ledger says of one base's edges.  UNREADABLE is a failed or
+    malformed read, which is NOT "no record".  ``detail`` says why."""
+
+    state: StackRecordState
+    edges: frozenset[BaseEdge] = frozenset()
+    detail: str = ''
+
+    def __post_init__(self) -> None:
+        if self.edges and self.state is not StackRecordState.RECORDED:
+            raise ValueError(f'a {self.state} base-edges read cannot carry {len(self.edges)} edges')
+
+    def names(self, edges: Iterable[BaseEdge]) -> bool:
+        return self.state is StackRecordState.RECORDED and self.edges == frozenset(edges)
+
+
+def _one_edge_per_task(edges: Iterable[BaseEdge]) -> frozenset[BaseEdge]:
+    edge_set = frozenset(edges)
+    if not edge_set:
+        raise ValueError('a base needs at least one edge, got none')
+    tasks = [edge.task for edge in edge_set]
+    twice = sorted({task for task in tasks if tasks.count(task) > 1})
+    if twice:
+        raise ValueError(f'a base has one edge per task, got several for {", ".join(map(repr, twice))}')
+    return edge_set
 
 
 @dataclass(frozen=True)
@@ -195,6 +279,96 @@ class StackBaseLedger:
         await move_branch_records(
             self.run, self.repo_root, self.ref_for(old_branch), self.ref_for(new_branch),
         )
+
+    def edges_ref_prefix(self, base: str) -> str:
+        _require_full_sha(base, 'a base')
+        return f'{BASE_EDGES_REF_NAMESPACE}{base}/'
+
+    async def edges_of(self, base: str) -> BaseEdgesRead:
+        """The edges recorded for *base*: none, exactly a set, or unreadable."""
+        prefix = self.edges_ref_prefix(base)
+        rc, out, err = await self.run(
+            ['git', 'for-each-ref', '--format=%(refname) %(objectname) %(objecttype)', prefix],
+            cwd=self.repo_root,
+        )
+        if rc != 0:
+            return BaseEdgesRead(
+                StackRecordState.UNREADABLE,
+                detail=err.strip() or f'git for-each-ref {prefix} exited {rc}',
+            )
+        rows = out.splitlines()
+        if not rows:
+            return BaseEdgesRead(StackRecordState.ABSENT)
+        try:
+            edges = _edges_of_listing(base, prefix, rows)
+        except ValueError as exc:
+            return BaseEdgesRead(StackRecordState.UNREADABLE, detail=str(exc))
+        return BaseEdgesRead(StackRecordState.RECORDED, edges)
+
+    async def record_edges(self, base: str, edges: Iterable[BaseEdge]) -> BaseEdgesRead:
+        """Record *edges* as *base*'s, once, and return the read-back.
+
+        The ``base`` ref is created first and create-only: a base that already
+        has a record gets no new edge ref.  A failed git command is logged, not
+        raised; the caller asks the answer's ``names(edges)``.
+        """
+        prefix = self.edges_ref_prefix(base)
+        edge_set = _one_edge_per_task(edges)
+        if await self._create_ref(f'{prefix}{_BASE_REF}', base):
+            for edge in sorted(edge_set, key=lambda edge: (edge.kind, edge.task)):
+                await self._create_ref(
+                    f'{prefix}{_EDGES_DIR}/{edge.kind}/{edge.task}', edge.tip,
+                )
+        return await self.edges_of(base)
+
+    async def _create_ref(self, ref: str, sha: str) -> bool:
+        rc, _, err = await self.run(['git', 'update-ref', ref, sha, ''], cwd=self.repo_root)
+        if rc != 0:
+            logger.warning('Could not create ledger ref %s -> %s: %s', ref, sha, err.strip())
+        return rc == 0
+
+
+def _edges_of_listing(base: str, prefix: str, rows: list[str]) -> frozenset[BaseEdge]:
+    """Parse the ``%(refname) %(objectname) %(objecttype)`` rows under *prefix*.
+
+    Raises ValueError, naming the ref, for anything but one ``base`` ref naming
+    *base* and edge refs of known kinds naming commits, one per task.
+    """
+    has_base_ref = False
+    ref_of_task: dict[str, str] = {}
+    edges: set[BaseEdge] = set()
+    for row in rows:
+        refname, sha, object_type = row.split(' ')
+        if object_type != 'commit':
+            raise ValueError(f'{refname} names {object_type} {sha}, not a commit')
+        edge = _edge_of_ref(base, refname, refname.removeprefix(prefix), sha)
+        if edge is None:
+            has_base_ref = True
+            continue
+        if edge.task in ref_of_task:
+            raise ValueError(
+                f'task {edge.task!r} is recorded twice, by {ref_of_task[edge.task]} and {refname}',
+            )
+        ref_of_task[edge.task] = refname
+        edges.add(edge)
+    if not has_base_ref:
+        raise ValueError(f'the edges under {prefix} have no {_BASE_REF} ref, so a prune left them')
+    return frozenset(edges)
+
+
+def _edge_of_ref(base: str, refname: str, name: str, sha: str) -> BaseEdge | None:
+    """The edge *refname* records, or None for the base's own ``base`` ref."""
+    if name == _BASE_REF:
+        if sha != base:
+            raise ValueError(f'{refname} names {sha}, not its base')
+        return None
+    parts = name.split('/')
+    if len(parts) != 3 or parts[0] != _EDGES_DIR:
+        raise ValueError(f'{refname} is neither the base ref nor an edge ref')
+    try:
+        return BaseEdge(parts[2], sha, EdgeKind(parts[1]))
+    except ValueError as exc:
+        raise ValueError(f'{refname} is not an edge: {exc}') from exc
 
 
 async def foreign_commit_cut(

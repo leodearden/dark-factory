@@ -604,11 +604,12 @@ class TestBaseEdgeInvariants:
 
         assert repr(task) in str(raised.value)
 
-    def test_is_frozen(self) -> None:
+    @pytest.mark.parametrize('field_name', ['task', 'tip', 'kind'])
+    def test_is_frozen(self, field_name: str) -> None:
         edge = BaseEdge('12', 'a' * 40, EdgeKind.LOCK)
 
         with pytest.raises(FrozenInstanceError):
-            setattr(edge, 'tip', 'b' * 40)
+            setattr(edge, field_name, 'b' * 40)
 
     @pytest.mark.parametrize('state', [StackRecordState.ABSENT, StackRecordState.UNREADABLE])
     def test_a_read_that_is_not_recorded_cannot_carry_edges(
