@@ -308,7 +308,7 @@ class AtomicConnection:
 
         The one not-open contract of every AtomicConnection store.  Their
         ``checkpoint()`` is driven by
-        ``fused-memory/src/fused_memory/server/main.py::_run_checkpoint_cycle``,
+        ``fused-memory/src/fused_memory/server/background_loops.py::_run_checkpoint_cycle``,
         which does not own any store's lifecycle, so a store that is not yet
         open or already closed answers the sentinel rather than raising.
         """

@@ -916,7 +916,7 @@ its mint journals a `task_created` event with `source:
 
 **The backfill.** Each fused-memory start runs the hold over every known
 project before the server serves
-(`fused-memory/src/fused_memory/server/main.py::backfill_followup_holds_at_startup`,
+(`fused-memory/src/fused_memory/server/background_loops.py::backfill_followup_holds_at_startup`,
 walking the primary root plus `DASHBOARD_KNOWN_PROJECT_ROOTS`). It holds
 every `pending` task the rule matches unless the task already depends on the
 holder or already carries a `followup_hold` record, so a promoted or released
@@ -1055,7 +1055,7 @@ trigger's write landed without it, whether the promotion failed or the
 server stopped in between (`followup_hold.py::repromote`). It runs at
 startup and then every `followup_hold.repromote_interval_seconds` (default
 900) over every known project
-(`fused-memory/src/fused_memory/server/main.py::start_followup_repromote_sweep`).
+(`fused-memory/src/fused_memory/server/background_loops.py::start_followup_repromote_sweep`).
 In a project with held tasks it promotes three kinds, each under that
 project's write lock and re-checked there:
 

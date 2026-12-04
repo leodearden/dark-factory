@@ -221,13 +221,15 @@ class ServerConfig(BaseModel):
         default=1000,
         description=(
             'Event-loop scheduling overshoot (ms) above which the on-loop heartbeat '
-            '(_loop_lag_monitor) emits a WARNING instead of an INFO line. Sits two '
+            '(server/background_loops.py::_loop_lag_monitor) emits a WARNING instead '
+            'of an INFO line. Sits two '
             'orders of magnitude above the observed idle baseline (a few ms) and an '
             'order of magnitude below the 15-43s stalls of task 3778, so it neither '
             'cries wolf nor misses a real wedge. The complement to '
             'thread_warn_threshold: that one watches thread growth, this one watches '
             'whether the loop is still being scheduled at all. Not hot-reloadable '
-            '(_start_loop_lag_monitor captures it by value at spawn, like '
+            '(server/background_loops.py::start_loop_lag_monitor captures it by value '
+            'at spawn, like '
             'thread_warn_threshold) — a tuned value takes effect at the next restart.'
         ),
     )
@@ -802,7 +804,7 @@ class WriteJournalGrowthAlarmConfig(BaseModel):
     #: ``write_ops`` rows inserted in the trailing 24 h.
     max_rows_inserted_per_day: int = Field(default=75_000, gt=0)
     #: Minimum seconds between two checks. Checks ride the checkpoint loop's tick
-    #: (``server/main.py::_CHECKPOINT_INTERVAL``), so the effective interval is
+    #: (``server/background_loops.py::CHECKPOINT_INTERVAL``), so the effective interval is
     #: this value rounded UP to a whole number of ticks: below one tick, every tick.
     check_interval_seconds: float = Field(default=3600.0, gt=0)
 
@@ -860,7 +862,7 @@ class FollowupHoldConfig(BaseModel):
         description=(
             'RESTART-ONLY: when True, each fused-memory start holds every pending '
             'follow-up the hold rule matches behind its project\'s holder, once per '
-            'known project, before the server serves (server/main.py::'
+            'known project, before the server serves (server/background_loops.py::'
             'backfill_followup_holds_at_startup). A second start adds nothing.'
         ),
     )
@@ -869,7 +871,8 @@ class FollowupHoldConfig(BaseModel):
         description=(
             'RESTART-ONLY: when True, fused-memory re-drives, in every known project, each '
             'follow-up promotion whose trigger\'s write landed without it, at startup and then '
-            'every repromote_interval_seconds (server/main.py::start_followup_repromote_sweep).'
+            'every repromote_interval_seconds '
+            '(server/background_loops.py::start_followup_repromote_sweep).'
         ),
     )
     repromote_interval_seconds: float = Field(

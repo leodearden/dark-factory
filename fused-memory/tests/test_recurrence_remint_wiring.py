@@ -1,6 +1,6 @@
 """run_server starts the recurrence re-mint sweep and tears it down (task 6572).
 
-``_start_remint_sweep`` is exercised by behaviour. ``run_server`` binds two
+``server/background_loops.py::start_remint_sweep`` is exercised by behaviour. ``run_server`` binds two
 uvicorn ports and constructs every store, so it cannot be driven from a unit
 test; that it calls the helper unconditionally and cancels the handle is a
 structural check over its PARSED body. The handle's name is derived from the
@@ -11,16 +11,16 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import pathlib
 
 import pytest
 import pytest_asyncio
-from _ast_guard import calls_named, parse_python_module
+from _ast_guard import calls_named
 from _fm_polling import poll_until
+from _run_server_ast import run_server_ast
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.server import main as server_main
+from fused_memory.server import background_loops
 
 
 class _RecordingRemint:
@@ -54,14 +54,14 @@ async def backend(tmp_path):
 def test_no_sweep_is_started_without_a_task_backend(roots):
     remint = _RecordingRemint(roots)
 
-    assert server_main._start_remint_sweep(None, remint, roots) is None
+    assert background_loops.start_remint_sweep(None, remint, roots) is None
 
 
 @pytest.mark.asyncio
 async def test_the_started_sweep_visits_every_root_and_cancels_cleanly(backend, roots):
     remint = _RecordingRemint(roots)
 
-    task = server_main._start_remint_sweep(backend, remint, iter(roots))
+    task = background_loops.start_remint_sweep(backend, remint, iter(roots))
 
     assert task is not None
     assert task.get_name() == 'recurrence_remint_sweep'
@@ -70,20 +70,6 @@ async def test_the_started_sweep_visits_every_root_and_cancels_cleanly(backend, 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-
-
-def _run_server() -> ast.AsyncFunctionDef | ast.FunctionDef:
-    tree = parse_python_module(pathlib.Path(server_main.__file__).resolve())
-    run_server = next(
-        (
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
-            and node.name == 'run_server'
-        ),
-        None,
-    )
-    assert run_server is not None, 'run_server not found in server/main.py'
-    return run_server
 
 
 def _cancels_and_awaits(body: list[ast.stmt], handle: str) -> bool:
@@ -105,12 +91,12 @@ def _cancels_and_awaits(body: list[ast.stmt], handle: str) -> bool:
 
 
 def test_run_server_starts_the_sweep_unconditionally_and_cancels_it_from_a_finally_block():
-    run_server = _run_server()
+    run_server = run_server_ast()
     spawns = [
         node for node in ast.walk(run_server)
         if isinstance(node, ast.Assign | ast.AnnAssign)
         and node.value is not None
-        and calls_named(node.value, '_start_remint_sweep')
+        and calls_named(node.value, 'start_remint_sweep')
     ]
     assert len(spawns) == 1, (
         'run_server must start the recurrence re-mint sweep exactly once and keep '
@@ -119,7 +105,7 @@ def test_run_server_starts_the_sweep_unconditionally_and_cancels_it_from_a_final
     spawn = spawns[0]
     assert spawn in run_server.body, (
         "the sweep must be started from run_server's own top-level body, not under a "
-        'branch: _start_remint_sweep decides itself whether a sweep runs'
+        'branch: start_remint_sweep decides itself whether a sweep runs'
     )
     bound = spawn.targets if isinstance(spawn, ast.Assign) else [spawn.target]
     targets = [t for t in bound if isinstance(t, ast.Name)]

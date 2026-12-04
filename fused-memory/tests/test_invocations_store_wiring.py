@@ -14,21 +14,10 @@ derived from the assignment target, never spelled out.
 from __future__ import annotations
 
 import ast
-import pathlib
 
 import pytest
-from _ast_guard import calls_named, parse_python_module
-
-from fused_memory.server import main as server_main
-
-
-def _run_server() -> ast.AsyncFunctionDef:
-    tree = parse_python_module(pathlib.Path(server_main.__file__).resolve())
-    (run_server,) = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == 'run_server'
-    ]
-    return run_server
+from _ast_guard import calls_named
+from _run_server_ast import run_server_ast
 
 
 def _invocations_store_name(run_server: ast.AsyncFunctionDef) -> str:
@@ -52,11 +41,11 @@ def _invocations_store_name(run_server: ast.AsyncFunctionDef) -> str:
     [
         ('ReconciliationHarness', 'cost_store'),
         ('TargetedReconciler', 'cost_store'),
-        ('_collect_checkpoint_targets', 'invocations_store'),
+        ('collect_checkpoint_targets', 'invocations_store'),
     ],
 )
 def test_run_server_hands_each_consumer_its_invocations_store(callee: str, keyword: str):
-    run_server = _run_server()
+    run_server = run_server_ast()
     store = _invocations_store_name(run_server)
 
     (call,) = calls_named(run_server, callee)

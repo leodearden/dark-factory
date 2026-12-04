@@ -24,7 +24,7 @@ from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware.curator_types import render_declared_scope
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.server.main import backfill_followup_holds_at_startup
+from fused_memory.server.background_loops import backfill_followup_holds_at_startup
 
 _AREA_FILES = ['src/app/a.py', 'src/app/b.py', 'src/app/c.py']
 _I1 = {'summary': 'The retry loop swallows the timeout', 'files': ['src/app/a.py']}

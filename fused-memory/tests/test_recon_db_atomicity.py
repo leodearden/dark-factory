@@ -486,7 +486,7 @@ async def test_checkpoint_and_write_do_not_lock_each_other_out(journal, second_c
             f'{checkpointed!r}'
         )
 
-    # server/main.py::_run_checkpoint_cycle unpacks the result positionally, so the
+    # server/background_loops.py::_run_checkpoint_cycle unpacks the result positionally, so the
     # 3-element shape is part of the contract, not an implementation detail.
     busy, log, pages = await journal.checkpoint()
     assert all(isinstance(value, int) for value in (busy, log, pages)), (
@@ -954,7 +954,7 @@ async def test_a_legacy_multi_hop_suppression_read_kills_the_upsert(
 async def test_every_recon_store_answers_unavailable_after_close(journal, event_buffer, ledger):
     """After ``close()``, each recon store's ``checkpoint()`` answers the sentinel.
 
-    ``server/main.py::_run_checkpoint_cycle`` runs on a timer against stores
+    ``server/background_loops.py::_run_checkpoint_cycle`` runs on a timer against stores
     whose shutdown it does not own, so a tick landing after ``close()`` is an
     expected race, not a fault. Every fused-memory AtomicConnection store answers
     it with ``CheckpointResult.unavailable()`` and never raises; these are the

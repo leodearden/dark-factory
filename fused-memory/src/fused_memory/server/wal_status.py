@@ -1,7 +1,7 @@
 """Shared bookkeeping for the periodic WAL-checkpoint loop.
 
-A single module-level dict so both ``server/main.py`` (writer — periodic
-checkpoint loop) and ``server/tools.py`` (reader — the ``get_wal_status``
+A single module-level dict so both ``server/background_loops.py`` (writer —
+periodic checkpoint loop) and ``server/tools.py`` (reader — the ``get_wal_status``
 MCP tool) can share state without a circular import. The dashboard polls
 ``get_wal_status`` to surface checkpoint health.
 
@@ -16,7 +16,7 @@ Schema, per entry::
     }
 
 A missing entry means the loop has not yet checkpointed that store (e.g.
-within the first ``_CHECKPOINT_INTERVAL`` after process start). The
+within the first ``CHECKPOINT_INTERVAL`` after process start). The
 dashboard renders that as ``no_data`` rather than ``stale``.
 """
 

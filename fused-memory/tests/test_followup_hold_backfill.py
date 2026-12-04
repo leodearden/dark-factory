@@ -14,7 +14,8 @@ from collections.abc import Sequence
 from typing import Any
 
 import pytest
-from _ast_guard import calls_named, parse_python_module
+from _ast_guard import calls_named
+from _run_server_ast import run_server_ast
 from _submit_stack import Stack
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
@@ -23,7 +24,7 @@ from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY, FOLLOWUP_HO
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.server import main as server_main
+from fused_memory.server import background_loops
 
 _FOLLOWUP = {'source': 'agent-followup', 'spawn_context': 'agent_followup', 'spawned_from': '101'}
 _REVIEW = {'spawn_context': 'review_suggestions'}
@@ -296,9 +297,9 @@ async def test_startup_backfills_every_real_root_and_isolates_a_failure(
     startup_roots: dict[str, str], caplog: pytest.LogCaptureFixture,
 ) -> None:
     backfiller = _RecordingBackfiller(failing={startup_roots['broken']})
-    caplog.set_level(logging.WARNING, logger='fused_memory.server.main')
+    caplog.set_level(logging.WARNING, logger='fused_memory.server.background_loops')
 
-    await server_main.backfill_followup_holds_at_startup(FusedMemoryConfig(), backfiller, startup_roots.values())
+    await background_loops.backfill_followup_holds_at_startup(FusedMemoryConfig(), backfiller, startup_roots.values())
 
     real_roots = [startup_roots['first'], startup_roots['broken'], startup_roots['last']]
     assert backfiller.seen == real_roots
@@ -314,23 +315,13 @@ async def test_a_disabled_backfill_touches_no_project(startup_roots: dict[str, s
     backfiller = _RecordingBackfiller(failing=set())
     config = FusedMemoryConfig.model_validate({'followup_hold': {'backfill_enabled': False}})
 
-    await server_main.backfill_followup_holds_at_startup(config, backfiller, startup_roots.values())
+    await background_loops.backfill_followup_holds_at_startup(config, backfiller, startup_roots.values())
 
     assert backfiller.seen == []
 
 
-def _run_server() -> ast.AsyncFunctionDef:
-    tree = parse_python_module(pathlib.Path(server_main.__file__).resolve())
-    found = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == 'run_server'
-    ]
-    assert len(found) == 1, 'run_server not found in server/main.py'
-    return found[0]
-
-
 def test_run_server_awaits_the_backfill_after_the_interceptor_starts_and_before_serving() -> None:
-    run_server = _run_server()
+    run_server = run_server_ast()
     backfills = calls_named(run_server, 'backfill_followup_holds_at_startup')
     awaited = [
         node.value for node in ast.walk(run_server)
@@ -341,7 +332,7 @@ def test_run_server_awaits_the_backfill_after_the_interceptor_starts_and_before_
         'run_server must await backfill_followup_holds_at_startup exactly once, never spawn it'
     )
     [backfill] = backfills
-    [remint_sweep] = calls_named(run_server, '_start_remint_sweep')
+    [remint_sweep] = calls_named(run_server, 'start_remint_sweep')
     assert ast.dump(backfill.args[-1]) == ast.dump(remint_sweep.args[-1]), (
         'the backfill must walk the same known-project roots the re-mint sweep walks'
     )
