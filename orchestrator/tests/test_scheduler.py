@@ -33,8 +33,6 @@ from orchestrator.lock_table import ModuleLockTable
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
-    PausePolicy,
-    policy_for,
 )
 from orchestrator.scheduler import (
     BlastRadiusResult,
@@ -8422,18 +8420,8 @@ class TestSchedulerPause:
         scheduler.resume()
         assert scheduler.get_state_snapshot().pause_class is None
 
-    @staticmethod
-    def _refusing_ewa_rate(pause_class: PauseClass) -> PausePolicy:
-        policy = policy_for(pause_class)
-        if pause_class is PauseClass.EWA_RATE:
-            return dataclasses.replace(policy, may_halt=False)
-        return policy
-
     def test_a_class_the_policy_refuses_is_never_held(self):
-        scheduler = Scheduler(
-            OrchestratorConfig(max_per_module=1),
-            pause_policy_lookup=self._refusing_ewa_rate,
-        )
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
 
         with pytest.raises(HaltNotPermittedError, match='ewa_rate'):
             scheduler.pause('digest halt', PauseClass.EWA_RATE)
@@ -8443,10 +8431,7 @@ class TestSchedulerPause:
         assert scheduler.pause_class is None
 
     def test_a_refused_class_is_refused_even_over_an_existing_hold(self):
-        scheduler = Scheduler(
-            OrchestratorConfig(max_per_module=1),
-            pause_policy_lookup=self._refusing_ewa_rate,
-        )
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
         scheduler.pause('operator halt', PauseClass.OPERATOR)
 
         with pytest.raises(HaltNotPermittedError):

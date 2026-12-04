@@ -27,7 +27,8 @@ Structured-evidence field (default-empty; task 2558):
 Pause-detector trip facts (default None; task 4686):
   ewa_rate_trip / park_stop_trip:
               EwaRateTripFacts / ParkStopTripFacts carried by the escalation
-              a non-halting pause detector files instead of halting
+              a non-halting pause detector files instead of halting; the EWA
+              facts include the window's dominant CategoryShareFacts (task 4687)
 
 Retry-cap trip facts (default None; task 6771):
   retry_cap_trip:
@@ -243,6 +244,23 @@ class ReviewDueState(TypedDict):
     launched_from: str
 
 
+class CauseShareFacts(TypedDict):
+    """One structured sub-cause's count within its category."""
+
+    cause: str
+    count: int
+
+
+class CategoryShareFacts(TypedDict):
+    """One escalation category's share of a digest window's escalations, with its
+    top sub-cause; the EWA trip's storm annotation."""
+
+    category: str
+    count: int
+    total: int
+    top_cause: CauseShareFacts | None
+
+
 class EwaRateTripFacts(TypedDict):
     """The EWA submission-rate detector's facts at the moment it tripped.
 
@@ -260,6 +278,7 @@ class EwaRateTripFacts(TypedDict):
     window_secs: float         # the digest window the ratio was measured over
     dones_in_window: int       # tasks that reached done in that window
     submissions_in_step: int   # tasks submitted in that step
+    dominant_category: CategoryShareFacts | None  # the window's most frequent category, or None for an empty window
 
 
 class ParkStopTripFacts(TypedDict):

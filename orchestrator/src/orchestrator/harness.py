@@ -28,7 +28,12 @@ from escalation.grant_delivery import (
     GrantDelivery,
     shortfall_reason,
 )
-from escalation.models import DeliveredCheckOwner, Escalation, cascade_parent_id
+from escalation.models import (
+    DeliveredCheckOwner,
+    Escalation,
+    EwaRateTripFacts,
+    cascade_parent_id,
+)
 from escalation.pins import classify_pins
 from escalation.triage_ack import triage_ack_is_current
 from shared import delivered_check_polarity
@@ -207,7 +212,6 @@ from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
 from orchestrator.overrides import OverrideStore
 from orchestrator.park_eviction_requests import ParkEvictionRequestStore
 from orchestrator.pause_policy import (
-    STORED_EWA_PREDICATE_CLASSES,
     HaltNotPermittedError,
     PauseClass,
     policy_for,
@@ -338,6 +342,12 @@ from orchestrator.task_status import (
 )
 from orchestrator.task_verify_dispatch import TaskVerifyDispatcher, policy_from_config
 from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
+from orchestrator.trip_escalation import (
+    TripEscalationGate,
+    TripEscalationSpec,
+    TripFiling,
+    TripVerdict,
+)
 from orchestrator.unknown_tier_streak import PriorityGate, UnknownTierStreak
 from orchestrator.verify_admission_gate import AdmissionPriorityWiring
 from orchestrator.verify_admission_watch import ADMISSION_WATCH_INTERVAL_SECS, AdmissionWatch
@@ -1653,11 +1663,13 @@ def _already_landed_gate_shape(*, has_open_escalation: bool | None) -> str:
     return render_shape('pending', None, None, has_open_escalation, None)
 
 
-def _ewa_trip_reason(ewa: float, storm: digest_mod.CategoryShare | None) -> str:
-    """The human-readable EWA pause reason: the tripping EWA, then the storm share."""
-    if storm is None:
-        return f'ewa_trip_{ewa:.4f}'
-    return f'ewa_trip_{ewa:.4f} · storm: {storm}'
+def _ewa_rate_trip_summary(facts: EwaRateTripFacts) -> str:
+    """The EWA trip record's one line: the tripping EWA, then the storm share."""
+    head = f"EWA rate trip: ewa {facts['ewa']:.4f} >= {facts['threshold']:g}, dispatch not paused"
+    share = facts['dominant_category']
+    if share is None:
+        return head
+    return f'{head} · storm: {digest_mod.CategoryShare.from_facts(share)}'
 
 
 REPEND_WHILE_PAUSED_MARKER = (
@@ -1769,8 +1781,9 @@ class Harness:
         # construction time — no post-construction install window where the
         # Scheduler exists but a subset of its callbacks are still unset.
         #   - on_park_stop_trip: Scheduler trips → Harness.pause_scheduler, the
-        #     full pause bundle (persistence + event + log).  Sibling tasks
-        #     (cost-ceiling 1323, EWA digest 1327) call pause_scheduler() directly.
+        #     full pause bundle (persistence + event + log).  The cost-ceiling
+        #     sibling (task 1323) calls pause_scheduler() directly; the EWA
+        #     digest (task 1327) escalates and never pauses (task 4687).
         #   - on_external_dep_block: an external dep is cancelled or persistently
         #     unresolvable → Harness._block_and_escalate_external_dep (needs the
         #     harness's EscalationQueue and set_task_status).
@@ -1907,6 +1920,12 @@ class Harness:
         # by the number of distinct errnos, not by the number of failures.
         self._archival_failure_errnos: Counter[str] = Counter()
         set_archival_failure_hook(self._on_archival_failure)
+        # The EWA trip's open-L1 dedup and streak cap (task 4687).
+        self._ewa_rate_trip_gate = TripEscalationGate(TripEscalationSpec(
+            sentinel=self._EWA_RATE_SENTINEL,
+            streak_sentinel=self._EWA_RATE_STREAK_SENTINEL,
+            category=self._EWA_RATE_CATEGORY,
+        ))
         # In-memory hint gating the orphan-reaper's per-tick resolve scan
         # (task 2099 review-fix, efficiency). MUST default True ("maybe
         # pending") rather than False ("never filed") — a fresh process
@@ -2456,8 +2475,9 @@ class Harness:
         _last_digest_submit_count:
             Snapshot of the submissions count at the last digest write.
         _ewa_value:
-            Current EWA state.  Persisted on the scheduler_state pause row and
-            restored on startup (task 4559); otherwise process-local.
+            Current EWA state, process-local, 0.0 on process start.  Recorded
+            on the scheduler_state pause row as evidence only; never restored
+            (task 4687).
         _last_digest_window_end_iso:
             ISO timestamp of the last digest window's end.  '' here; seeded at
             startup from runs.db digest_window by _restore_digest_window_end
@@ -8031,6 +8051,13 @@ class Harness:
     _ARCHIVAL_STORM_SENTINEL: str = '__transcript_archival_storm__'
     _ARCHIVAL_STORM_ROLE: str = 'orchestrator-transcript-archival-storm'
 
+    # The EWA trip record and its streak cap (task 4687).  DEDICATED, never
+    # __scheduler__: resolving a __scheduler__ L1 auto-resumes whatever pause
+    # is held, and that sentinel's unscoped dedup would swallow real pause L1s.
+    _EWA_RATE_SENTINEL: str = '__ewa_rate__'
+    _EWA_RATE_STREAK_SENTINEL: str = '__ewa_rate_streak__'
+    _EWA_RATE_CATEGORY: str = 'ewa_rate_exceeded'
+
     # Synthetic task_id + agent_role for the recovered-config-dir ambiguity L1
     # (task 3620, INV-4).  DEDICATED, not shared with any sentinel above: a
     # shared sentinel lets a reap of one queue's resolved escalation close the
@@ -8695,8 +8722,8 @@ class Harness:
     def _file_scheduler_pause_escalation(self, reason: str) -> None:
         """File an L1 escalation when scheduler dispatch is paused.
 
-        Covers every pause path — park-stop, cost-ceiling (1323), EWA digest
-        (1327), watcher-crashloop — because all route through
+        Covers every pause path — park-stop, cost-ceiling (1323),
+        watcher-crashloop — because all route through
         ``pause_scheduler``.  Deduped by ``has_open_l1`` so a restored pause
         re-filing (or a second sibling trip) does not stack duplicate L1s: the
         operator sees exactly one open scheduler-pause escalation at a time.
@@ -8734,6 +8761,81 @@ class Harness:
             logger.warning('Filed L1 scheduler-pause escalation %s', esc.id)
         except Exception:
             logger.warning('Failed to file scheduler-pause escalation', exc_info=True)
+
+    def _escalate_ewa_rate_trip(self, facts: EwaRateTripFacts) -> None:
+        """File the EWA trip's level-1 record, or nothing when the gate suppresses it.
+
+        Synchronous, with no await, so the gate's check and the submit are
+        atomic on the loop.  Best-effort like every digest consumer.
+        """
+        queue = self._escalation_queue
+        if queue is None:
+            return
+        try:
+            verdict = self._ewa_rate_trip_gate.judge(
+                queue,
+                streak_threshold=self.config.digest_ewa_streak_threshold,
+                window_seconds=self.config.digest_ewa_streak_window_secs,
+            )
+            task_id = verdict.task_id
+            if task_id is None:
+                return
+            esc_id = queue.submit(self._ewa_rate_escalation(queue, verdict, task_id, facts))
+            logger.warning(
+                'Filed EWA rate %s escalation %s; dispatch continues',
+                verdict.filing, esc_id,
+            )
+        except Exception:
+            logger.warning('Failed to file the EWA rate escalation', exc_info=True)
+
+    def _ewa_rate_escalation(
+        self,
+        queue: EscalationQueue,
+        verdict: TripVerdict,
+        task_id: str,
+        facts: EwaRateTripFacts,
+    ) -> Escalation:
+        streak = verdict.filing is TripFiling.STREAK
+        summary = _ewa_rate_trip_summary(facts)
+        share = facts['dominant_category']
+        detail = [
+            'The EWA of escalation submissions per done run reached its '
+            'threshold. Dispatch was NOT paused: the EWA no longer halts '
+            '(plans/scheduler-pause-halt-retirement-prd.md decision 1).',
+            '',
+            f"EWA: {facts['ewa']:.4f} (threshold {facts['threshold']:g})",
+            f"Step ratio: {facts['ratio']:.4f} = {facts['submissions_in_step']} "
+            f"submissions / max({facts['dones_in_window']} done runs, 1)",
+            f"Window: {facts['window_secs']:.0f}s",
+            'Dominant category: '
+            + ('none (empty window)' if share is None
+               else str(digest_mod.CategoryShare.from_facts(share))),
+        ]
+        if streak:
+            detail += [
+                '',
+                f'{verdict.suppressed_in_window} further trips inside the streak '
+                f'window were suppressed while the first {self._EWA_RATE_SENTINEL} '
+                'record stayed open: the trips kept coming.',
+            ]
+        detail += [
+            '',
+            'Resolving this record changes nothing about dispatch. Triage the '
+            'dominant category via get_pending_escalations.',
+        ]
+        return Escalation(
+            id=queue.make_id(task_id),
+            task_id=task_id,
+            agent_role=digest_mod.EWA_RATE_TRIP_ROLE,
+            severity='blocking',
+            category=self._EWA_RATE_CATEGORY,
+            summary=(f'streak: {summary}' if streak else summary)[:200],
+            detail='\n'.join(detail),
+            suggested_action='triage_escalation_storm',
+            level=1,
+            ewa_rate_trip=facts,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
 
     async def _block_and_escalate_external_dep(
         self,
@@ -15843,10 +15945,11 @@ class Harness:
             # branch.
             #
             # It used to sit after the rotation, which made it unreachable
-            # exactly when it matters most: once the EWA breaker halts
-            # dispatch the L1 queue drains, the precheck below starts
-            # returning False, and its `continue` returns to the loop top —
-            # never reaching the digest.  A paused fleet could therefore never
+            # exactly when it matters most: once a pause halts dispatch the
+            # L1 queue drains, the precheck below starts returning False, and
+            # its `continue` returns to the loop top — never reaching the
+            # digest.  While the EWA breaker still halted (until task 4687
+            # retired the halt), a fleet it had paused could therefore never
             # re-evaluate the EWA that paused it, which is why both 2026
             # paused windows produced zero digests.
             #
@@ -18968,8 +19071,8 @@ class Harness:
         Backs the ``resume_scheduler`` escalation MCP tool.  Mirrors
         ``force_unhalt_merge_queue``: a structured-return, audit-logged wrapper
         over the existing ``resume_scheduler()`` (which clears the in-memory
-        pause, resets the EWA if the trip was EWA-driven, clears the persisted
-        pause in runs.db, and emits ``scheduler_resumed``).
+        pause, clears the persisted pause in runs.db, and emits
+        ``scheduler_resumed``).
 
         Unlike resolving the scheduler-pause L1 (which now auto-resumes via
         ``_on_escalation_resolved``), this works even when the pause has no open
@@ -19152,11 +19255,8 @@ class Harness:
         2. If the class's policy persists, saves the hold via
            ``RunStore.save_scheduler_pause`` (best-effort) with its class and
            the live ``_ewa_value`` (task 4559).  The value is recorded for
-           EVERY class as operator evidence, never as a trip flag.  This write
-           is the trip-TIME snapshot; while an ewa_rate hold is HELD,
-           ``_maybe_write_digest`` step (13b) refreshes the same column so the
-           stored scalar tracks the decaying statistic.  For every other class
-           the snapshot written here is the forensic record and is never
+           EVERY class as operator evidence, never as a trip flag: the
+           snapshot written here is the forensic record and is never
            overwritten.
         3. Emits ``EventType.scheduler_paused`` with the reason and class
            (best-effort).
@@ -19167,13 +19267,13 @@ class Harness:
            after the runs.db row, so steps 1-5 run without yielding.
 
         ``file_escalation`` defaults True for every automatic trip (park-stop,
-        cost-ceiling, EWA, watcher) so an AFK operator is notified.  A *deliberate*
+        cost-ceiling, watcher) so an AFK operator is notified.  A *deliberate*
         operator halt (``force_halt_scheduler``) passes False: notifying the
         operator of their own action is noise, and worse — the auto-watcher /
         unblock-low-risk skill could resolve that L1 and silently undo the halt.
 
-        Called directly by sibling tasks (cost-ceiling 1323, EWA digest 1327)
-        and also wired as the callback for Scheduler's park-stop trip detector.
+        Called directly by sibling tasks (cost-ceiling 1323) and also wired as
+        the callback for Scheduler's park-stop trip detector.
 
         Race note: when this is invoked as the park-stop trip callback, the
         scheduler's synchronous latch has already set ``is_paused=True`` with
@@ -19212,7 +19312,7 @@ class Harness:
 
         # File an L1 so an AFK operator is actually notified (a WARNING log +
         # timeline event are invisible otherwise).  Covers park-stop and the
-        # sibling cost-ceiling / EWA / watcher halts — all route through here.
+        # sibling cost-ceiling / watcher halts — all route through here.
         # Deduped via has_open_l1.  Note: the park-stop latch (scheduler.py)
         # sets is_paused=True *before* this callback runs, so a was-paused
         # transition check would never fire — dedup must be queue-state based.
@@ -19229,26 +19329,13 @@ class Harness:
         1. Delegates to ``scheduler.resume()`` (idempotent).
         2. Clears persistence via ``RunStore.clear_scheduler_pause`` (best-effort).
         3. Emits ``EventType.scheduler_resumed`` (best-effort).
-        4. If the cleared hold's stored EWA was its predicate
-           (``STORED_EWA_PREDICATE_CLASSES``), resets
-           ``_ewa_value`` to 0.0 so the next digest step does not immediately
-           re-trigger a pause.  EWA decays naturally with alpha=0.3 (~N digests of
-           low ratio to fall back below threshold), but an operator-driven resume
-           signals that the situation is under control — a clean reset is less
-           surprising than watching the EWA trip instantly again.
-        5. Logs INFO.
-        6. Flushes scheduler_state.json (``_flush_scheduler_snapshot``) last,
-           after the runs.db clear, so steps 1-5 run without yielding.
+        4. Logs INFO.
+        5. Flushes scheduler_state.json (``_flush_scheduler_snapshot``) last,
+           after the runs.db clear, so steps 1-4 run without yielding.
         """
         # Snapshot the class BEFORE resume() clears it.
         prior_class = self.scheduler.pause_class
         self.scheduler.resume()
-        if prior_class in STORED_EWA_PREDICATE_CLASSES:
-            self._ewa_value = 0.0
-            logger.info(
-                'resume_scheduler: EWA value reset to 0.0 (prior pause class %s).',
-                prior_class,
-            )
         logger.info('Scheduler resumed.')
 
         if self._run_store:
@@ -19291,17 +19378,11 @@ class Harness:
         is alerted on startup.  Any failure is caught and logged but never
         blocks startup.
 
-        Restart-time predicate re-check (task 4559): the row's class policy
-        decides.  A class whose stored EWA is its predicate
-        (``PausePolicy.stored_ewa_is_predicate``) declines to RE-ASSERT a halt
-        whose stored EWA is below the current threshold (never an auto-resume
-        of a live pause), and only that class seeds its stored value into live
-        ``_ewa_value``; for every other class the value is forensic evidence,
-        reported on the event and WARNING but never seeded.  Every other class
-        re-asserts blind, as does a NULL stored value.  A NULL or unrecognised
-        stored class reads as operator and re-asserts (PRD open question 3).
-        A row whose class may no longer halt is declined the same way: the
-        scheduler refuses it, the row is cleared and the event says why.
+        Each class's policy decides through ``_reassert_restored_pause``: a
+        class that may no longer halt, such as a legacy ewa_rate row, is
+        declined and its row cleared, and a NULL or unrecognised stored class
+        reads as operator and re-asserts (PRD open question 3).  The stored
+        ``ewa_value`` is evidence only, reported on the event, never seeded.
         """
         if not self._run_store:
             return
@@ -19314,7 +19395,6 @@ class Harness:
                 pause_at = record.get('pause_at', '<unknown time>')
                 restored_from_run_id = record.get('set_by_run_id', '<unknown>')
                 pause_class = record['pause_class']
-                policy = policy_for(pause_class)
                 logger.warning(
                     'Scheduler pause persisted from prior run — restoring. '
                     'reason=%r  pause_class=%s  pause_at=%r  set_by_run_id=%r  '
@@ -19326,28 +19406,9 @@ class Harness:
                 )
                 ewa_value = record.get('ewa_value')
                 threshold = self.config.digest_ewa_threshold
-                # One policy test, two decisions — hoisted to a single local so
-                # the live-state restore and the halt re-assertion below can
-                # never drift apart (task 4559).
-                retests_stored_ewa = policy.stored_ewa_is_predicate
-
-                if retests_stored_ewa and ewa_value is not None:
-                    self._ewa_value = ewa_value
-
-                # A missing value is an unknowable predicate, so it re-asserts.
-                if retests_stored_ewa and ewa_value is not None and ewa_value < threshold:
-                    logger.warning(
-                        'Scheduler pause NOT re-asserted: persisted EWA %.4f is '
-                        'below the current threshold %.4f, so the stored trip '
-                        'predicate no longer holds. reason=%r  (task 4559)',
-                        ewa_value, threshold, reason,
-                    )
-                    reassert = False
-                    disposition = 'ewa below threshold — halt not re-asserted'
-                else:
-                    reassert, disposition = self._reassert_restored_pause(
-                        reason, pause_class,
-                    )
+                reassert, disposition = self._reassert_restored_pause(
+                    reason, pause_class,
+                )
 
                 if reassert:
                     # Stash the reason so run() can file the L1 escalation once
@@ -19413,7 +19474,7 @@ class Harness:
                 pause_class, reason,
             )
             return False, 'class may not halt — halt not re-asserted'
-        return True, 'predicate still holds or is not re-checkable'
+        return True, 'class may halt — re-asserted'
 
     # ------------------------------------------------------------------ #
     # Digest + EWA trip (task 1327)                                       #
@@ -19454,11 +19515,8 @@ class Harness:
             live counter), so that concurrent callbacks firing inside this
             function do not silently skip counted events, and persist the
             window end to runs.db digest_window (fail-open; task 8560).
-        13b. If an ewa_rate hold is currently HELD, refresh the persisted
-            ``scheduler_state.ewa_value`` so the stored scalar tracks the
-            decaying live statistic instead of freezing at the trip-time
-            snapshot (fail-open; see the inline note).
-        14. If tripped and not already paused, call pause_scheduler (post-write).
+        14. If tripped, file the ewa_rate_exceeded escalation (post-write);
+            never pause.
 
         Note on the two counters (task 4559): _escalation_event_count counts
         every escalation-lifecycle callback (submit AND resolve) and is the
@@ -19668,54 +19726,9 @@ class Harness:
                         exc_info=True,
                     )
 
-            # (13b) While a hold whose stored EWA is its predicate is HELD
-            # (STORED_EWA_PREDICATE_CLASSES), keep the persisted scalar
-            # tracking the live statistic (task 4559 amendment), so the
-            # restart-time re-test in _load_persisted_scheduler_pause can
-            # observe the decay instead of the frozen trip-time value.
-            #
-            # The class check below is only a PRE-FILTER: memory is first-wins
-            # while the row is last-wins, so they can disagree.  The enforcement
-            # point is refresh_scheduler_pause_ewa's WHERE pause_class clause.
-            # Best-effort: a persistence hiccup must never break the digest.
-            if (
-                self._run_store
-                and self.scheduler.pause_class in STORED_EWA_PREDICATE_CLASSES
-            ):
-                try:
-                    self._run_store.refresh_scheduler_pause_ewa(
-                        self.config.fused_memory.project_id,
-                        new_ewa,
-                    )
-                except Exception:
-                    logger.warning(
-                        '_maybe_write_digest: failed to refresh persisted EWA '
-                        'on the held pause row (fail-open)',
-                        exc_info=True,
-                    )
-
-            # (14) EWA trip: pause scheduler AFTER the digest is written so the
-            # markdown captures the trip-causing state.
-            #
-            # There is deliberately NO symmetric release edge here: a held
-            # ewa_trip_ halt is never lifted in-process, however far the
-            # statistic has decayed.  Today an ewa_trip_ halt is released only
-            # by an operator / auto-watcher resume, or by a RESTART, where
-            # _load_persisted_scheduler_pause re-tests the stored predicate and
-            # declines to re-assert it.  That asymmetry — a restart can release
-            # a decayed halt, a running process never does — is a known and
-            # filed gap, not an oversight: adding the release edge means
-            # deciding whether an EWA-tripped scheduler may auto-resume, which
-            # plans/stranding-remediation-scheduler-ergonomics-prd.md section 4
-            # excludes, task 2890 reserves for a human, and task 3328 carves
-            # out.  Owned by the follow-up filed from this task's amendment
-            # pass (agent-followup-4559-inprocess-ewa-release); do not add an
-            # auto-resume here without engaging those three first.
-            if tripped and not self.scheduler.is_paused:
-                await self.pause_scheduler(
-                    _ewa_trip_reason(new_ewa, escalation_stats.dominant_category()),
-                    PauseClass.EWA_RATE,
-                )
+            # (14) Escalate, never halt (PRD §6 invariant 1).
+            if tripped:
+                self._escalate_ewa_rate_trip(digest_mod.ewa_rate_trip_facts(inputs))
 
         except asyncio.CancelledError:
             raise
