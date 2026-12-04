@@ -52,7 +52,9 @@ from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 1
     CHECKPOINT_INTERVAL,
     collect_checkpoint_targets,
     periodic_checkpoint_loop,
+    recover_mem0_intents_at_startup,
     start_loop_lag_monitor,
+    start_mem0_retry_loop,
     thread_monitor_loop,
 )
 from fused_memory.server.boundary_guards import (  # noqa: E402  # debt: task 10130
@@ -85,19 +87,7 @@ if TYPE_CHECKING:
     from fused_memory.reconciliation.sqlite_watchdog import SqliteWatchdog
     from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer
     from fused_memory.server.topic_cluster_store import TopicClusterStore
-    from fused_memory.services.consolidation_ops import MemoryUpdater
-    from fused_memory.services.mem0_retry_backlog_alarm import Mem0RetryBacklogChecker
-    from fused_memory.services.mem0_write_retry import Mem0RetryRunner, OnMem0Landed
     from fused_memory.services.write_journal import WriteJournal
-
-    class _Mem0WriteDurabilityService(
-        Mem0RetryRunner, Mem0RetryBacklogChecker, MemoryUpdater, Protocol
-    ):
-        """What startup recovery, the Mem0 retry loop and their supersession landing hook read of the memory service."""
-
-        async def recover_mem0_intents(
-            self, *, on_landed: OnMem0Landed | None = None
-        ) -> object: ...
 
     class _FollowupHoldBackfiller(Protocol):
         """What the startup follow-up hold backfill calls on the task interceptor."""
@@ -642,7 +632,7 @@ async def run_server():
     # any writer runs; the journal is wired at construction. Idempotent — no
     # pending intents ⇒ no-op — so it is safe to run on every startup; a
     # partial dual write is thus never left SILENT.
-    await _recover_mem0_intents_at_startup(memory_service)
+    await recover_mem0_intents_at_startup(memory_service)
 
     # Must follow mem0 intent recovery, so no still-pending intent is pruned.
     _pruned = await prune_every_table_at_startup(write_journal, config.write_journal)
@@ -1152,7 +1142,7 @@ async def run_server():
     )
 
     await memory_service.start()
-    mem0_retry_task = _start_mem0_retry_loop(memory_service)
+    mem0_retry_task = start_mem0_retry_loop(memory_service)
 
     from fused_memory.services.falkor_server_alarm import start_falkor_server_alarm
 
@@ -1347,60 +1337,6 @@ async def run_server():
             curator_usage_gate=curator_usage_gate,
             recon_ledger=recon_ledger,
         )
-
-
-def _mark_supersedes_on_landing(memory_service: MemoryUpdater) -> OnMem0Landed:
-    """The hook every Mem0 re-issue path runs when it lands: mark the write's journaled supersedes.
-
-    Composed here because the service layer cannot import supersession_mark
-    without pulling server modules up into it.
-    """
-    from fused_memory.services.supersession_mark import mark_superseded_after_retry
-
-    return partial(mark_superseded_after_retry, memory_service)
-
-
-async def _recover_mem0_intents_at_startup(memory_service: _Mem0WriteDurabilityService) -> None:
-    summary = await memory_service.recover_mem0_intents(
-        on_landed=_mark_supersedes_on_landing(memory_service)
-    )
-    logger.info(f'mem0 intent recovery at startup: {summary}')
-
-
-def _start_mem0_retry_loop(memory_service: _Mem0WriteDurabilityService) -> asyncio.Task[None]:
-    """Spawn the Mem0 write retry pass and its backlog check on the service's own policy; RETURN one handle for teardown.
-
-    Each runs in its own loop, so a failing pass never skips the check.
-    """
-    from fused_memory.services.mem0_write_retry import run_periodic_mem0_retry
-
-    policy = memory_service.mem0_retry_policy
-
-    async def _run_both() -> None:
-        async with asyncio.TaskGroup() as loops:
-            loops.create_task(run_periodic_mem0_retry(
-                partial(
-                    memory_service.retry_due_mem0_intents,
-                    on_landed=_mark_supersedes_on_landing(memory_service),
-                ),
-                interval_seconds=policy.poll_interval_seconds,
-                what='retry pass',
-            ))
-            loops.create_task(run_periodic_mem0_retry(
-                memory_service.check_mem0_retry_backlog,
-                interval_seconds=policy.backlog_check_interval_seconds,
-                what='retry backlog check',
-            ))
-
-    task = asyncio.create_task(_run_both(), name='mem0_write_retry')
-    logger.info(
-        '  Mem0 write retry loop: every %.0fs, up to %d due intents per pass; '
-        'backlog age checked every %.0fs',
-        policy.poll_interval_seconds,
-        policy.batch_size,
-        policy.backlog_check_interval_seconds,
-    )
-    return task
 
 
 def _start_remint_sweep(
