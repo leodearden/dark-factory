@@ -894,6 +894,12 @@ class TestHandleAlreadyDoneReportAttribution:
         mark_done.assert_awaited_once()
         assert mark_done.await_args is not None
         assert mark_done.await_args.kwargs['sha'] == _AD_COMMIT
+        note = mark_done.await_args.kwargs['note']
+        assert note.startswith('architect-reported task already on main')
+        assert 'attributed by the delivered-checks differential' in note
+        assert 'cap-x' in note
+        assert 'accepted by the delivered-checks differential' not in note
+        assert 'survive' not in note
         assert queue.get_by_task('50') == []
 
     async def test_a_files_attributed_claim_whose_lines_were_rewritten_stamps_without_a_rescue_note(

@@ -1759,8 +1759,20 @@ class TestRescuedByDeliveredChecks:
     """
 
     def test_rescue_is_an_accept_with_a_confirmed_differential(self) -> None:
-        verdict = _accepted(delivered_checks_outcome='confirmed')
+        verdict = _accepted(survival_rejected=True, delivered_checks_outcome='confirmed')
         assert verdict.rescued_by_delivered_checks is True
+
+    def test_a_confirmed_differential_with_no_survival_rejection_is_not_a_rescue(
+        self,
+    ) -> None:
+        """A differential that ATTRIBUTED a commit overturned no survival reject."""
+        note = 'architect-reported task already on main'
+        verdict = _accepted(
+            delivered_checks_outcome='confirmed', delivered_checks_legs=_RESCUE_LEGS,
+        )
+
+        assert verdict.rescued_by_delivered_checks is False
+        assert 'do not survive' not in found_on_main_note(note, verdict)
 
     def test_a_fully_guarded_accept_is_not_a_rescue(self) -> None:
         assert _accepted().rescued_by_delivered_checks is False
@@ -1788,6 +1800,7 @@ class TestRescuedByDeliveredChecks:
     def test_note_discloses_the_confirmed_checks_of_a_rescue(self) -> None:
         note = 'already-landed gate: citation on main'
         verdict = _accepted(
+            survival_rejected=True,
             delivered_checks_outcome='confirmed', delivered_checks_legs=_RESCUE_LEGS,
         )
 
@@ -1801,7 +1814,10 @@ class TestRescuedByDeliveredChecks:
     def test_a_rescue_whose_probe_names_no_confirmed_check_still_reads_complete(
         self,
     ) -> None:
-        verdict = _accepted(delivered_checks_outcome='confirmed', delivered_checks_legs=[])
+        verdict = _accepted(
+            survival_rejected=True, delivered_checks_outcome='confirmed',
+            delivered_checks_legs=[],
+        )
 
         disclosed = found_on_main_note('note', verdict)
 
@@ -1828,6 +1844,26 @@ class TestRescuedByDeliveredChecks:
 
         assert verdict.accepted is True
         assert verdict.rescued_by_delivered_checks is True
+
+    @pytest.mark.asyncio
+    async def test_a_rescue_whose_divergence_probe_failed_still_reads_as_rescued(
+        self,
+    ) -> None:
+        """The survival rejection is recorded even when its diagnostics fail."""
+        sha = 'c' * 40
+        git_ops = _git_ops(citation=None, is_ancestor_map={}, effect_present=False)
+        git_ops.describe_commit_effect_in_main = AsyncMock(side_effect=RuntimeError('boom'))
+        with patch('orchestrator.delivered_checks.run_delivered_check', differential_confirms):
+            verdict = await validate_landing_evidence(
+                git_ops, '42', 'task/42', branch_tip_sha=None, candidate_sha=sha,
+                delivered_checks=[
+                    {'name': 'cap-x', 'kind': 'grep', 'pattern': 'P', 'expect': 'present'},
+                ], checks_enabled=True,
+            )
+
+        assert verdict.accepted is True
+        assert verdict.rescued_by_delivered_checks is True
+        assert 'effect_probe_error' in verdict.probe
 
 
 def _unattributed(**probe: Any) -> LandingVerdict:
@@ -2945,6 +2981,36 @@ class TestValidateReportedLanding:
         ]
         git_ops.get_merge_commit_diff_files.assert_not_awaited()
         git_ops.commit_effect_present_in_main.assert_not_awaited()
+
+    async def test_a_checks_attributed_accept_is_not_a_rescue_and_its_note_says_so(
+        self,
+    ) -> None:
+        """The differential ATTRIBUTED the commit; patch-id judged the landing.
+
+        Nothing measured line survival, so the done note must not claim it.
+        """
+        git_ops = self._ops()
+        stub, _calls = self._made_true_by_the_commit()
+
+        with patch('orchestrator.delivered_checks.run_delivered_check', stub):
+            verdict = await self._validate(
+                git_ops, declared_files=[], delivered_checks=[_grep_check()],
+            )
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.probe['attribution_basis'] == 'delivered_checks'
+        assert verdict.rescued_by_delivered_checks is False
+
+        input_note = 'architect-reported task already on main'
+        note = found_on_main_note(input_note, verdict)
+
+        assert note.startswith(input_note)
+        assert 'attributed by the delivered-checks differential' in note
+        assert 'cap-x' in note
+        assert 'patch-id' in note
+        assert 'accepted by the delivered-checks differential' not in note
+        assert 'survive' not in note
 
     async def test_a_declared_check_already_true_before_the_commit_rejects(
         self,
