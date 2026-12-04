@@ -7,6 +7,7 @@ recording keys a test by: OPERATIONS.md § "Per-test recordings".
 """
 from __future__ import annotations
 
+import ast
 import builtins
 import functools
 import importlib.util
@@ -231,6 +232,7 @@ class _VerifyCachePlugin:
         self._bound: set[int] = set()
         self._scope: ObservationScope | None = None
         self._observation: _ItemObservation | None = None
+        self._collection = _ItemObservation()
         self._recorder = None if modes.record_dir is None else _Recorder(modes.record_dir, self._environment_roots)
 
     @pytest.fixture(scope='session', autouse=True)
@@ -243,6 +245,25 @@ class _VerifyCachePlugin:
             tracked=_tracked_paths(REPO_ROOT),
         )
         return self._scope
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_collection(self, session: pytest.Session) -> Generator[None, object, object]:
+        """In record mode, observe collection: what test modules and conftests
+        read or spawn at import belongs to the session, never to one test, so it
+        is recorded and never enforced."""
+        if self._recorder is None:
+            return (yield)
+        self._observation = self._collection
+        saved = _install_patches(self)
+        try:
+            return (yield)
+        finally:
+            _restore_patches(saved)
+            self._observation = None
+
+    def pytest_collection_finish(self, session: pytest.Session) -> None:
+        if self._recorder is not None:
+            self._recorder.note_collected(session.items)
 
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_protocol(
@@ -282,7 +303,7 @@ class _VerifyCachePlugin:
 
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
         if self._recorder is not None:
-            self._recorder.finish(session.config)
+            self._recorder.finish(session.config, self._scope, self._collection)
 
     def note_read(self, frame: FrameType | None, path: Any, *, base: str | None = None) -> None:
         if not self._watching(frame):
@@ -332,8 +353,10 @@ class _ItemRecord:
 class _Recorder:
     """Per-test coverage contexts and item records, written as this process's
     shard when the session ends. Coverage runs from interpreter startup
-    (COVERAGE_ENV), so it has seen every import before the first item; an xdist
-    controller adopts its own but runs no item, so it writes nothing."""
+    (COVERAGE_ENV), so whatever ran outside every test (conftest loading,
+    configure hooks, collection) is the empty context: the session's inputs. An
+    xdist controller adopts its own coverage but runs no item, so it writes
+    nothing."""
 
     def __init__(self, record_dir: Path, environment_roots: tuple[Path, ...]) -> None:
         self._record_dir = record_dir
@@ -341,6 +364,13 @@ class _Recorder:
         self._coverage = _startup_coverage()
         self._conftests: tuple[tuple[str, str], ...] | None = None
         self._records: list[_ItemRecord] = []
+        self._collected: frozenset[str] = frozenset()
+
+    def note_collected(self, items: Sequence[pytest.Item]) -> None:
+        """Remember the collected test modules, which recordings pin by oid."""
+        self._collected = frozenset(
+            relpath for item in items if (relpath := _repo_relative(os.path.realpath(item.path))) is not None
+        )
 
     def enter(self, item: pytest.Item) -> None:
         self._coverage.switch_context(repo_nodeid(item))
@@ -351,12 +381,16 @@ class _Recorder:
         if test_file is not None:
             self._records.append(_item_record(item, test_file, self._conftest_chain(item), observation))
 
-    def finish(self, config: pytest.Config) -> None:
+    def finish(self, config: pytest.Config, scope: ObservationScope | None, collection: _ItemObservation) -> None:
         self._coverage.stop()
         if not self._records:
             return
-        covered = _covered_by_context(self._coverage, self._environment_roots)
-        document = shard_document(self._records, covered, _session_reads(config))
+        split = _coverage_split(self._coverage, self._environment_roots)
+        if scope is None:
+            session = _SessionInputs(_root_session_reads(config), (), (_UNSCOPED_SESSION,))
+        else:
+            session = _session_inputs(config, scope, split, collection.close_phase('collection', scope), self._collected)
+        document = shard_document(self._records, split.by_context, session)
         worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
         _write_atomically(self._record_dir / f'shard-{worker}-{os.getpid()}.json', document)
 
@@ -373,15 +407,29 @@ def repo_nodeid(item: pytest.Item) -> str:
     return item.nodeid if rootpath in (None, '.') else f'{rootpath}/{item.nodeid}'
 
 
+@dataclass(frozen=True)
+class _SessionInputs:
+    """What every test of a shard depends on: files keyed by oid (reads),
+    modules keyed by import print (import_time), and unkeyable accesses no
+    single test owns."""
+
+    reads: tuple[str, ...]
+    import_time: tuple[str, ...]
+    unkeyable: tuple[str, ...]
+
+
+_UNSCOPED_SESSION = 'no test of this session reached its fixtures, so its session inputs were never classified'
+
+
 def shard_document(
-    records: Sequence[_ItemRecord], covered: Mapping[str, set[str]], session_reads: Sequence[str],
+    records: Sequence[_ItemRecord], covered: Mapping[str, Collection[str]], session: _SessionInputs,
 ) -> dict[str, Any]:
     """The one shape of a shard; verify_cache/recording.py::read_shards parses it."""
     return {
         'format': SHARD_FORMAT,
-        'session_reads': list(session_reads),
-        'import_time': [],
-        'session_unkeyable': [],
+        'session_reads': list(session.reads),
+        'import_time': list(session.import_time),
+        'session_unkeyable': list(session.unkeyable),
         'tests': [
             {
                 'nodeid': record.nodeid,
@@ -442,21 +490,85 @@ def _startup_coverage() -> coverage.Coverage:
     return measured
 
 
-def _covered_by_context(measured: coverage.Coverage, environment_roots: tuple[Path, ...]) -> dict[str, set[str]]:
-    """The repository files each context executed a line of, outside every
-    environment root (redundant with the rc's .venv omit)."""
+@dataclass(frozen=True)
+class _CoverageSplit:
+    """The repository files each non-empty context ran a line of, and the lines
+    each repository file ran under the empty context, outside every test."""
+
+    by_context: Mapping[str, frozenset[str]]
+    session_lines: Mapping[str, frozenset[int]]
+
+
+def _coverage_split(measured: coverage.Coverage, environment_roots: tuple[Path, ...]) -> _CoverageSplit:
+    """*measured*'s line data split by context, over repository files outside
+    every environment root (redundant with the rc's .venv omit)."""
     data = measured.get_data()
-    covered: dict[str, set[str]] = {}
+    by_context: dict[str, set[str]] = {}
+    session_lines: dict[str, set[int]] = {}
     for filename in data.measured_files():
         path = os.path.normpath(filename)
         relpath = _repo_relative(path)
         if relpath is None or any(_under(path, root) for root in environment_roots):
             continue
-        for contexts in data.contexts_by_lineno(filename).values():
+        for lineno, contexts in data.contexts_by_lineno(filename).items():
             for context in contexts:
                 if context:
-                    covered.setdefault(context, set()).add(relpath)
-    return covered
+                    by_context.setdefault(context, set()).add(relpath)
+                else:
+                    session_lines.setdefault(relpath, set()).add(lineno)
+    return _CoverageSplit(
+        {context: frozenset(files) for context, files in by_context.items()},
+        {relpath: frozenset(lines) for relpath, lines in session_lines.items()},
+    )
+
+
+def _session_inputs(
+    config: pytest.Config,
+    scope: ObservationScope,
+    split: _CoverageSplit,
+    collection: Sequence[Access],
+    collected: frozenset[str],
+) -> _SessionInputs:
+    """The session's inputs. Read: the root modules and ini file, collection's
+    repository reads, and each file a function body of which ran outside every
+    test. Imported: each repository file that ran a line outside every test or
+    backs a module in sys.modules (the redundant check, for import routes
+    coverage gives a test), less the collected test modules; a tracked one is
+    keyed by import print, an untracked one is unkeyable, as is each unkeyable
+    access at collection."""
+    imported = (set(split.session_lines) | _imported_repo_files(scope.environment_roots)) - collected
+    bodies_ran = {
+        relpath for relpath, lines in split.session_lines.items()
+        if _ran_a_function_body(scope.repo_root / relpath, lines)
+    }
+    collection_reads = {access.repo_path for access in collection if access.repo_path is not None}
+    unkeyable = {access.describe() for access in collection if access.read_class is ReadClass.UNKEYABLE}
+    unkeyable.update(f'import of untracked repository file {relpath}' for relpath in imported - scope.tracked)
+    return _SessionInputs(
+        reads=tuple(sorted({*_root_session_reads(config), *collection_reads, *bodies_ran})),
+        import_time=tuple(sorted(imported & scope.tracked)),
+        unkeyable=tuple(sorted(unkeyable)),
+    )
+
+
+def _ran_a_function_body(path: Path, lines: frozenset[int]) -> bool:
+    """Whether *lines* of *path* meet a function body; any line counts when *path* does not parse."""
+    body_lines = _function_body_lines(path)
+    return body_lines is None or not body_lines.isdisjoint(lines)
+
+
+def _function_body_lines(path: Path) -> frozenset[int] | None:
+    """Every line from the first to the last statement of each function in the
+    Python source at *path*; None when it does not read or parse."""
+    try:
+        tree = ast.parse(path.read_bytes())
+    except (OSError, SyntaxError, ValueError):
+        return None
+    return frozenset(
+        line
+        for node in ast.walk(tree) if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+        for line in range(node.body[0].lineno, (node.body[-1].end_lineno or node.body[-1].lineno) + 1)
+    )
 
 
 def _loaded_conftests(config: pytest.Config) -> tuple[tuple[str, str], ...]:
@@ -473,19 +585,32 @@ def _loaded_conftests(config: pytest.Config) -> tuple[tuple[str, str], ...]:
     return tuple(found)
 
 
-def _session_reads(config: pytest.Config) -> tuple[str, ...]:
-    """Files every test of the session depends on: the modules loaded straight
-    from the repository root (root plugins, the root conftest) and the ini file."""
+def _root_session_reads(config: pytest.Config) -> tuple[str, ...]:
+    """The modules loaded straight from the repository root (root plugins, the
+    root conftest) and the ini file."""
     root = os.fspath(REPO_ROOT)
-    module_files = {
-        os.path.realpath(filename)
-        for module in list(sys.modules.values())
-        if isinstance(module, ModuleType) and isinstance(filename := getattr(module, '__file__', None), str)
-    }
-    reads = {path for path in module_files if os.path.dirname(path) == root}
+    reads = {path for path in _module_files() if os.path.dirname(path) == root}
     if config.inipath is not None:
         reads.add(os.path.realpath(config.inipath))
     return tuple(sorted(relpath for path in reads if (relpath := _repo_relative(path)) is not None))
+
+
+def _imported_repo_files(environment_roots: tuple[Path, ...]) -> frozenset[str]:
+    """The repository ``.py`` files backing a module in sys.modules, outside every environment root."""
+    return frozenset(
+        relpath for path in _module_files()
+        if path.endswith('.py') and (relpath := _repo_relative(path)) is not None
+        and not any(_under(path, root) for root in environment_roots)
+    )
+
+
+def _module_files() -> frozenset[str]:
+    """The real path of the file behind each module in sys.modules that has one."""
+    return frozenset(
+        os.path.realpath(filename)
+        for module in list(sys.modules.values())
+        if isinstance(module, ModuleType) and isinstance(filename := getattr(module, '__file__', None), str)
+    )
 
 
 def _write_atomically(path: Path, document: Mapping[str, Any]) -> None:
