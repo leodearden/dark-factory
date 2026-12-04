@@ -44,6 +44,16 @@ from fused_memory.services.read_rollup import (
     READ_OP_COUNTS_SCHEMA_SQL,
     keeps_read_row,
 )
+from fused_memory.services.rejected_writes import (
+    INSERT_REJECTED_WRITE_SQL,
+    REJECTED_WRITES_SCHEMA_SQL,
+    RejectedWrite,
+    RejectingGate,
+    count_rejected_writes_by_gate_query,
+    decode_rejected_write,
+    encode_rejected_write,
+    select_rejected_writes_query,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -552,6 +562,7 @@ class WriteJournal:
         async with self._access.write() as db:
             await db.executescript(SCHEMA_SQL)
             await db.executescript(READ_OP_COUNTS_SCHEMA_SQL)
+            await db.executescript(REJECTED_WRITES_SCHEMA_SQL)
         await self._migrate()
         logger.info(f'Write journal initialized at {db_path}')
 
@@ -1285,6 +1296,43 @@ class WriteJournal:
             'GROUP BY status ORDER BY status',
             (_schedule_timestamp(since),),
         )
+        return {row[0]: row[1] for row in rows}
+
+    # ------------------------------------------------------------------
+    # rejected_writes: add_memory writes a gate refused (task 4870)
+    # ------------------------------------------------------------------
+
+    async def log_rejected_write(self, rejected: RejectedWrite) -> None:
+        """Record one refused add_memory write, with its full content, metadata and scope.
+
+        Fire-and-forget, like :meth:`log_mem0_intent`: logs at ERROR, naming the
+        gate, and never raises.
+        """
+        try:
+            row = encode_rejected_write(rejected, recorded_at=datetime.now(UTC))
+            async with self._require_access().write() as db:
+                await db.execute(INSERT_REJECTED_WRITE_SQL, row)
+        except Exception as e:
+            logger.error(f'Failed to log rejected_write from gate {rejected.gate.value}: {e}')
+
+    async def get_rejected_writes(
+        self,
+        *,
+        since: datetime,
+        until: datetime | None = None,
+        gate: RejectingGate | None = None,
+    ) -> list[dict]:
+        """Return the refused writes recorded in ``[since, until)``, oldest first, JSON columns decoded."""
+        sql, params = select_rejected_writes_query(since=since, until=until, gate=gate)
+        rows = await self._require_access().read_all(sql, params)
+        return [decode_rejected_write(row) for row in rows]
+
+    async def count_rejected_writes_by_gate(
+        self, *, since: datetime, until: datetime | None = None
+    ) -> dict[str, int]:
+        """Count the refused writes recorded in ``[since, until)``, keyed by gate in sorted order."""
+        sql, params = count_rejected_writes_by_gate_query(since=since, until=until)
+        rows = await self._require_access().read_all(sql, params)
         return {row[0]: row[1] for row in rows}
 
     async def record_terminal_outcome(
