@@ -612,6 +612,25 @@ alone, and escalate. Full rule and cross-links: `docs/task-authoring.md`,
 section "In-place memory amendments are not task-agent work".
 """
 
+# fused-memory/tests/test_memory_instructions_caller_params_pinning.py ties these names to the live read-tool signatures.
+MEMORY_READ_INSTRUCTIONS = """
+### Reading memories (`search`, `get_entity`)
+
+Use when you need context not in your briefing:
+- Before making assumptions about conventions or patterns
+- When encountering unfamiliar code or entities
+- When you need context about prior decisions
+
+Parameters:
+- `project_id`: Use the project_id from your Agent Identity section (required by both `search` and `get_entity`)
+- `caller_agent_id`: Use the agent_id from your Agent Identity section
+- `caller_task_id`: Use your task id from the Agent Identity section
+
+The two `caller_*` ids record WHO IS ASKING so a read can be attributed. They are NOT the
+`agent_id` parameter, which is a FILTER restricting results to one authoring
+agent — passing your own id there would hide everyone else's memories from you.
+"""
+
 # fused-memory/tests/test_referent_declaration_examples.py executes the `entities=`
 # example below against the live gate.
 _MEMORY_INSTRUCTIONS = """
@@ -641,22 +660,7 @@ Parameters:
   `add_memory(content="Task 3127's retry loop swallows the timeout", category="procedural_knowledge", project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127}])`
 
 Write immediately when you discover something — don't batch until the end.
-""" + MEMORY_AMEND_ROUTING_RULE + """
-### Reading memories (`search`, `get_entity`)
-
-Use when you need context not in your briefing:
-- Before making assumptions about conventions or patterns
-- When encountering unfamiliar code or entities
-- When you need context about prior decisions
-
-Parameters:
-- `caller_agent_id`: Use the agent_id from your Agent Identity section
-- `caller_task_id`: Use your task id from the Agent Identity section
-
-These two record WHO IS ASKING so a read can be attributed. They are NOT the
-`agent_id` parameter, which is a FILTER restricting results to one authoring
-agent — passing your own id there would hide everyone else's memories from you.
-""" + METADATA_VOCABULARY_INSTRUCTIONS
+""" + MEMORY_AMEND_ROUTING_RULE + MEMORY_READ_INSTRUCTIONS + METADATA_VOCABULARY_INSTRUCTIONS
 
 # The canonical staging command that every role's "## CRITICAL: Git Staging
 # Rules" section (implementer, debugger, merger, steward, simple_task) must
