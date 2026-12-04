@@ -22,7 +22,7 @@ from pathlib import Path
 from shared.junit_cases import CaseTimingTable
 from shared.testing_ceiling_anchors import evidence_floor_secs, registered_anchors
 
-__all__ = ['JunitReportRef', 'LegCaseTimings', 'case_timings_of']
+__all__ = ['JunitReportRef', 'LegCaseTimings', 'case_timings_from_wire', 'case_timings_of']
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +79,22 @@ def case_timings_of(reports: Iterable[JunitReportRef]) -> tuple[LegCaseTimings, 
         if (table := _projected(report.path, floor)) is not None
     ]
     return tuple(timings) or None
+
+
+def case_timings_from_wire(raw: object) -> tuple[LegCaseTimings, ...] | None:
+    """The timings *raw* encodes; None, with one warning, when it is malformed.
+
+    Never raises: a raise out of ``verify_runner.result_from_dict`` becomes a
+    ``RunnerUnavailable`` and costs a whole local re-verify, which a bad
+    timings payload is not worth (``flake_ledger.flake_suppression_from_wire``'s rule).
+    """
+    try:
+        if not isinstance(raw, list):
+            raise TypeError(f'expected a list of leg timings, got {raw!r}')
+        return tuple(LegCaseTimings.from_wire(leg) for leg in raw)
+    except (TypeError, ValueError) as exc:
+        logger.warning('leg_timings: dropped malformed case_timings from the wire: %s: %s', type(exc).__name__, exc)
+        return None
 
 
 def _projected(path: Path, floor_secs: float) -> CaseTimingTable | None:

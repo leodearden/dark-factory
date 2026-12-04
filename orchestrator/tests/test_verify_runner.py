@@ -1623,7 +1623,8 @@ def test_case_timings_cross_the_wire_typed():
     received = result_from_json(result_to_json(sent))
 
     assert received.case_timings == sent.case_timings
-    (leg,) = received.case_timings or ()
+    assert received.case_timings is not None
+    (leg,) = received.case_timings
     assert isinstance(leg, LegCaseTimings)
     assert isinstance(leg.table, CaseTimingTable)
     (case,) = leg.table.cases

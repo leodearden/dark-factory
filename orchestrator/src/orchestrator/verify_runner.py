@@ -67,6 +67,7 @@ from orchestrator import flake_ledger, verify
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.event_store import EventType
+from orchestrator.leg_timings import case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.remote_gate import (
@@ -554,6 +555,9 @@ def result_from_dict(d: dict) -> VerifyResult:
         raw_report = d.get('cache_report')
         if raw_report is not None:
             d = {**d, 'cache_report': cache_report_from_wire(raw_report)}
+        raw_timings = d.get('case_timings')
+        if raw_timings is not None:
+            d = {**d, 'case_timings': case_timings_from_wire(raw_timings)}
     return VerifyResult(**d)
 
 
@@ -743,7 +747,9 @@ async def run_merge_verify_on_worktree(
         # dispatcher shipped, and reports its units for the dispatcher to record (A5).
         verify_cache=await CacheAccess.on_runner(spec.verify_cache),
     )
-    return with_cache_report(await runner.run_merge_verify(merge_sha, spec))
+    result = with_cache_report(await runner.run_merge_verify(merge_sha, spec))
+    # The reports live in merge_wt, which the CLI reaps after this returns.
+    return dataclasses.replace(result, case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports))
 
 
 def _spec_field_overrides(spec: MergeVerifySpec, config: OrchestratorConfig) -> dict[str, Any]:
@@ -1039,6 +1045,7 @@ class LocalRunner:
                 units=scoped.units,
                 cache_record=scoped.cache_record,
                 cache_mode=scoped.cache_mode,
+                junit_reports=scoped.junit_reports,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):
