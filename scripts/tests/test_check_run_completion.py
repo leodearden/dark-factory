@@ -4,7 +4,6 @@ selection over the real find_tasks_by_metadata tool, the predicate CLI and the
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import itertools
 import json
@@ -12,21 +11,16 @@ import math
 import os
 import subprocess
 import sys
-import threading
-from collections.abc import Callable, Coroutine, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeVar
-from unittest.mock import AsyncMock
+from typing import Any
 
 import check_run_completion as crc
 import pytest
 from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
-from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
-from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.event_buffer import EventBuffer
-from fused_memory.server.tools import RESULT_BYTE_BUDGET, create_mcp_server
+from fused_memory.server.tools import RESULT_BYTE_BUDGET
+from real_task_store import FixtureStore
 from shared.mcp_session import McpCallError, McpFailureKind
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer
 from shared.testing_sockets import refused_port
@@ -37,9 +31,6 @@ pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.med
 RUN = 'review-dark_factory-20261109-1'
 OTHER_RUN = 'hotspot-survey-dark_factory-20261101-1'
 LOOKUP = 'find_tasks_by_metadata'
-_LOOP_TIMEOUT_SECS = 60
-
-_T = TypeVar('_T')
 CallTool = Callable[[str, Mapping[str, Any]], Mapping[str, Any]]
 
 
@@ -244,84 +235,13 @@ def test_an_empty_verdict_can_never_pass():
 # ── The real store: SqliteTaskBackend behind the real fused-memory tools ──
 
 
-def _git_root(path: Path) -> str:
-    path.mkdir(parents=True)
-    subprocess.run(['git', 'init', '-q', str(path)], check=True, capture_output=True)
-    return str(path.resolve())
-
-
-class FixtureStore:
-    """A real task store served by the real MCP tool functions, driven synchronously.
-
-    SqliteTaskBackend is aiosqlite-backed, so every coroutine runs on one loop,
-    owned by a daemon thread; ``call_tool`` is safe from any thread.
-    """
-
-    def __init__(self, tmp_path: Path) -> None:
-        self._tmp_path = tmp_path
-        self.root = _git_root(tmp_path / 'project')
-        self._seeded = 0
-        self._loop = asyncio.new_event_loop()
-        self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
-        self._thread.start()
-        self._backend, self._interceptor, self._server = self._run(self._build())
-
-    def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
-        return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=_LOOP_TIMEOUT_SECS)
-
-    async def _build(self):
-        backend = SqliteTaskBackend(TaskmasterConfig(project_root=self.root))
-        await backend.start()
-        interceptor = TaskInterceptor(backend, None, EventBuffer(db_path=None))
-        return backend, interceptor, create_mcp_server(AsyncMock(), task_interceptor=interceptor)
-
-    def seed(
-        self,
-        *,
-        priority: str | None = None,
-        status: str = 'pending',
-        metadata: Mapping[str, Any] | None = None,
-        root: str | None = None,
-    ) -> int:
-        self._seeded += 1
-        added = self._run(self._backend.add_task(
-            project_root=root or self.root,
-            title=f'fixture task {self._seeded}',
-            description=f'seeded completion fixture task {self._seeded}',
-            priority=priority,
-            status=status,
-            metadata=json.dumps(dict(metadata)) if metadata is not None else None,
-        ))
-        return int(added['id'])
-
-    def seed_run(self, run_id: str, *spec: tuple[str | None, str], root: str | None = None) -> list[int]:
-        return [
-            self.seed(priority=priority, status=status, metadata={crc.FINDING_RUN_KEY: run_id}, root=root)
-            for priority, status in spec
-        ]
-
-    def another_root(self, name: str) -> str:
-        """A second project served by the same backend and tools, as one fused-memory serves many."""
-        return _git_root(self._tmp_path / name)
-
-    def call_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        answer = self._run(self._server.call_tool(name, dict(arguments)))
-        assert isinstance(answer, tuple) and len(answer) == 2
-        structured = answer[1]
-        assert isinstance(structured, dict)
-        return structured
-
-    async def _shutdown(self) -> None:
-        await self._interceptor.close()
-        await self._backend.close()
-
-    def close(self) -> None:
-        try:
-            self._run(self._shutdown())
-        finally:
-            self._loop.call_soon_threadsafe(self._loop.stop)
-            self._thread.join(timeout=_LOOP_TIMEOUT_SECS)
-            self._loop.close()
+def seed_run(
+    store: FixtureStore, run_id: str, *spec: tuple[str | None, str], root: str | None = None,
+) -> list[int]:
+    return [
+        store.seed(priority=priority, status=status, metadata={crc.FINDING_RUN_KEY: run_id}, root=root)
+        for priority, status in spec
+    ]
 
 
 @pytest.fixture
@@ -375,7 +295,7 @@ def test_run_tasks_selects_every_status_of_the_run_and_nothing_else(store):
 
 
 def test_run_tasks_sends_the_presence_query_for_the_run(store):
-    store.seed_run(RUN, ('high', 'pending'))
+    seed_run(store, RUN, ('high', 'pending'))
     calls = recording(store.call_tool)
 
     crc.run_tasks(store.root, RUN, call_tool=calls)
@@ -386,7 +306,7 @@ def test_run_tasks_sends_the_presence_query_for_the_run(store):
 
 
 def test_run_tasks_pages_by_the_returned_count(store):
-    seeded = store.seed_run(RUN, *[('low', 'pending')] * 150)
+    seeded = seed_run(store, RUN, *[('low', 'pending')] * 150)
     calls = recording(store.call_tool)
 
     selection = crc.run_tasks(store.root, RUN, call_tool=calls)
@@ -396,7 +316,7 @@ def test_run_tasks_pages_by_the_returned_count(store):
 
 
 def test_run_tasks_sends_a_relative_root_absolute(store, monkeypatch):
-    store.seed_run(RUN, ('high', 'pending'))
+    seed_run(store, RUN, ('high', 'pending'))
     monkeypatch.chdir(Path(store.root).parent)
     calls = recording(store.call_tool)
 
@@ -416,7 +336,7 @@ def test_tasks_with_key_is_zero_when_no_task_carries_the_key(store):
 
 
 def test_tasks_with_key_counts_a_live_key_the_run_does_not_match(store):
-    store.seed_run(OTHER_RUN, ('high', 'pending'), ('low', 'done'))
+    seed_run(store, OTHER_RUN, ('high', 'pending'), ('low', 'done'))
 
     selection = crc.run_tasks(store.root, RUN, call_tool=store.call_tool)
 
@@ -490,7 +410,7 @@ def test_every_lookup_failure_is_a_lookup_failed():
 
 
 def test_the_default_binding_posts_to_the_configured_url(store, monkeypatch):
-    seeded = store.seed_run(RUN, ('high', 'pending'), ('low', 'done'))
+    seeded = seed_run(store, RUN, ('high', 'pending'), ('low', 'done'))
 
     with StubMcpServer(stateful=False, tools=store.call_tool) as stub:
         monkeypatch.setenv('FUSED_MEMORY_MCP_URL', stub.url)
@@ -595,7 +515,7 @@ def _assert_could_not_check(run: ScriptRun, code: str) -> None:
 
 
 def test_boundary_row_1_exits_tempfail_with_the_verdict_as_the_last_line(store):
-    store.seed_run(RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
+    seed_run(store, RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
 
     run = check(store)
 
@@ -606,7 +526,7 @@ def test_boundary_row_1_exits_tempfail_with_the_verdict_as_the_last_line(store):
 
 
 def test_boundary_row_11_exits_zero(store):
-    store.seed_run(RUN, ('critical', 'done'), ('high', 'done'), ('high', 'pending'))
+    seed_run(store, RUN, ('critical', 'done'), ('high', 'done'), ('high', 'pending'))
 
     run = check(store)
 
@@ -616,7 +536,7 @@ def test_boundary_row_11_exits_zero(store):
 
 
 def test_an_unknown_run_on_a_live_key_is_an_empty_run(store):
-    store.seed_run(OTHER_RUN, ('high', 'pending'), ('low', 'done'))
+    seed_run(store, OTHER_RUN, ('high', 'pending'), ('low', 'done'))
 
     run = check(store)
 
@@ -643,7 +563,7 @@ def test_a_project_where_no_task_carries_the_key_says_so(store):
 
 
 def test_an_unknown_priority_could_not_be_checked(store):
-    store.seed_run(RUN, ('high', 'done'))
+    seed_run(store, RUN, ('high', 'done'))
     urgent = store.seed(priority='urgent', metadata={'x_finding_run': RUN})
 
     run = check(store)
@@ -685,7 +605,7 @@ def test_a_tool_refused_over_the_wire_is_a_tool_error_not_an_unreachable_store(t
 
 
 def test_an_all_cancelled_run_passes_vacuously_on_the_cli(store):
-    store.seed_run(RUN, ('high', 'cancelled'), ('low', 'cancelled'))
+    seed_run(store, RUN, ('high', 'cancelled'), ('low', 'cancelled'))
 
     run = check(store)
 
@@ -870,7 +790,7 @@ def test_a_project_whose_chains_all_closed_says_none_is_open(store):
 
 
 def test_an_open_chain_reports_its_gates_and_the_live_share(store):
-    store.seed_run(RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
+    seed_run(store, RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
     chain = seed_chain(store, streak=2)
 
     checked = check(store)
@@ -888,7 +808,7 @@ def test_an_open_chain_reports_its_gates_and_the_live_share(store):
 
 
 def test_the_json_report_carries_the_check_mode_verdict(store):
-    store.seed_run(RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
+    seed_run(store, RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
     chain = seed_chain(store, streak=2)
 
     checked = check(store)
@@ -908,7 +828,7 @@ def test_the_json_report_carries_the_check_mode_verdict(store):
 
 
 def test_a_passed_gate_under_a_blocked_human_gate_still_reports_its_share(store):
-    store.seed_run(RUN, ('high', 'done'), ('medium', 'done'), ('low', 'pending'))
+    seed_run(store, RUN, ('high', 'done'), ('medium', 'done'), ('low', 'pending'))
     chain = seed_chain(store, gate_status='done', human_status='blocked')
 
     checked = check(store)
@@ -927,7 +847,7 @@ def test_a_passed_gate_under_a_blocked_human_gate_still_reports_its_share(store)
 
 
 def test_the_threshold_is_read_back_from_the_gates_own_args(store):
-    store.seed_run(RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
+    seed_run(store, RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
     seed_chain(store, threshold='0.55')
 
     reported = _only_chain(pending_json(store, store.root))
@@ -938,7 +858,7 @@ def test_the_threshold_is_read_back_from_the_gates_own_args(store):
 
 
 def test_a_superseded_chain_is_not_open(store):
-    store.seed_run(RUN, ('high', 'done'))
+    seed_run(store, RUN, ('high', 'done'))
     seed_chain(store, superseded_by=NEXT_RUN)
 
     [project] = pending_json(store, store.root)['projects']
@@ -949,8 +869,8 @@ def test_a_superseded_chain_is_not_open(store):
 
 def test_each_named_project_is_reported_under_its_own_root(store):
     second = store.another_root('second')
-    store.seed_run(RUN, ('high', 'done'))
-    store.seed_run(OTHER_RUN, ('high', 'pending'), root=second)
+    seed_run(store, RUN, ('high', 'done'))
+    seed_run(store, OTHER_RUN, ('high', 'pending'), root=second)
     seed_chain(store)
     seed_chain(store, skill='hotspot-survey', run_id=OTHER_RUN, root=second)
 
@@ -963,7 +883,7 @@ def test_each_named_project_is_reported_under_its_own_root(store):
 
 
 def test_with_no_root_named_the_known_roots_are_reported(store):
-    store.seed_run(RUN, ('high', 'done'))
+    seed_run(store, RUN, ('high', 'done'))
     seed_chain(store)
 
     run = pending(store, env={'DASHBOARD_KNOWN_PROJECT_ROOTS': store.root})
@@ -974,7 +894,7 @@ def test_with_no_root_named_the_known_roots_are_reported(store):
 
 
 def test_a_bad_root_is_reported_beside_the_good_one(store, tmp_path):
-    store.seed_run(RUN, ('high', 'done'))
+    seed_run(store, RUN, ('high', 'done'))
     chain = seed_chain(store)
     plain = tmp_path / 'plain'
     plain.mkdir()
@@ -999,7 +919,7 @@ def test_an_unreadable_trigger_chain_is_named_not_skipped(store):
 
 
 def test_an_interim_chain_is_listed_with_its_human_gate(store):
-    store.seed_run(RUN, ('high', 'pending'))
+    seed_run(store, RUN, ('high', 'pending'))
     chain = seed_interim_chain(store)
 
     run = pending(store, store.root)
@@ -1015,7 +935,7 @@ def test_an_interim_chain_is_listed_with_its_human_gate(store):
 
 
 def test_a_chain_refiled_for_the_same_run_reports_its_live_gates(store):
-    store.seed_run(RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
+    seed_run(store, RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
     seed_chain(store, gate_status='cancelled', human_status='cancelled')
     refiled = seed_chain(store, threshold='0.55')
 
@@ -1040,9 +960,9 @@ ASKING_FOR_HELP_IDS = ['help', 'h', 'abbreviated']
 
 
 def _seed_beside_a_gate(store: FixtureStore, before_done: Mapping[str, Any]) -> Chain:
-    store.seed_run(RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
+    seed_run(store, RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
     seed_chain(store)
-    store.seed_run(OTHER_RUN, ('low', 'done'))
+    seed_run(store, OTHER_RUN, ('low', 'done'))
     return seed_chain(store, skill='hotspot-survey', run_id=OTHER_RUN, before_done=before_done)
 
 
@@ -1090,7 +1010,7 @@ def _seed_padded_chains(store: FixtureStore) -> list[str]:
 def test_a_row_over_the_byte_budget_is_re_read_not_dropped(store):
     pad = 'p' * 60000
     assert len(json.dumps(pad)) > RESULT_BYTE_BUDGET
-    store.seed_run(RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
+    seed_run(store, RUN, ('high', 'pending'), ('medium', 'done'), ('low', 'done'))
     chain = seed_chain(store, pad=pad)
     elided = store.call_tool(LOOKUP, {
         'project_root': store.root, 'key': 'trigger_chain', 'include_value': True, 'limit': 100,

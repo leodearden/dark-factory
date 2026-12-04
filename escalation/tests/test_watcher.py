@@ -19,6 +19,7 @@ import pytest
 from inotify_simple import Event, flags
 
 from escalation.models import Escalation
+from escalation.triage_ack import TRIAGE_ACK_STALENESS
 from escalation.watcher import (
     _initial_scan,
     armed_source,
@@ -893,6 +894,178 @@ class TestWatch:
         assert result is not None and result.id == esc.id
 
 
+T = datetime(2026, 12, 2, 10, 4, 40, tzinfo=UTC)
+ONE_HOUR_AFTER_T = T + timedelta(hours=1)
+LEVEL_ONE_WAIT_SECS = 5
+
+
+def _l1(esc_id: str, *, minutes: int = 0, **fields) -> Escalation:
+    """A pending L1 filed `minutes` after T, so scan order is explicit."""
+    return _esc(esc_id, level=1, timestamp=(T + timedelta(minutes=minutes)).isoformat(), **fields)
+
+
+def _triaged_l1(esc_id: str, *, triaged_at: datetime = T, **fields) -> Escalation:
+    return _l1(esc_id, triaged_at=triaged_at.isoformat(), **fields)
+
+
+def _pending_l2(esc_id: str, members: list[str], **fields) -> Escalation:
+    return _esc(esc_id, level=2, members=members, **fields)
+
+
+def _covered_set(
+    queue_dir: Path, *, triaged_at: datetime = T,
+) -> tuple[Escalation, Escalation, Escalation]:
+    """An L2-member L1 with its pending L2, plus an L1 triaged at `triaged_at`, unchanged.
+
+    The covered records are the oldest on disk, so a level-1 wait that still
+    fired on them would return one of them first.
+    """
+    member = _l1('esc-90-1', minutes=-30)
+    cluster = _pending_l2('esc-91-1', [member.id])
+    acked = _triaged_l1('esc-92-1', minutes=-20, triaged_at=triaged_at)
+    for esc in (member, cluster, acked):
+        _write_esc(queue_dir, esc)
+    return member, cluster, acked
+
+
+def _watch_l1(queue_dir: Path, source: ScriptedSource, **overrides) -> Escalation | None:
+    kwargs: dict = {
+        'level': 1, 'timeout': LEVEL_ONE_WAIT_SECS, 'wall_clock': lambda: ONE_HOUR_AFTER_T,
+    }
+    kwargs.update(overrides)
+    return _watch(queue_dir, source, **kwargs)
+
+
+class TestWatchLevelOneActionable:
+    """At level 1, watch() fires only on an L1 that actionable_l1s calls actionable."""
+
+    def test_scan_blocks_when_every_l1_is_covered(self, queue_dir: Path):
+        _covered_set(queue_dir)
+        source = ScriptedSource([])
+
+        assert _watch_l1(queue_dir, source) is None
+        assert source.reads == [LEVEL_ONE_WAIT_SECS * 1000]
+
+    def test_scan_returns_the_untriaged_l1_beside_covered_ones(self, queue_dir: Path):
+        _covered_set(queue_dir)
+        live = _l1('esc-93-1')
+        _write_esc(queue_dir, live)
+
+        result = _watch_l1(queue_dir, ScriptedSource([]))
+
+        assert result is not None and result.id == live.id
+
+    def test_scan_returns_the_oldest_actionable_l1(self, queue_dir: Path):
+        _covered_set(queue_dir)
+        newer = _l1('esc-94-1', minutes=10)
+        older = _l1('esc-94-2', minutes=5)
+        for esc in (newer, older):
+            _write_esc(queue_dir, esc)
+
+        result = _watch_l1(queue_dir, ScriptedSource([]))
+
+        assert result is not None and result.id == older.id
+
+    @pytest.mark.parametrize(
+        ('now', 'fires'),
+        [
+            pytest.param(ONE_HOUR_AFTER_T, False, id='stamp-fresh'),
+            pytest.param(T + TRIAGE_ACK_STALENESS + timedelta(seconds=1), True, id='stamp-stale'),
+        ],
+    )
+    def test_scan_reads_stamp_age_off_the_wall_clock(
+        self, queue_dir: Path, now: datetime, fires: bool,
+    ):
+        acked = _triaged_l1('esc-95-1')
+        _write_esc(queue_dir, acked)
+
+        result = _watch_l1(queue_dir, ScriptedSource([]), wall_clock=lambda: now)
+
+        assert (result is not None and result.id == acked.id) is fires
+
+    def test_triage_stamp_rewrite_does_not_fire(self, queue_dir: Path):
+        acked = _triaged_l1('esc-96-1')
+        _write_esc(queue_dir, acked)
+        restamped = _triaged_l1('esc-96-1', triaged_at=T + timedelta(minutes=30), updated_at=None)
+        source = ScriptedSource([lambda: [_arrive(queue_dir, restamped)]])
+
+        assert _watch_l1(queue_dir, source) is None
+
+    def test_l2_promotion_does_not_fire(self, queue_dir: Path):
+        acked = _triaged_l1('esc-97-1')
+        _write_esc(queue_dir, acked)
+        cluster = _pending_l2('esc-97-2', [acked.id])
+        changed_since_triage = _triaged_l1(
+            acked.id, updated_at=(T + timedelta(minutes=5)).isoformat(),
+        )
+        source = ScriptedSource([
+            lambda: [_arrive(queue_dir, cluster), _arrive(queue_dir, changed_since_triage)],
+        ])
+
+        assert _watch_l1(queue_dir, source) is None
+
+    def test_arriving_untriaged_l1_fires(self, queue_dir: Path):
+        live = _l1('esc-98-1')
+        source = ScriptedSource([lambda: [_arrive(queue_dir, live)]])
+
+        result = _watch_l1(queue_dir, source)
+
+        assert result is not None and result.id == live.id
+
+    def test_rewrite_past_the_stamp_fires_on_that_l1(self, queue_dir: Path):
+        acked = _triaged_l1('esc-99-1')
+        _write_esc(queue_dir, acked)
+        reframed = _triaged_l1(
+            'esc-99-1', summary='reframed', updated_at=(T + timedelta(minutes=5)).isoformat(),
+        )
+        source = ScriptedSource([lambda: [_arrive(queue_dir, reframed)]])
+
+        result = _watch_l1(queue_dir, source)
+
+        assert result is not None and result.id == acked.id
+        assert result.summary == 'reframed'
+
+    def test_resolving_the_covering_l2_fires_on_its_pending_member(self, queue_dir: Path):
+        member = _l1('esc-100-1')
+        cluster = _pending_l2('esc-100-2', [member.id])
+        for esc in (member, cluster):
+            _write_esc(queue_dir, esc)
+
+        def resolve_then_archive() -> list[str]:
+            name = _arrive(queue_dir, _pending_l2(cluster.id, [member.id], status='resolved'))
+            (queue_dir / name).unlink()
+            return [name]
+
+        source = ScriptedSource([resolve_then_archive])
+
+        result = _watch_l1(queue_dir, source)
+
+        assert result is not None and result.id == member.id
+
+    def test_excluded_actionable_l1_does_not_fire(self, queue_dir: Path):
+        live = _l1('esc-101-1')
+        _write_esc(queue_dir, live)
+
+        result = _watch_l1(
+            queue_dir, ScriptedSource([]),
+            current_excludes=lambda: frozenset({live.id}),
+        )
+
+        assert result is None
+
+    @pytest.mark.parametrize(
+        ('task_id', 'fires'),
+        [pytest.param('102', True, id='task-match'), pytest.param('99', False, id='task-mismatch')],
+    )
+    def test_task_id_filter_still_applies(self, queue_dir: Path, task_id: str, fires: bool):
+        live = _l1('esc-102-1')
+        _write_esc(queue_dir, live)
+
+        result = _watch_l1(queue_dir, ScriptedSource([]), task_id=task_id)
+
+        assert (result is not None and result.id == live.id) is fires
+
+
 @pytest.fixture
 def restore_sigterm():
     """main installs a SIGTERM handler; keep it from leaking into the pytest process."""
@@ -1021,6 +1194,62 @@ class TestMain:
         assert _exit_code(['--queue-dir', str(queue_dir), '--timeout', '5']) == 0
         delivery.join(timeout=5)
         assert json.loads(capsys.readouterr().out) == esc.to_dict()
+
+    @pytest.mark.timing(reason='--level 1 --timeout expiry (exit 124) is the behaviour under test')
+    def test_level_one_with_only_covered_l1s_exits_124(
+        self, queue_dir: Path, capsys: pytest.CaptureFixture[str],
+    ):
+        _covered_set(queue_dir, triaged_at=datetime.now(UTC) - timedelta(minutes=1))
+
+        assert _exit_code(['--queue-dir', str(queue_dir), '--level', '1', '--timeout', '0.05']) == 124
+        assert capsys.readouterr().out == ''
+
+    @pytest.mark.parametrize(
+        'extra',
+        [
+            pytest.param(lambda now: [_l1('esc-114-1')], id='untriaged-l1'),
+            pytest.param(
+                lambda now: [_l1(
+                    'esc-114-1',
+                    triaged_at=(now - timedelta(minutes=1)).isoformat(),
+                    updated_at=now.isoformat(),
+                )],
+                id='changed-since-triage',
+            ),
+            pytest.param(
+                lambda now: [
+                    _l1('esc-114-1'),
+                    _pending_l2('esc-114-2', ['esc-114-1'], status='resolved'),
+                ],
+                id='only-l2-resolved',
+            ),
+        ],
+    )
+    def test_level_one_fires_on_an_actionable_l1(
+        self,
+        queue_dir: Path,
+        capsys: pytest.CaptureFixture[str],
+        extra: Callable[[datetime], list[Escalation]],
+    ):
+        now = datetime.now(UTC)
+        _covered_set(queue_dir, triaged_at=now - timedelta(minutes=1))
+        added = extra(now)
+        for esc in added:
+            _write_esc(queue_dir, esc)
+
+        assert _exit_code(['--queue-dir', str(queue_dir), '--level', '1', '--timeout', '5']) == 0
+        assert json.loads(capsys.readouterr().out) == added[0].to_dict()
+
+    @pytest.mark.parametrize(
+        'level_argv',
+        [pytest.param([], id='level-less'), pytest.param(['--level', '2'], id='level-2')],
+    )
+    def test_other_levels_still_fire_on_any_pending_record(
+        self, queue_dir: Path, level_argv: list[str],
+    ):
+        _covered_set(queue_dir, triaged_at=datetime.now(UTC) - timedelta(minutes=1))
+
+        assert _exit_code(['--queue-dir', str(queue_dir), '--timeout', '5', *level_argv]) == 0
 
 
 class TestExclusions:

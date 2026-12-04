@@ -86,6 +86,15 @@ accepts operator submissions while the scheduler is paused (empirical:
 
 - Anything gating verdict adoption or verify fidelity (sibling PRD).
 - Auto-resuming a paused scheduler; changing EWA thresholds.
+  - **REVERSED in part (task 4688)** by `plans/scheduler-pause-halt-retirement-prd.md`
+    (ratified by Leo 2026-08-24; owner of this seam per its §5). Its rule: a halt is
+    permissible only for a pause class whose predicate stays durably re-testable while held.
+    What changed under it: the EWA trip (its decision 1) and the park-stop trip (its decision
+    3) no longer halt, so they have nothing to resume; a `cost_ceiling` hold is to gain an
+    automatic resume once trailing-24h spend ages below the ceiling (decision 4, leaf δ, not
+    yet in effect: until δ lands that hold still waits for an operator); `operator` and
+    `watcher_guard` holds still never auto-resume (decisions 5 and 9). Re-tuning the EWA
+    threshold stays out of scope (that PRD's §10).
 - Aggressive lane reclaim of live-task lanes; lane pool re-sizing.
 - The reify-side kloc-guard fixes (reify micro-PRD).
 

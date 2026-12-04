@@ -10,7 +10,7 @@ splice is pinned here in the orchestrator suite.
 One structural property is pinned, and no prose: the assembled prompt contains
 the rendered guidance, rendered with live values. Without this, the certified
 text could become prose no agent reads, the failure that
-``test_memory_instructions_are_spliced_into_at_least_one_role`` guards against
+``test_read_instructions_are_spliced_into_at_least_one_role`` guards against
 for role prompts.
 """
 

@@ -19,6 +19,7 @@ import pytest
 from _review_fixtures import review_aggregation, review_issue
 from _workflow_helpers import _make
 from escalation.queue import EscalationQueue
+from shared.mcp_envelope import write_failure_reason
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.agents.triage import suggestion_hash
@@ -41,13 +42,19 @@ def _make_cap_workflow(
     escalation_queue: EscalationQueue | MagicMock | None = None,
     mcp_url: str = 'http://mcp.invalid:8002',
 ) -> TaskWorkflow:
-    """A workflow whose next blocking review reaches the review-cycle cap."""
+    """A workflow whose next blocking review reaches the review-cycle cap.
+
+    Without *escalation_queue* it gets a real one: only a workflow with a queue takes the
+    escalation exit.
+    """
     wf = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', task_id=TASK_ID).wf
     wf.config.max_review_cycles = 1
     wf.config.max_amendment_rounds = max_amendment_rounds
     wf.config.suppress_resettled_review_suggestions = True
     wf.config.models.reviewer = 'sonnet'
-    wf.escalation_queue = escalation_queue
+    wf.escalation_queue = (
+        EscalationQueue(tmp_path / 'esc') if escalation_queue is None else escalation_queue
+    )
     mcp = MagicMock()
     mcp.url = mcp_url
     wf.mcp = mcp
@@ -202,7 +209,8 @@ async def test_refused_submissions_at_the_flush_are_undelivered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):
     """A submit_task the server refused holds no ticket: the flush says undelivered and
-    files the refused suggestions for steward triage, since nothing retries the flush."""
+    files the refused suggestions for steward triage, since nothing retries the flush.
+    Each submission failed BY the server's refusal, not by its transport."""
     queue = EscalationQueue(tmp_path / 'esc')
     suggestions = [review_issue('s1'), review_issue('s2')]
     refusal = {'error': 'backlog full', 'error_type': 'BacklogFull'}
@@ -210,12 +218,24 @@ async def test_refused_submissions_at_the_flush_are_undelivered(
     with StubMcpServer(stateful=False, payload=refusal) as server:
         wf = _make_cap_workflow(tmp_path, escalation_queue=queue, mcp_url=server.url)
         _spy_on_deferral(wf, monkeypatch)
+        real_post = wf._post_submit_tasks
+        batches: list[SubmitBatchResult] = []
+
+        async def recording_post(arguments_list: list[dict]) -> SubmitBatchResult:
+            batch = await real_post(arguments_list)
+            batches.append(batch)
+            return batch
+
+        monkeypatch.setattr(wf, '_post_submit_tasks', recording_post)
         with patch.object(wf, '_review', AsyncMock(return_value=_blocking(suggestions))):
             outcome = await wf._execute_verify_review_loop()
         flushed = await wf._route_deferred_review_suggestions(ReviewedTip(_HEAD, ''))
 
     assert outcome == WorkflowOutcome.ESCALATED
     assert flushed == SuggestionDisposition.UNDELIVERED
+    assert [o.failure for batch in batches for o in batch.outcomes] == (
+        [write_failure_reason(refusal)] * len(suggestions)
+    )
     assert len(server.tool_call_arguments('submit_task')) == 2
     [esc] = [e for e in queue.get_by_task(TASK_ID) if e.category == 'review_issues']
     assert '[suggestions → deferred]' in esc.summary

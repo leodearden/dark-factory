@@ -8,10 +8,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from escalation.models import recut_action_conflict
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from sitting import preparation as mod
 from sitting.gates import UNKNOWN, Fact
 from sitting.inventory import decision_key, escalation_key, key_str
+from sitting.payloads import ResolveIntent
 
 pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -21,6 +23,8 @@ OPTIONS = (
     mod.Option('A', 'close as ruled', 'task 3881 keeps its retargeted scope; the L2 leaves the queue'),
     mod.Option('B', 'hold for a re-ruling', 'task 3881 stays blocked until Leo rules again'),
 )
+RESTART_RECUT = mod.Option('A', 'restart with re-plan', 'task re-plans fresh from main',
+                           resolve=ResolveIntent('restart', recut=True))
 
 
 def _prep(**overrides) -> mod.Preparation:
@@ -41,6 +45,21 @@ class TestOption:
     def test_an_option_is_never_named_without_its_ramification(self, ramification):
         with pytest.raises(ValueError):
             mod.Option('A', 'close', ramification)
+
+    def test_an_option_carries_a_structured_resolve_intent(self):
+        assert RESTART_RECUT.resolve == ResolveIntent('restart', recut=True)
+
+    def test_an_option_without_one_has_none(self):
+        assert OPTIONS[0].resolve is None
+
+    @pytest.mark.parametrize('resolve', [{'action': 'restart'}, 'restart'])
+    def test_a_resolve_that_is_not_a_resolve_intent_is_refused(self, resolve):
+        with pytest.raises(ValueError, match='resolve'):
+            mod.Option('A', 'restart', 'task re-plans', resolve=resolve)
+
+    def test_a_resolve_that_leaves_the_record_open_is_refused(self):
+        with pytest.raises(ValueError, match="'park'"):
+            mod.Option('A', 'park it', 'the record stays open', resolve=ResolveIntent('park'))
 
 
 class TestPreparationInvariants:
@@ -191,6 +210,46 @@ class TestJsonPayload:
         with pytest.raises(ValueError, match='question'):
             mod.from_json_payload(payload)
 
+    def test_an_options_resolve_intent_round_trips(self):
+        prep = _prep(options=(RESTART_RECUT, OPTIONS[1]))
+
+        payload = mod.to_json_payload(prep)
+
+        assert payload['options'][0]['resolve'] == {'action': 'restart', 'recut': True}
+        assert payload['options'][1]['resolve'] is None
+        assert mod.from_json_payload(payload) == prep
+
+    def test_an_omitted_recut_decodes_false(self):
+        payload = mod.to_json_payload(_prep())
+        payload['options'][0]['resolve'] = {'action': 'restart'}
+
+        assert mod.from_json_payload(payload).options[0].resolve == ResolveIntent('restart', False)
+
+    def test_an_option_stored_before_resolve_existed_still_decodes(self):
+        payload = mod.to_json_payload(_prep())
+        for option in payload['options']:
+            del option['resolve']
+
+        assert mod.from_json_payload(payload) == _prep()
+
+    def test_recut_without_restart_is_refused_in_the_servers_words(self):
+        payload = mod.to_json_payload(_prep())
+        payload['options'][0]['resolve'] = {'action': 'resume', 'recut': True}
+
+        with pytest.raises(ValueError) as refused:
+            mod.from_json_payload(payload)
+
+        conflict = recut_action_conflict('resume', True)
+
+        assert conflict is not None and conflict in str(refused.value)
+
+    def test_an_unknown_key_inside_resolve_is_named(self):
+        payload = mod.to_json_payload(_prep())
+        payload['options'][0]['resolve'] = {'action': 'restart', 'recut': True, 'why': 'stale base'}
+
+        with pytest.raises(ValueError, match='why'):
+            mod.from_json_payload(payload)
+
 
 class TestLoad:
     def test_missing_file_is_an_empty_store(self, tmp_path):
@@ -250,6 +309,36 @@ class TestRecord:
             mod.record(path, [good, bad])
 
         assert path.read_bytes() == before
+
+    def test_an_option_recording_recut_without_restart_writes_nothing(self, tmp_path):
+        path = tmp_path / 'preparation.json'
+        payload = mod.to_json_payload(_prep())
+        payload['options'][0]['resolve'] = {'action': 'abandon', 'recut': True}
+
+        with pytest.raises(ValueError):
+            mod.record(path, [payload])
+
+        assert not path.exists()
+
+    def test_an_option_recording_park_writes_nothing(self, tmp_path):
+        path = tmp_path / 'preparation.json'
+        payload = mod.to_json_payload(_prep())
+        payload['options'][0]['resolve'] = {'action': 'park'}
+
+        with pytest.raises(ValueError, match='leaves the record open'):
+            mod.record(path, [payload])
+
+        assert not path.exists()
+
+    def test_a_decision_items_option_recording_a_resolve_writes_nothing(self, tmp_path):
+        path = tmp_path / 'preparation.json'
+        payload = mod.to_json_payload(_prep(item_key=decision_key('df-esc-2683-1')))
+        payload['options'][0]['resolve'] = {'action': 'restart', 'recut': True}
+
+        with pytest.raises(ValueError, match='acts on no escalation'):
+            mod.record(path, [payload])
+
+        assert not path.exists()
 
     def test_the_write_is_atomic_and_leaves_no_temp_files(self, tmp_path):
         path = tmp_path / 'preparation.json'

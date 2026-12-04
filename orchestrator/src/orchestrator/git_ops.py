@@ -65,7 +65,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, TypedDict, TypeGuard
+from typing import Any, Concatenate, Literal, NamedTuple, ParamSpec, TypedDict, TypeGuard
 
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
 from shared.git_async import run_git
@@ -3198,6 +3198,30 @@ def parse_diff_added_line_ranges(diff_text: str) -> dict[str, list[tuple[int, in
     return result
 
 
+
+_AdvanceArgs = ParamSpec('_AdvanceArgs')
+
+
+def _one_advance_at_a_time(
+    advance: Callable[Concatenate['GitOps', _AdvanceArgs], Awaitable[AdvanceOutcome]],
+) -> Callable[Concatenate['GitOps', _AdvanceArgs], Awaitable[AdvanceOutcome]]:
+    """Run *advance* only while holding its instance's ``_advance_main_lock``.
+
+    The merge worker has two in-process writers of main (the verifier's CAS
+    and a docs-lane landing, task 10996).  ``GitOps.advance_main``'s WIP park
+    on MERGE_PARK_REF, its index.lock stand-off and its ``_last_*`` side
+    channels all assume no second advance overlaps them, so a second call
+    waits until the first has returned.
+    """
+    @functools.wraps(advance)
+    async def serialized(
+        self: 'GitOps', *args: _AdvanceArgs.args, **kwargs: _AdvanceArgs.kwargs,
+    ) -> AdvanceOutcome:
+        async with self._advance_main_lock:
+            return await advance(self, *args, **kwargs)
+    return serialized
+
+
 class GitOps:
     """Git worktree and merge operations."""
 
@@ -3289,6 +3313,8 @@ class GitOps:
         # matches the pool's own in-process concurrency scope, not
         # cross-process safe.
         self._interactive_wt_lock: asyncio.Lock = asyncio.Lock()
+        # Held for the whole of each advance_main call (_one_advance_at_a_time).
+        self._advance_main_lock: asyncio.Lock = asyncio.Lock()
         # Reclaim-on-exhaustion safety valve callbacks (task 1933).
         # Declared here (default None), installed by Harness.__init__ when
         # config.git.warm_lane_reclaim_on_exhaustion is True — mirrors the
@@ -15409,6 +15435,7 @@ class GitOps:
     # See blocked task that depends on task 292.
     # ─────────────────────────────────────────────────────────────────
 
+    @_one_advance_at_a_time
     async def advance_main(
         self,
         merge_sha: str,

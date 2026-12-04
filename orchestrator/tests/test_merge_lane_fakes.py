@@ -6,14 +6,21 @@ when is pinned here, through their public surface only.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import time
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
+    LaneRun,
+    LaneStoppedBeforeBarrier,
+    LaneStoppedBeforeResolving,
+    RequestResolvedBeforeBarrier,
     ScopedVerifyCall,
     VerifyScript,
     delegates_to,
@@ -381,3 +388,158 @@ class TestFakeClockSleeps:
         finally:
             forever.cancel()
             await asyncio.gather(forever, return_exceptions=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Request:
+    """The two fields ``LaneRun.reaches`` reads off a request it watches."""
+
+    task_id: str
+    result: asyncio.Future[Any]
+
+
+def _request(task_id: str) -> _Request:
+    return _Request(task_id, asyncio.get_running_loop().create_future())
+
+
+async def _runs_until_cancelled() -> None:
+    await asyncio.Event().wait()
+
+
+async def _returns() -> None:
+    return None
+
+
+async def _raises_boom() -> None:
+    raise RuntimeError('boom')
+
+
+@contextlib.asynccontextmanager
+async def _lane_run(
+    run: Callable[[], Coroutine[Any, Any, None]] = _runs_until_cancelled,
+) -> AsyncIterator[LaneRun]:
+    """A ``LaneRun`` around a stand-in ``run()`` task; by default one that never ends."""
+    task = asyncio.create_task(run())
+    try:
+        yield LaneRun(task)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def _with_a_value(future: asyncio.Future[Any]) -> Callable[[object], bool]:
+    future.set_result('blocked')
+    return lambda outcome: outcome == 'blocked'
+
+
+def _with_an_exception(future: asyncio.Future[Any]) -> Callable[[object], bool]:
+    error = RuntimeError('rejected')
+    future.set_exception(error)
+    return lambda outcome: outcome is error
+
+
+def _by_cancelling(future: asyncio.Future[Any]) -> Callable[[object], bool]:
+    future.cancel()
+    return lambda outcome: isinstance(outcome, asyncio.CancelledError)
+
+
+@contextlib.contextmanager
+def _leaves_no_task_pending() -> Iterator[None]:
+    before = asyncio.all_tasks()
+    yield
+    assert asyncio.all_tasks() <= before
+
+
+class TestLaneRunReachesABarrier:
+    """``LaneRun.reaches``: wait, with no clock, for a barrier the lane must reach.
+
+    It fails at once on the two states from which the barrier can no longer be
+    reached in order: the lane's ``run()`` ended, or a request that must still
+    be pending was resolved.
+    """
+
+    @pytest.mark.asyncio
+    async def test_it_waits_while_the_lane_runs_then_returns_once_the_barrier_is_set(self):
+        barrier = asyncio.Event()
+        request = _request('H')
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                reached = asyncio.create_task(
+                    run.reaches(barrier, label='H under way', unresolved=(request,)),
+                )
+                await asyncio.sleep(0)
+                assert not reached.done()
+
+                barrier.set()
+                assert await reached is None
+
+    @pytest.mark.asyncio
+    async def test_a_set_barrier_wins_over_a_watched_request_already_resolved(self):
+        barrier = asyncio.Event()
+        barrier.set()
+        request = _request('H')
+        request.result.set_result('merged')
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                assert await run.reaches(
+                    barrier, label='H under way', unresolved=(request,),
+                ) is None
+
+    @pytest.mark.parametrize('resolve', [_with_a_value, _with_an_exception, _by_cancelling])
+    @pytest.mark.asyncio
+    async def test_a_watched_request_resolved_first_fails_naming_it_and_its_outcome(
+        self, resolve: Callable[[asyncio.Future[Any]], Callable[[object], bool]],
+    ):
+        barrier = asyncio.Event()
+        pending, resolved = _request('H'), _request('S')
+        is_its_outcome = resolve(resolved.result)
+        async with _lane_run() as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(RequestResolvedBeforeBarrier) as raised:
+                    await run.reaches(
+                        barrier, label="S's tip verify under way",
+                        unresolved=(pending, resolved),
+                    )
+
+        assert raised.value.label == "S's tip verify under way"
+        assert raised.value.task_id == 'S'
+        assert is_its_outcome(raised.value.outcome)
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_returns_first_fails_naming_the_barrier(self):
+        barrier = asyncio.Event()
+        async with _lane_run(_returns) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(LaneStoppedBeforeBarrier) as raised:
+                    await run.reaches(barrier, label='H under way', unresolved=(_request('H'),))
+
+        assert raised.value.label == 'H under way'
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_raises_first_propagates_that_exception(self):
+        barrier = asyncio.Event()
+        async with _lane_run(_raises_boom) as run:
+            with _leaves_no_task_pending():
+                with pytest.raises(RuntimeError, match='boom'):
+                    await run.reaches(barrier, label='H under way')
+
+
+class TestLaneRunOutcome:
+    """``LaneRun.outcome`` watches the lane's ``run()`` while it waits for a request."""
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_returns_first_fails_naming_the_request(self):
+        async with _lane_run(_returns) as run:
+            with pytest.raises(LaneStoppedBeforeResolving) as raised:
+                await run.outcome(_request('H'))
+
+        assert raised.value.task_id == 'H'
+        assert isinstance(raised.value, AssertionError)
+
+    @pytest.mark.asyncio
+    async def test_a_lane_whose_run_raises_first_propagates_that_exception(self):
+        async with _lane_run(_raises_boom) as run:
+            with pytest.raises(RuntimeError, match='boom'):
+                await run.outcome(_request('H'))

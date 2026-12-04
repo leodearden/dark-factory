@@ -26,6 +26,7 @@ from __future__ import annotations
 import dataclasses
 from collections.abc import Mapping
 from enum import StrEnum
+from typing import Literal
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.narrow_gate_class import GateMiss, MergeGateResolution
@@ -104,11 +105,14 @@ class DecidedGate:
     """A narrow gate decided before its verify runs, over the delta from *base_sha* to the merge it verifies.
 
     The re-verify gate hands its docs checks to its inline verify this way (task 6661): *base_sha*
-    is the verified tree, whose delta to the rebased tree the docs checks were chosen for.
+    is the verified tree, whose delta to the rebased tree the docs checks were chosen for. The
+    docs lane hands its own (``merge_lane/docs_landing.py``, task 10996); *decided_by* names
+    which, for the ``merge_gate_resolution`` row.
     """
 
     decision: NarrowGateDecision
     base_sha: str
+    decided_by: Literal['reverify_gate', 'docs_lane'] = 'reverify_gate'
 
 
 _DOCS_ARM_REPLACES = frozenset({ReverifyGateReason.overlap, ReverifyGateReason.disjoint_untrusted})

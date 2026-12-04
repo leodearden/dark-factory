@@ -399,11 +399,14 @@ class TimeoutsConfig(BaseModel):
     resettled_adjudicator: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
+        ge=0,
         description=(
             "Pre-turn-1 STARTUP grace window (seconds). "
-            "If no assistant turn appears within this period, _run_subprocess "
-            "kills the subprocess fast — this catches genuine from-source-build / "
-            "uv / MCP-startup wedges. "
+            "shared.cli_invoke.run_cli_subprocess kills a run whose transcript "
+            "exists but shows no assistant turn within this window. A run that "
+            "never writes a transcript (a from-source-build / uv wedge) is not "
+            "killed here but at the per-role ceiling; see "
+            "docs/startup-completion-artifact-matrix.md F2. "
             "Distinct from the per-role post-turn-1 ceiling (e.g. implementer=1200s): "
             "once ≥1 assistant turn is observed, liveness is proven and the full "
             "per-role ceiling applies."
@@ -411,6 +414,7 @@ class TimeoutsConfig(BaseModel):
     )
     working_idle_secs: float = Field(
         default=1800.0,
+        ge=0,
         description=(
             "Post-turn-1 no-progress idle bound (seconds). Once the STARTUP "
             "grace window has passed (≥1 assistant turn observed), the "
@@ -1437,44 +1441,25 @@ class SessionResumeConfig(BaseModel):
 
 
 class EarlyStartConfig(BaseModel):
-    """Starting a dependent early on its predecessor's branch while the predecessor waits for its merge.
+    """Starting a task on top of finished work that is waiting to merge.
 
-    ``plans/early-start-on-predecessor-branch-prd.md`` section 7, Config.  The
-    defaults live here only, not in ``defaults.yaml``.  Every leaf is green
-    tier.
+    ``plans/start-on-queued-work-prd.md`` section 7, "Configuration", is the
+    group's home.  The defaults live here only, not in ``defaults.yaml``.
+    Every leaf is green tier.
     """
 
     enabled: bool = Field(
         default=False,
         description=(
-            'Gates new early starts only; a live pair and a branch with a ledger '
-            'record are handled whatever it says. Off in the code until T7.'
+            'Gates new starts on queued work only; a task that already has edges '
+            'finishes under section 5.6 of plans/start-on-queued-work-prd.md '
+            'whatever it says. Off in the code until T10 of that plan.'
         ),
-    )
-    pass_interval_secs: float = Field(
-        default=60,
-        gt=0,
-        description='Seconds between timer-driven early-start selection passes (a pass also runs after a merge request).',
-    )
-    picture_max_age_secs: float = Field(
-        default=600,
-        gt=0,
-        description='Seconds the early-start selection keeps its task picture before building a new one.',
     )
     merge_entry_alert_secs: float = Field(
         default=43200,
         gt=0,
         description="Seconds a dependent may wait at its merge phase for its predecessor's slot to end before one escalation; the wait stays.",
-    )
-    stop_streak_pause: int = Field(
-        default=5,
-        ge=1,
-        description='Early starts in a row ending in a stop after which the feature pauses itself and escalates once.',
-    )
-    stop_hard_cancel_secs: float = Field(
-        default=300,
-        gt=0,
-        description='Seconds a stopped dependent has to exit after its soft cancel before it is hard-cancelled.',
     )
     unknown_streak_alert: int = Field(
         default=3,
@@ -3465,6 +3450,43 @@ class ZeroProgressRequeueConfig(BaseModel):
             'origin incident.'
         ),
     )
+
+
+class TaskMetaGcConfig(BaseModel):
+    """The terminal-task ``.task-meta/task-<id>/`` GC sweep (task 3159).
+
+    Knobs for ``orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc``,
+    which runs as the ``task-meta-gc`` background service. Not hot-reloadable:
+    the interval is read when the service is registered.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Kill switch for the 'task-meta-gc' sweep.",
+    )
+    interval_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description='Seconds between passes (6h). Read at registration.',
+    )
+    grace_days: float = Field(
+        default=14.0,
+        gt=0,
+        description=(
+            "A terminal task's root is reclaimed only once its newest write is "
+            'this many days old. Deliberately longer than any observed requeue '
+            "gap (reify task 5069's was 2 days); plans/task-meta-task-keying-prd.md M5."
+        ),
+    )
+    failure_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description='Consecutive failed passes before the born-at-L1 escalation is filed.',
+    )
+
+    @property
+    def grace_secs(self) -> float:
+        return self.grace_days * 86400
 
 
 class RecoveryEmissionConfig(BaseModel):
@@ -5671,13 +5693,13 @@ class OrchestratorConfig(BaseSettings):
     # blocked->pending flip safety net.
     stranded_blocked_redispatch_enabled: bool = Field(default=True)
 
-    # Scheduler park-and-stop (AFK hardening, task 1322).
-    # When park_stop_parked_threshold tasks transition to 'blocked' within
-    # park_stop_parked_window_hours, the scheduler is paused automatically.
-    # Pause persists across orchestrator restart via the scheduler_state table
-    # in runs.db.  Resume is human-driven (Harness.resume_scheduler()).
-    # Sibling tasks 1323 (cost ceiling) and 1327 (EWA digest) call
-    # Harness.pause_scheduler(reason) directly to use the same mechanism.
+    # Scheduler park-and-stop trip (AFK hardening, task 1322).
+    # When park_stop_parked_threshold distinct tasks transition to 'blocked'
+    # within park_stop_parked_window_hours, the trip files one level-1
+    # park_stop_exceeded escalation on __park_stop__ (facts on
+    # Escalation.park_stop_trip), deduped while it stays open, with a streak
+    # record on __park_stop_streak__.  It NEVER pauses dispatch
+    # (plans/scheduler-pause-halt-retirement-prd.md decision 3, task 4688).
     park_stop_enabled: bool = Field(
         default=True,
         description=(
@@ -5691,14 +5713,39 @@ class OrchestratorConfig(BaseSettings):
         ge=1,
         description=(
             'Number of tasks transitioned to blocked within '
-            'park_stop_parked_window_hours to trip the scheduler park-stop pause.'
+            'park_stop_parked_window_hours to file a park_stop_exceeded escalation.'
         ),
     )
     park_stop_parked_window_hours: float = Field(
         default=1.0,
         gt=0,
         description=(
-            'Rolling-window length (hours) for the park-stop parked-count threshold.'
+            'Rolling-window length (hours) for the park-stop parked-count threshold. '
+            'A hot-reload that widens the window cannot restore transitions already '
+            'evicted under the narrower one, so the count catches up over the new '
+            'window; a narrowed window applies at the next blocked write.'
+        ),
+    )
+    park_stop_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'How many park-stop trips the open-L1 dedup on __park_stop__ may '
+            'suppress inside park_stop_streak_window_secs before one distinct '
+            'park_stop_exceeded streak record files on __park_stop_streak__. '
+            'The cap bounds ALARM VOLUME and gates no halt. The default is '
+            'held, not derived: it mirrors digest_ewa_streak_threshold. '
+            'Task 4688.'
+        ),
+    )
+    park_stop_streak_window_secs: float = Field(
+        default=86400.0,
+        gt=0.0,
+        description=(
+            'The window over which park_stop_streak_threshold counts '
+            'suppressed park-stop trips. The cap bounds ALARM VOLUME and gates '
+            'no halt. The default is held, not derived: it mirrors '
+            'digest_ewa_streak_window_secs. Task 4688.'
         ),
     )
 
@@ -5920,21 +5967,24 @@ class OrchestratorConfig(BaseSettings):
     #     window now has numerator 0, so the EWA decays — draining HEALS the
     #     breaker instead of re-tripping it.
     #
-    # The EWA of submissions/done is updated each digest step; when it exceeds
-    # digest_ewa_threshold, Harness.pause_scheduler('ewa_trip_<value>') is called.
+    # The EWA of submissions/done is updated each digest step.  A step at or
+    # above digest_ewa_threshold files one level-1 `ewa_rate_exceeded`
+    # escalation on the sentinel __ewa_rate__, with its facts on
+    # Escalation.ewa_rate_trip.  It is deduped while that record is open, and
+    # the trips the dedup suppressed feed a streak record on
+    # __ewa_rate_streak__, capped by digest_ewa_streak_threshold /
+    # digest_ewa_streak_window_secs.  THE THRESHOLD NO LONGER GATES A HALT: the
+    # EWA escalates and never pauses dispatch
+    # (plans/scheduler-pause-halt-retirement-prd.md decision 1, task 4687).
     # digest_ewa_alpha: smoothing factor for EWA(t+1) = alpha*(subs/max(done,1)) + (1-alpha)*EWA(t).
     # digest_ewa_threshold default: reify 23-day baseline mean+2σ ≈ 24.6 — that
     # provenance is NOT reproducible; see the field's own comment below.
     #
-    # EWA state is process-local EXCEPT across an ewa_trip_ pause (task 4559):
-    # pause_scheduler persists the tripping value on the scheduler_state row, and
-    # _load_persisted_scheduler_pause restores it and RE-TESTS the predicate before
-    # re-asserting the halt — a stored value now below the (possibly retuned)
-    # threshold is not re-asserted, and the row is cleared.  A NULL value (a row
-    # predating the migration) or any non-ewa_trip pause reason is restored blind,
-    # exactly as before.  With no pause row the EWA still starts at 0.0 on process
-    # start.
-    # EWA is also reset to 0.0 on resume_scheduler() when pause was caused by ewa_trip.
+    # EWA state is process-local and starts at 0.0 on process start.
+    # scheduler_state.ewa_value records the live EWA at pause time for any held
+    # class, as evidence only; nothing restores or re-tests it.  (The digest
+    # WINDOW END is restored from runs.db since task 8560; that is a different
+    # value from the EWA.)
     digest_enabled: bool = Field(
         default=True,
         description=(
@@ -5994,18 +6044,40 @@ class OrchestratorConfig(BaseSettings):
         # as empirically derived; treat it as a held-constant while the
         # corrected series accumulates.  The knob is now hot-reloadable
         # (RELOADABLE_FIELDS), so a future retune needs no fleet restart.
+        # Since task 4687 the threshold gates an escalation, never a halt.
         default=24.6,
         gt=0.0,
         description=(
-            'EWA threshold above which the scheduler is paused via '
-            'pause_scheduler(\'ewa_trip_<value>\'). The recorded provenance of '
+            'EWA threshold at or above which a digest step files an '
+            'ewa_rate_exceeded escalation; it no longer gates a halt (task '
+            '4687). The recorded provenance of '
             'the 24.6 default (reify 23-day escalation/done history, mean+2σ) '
             'is not reproducible and a retune was deliberately declined — see '
-            'the comment above the default. EWA starts at 0.0 on process start '
-            '(unless restored from a persisted ewa_trip pause row, task 4559); '
+            'the comment above the default. EWA starts at 0.0 on process start; '
             'from that cold start a single digest step trips the threshold when '
             'alpha*ratio exceeds it (a ratio of about 82 at the default alpha '
             'of 0.3), so no sustained series is required. Task 1327.'
+        ),
+    )
+    digest_ewa_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'How many EWA trips the open-L1 dedup on __ewa_rate__ may suppress '
+            'inside digest_ewa_streak_window_secs before one distinct streak '
+            'record files on __ewa_rate_streak__. The cap bounds ALARM VOLUME '
+            'and gates no halt. The default is held, not derived: there is no '
+            'data for it. Task 4687.'
+        ),
+    )
+    digest_ewa_streak_window_secs: float = Field(
+        default=86400.0,
+        gt=0.0,
+        description=(
+            'The window over which digest_ewa_streak_threshold counts '
+            'suppressed EWA trips. The cap bounds ALARM VOLUME and gates no '
+            'halt. The default is held, not derived: there is no data for it, '
+            "and it mirrors the digest's own 24h cold-start window. Task 4687."
         ),
     )
 
@@ -6119,7 +6191,7 @@ class OrchestratorConfig(BaseSettings):
     # The docs-only and comments-only merge gate (task 5411, docs/narrow-merge-gate.md). Off by default.
     narrow_merge_gate: NarrowMergeGateConfig = Field(default_factory=NarrowMergeGateConfig)
 
-    # Early start on a predecessor's branch (plans/early-start-on-predecessor-branch-prd.md).
+    # Starting on queued work (plans/start-on-queued-work-prd.md).
     # The defaults live in EarlyStartConfig only, not in defaults.yaml.
     early_start: EarlyStartConfig = Field(default_factory=EarlyStartConfig)
 
@@ -6167,6 +6239,9 @@ class OrchestratorConfig(BaseSettings):
     zero_progress_requeue: ZeroProgressRequeueConfig = Field(
         default_factory=ZeroProgressRequeueConfig
     )
+
+    # Terminal-task .task-meta/task-<id>/ GC sweep (task 3159).
+    task_meta_gc: TaskMetaGcConfig = Field(default_factory=TaskMetaGcConfig)
 
     # Structured recovery-decision emission (task 3535, PRD D5). An absent
     # stanza in orchestrator.yaml yields the ENABLED-by-default instance —
@@ -7140,11 +7215,11 @@ def _roster_verify_runners(
     return roster_runners
 
 
-def load_config(config_path: Path | None = None) -> OrchestratorConfig:
+def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     """Load configuration from an explicit YAML file.
 
     Resolution order:
-    1. ``config_path`` argument (typically from ``--config`` flag)
+    1. ``config_path`` argument, a str or a Path (typically from ``--config`` flag)
     2. ``ORCH_CONFIG_PATH`` environment variable
 
     If neither is set, raises :class:`ConfigRequiredError`. The orchestrator does
@@ -7167,9 +7242,10 @@ def load_config(config_path: Path | None = None) -> OrchestratorConfig:
                 'See skills/orchestrate/references/project-setup.md for setup '
                 'instructions.'
             )
-        config_path = Path(env_path)
+        config_path = env_path
+    config_path = Path(config_path)
 
-    if not config_path.exists():
+    if not config_path.is_file():
         raise ConfigRequiredError(
             f'Config file not found: {config_path}\n\n'
             f'Pass an explicit --config path or set ORCH_CONFIG_PATH to a valid '
@@ -7430,7 +7506,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # count that drifts reads as a checked claim and is not one — the check is
     # test_config.py::TestSessionResumeConfig::test_leaves_in_reloadable_fields.
     _submodel_leaf_paths('session_resume', SessionResumeConfig),
-    # Green tier: T4-T6 read every leaf at use.
+    # Green tier: every reader reads each leaf at use (plans/start-on-queued-work-prd.md
+    # section 7, "Configuration").
     _submodel_leaf_paths('early_start', EarlyStartConfig),
     # Dispatch-score sub-budgets (task 3819, PRD D8) — same whole-submodel
     # idiom.  Green-tier because a scoring retune used to cost a fleet restart,
@@ -7510,17 +7587,34 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # zero_progress_requeue and recovery_emission above: a detector you can
         # only retune by restarting is one that gets silenced by ignoring it.
         # Here the asymmetry was worse than inert — recovery_emission.* let an
-        # operator quiet a noisy ALARM live, while the BREAKER that halts
-        # fleet-wide dispatch could only be retuned by restarting every
-        # orchestrator.  This changes the reload TIER only:
-        # digest_ewa_threshold's VALUE stays at its default (a retune was
-        # deliberately declined — see the field's own docstring).
-        # Operator-facing: OPERATIONS.md §"Config reload vs restart" names these five.
+        # operator quiet a noisy ALARM live, while the BREAKER that halted
+        # fleet-wide dispatch until task 4687 retired the halt could only be
+        # retuned by restarting every orchestrator.  This changes the reload
+        # TIER only: digest_ewa_threshold's VALUE stays at its default (a
+        # retune was deliberately declined — see the field's own docstring).
+        # Task 4687's two streak knobs (digest_ewa_streak_threshold,
+        # digest_ewa_streak_window_secs) joined the group: they are read fresh
+        # on every trip, the same way.
+        # Operator-facing: OPERATIONS.md §"Config reload vs restart" lists this group.
         'digest_enabled',
         'digest_every_n_escalations',
         'digest_dir',
         'digest_ewa_alpha',
         'digest_ewa_threshold',
+        'digest_ewa_streak_threshold',
+        'digest_ewa_streak_window_secs',
+        # Park-stop trip knobs (tasks 4688, 12749): siblings of the digest_ewa_*
+        # group above, green for the same reason.  Read fresh off the config
+        # object the Scheduler shares with the Harness — by
+        # Scheduler._maybe_fire_park_stop_trip and _record_blocked_transition at
+        # each blocked write, and by Harness._escalate_park_stop_trip at each
+        # trip.  A widened window cannot restore transitions already evicted
+        # (see park_stop_parked_window_hours).
+        'park_stop_enabled',
+        'park_stop_parked_threshold',
+        'park_stop_parked_window_hours',
+        'park_stop_streak_threshold',
+        'park_stop_streak_window_secs',
         'starvation_watchdog.enabled',
         'starvation_watchdog.skip_threshold',
         'starvation_watchdog.idle_secs',

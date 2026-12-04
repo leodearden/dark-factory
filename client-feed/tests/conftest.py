@@ -20,6 +20,7 @@ if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
 
 from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import arm_test_root_isolation, reject_unsafe_basetemp
+from df_verify_cache_plugin import arm_verify_cache_plugin
 from shared.pytest_fake_clock import fake_clock as fake_clock
 from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
 
@@ -29,3 +30,4 @@ def pytest_configure(config):
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_verify_cache_plugin(config)

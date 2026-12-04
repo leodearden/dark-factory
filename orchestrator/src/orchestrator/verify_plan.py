@@ -355,6 +355,10 @@ class VerifyPlan:
             'screen_notes': [{'check': note.check, 'message': note.message} for note in self.screen_notes],
         }
 
+    def restricted_to(self, modules: frozenset[str]) -> VerifyPlan:
+        """This plan with only the runs of *modules*, each unchanged."""
+        return replace(self, runs=tuple(run for run in self.runs if run.module_prefix in modules))
+
 
 def _log_dropped_chain_clauses(raw: str, keyword: str, retained: str) -> None:
     """Report the trailing chain clauses a gate REJECT discarded from *raw*.

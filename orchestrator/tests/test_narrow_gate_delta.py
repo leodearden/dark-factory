@@ -16,6 +16,7 @@ from orchestrator.narrow_gate_class import (
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.narrow_gate_delta import (
     classify_branch_change,
+    classify_branch_docs_change,
     classify_tree_delta,
     narrow_member_ids,
     read_tree_delta,
@@ -211,3 +212,57 @@ class TestBranchChange:
 
         assert excluded == frozenset()
         assert caplog.records == []
+
+
+@pytest.mark.asyncio
+class TestBranchDocsChange:
+    """Class A only, for the docs lane's intake (task 10996): no blob is read, so a comments-only change is not docs."""
+
+    @staticmethod
+    def _branch(repo: LandingRepo, name: str, files: dict[str, str]) -> None:
+        repo.git('checkout', '-q', '-b', name, 'main')
+        repo.commit(name, files)
+        repo.git('checkout', '-q', 'main')
+
+    async def test_a_docs_only_branch_is_docs(self, repo: LandingRepo) -> None:
+        self._branch(repo, 'task/docs', {'docs/a.md': 'reworded\n', 'README.md': 'x\n'})
+
+        classification = await classify_branch_docs_change(repo.root, 'main', 'task/docs', DOCS_PATHS)
+
+        assert classification == GateClassification(MergeGateResolution.DOCS)
+
+    async def test_a_comments_only_py_branch_is_not_docs(self, repo: LandingRepo) -> None:
+        self._branch(repo, 'task/comments', {_PY: '"""Module."""\nx = 1  # why\n'})
+
+        classification = await classify_branch_docs_change(repo.root, 'main', 'task/comments', DOCS_PATHS)
+
+        assert classification == _full(MissReason.NOT_ALLOWLISTED, _PY)
+
+    async def test_a_code_branch_is_not_docs(self, repo: LandingRepo) -> None:
+        self._branch(repo, 'task/code', {_PY: '"""Module."""\nx = 3\n'})
+
+        classification = await classify_branch_docs_change(repo.root, 'main', 'task/code', DOCS_PATHS)
+
+        assert classification.resolution is MergeGateResolution.FULL
+
+    async def test_a_branch_deleting_a_doc_is_not_docs(self, repo: LandingRepo) -> None:
+        repo.git('checkout', '-q', '-b', 'task/delete', 'main')
+        repo.git('rm', '-q', 'docs/a.md')
+        repo.commit('delete a doc')
+        repo.git('checkout', '-q', 'main')
+
+        classification = await classify_branch_docs_change(repo.root, 'main', 'task/delete', DOCS_PATHS)
+
+        assert classification == _full(MissReason.DELETED, 'docs/a.md')
+
+    async def test_an_unresolvable_branch_is_unreadable(self, repo: LandingRepo) -> None:
+        classification = await classify_branch_docs_change(repo.root, 'main', 'task/absent', DOCS_PATHS)
+
+        assert classification == _full(MissReason.DELTA_UNREADABLE, None)
+
+    async def test_a_branch_with_nothing_of_its_own_is_an_empty_delta(self, repo: LandingRepo) -> None:
+        repo.git('branch', 'task/empty', 'main')
+
+        classification = await classify_branch_docs_change(repo.root, 'main', 'task/empty', DOCS_PATHS)
+
+        assert classification == _full(MissReason.EMPTY_DELTA, None)

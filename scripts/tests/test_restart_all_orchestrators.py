@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from script_virtual_clock import install_virtual_clock
+from script_virtual_clock import VirtualClock, install_virtual_clock
 from shared.testing_own_time import OwnTimeClock
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
@@ -329,8 +329,9 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     bin_dir is first on the script's PATH, so this delays every interpreter
     start the sweep makes: the fake systemctl (`#!/usr/bin/env python3`) and
     `python3 drain_check.py` alike. It delegates rather than replaces, so
-    drain_check.py still runs for real. The real interpreter is resolved here,
-    before bin_dir is ever on PATH, so the shim cannot find itself.
+    drain_check.py still runs for real. The real interpreter and the real
+    `sleep` are resolved here, before bin_dir is ever on PATH, so the shim
+    cannot find itself, nor a virtual-clock `sleep` installed beside it.
 
     Given *until_first_poll_in*, a gate's poll ledger, only the starts made
     while that ledger is still empty are delayed: those before the first poll.
@@ -338,7 +339,10 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     real = shutil.which("python3")
     if real is None:
         pytest.fail("no python3 on PATH to delegate the spawn-latency shim to")
-    delay = f"sleep {secs}"
+    real_sleep = shutil.which("sleep")
+    if real_sleep is None:
+        pytest.fail("no sleep on PATH for the spawn-latency shim to delay with")
+    delay = f"{shlex.quote(real_sleep)} {secs}"
     if until_first_poll_in is not None:
         delay = f"[ -s {shlex.quote(str(until_first_poll_in))} ] || {delay}"
     shim = bin_dir / "python3"
@@ -2413,18 +2417,18 @@ def _drain_observations(state):
     ]
 
 
-def test_a_units_request_is_written_only_when_the_sweep_reaches_it(tmp_path):
-    """The request is the contract orchestrator.fleet_drain reads: exactly the
-    keys unit/invocation_id/sweep_pid/requested_ts, as str/str/int/int, at
-    <fleet_dir>/<unit>.drain.json -- written when the sweep reaches that unit,
-    so at each restart the sweep holds that unit's request and no other
-    (task 7297: a unit later in the order keeps admitting merges meanwhile).
+# drain_check.py judges heartbeat freshness and an in-flight verify's deadline on the
+# wall clock, so both sit where no sweep's wall-clock length can change a verdict.
+_WALL_CLOCK_HORIZON_SECS = 3600
 
-    The units hold legacy (pre-5371) heartbeats, so the gate ignores the
-    requests and only their presence is under test.
-    """
+
+def _assert_each_unit_holds_only_its_own_request_at_its_restart(
+    tmp_path, *, spawn_latency_secs=None,
+) -> int:
+    """Returns how many interpreter starts the sweep made."""
     fleet_dir = tmp_path / "fleet"
     lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path,
         running_units=[UNIT_R, UNIT_S],
@@ -2434,16 +2438,24 @@ def test_a_units_request_is_written_only_when_the_sweep_reaches_it(tmp_path):
         },
     )
     _install_fixed_epoch(bin_dir, _REQUESTED_TS)
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
     for unit in (UNIT_R, UNIT_S):
         _write_heartbeat(fleet_dir, unit, **_HB_IDLE)
 
-    result = _run_script(
-        bin_dir, state_path, fleet_dir, "--drain",
-        env={"RESTART_VERIFY_TIMEOUT": "5", "ORCH_FLEET_LEASE": str(lease_path)},
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain",
+        env={
+            "RESTART_VERIFY_TIMEOUT": "5",
+            "ORCH_FLEET_LEASE": str(lease_path),
+            "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+            "ORCH_DRAIN_FRESH_WINDOW_SECS": str(_WALL_CLOCK_HORIZON_SECS),
+        },
     )
 
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     state = _load_state(state_path)
+    polls = read_drain_poll_trace(trace_path)
     sweep_pid = next(
         o["lease"]["pid"] for o in state["lease_observations"] if o["lease"] is not None
     )
@@ -2469,6 +2481,46 @@ def test_a_units_request_is_written_only_when_the_sweep_reaches_it(tmp_path):
                 str, str, int, int,
             ], body
     assert not list(fleet_dir.glob("*.drain.json")), "the sweep must leave no request behind"
+    assert polls == [("idle", UNIT_R), ("idle", UNIT_S)], (
+        f"each unit's gate must poll once and take the idle fast path; ledger={polls!r}"
+    )
+    return len(state["calls"]) + len(polls)
+
+
+def test_a_units_request_is_written_only_when_the_sweep_reaches_it(tmp_path):
+    """The request is the contract orchestrator.fleet_drain reads: exactly the
+    keys unit/invocation_id/sweep_pid/requested_ts, as str/str/int/int, at
+    <fleet_dir>/<unit>.drain.json -- written when the sweep reaches that unit,
+    so at each restart the sweep holds that unit's request and no other
+    (task 7297: a unit later in the order keeps admitting merges meanwhile).
+
+    The units hold legacy (pre-5371) heartbeats, so the gate ignores the
+    requests and only their presence is under test.
+    """
+    _assert_each_unit_holds_only_its_own_request_at_its_restart(tmp_path)
+
+
+# Delays every interpreter start so their sleeps alone outlast a whole-run bound the size of _SWEEP_STALL_TIMEOUT_SECS.
+_STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS = 2.5
+
+
+@pytest.mark.timing(
+    reason="the stall bound is under test: a progressing sweep with starved interpreter starts must not trip it",
+)
+def test_the_request_sweep_completes_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 12612 (pass 20261203T122250-d41eba) made
+    deterministic. The sweep is correct and keeps making progress, so it must
+    complete however slow its interpreter starts are."""
+    starts = _assert_each_unit_holds_only_its_own_request_at_its_restart(
+        tmp_path, spawn_latency_secs=_STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS,
+    )
+    assert starts * _STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS > _SWEEP_STALL_TIMEOUT_SECS, (
+        f"{starts} starved interpreter starts sleep only "
+        f"{starts * _STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS}s in all, inside the "
+        f"{_SWEEP_STALL_TIMEOUT_SECS}s stall bound, so a whole-run bound of that size "
+        "would not have killed this sweep either and this guard proves nothing; raise "
+        "_STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS"
+    )
 
 
 UNIT_SELF = synthetic_unit("dark-factory")
@@ -2653,22 +2705,32 @@ def test_a_repolling_sweep_is_reported_as_stalled_however_long_its_first_poll_ta
     )
 
 
-def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
-    """Two units whose verifies never end: each is force-restarted by the cap,
-    and the second gets the cap's full wait from ITS request rather than
-    whatever is left of a sweep-wide clock the first unit already used up."""
+def _assert_each_units_cap_counts_from_its_own_request(
+    tmp_path, *, spawn_latency_secs=None,
+) -> tuple[float, int]:
+    """Returns how long the sweep itself ran, in seconds, and how many PATH-resolved
+    python3 starts it made (fake systemctl calls plus drain_check.py polls), the
+    starts _install_spawn_latency delays."""
     cap_secs = 3
+    polls_per_cap = math.ceil(cap_secs / _DRAIN_POLL_INTERVAL_SECS) + 1
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
         tmp_path,
         {
-            UNIT_R: _hb_drain([_verifying_entry(deadline_in=3600)]),
-            UNIT_S: _hb_drain([_verifying_entry(deadline_in=3600)]),
+            UNIT_R: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
+            UNIT_S: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
             UNIT_SELF: _hb_drain([]),
         },
     )
+    _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
     env["ORCH_DRAIN_VERIFY_MAX_WAIT_SECS"] = str(cap_secs)
 
-    result = _run_script(bin_dir, state_path, fleet_dir, "--drain", env=env, timeout=30)
+    started = time.monotonic()
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+    )
+    sweep_secs = time.monotonic() - started
 
     polls = read_drain_poll_trace(trace_path)
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
@@ -2678,12 +2740,59 @@ def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
             f"force-restarting {unit}: drain verify-wait cap of {cap_secs}s exceeded"
             in result.stdout
         ), context
-        assert polls.count(("verifying", unit)) >= 2, (
-            f"{unit} must be polled again after its first verifying read: its "
-            f"cap starts at its own request. One poll means the clock was "
-            f"already spent when the sweep reached it. {context}"
-        )
-    assert polls[-1] == ("idle", UNIT_SELF), context
+    assert polls == (
+        [("verifying", UNIT_R)] * polls_per_cap
+        + [("verifying", UNIT_S)] * polls_per_cap
+        + [("idle", UNIT_SELF)]
+    ), (
+        f"each unit must be polled once per {_DRAIN_POLL_INTERVAL_SECS}s virtual poll interval "
+        f"of its own {cap_secs}s cap and once more when that cap is spent: fewer polls for "
+        f"{UNIT_S} mean its cap's clock was already running before its request. {context}"
+    )
+    assert "sweep-wide drain verify-wait ceiling" not in result.stdout, (
+        f"the per-unit cap, not the sweep-wide ceiling, must restart the units. {context}"
+    )
+    return sweep_secs, len(_load_state(state_path)["calls"]) + len(polls)
+
+
+def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
+    """Two units whose verifies never end: each is force-restarted by the cap,
+    and the second gets the cap's full wait from ITS request rather than
+    whatever is left of a sweep-wide clock the first unit already used up.
+    Runs on the script's virtual clock (script_virtual_clock), so each poll is one
+    second of the cap."""
+    _assert_each_units_cap_counts_from_its_own_request(tmp_path)
+
+
+# Delays every interpreter start so their sleeps alone outlast a whole-run bound the size of
+# _SWEEP_STALL_TIMEOUT_SECS, while one unit's polls across its cap, the longest stretch without progress, stay inside it.
+_STARVED_CAP_SPAWN_LATENCY_SECS = 2
+
+
+@pytest.mark.timing(
+    reason=(
+        "interpreter-start latency is under test: a starved but progressing sweep must "
+        "reach the same ledger and must not trip the stall bound"
+    ),
+)
+def test_the_per_unit_verify_wait_cap_holds_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 12613 (pass 20261203T122250-d41eba) made
+    deterministic: each unit's cap must not depend on how long interpreter starts take."""
+    sweep_secs, starts = _assert_each_units_cap_counts_from_its_own_request(
+        tmp_path, spawn_latency_secs=_STARVED_CAP_SPAWN_LATENCY_SECS,
+    )
+    assert sweep_secs >= starts * _STARVED_CAP_SPAWN_LATENCY_SECS, (
+        f"the sweep made {starts} interpreter starts (fake systemctl calls plus drain_check.py "
+        f"polls) in {sweep_secs:.2f}s, under {_STARVED_CAP_SPAWN_LATENCY_SECS}s each: the "
+        "latency shim did not delay them, so this test is not starved and proves nothing"
+    )
+    assert starts * _STARVED_CAP_SPAWN_LATENCY_SECS > _SWEEP_STALL_TIMEOUT_SECS, (
+        f"{starts} starved interpreter starts sleep only "
+        f"{starts * _STARVED_CAP_SPAWN_LATENCY_SECS}s in all, inside the "
+        f"{_SWEEP_STALL_TIMEOUT_SECS}s stall bound, so a whole-run bound of that size "
+        "would not have killed this sweep either and this guard proves nothing; raise "
+        "_STARVED_CAP_SPAWN_LATENCY_SECS"
+    )
 
 
 def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
@@ -2875,6 +2984,16 @@ def _ceiling_trips(stdout):
     return [m.groupdict() for m in _CEILING_TRIP_LINE.finditer(stdout)]
 
 
+def _put_sweep_on_virtual_clock(bin_dir, tmp_path, env) -> VirtualClock:
+    """Puts every deadline the script reads through monotonic_secs on a virtual
+    clock, and drain_check.py's wall-clock freshness window an hour out. A caller
+    seeding a verifying entry passes deadline_in=_WALL_CLOCK_HORIZON_SECS."""
+    clock = install_virtual_clock(bin_dir, tmp_path / "virtual-clock")
+    env.update(clock.env)
+    env["ORCH_DRAIN_FRESH_WINDOW_SECS"] = str(_WALL_CLOCK_HORIZON_SECS)
+    return clock
+
+
 def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_rest(tmp_path):
     """Task 7297: one ceiling, counted from sweep start, bounds verify-awaiting
     across the whole sweep so it ends inside the fleet lease. UNIT_R spends
@@ -2892,20 +3011,17 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     a verdict."""
     ceiling_secs = 8
     unit_r_polls = ceiling_secs * 5 // 8
-    wall_clock_horizon_secs = 3600
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
         tmp_path,
         {
-            unit: _hb_drain([_verifying_entry(deadline_in=wall_clock_horizon_secs)])
+            unit: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)])
             for unit in (UNIT_R, UNIT_S, UNIT_SELF)
         },
     )
-    clock = install_virtual_clock(bin_dir, tmp_path / "virtual-clock")
+    clock = _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
     staged_dir = tmp_path / "staged"
     _write_heartbeat(staged_dir, UNIT_R, **_hb_drain([]))
     clock.replace_at(unit_r_polls, staged_dir / f"{UNIT_R}.json", fleet_dir / f"{UNIT_R}.json")
-    env.update(clock.env)
-    env["ORCH_DRAIN_FRESH_WINDOW_SECS"] = str(wall_clock_horizon_secs)
     env["ORCH_DRAIN_VERIFY_MAX_WAIT_SECS"] = "600"
     env["ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS"] = str(ceiling_secs)
 
@@ -2945,52 +3061,100 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     ], f"every unit, after the ceiling too, must hold its own request at its restart. {context}"
 
 
-def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path):
-    """The ceiling can expire while no verify is awaited: here during UNIT_R's
-    busy defer (an unacknowledged request, whose busy grace the ceiling
-    does not cut). UNIT_S then announces it on entry, still gets its request,
-    and is force-restarted at its first acknowledged poll."""
-    ceiling_secs = load_scaled_grace(3, cap_secs=WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS)
+def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
+    tmp_path, *, spawn_latency_secs=None,
+) -> tuple[float, int]:
+    """Returns how long the sweep itself ran, in seconds, and how many PATH-resolved
+    python3 starts it made (fake systemctl calls plus drain_check.py polls), the
+    starts _install_spawn_latency delays."""
+    ceiling_secs = 2
     busy_grace_secs = ceiling_secs + 2
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
         tmp_path,
         {
             UNIT_R: {"merge_idle": False, "drain": None, "verifies_in_flight": []},
-            UNIT_S: _hb_drain([_verifying_entry(deadline_in=3600)]),
+            UNIT_S: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
             UNIT_SELF: _hb_drain([]),
         },
     )
+    _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
     env["ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS"] = str(ceiling_secs)
     env["ORCH_RESTART_FORCE_FIRE_AFTER_SECS"] = str(busy_grace_secs)
 
-    result = _run_script(
-        bin_dir, state_path, fleet_dir, "--drain", env=env, timeout=busy_grace_secs + 30,
+    started = time.monotonic()
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
     )
+    sweep_secs = time.monotonic() - started
 
     polls = read_drain_poll_trace(trace_path)
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.returncode == 0, context
     out = result.stdout
-    assert f"force-restarting {UNIT_R}: mid-merge grace of {busy_grace_secs}s exceeded" in out, context
-    trips = _ceiling_trips(out)
-    assert [t["unit"] for t in trips] == [UNIT_S], (
-        f"the ceiling must be announced once, on {UNIT_S}'s entry. {context}"
+    assert polls == (
+        [("busy", UNIT_R)] * (busy_grace_secs + 1) + [("verifying", UNIT_S), ("idle", UNIT_SELF)]
+    ), (
+        f"{UNIT_R} must be polled once per second of its {busy_grace_secs}s busy grace and "
+        f"once more when it is spent: the {ceiling_secs}s ceiling expires inside that grace "
+        f"without cutting it short. {context}"
     )
-    assert int(trips[0]["elapsed"]) >= ceiling_secs, context
+    assert f"force-restarting {UNIT_R}: mid-merge grace of {busy_grace_secs}s exceeded" in out, context
+    assert _ceiling_trips(out) == [
+        {"ceiling": str(ceiling_secs), "elapsed": str(busy_grace_secs), "unit": UNIT_S},
+    ], (
+        f"the ceiling must be announced once, on {UNIT_S}'s entry, when {UNIT_R}'s "
+        f"{busy_grace_secs}s busy grace has run out. {context}"
+    )
     trip_at = out.index("sweep-wide drain verify-wait ceiling of")
     assert out.index(f"Restarting {UNIT_R}") < trip_at < out.index(
         f"requested a merge-admission drain on {UNIT_S}"
     ), context
-    assert [p for p in polls if p[1] == UNIT_S] == [("verifying", UNIT_S)], context
     assert f"force-restarting {UNIT_S}: sweep-wide drain verify-wait ceiling spent" in out, context
     assert f"awaiting in-flight merge verify on {UNIT_S}" not in out, context
-    assert [p for p in polls if p[1] == UNIT_SELF] == [("idle", UNIT_SELF)], context
+    state = _load_state(state_path)
     held_at_each_restart = [
-        (unit, sorted(held)) for unit, held in _drain_observations(_load_state(state_path))
+        (unit, sorted(held)) for unit, held in _drain_observations(state)
     ]
     assert held_at_each_restart == [
         (unit, [f"{unit}.drain.json"]) for unit in (UNIT_R, UNIT_S, UNIT_SELF)
     ], context
+    return sweep_secs, len(state["calls"]) + len(polls)
+
+
+def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path):
+    """The ceiling can expire while no verify is awaited: here during UNIT_R's
+    busy defer (an unacknowledged request, whose busy grace the ceiling
+    does not cut). UNIT_S then announces it on entry, still gets its request,
+    and is force-restarted at its first acknowledged poll.
+
+    Runs on the script's virtual clock (script_virtual_clock): the gate's
+    deadlines advance only through its own poll sleeps, so each poll is exactly
+    one second of the busy grace and of the ceiling. drain_check.py's wall-clock
+    inputs, heartbeat freshness and UNIT_S's verify deadline, are put an hour out."""
+    _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path)
+
+
+@pytest.mark.timing(
+    reason=(
+        "interpreter-start latency is under test: a starved but progressing sweep must "
+        "reach the same ledger and must not trip the stall bound"
+    ),
+)
+def test_a_ceiling_spent_between_units_is_announced_when_every_interpreter_start_is_starved(
+    tmp_path,
+):
+    """The offline-lane red of task 12611 (pass 20261203T122250-d41eba) made
+    deterministic: the ledger must not depend on how long interpreter starts take."""
+    sweep_secs, starts = _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
+        tmp_path, spawn_latency_secs=_STARVED_SPAWN_LATENCY_SECS,
+    )
+    assert sweep_secs >= starts * _STARVED_SPAWN_LATENCY_SECS, (
+        f"the sweep made {starts} interpreter starts (fake systemctl calls plus drain_check.py "
+        f"polls) in {sweep_secs:.2f}s, under {_STARVED_SPAWN_LATENCY_SECS}s each: the latency "
+        "shim did not delay them, so this test is not starved and proves nothing"
+    )
 
 
 def _restart_calls(state_path):

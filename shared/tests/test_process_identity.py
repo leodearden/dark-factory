@@ -71,6 +71,16 @@ def _kill_and_reap(child: subprocess.Popen) -> None:
     child.wait()
 
 
+def _cat_that_has_echoed(spawn: Callable[..., subprocess.Popen]) -> subprocess.Popen:
+    """A ``cat`` that has echoed a line back, so it has returned from execve and its comm is final."""
+    child = spawn(['cat'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert child.stdin is not None and child.stdout is not None
+    child.stdin.write('ready\n')
+    child.stdin.flush()
+    assert child.stdout.readline() == 'ready\n'
+    return child
+
+
 def _fake_proc_root(root: Path, *, boot_id: str | None) -> Path:
     (root / '1').mkdir(parents=True)
     if boot_id is not None:
@@ -167,12 +177,14 @@ def test_start_ticks_are_read_after_the_last_paren_of_comm(spawn):
     assert _captured(child.pid) == before_rename
 
 
-def test_command_name_of_a_running_and_an_exited_process(live_child):
-    assert command_name(live_child.pid) == 'sleep'
+def test_command_name_of_a_running_and_an_exited_process(spawn):
+    child = _cat_that_has_echoed(spawn)
 
-    _kill_and_reap(live_child)
+    assert command_name(child.pid) == 'cat'
 
-    assert command_name(live_child.pid) is None
+    _kill_and_reap(child)
+
+    assert command_name(child.pid) is None
 
 
 def test_absent_pid_with_visible_pid_1_is_positive_evidence_of_death(live_child, tmp_path):

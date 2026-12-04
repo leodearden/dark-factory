@@ -32,19 +32,41 @@ appears — at t = 60 s the config dir is still empty of everything the CLI writ
 
 **F2 — Today's 120 s startup kill cannot fire on a from-source-build or uv wedge.** The kill
 guard is `not seen_turn and live_turns == 0 and elapsed >= startup_grace_secs`
-(`shared/src/shared/cli_invoke.py:2111`), and `live_turns` is assigned **only** when
-`count_transcript_turns` returns non-`None` (`:2088-2091`). Those wedges have no transcript, so
+(`shared/src/shared/cli_invoke.py::run_cli_subprocess`), and `live_turns` is assigned **only** when
+`count_transcript_turns` returns non-`None` (same function). Those wedges have no transcript, so
 `count_transcript_turns` returns `None`, `live_turns` stays `None`, and `live_turns == 0` is never
 true. Measured over all 14 corpus rows (§5), today's kill fires on **exactly four** — the rows
 whose `count_transcript_turns` is `0`: `healthy_pre_first_token_5rec`,
 `healthy_pre_first_token_4rec`, `wedge_mcp_init_hang_pre_first_token`, and the
 `wedge_transcript_unreadable_truncated` degrade. (`test_today_kill_row_count` recomputes this from
 the corpus.) Note what that list does *not* contain: no `from_source_build` or `uv_resolving` row.
-The guard's own comment says it
+The guard's own comment said it
 "catches genuine from-source-build / uv / MCP-startup wedges" — on this evidence it does not; those
 wedges are already carried through to the per-role ceiling by the `None`-degrade. What the 120 s
 kill actually fires on is the *healthy* pre-first-token state, which is precisely the 2026-07-29
 incident shape.
+
+**Ruling (task 5287, 2026-12).** Option (a) is chosen: the gap is accepted, and every claim that
+the startup kill catches build/uv wedges is corrected (the kill-site comments in
+`shared/src/shared/cli_invoke.py::run_cli_subprocess`, the
+`orchestrator/src/orchestrator/config.py::TimeoutsConfig` `startup_grace_secs` description, and
+`plans/agent-liveness-telemetry-resume-prd.md` §1). No bound, knob or kill decision changes.
+
+- Option (b), killing a run that has written no transcript by the bound, is rejected. It kills on
+  the *absence* of a transcript, which cannot tell a build wedge from a config-dir or session-id
+  plumbing regression. Task 4003's incident is the concrete case: recon's `CLAUDE_CONFIG_DIR` sat
+  outside the sandbox writable set from 2026-07-18 to 2026-08-11 (recorded at the
+  "Startup-regime kill" comment in `run_cli_subprocess`), and every stage's transcript was
+  unreadable for weeks. An absence-kill would have turned that silent degrade into killing every
+  stage at the bound.
+- Option (c), leaving the code as it is, is subsumed by (a): it differs only in leaving the false
+  claim standing.
+- The gap stays bounded by the per-role ceiling, and a build/uv wedge burns no tokens.
+- The `None` degrade is no longer silent: `note_unreadable_transcript` logs it once past the grace
+  (task 4003), and the ceiling kill's stderr names `role_ceiling` and the real elapsed time
+  (task 5287).
+- Revisit trigger: a production sighting of a no-transcript wedge that the per-role ceiling made
+  expensive.
 
 **F3 — The induced MCP-init hang did not reproduce as a wedge.** Spawning the real CLI with
 `--mcp-config` pointing at a stub stdio server that accepts the connection and never answers
@@ -234,7 +256,7 @@ guard, `C5` applies "kill only when the predicate is FALSE").
 | `healthy_t0_4_no_transcript`, `healthy_t2_0_no_transcript` | healthy, pre-transcript | `None` | `None` | no kill | no kill | **correct** — the CLI genuinely has not finished starting | none; behaviour unchanged |
 | `healthy_pre_first_token_5rec`, `healthy_pre_first_token_4rec` | healthy, awaiting first token | 0 | `True` | **KILL** | no kill | **correct, and this is the fix** — the incident shape | if wrong (a wedge that somehow materialised a transcript), it lives to `server_error_startup_grace_secs` = 900 s instead of 120 s, capped by the per-role ceiling. Bounded, never unbounded. |
 | `healthy_first_token`, `healthy_after_exit` | healthy, turn 1 landed | 1 | `True` | no kill | no kill | **correct** — `seen_turn` has latched; the working regime owns it | none; the predicate is not consulted once `seen_turn` is True |
-| `wedge_from_source_build_t5/t60` | `from_source_build` | `None` | `None` | no kill | no kill | `None` is **correct** (the artifacts genuinely cannot prove startup) but note F2: today's kill is *already* inert here | none from C5. The pre-existing gap — a build wedge runs to the per-role ceiling, not 120 s — is unchanged by C5 and is ν's to decide whether to close. |
+| `wedge_from_source_build_t5/t60` | `from_source_build` | `None` | `None` | no kill | no kill | `None` is **correct** (the artifacts genuinely cannot prove startup) but note F2: today's kill is *already* inert here | none from C5. The pre-existing gap — a build wedge runs to the per-role ceiling, not 120 s — is unchanged by C5; ruled: accepted, task 5287 (see F2). |
 | `wedge_uv_resolving_t5/t60` | `uv_resolving` | `None` | `None` | no kill | no kill | as above | as above |
 | `wedge_mcp_init_hang_t2` | `mcp_init_hang`, pre-transcript | `None` | `None` | no kill | no kill | correct for the observed state | none |
 | `wedge_mcp_init_hang_pre_first_token` | `mcp_init_hang`, transcript materialised | 0 | `True` | **KILL** | no kill | **`True` is what the artifacts say** — and on this capture the run was not actually wedged (F3), so `True` was also *factually* right. Recorded as observed, not tuned. | if a real MCP-init hang does materialise a transcript and then stall, C5 extends it 120 s → 900 s (per-role ceiling capped). Bounded. See §6. |

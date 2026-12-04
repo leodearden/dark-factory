@@ -36,6 +36,7 @@ from escalation.models import (
     ParkStopTripFacts,
     RetryCapTripFacts,
     ReviewDueState,
+    TaskMetaGcFailureFacts,
     TrainState,
     max_severity,
     normalised_severity,
@@ -673,6 +674,22 @@ _EWA_RATE_TRIP: EwaRateTripFacts = {
     'window_secs': 3600.0,
     'dones_in_window': 1,
     'submissions_in_step': 82,
+    'dominant_category': {
+        'category': 'retry_cap_exhausted',
+        'count': 22,
+        'total': 29,
+        'top_cause': {'cause': 'warm_lane_steal_failed', 'count': 22},
+    },
+}
+
+_EWA_RATE_TRIP_EMPTY_WINDOW: EwaRateTripFacts = {
+    'ewa': 30.5,
+    'threshold': 24.6,
+    'ratio': 30.0,
+    'window_secs': 600.0,
+    'dones_in_window': 0,
+    'submissions_in_step': 30,
+    'dominant_category': None,
 }
 
 _PARK_STOP_TRIP: ParkStopTripFacts = {
@@ -722,6 +739,15 @@ class TestEscalationTripFactsFields:
         assert type(restored.ewa_rate_trip['window_secs']) is float
         assert type(restored.ewa_rate_trip['ewa']) is float
 
+    @pytest.mark.parametrize(
+        'facts', [_EWA_RATE_TRIP, _EWA_RATE_TRIP_EMPTY_WINDOW],
+        ids=['dominant-category', 'empty-window'],
+    )
+    def test_ewa_rate_trip_round_trips_its_dominant_category(self, facts):
+        esc = self._make_base_esc(ewa_rate_trip=facts)
+
+        assert Escalation.from_json(esc.to_json()).ewa_rate_trip == facts
+
     def test_park_stop_trip_round_trips_with_numeric_types(self):
         esc = self._make_base_esc(park_stop_trip=_PARK_STOP_TRIP)
 
@@ -742,6 +768,64 @@ class TestEscalationTripFactsFields:
 
         assert restored.ewa_rate_trip is None
         assert restored.park_stop_trip is None
+
+
+_TASK_META_GC_FAILURE: TaskMetaGcFailureFacts = {
+    'reclaimed': 3,
+    'consecutive_failed_passes': 2,
+    'threshold': 2,
+    'failed_total': 2,
+    'failed': [
+        {
+            'kind': 'remove',
+            'path': '/b/.task-meta/task-5/reviews',
+            'errno': 13,
+            'reason': 'Permission denied',
+        },
+        {'kind': 'status_read', 'path': '/b/.task-meta/task-6', 'errno': None, 'reason': 'fm down'},
+    ],
+}
+
+
+class TestEscalationTaskMetaGcFailureField:
+    """The task-meta GC sweep's failure escalation carries its facts as a field (INV-2)."""
+
+    def _make_base_esc(self, **kwargs) -> Escalation:
+        base: dict[str, Any] = {
+            'id': 'esc-__task_meta_gc__-0001',
+            'task_id': '__task_meta_gc__',
+            'agent_role': 'orchestrator',
+            'severity': 'blocking',
+            'category': 'infra_issue',
+            'summary': 'task-meta gc: 2 consecutive passes failed',
+        }
+        base.update(kwargs)
+        return Escalation(**base)
+
+    def test_defaults_to_none_and_serialises_as_none(self):
+        esc = self._make_base_esc()
+
+        assert esc.task_meta_gc_failure is None
+        assert esc.to_dict()['task_meta_gc_failure'] is None
+
+    def test_round_trips_with_errno_types(self):
+        esc = self._make_base_esc(task_meta_gc_failure=_TASK_META_GC_FAILURE)
+
+        restored = Escalation.from_json(esc.to_json())
+
+        assert restored.task_meta_gc_failure == _TASK_META_GC_FAILURE
+        assert restored.task_meta_gc_failure is not None
+        failed = restored.task_meta_gc_failure['failed']
+        assert type(failed[0]['errno']) is int
+        assert failed[1]['errno'] is None
+
+    def test_legacy_json_without_the_key_reads_none(self):
+        legacy = self._make_base_esc().to_dict()
+        del legacy['task_meta_gc_failure']
+
+        restored = Escalation.from_json(json.dumps(legacy))
+
+        assert restored.task_meta_gc_failure is None
 
 
 _RETRY_CAP_TRIP: RetryCapTripFacts = {

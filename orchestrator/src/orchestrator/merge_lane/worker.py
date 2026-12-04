@@ -102,6 +102,13 @@ from orchestrator.merge_lane.dispatch_ports import (
 from orchestrator.merge_lane.disposition import (
     MergeFailureDisposition,
 )
+from orchestrator.merge_lane.docs_landing import (
+    DocsAbandoned,
+    DocsHeld,
+    DocsMerge,
+    DocsReturned,
+    land_docs_request,
+)
 from orchestrator.merge_lane.drift import _maybe_run_drift_check
 from orchestrator.merge_lane.gates import (
     DROPPED_PLAN_TARGETS_REASON_PREFIX,
@@ -123,6 +130,7 @@ from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.host_quarantine import HostQuarantine
 from orchestrator.merge_lane.intake import (
     MERGE_LANES,
+    SUBMITTER_LANES,
     enqueue_merge_request,
     normalize_lane,
 )
@@ -130,11 +138,13 @@ from orchestrator.merge_lane.intake_buffers import (
     MERGE_WORKER_SHUTDOWN_REASON,
     IntakeLifecycle,
     MergeIntake,
+    RelaneRefused,
     answers_to,
     resolved_with_shutdown,
 )
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import patch_content_contained
+from orchestrator.merge_lane.lane_assignment import LaneAssignment
 from orchestrator.merge_lane.liveness import (
     _HEARTBEAT_POLL_S,
     _MERGE_AHEAD_BOUND,
@@ -187,7 +197,11 @@ from orchestrator.merge_lane.request_ledger import (
     RequestLedger,
     report_stuck_requests,
 )
-from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
+from orchestrator.merge_lane.reverify_gate_decision import (
+    DecidedGate,
+    GateClearance,
+    ReverifyDispatch,
+)
 from orchestrator.merge_lane.screen import Bounce, ScreenPort, ScreenSite, screen_or_proceed
 from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
@@ -233,6 +247,7 @@ from orchestrator.merge_lane.types import (
     MergeCancelRefusal,
     MergeCancelVerdict,
     MergedOk,
+    MergeLaneName,
     MergeOutcome,
     MergeReadyPredicate,
     MergeRequest,
@@ -247,6 +262,7 @@ from orchestrator.merge_lane.types import (
     SoloVerifyResult,
     SpecPermit,
     SpeculativeItem,
+    SubmitterLane,
     TerminalOutcomeRetention,
     TrainCallbackFactory,
     VerifyBaseDivergence,
@@ -284,6 +300,7 @@ from orchestrator.merge_lane.vouching_verdict import (
 from orchestrator.merge_verify_facts import (
     ChainDepthReason,
 )
+from orchestrator.narrow_gate_class import GateMiss
 from orchestrator.narrow_gate_delta import train_exclusions
 from orchestrator.scheduler import StaleEvidenceRejection
 from orchestrator.task_priority import TaskPriorityLookup
@@ -476,15 +493,22 @@ def is_auto_heal_eligible(
     return (category or '') in AUTO_HEAL_MECHANICAL_CATEGORIES
 
 
-def lane_for_task_metadata(metadata: dict | None) -> Literal['normal', 'high']:
-    """Return the merge lane to use based on task metadata.
+def lane_for_task_metadata(metadata: dict | None) -> SubmitterLane:
+    """Return the submitter lane named by ``metadata['merge_lane']``.
 
-    Reads ``metadata['merge_lane']`` and validates via :func:`normalize_lane`
-    (unknown/missing → 'normal').  Passing ``None`` or an empty dict returns
-    the default 'normal' lane.
+    Anything outside ``SUBMITTER_LANES`` (unknown, missing, ``None`` or an
+    empty dict) reads as 'normal'.  A queue-assigned lane such as 'docs' is
+    refused with a WARNING: intake classification is its only assigner.
     """
     value = (metadata or {}).get('merge_lane', '')
-    return normalize_lane(value or '')
+    if value in SUBMITTER_LANES:
+        return value
+    if value in MERGE_LANES:
+        logger.warning(
+            'merge_queue: metadata.merge_lane=%r refused: the queue assigns the '
+            '%s lane to docs-only requests; reading it as normal', value, value,
+        )
+    return 'normal'
 
 
 MAIN_HEALTH_AUTO_HEAL_MAX_ATTEMPTS: int = 1
@@ -3051,6 +3075,26 @@ class _TrainVerifyHost:
             await self._allocator.release(self._lease)
 
 
+def _worker_post_merge_verify(
+    worker: _TrainMergeHost,
+) -> Callable[..., Coroutine[Any, Any, MergeOutcome | None]]:
+    """``run_post_merge_verify`` on *worker*'s verify port, retry counters and escalation hooks."""
+    return functools.partial(
+        run_post_merge_verify,
+        timeouts=worker._post_merge_verify_timeouts,
+        enospc_retries=worker._post_merge_verify_enospc_retries,
+        max_timeouts=worker.MAX_POST_MERGE_VERIFY_TIMEOUTS,
+        max_enospc=worker.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES,
+        max_narrowed=worker.MAX_POST_MERGE_VERIFY_NARROWED_RETRIES,
+        narrowed_retries=worker._post_merge_verify_narrowed_retries,
+        event_store=worker._event_store,
+        quarantine_divergent=worker._host_quarantine.quarantine_divergent,
+        halt_hook=worker.operator_halt,
+        escalation_queue=worker._escalation_queue,
+        verifier=worker._verifier,
+    )
+
+
 @contextlib.asynccontextmanager
 async def _leased_train_verify(
     worker: _TrainMergeHost, req: GroupMergeRequest, merge_wt: Path,
@@ -3065,20 +3109,7 @@ async def _leased_train_verify(
     exits: released plainly on a normal exit, cancelled and released on any
     exception.
     """
-    verify_once = functools.partial(
-        run_post_merge_verify,
-        timeouts=worker._post_merge_verify_timeouts,
-        enospc_retries=worker._post_merge_verify_enospc_retries,
-        max_timeouts=worker.MAX_POST_MERGE_VERIFY_TIMEOUTS,
-        max_enospc=worker.MAX_POST_MERGE_VERIFY_ENOSPC_RETRIES,
-        max_narrowed=worker.MAX_POST_MERGE_VERIFY_NARROWED_RETRIES,
-        narrowed_retries=worker._post_merge_verify_narrowed_retries,
-        event_store=worker._event_store,
-        quarantine_divergent=worker._host_quarantine.quarantine_divergent,
-        halt_hook=worker.operator_halt,
-        escalation_queue=worker._escalation_queue,
-        verifier=worker._verifier,
-    )
+    verify_once = _worker_post_merge_verify(worker)
     host = await _TrainVerifyHost.acquire(worker, req, merge_wt)
 
     async def train_verify(*args: Any, **kwargs: Any) -> MergeOutcome | None:
@@ -3546,6 +3577,104 @@ async def _do_train_merge(
         req.train_id, advanced_sha[:12], len(req.member_task_ids),
     )
     return outcome
+
+
+class _WorkerDocsLandingPorts:
+    """``docs_landing.py::DocsLandingPorts`` over *worker*, for one landing of *req* begun at *started_monotonic*."""
+
+    def __init__(self, worker: SpeculativeMergeWorker, req: MergeRequest, started_monotonic: float) -> None:
+        self._worker = worker
+        self._req = req
+        self._started = started_monotonic
+        self._allocator = worker._ensure_host_allocator(req.config)
+        self._branch_tip: str | None = None
+
+    async def lease_local_host(self) -> HostLease:
+        local = functools.partial(placeholder_local_runner, self._req.worktree, self._req, self._worker._verifier)
+        self._worker._docs_awaiting_host = self._req.request_id
+        try:
+            return await self._allocator.acquire_local_when_free(local)
+        finally:
+            self._worker._docs_awaiting_host = None
+
+    async def release_host(self, lease: HostLease) -> None:
+        await self._allocator.release(lease)
+
+    async def main_sha(self) -> str:
+        return await self._worker._git_ops.get_main_sha()
+
+    async def merge_onto(self, req: MergeRequest, main_sha: str) -> DocsMerge | Decided:
+        merged = await _screen_merged_item(self._worker, req, await classify_and_merge(
+            self._worker, req, main_sha, speculative=False, started_monotonic=self._started,
+        ), started_monotonic=self._started)
+        if isinstance(merged, Decided):
+            return merged
+        merge_commit = merged.merge_result.merge_commit
+        assert merge_commit is not None and merged.merge_wt is not None
+        self._branch_tip = merged.branch_tip
+        self._worker._register_owned_merge_worktree(merged.merge_wt)
+        return DocsMerge(merged.merge_wt, merge_commit.strip(), merged.merge_result.pre_merge_sha or main_sha)
+
+    async def verify(
+        self, req: MergeRequest, merge: DocsMerge, lease: HostLease, gate: DecidedGate,
+    ) -> MergeOutcome | None:
+        self._worker._note_verify_started(req.request_id)
+        red = await _worker_post_merge_verify(self._worker)(
+            self._worker._git_ops, req, merge.merge_wt, merge_sha=merge.merge_sha,
+            runner=None if lease.is_local else lease.runner, decided_gate=gate,
+        )
+        if red is not None:
+            self._worker._deregister_owned_merge_worktree(merge.merge_wt)
+        return red
+
+    async def advance(self, req: MergeRequest, merge: DocsMerge, expected_main: str) -> AdvanceOutcome:
+        return await _journal_landed_then_advance(
+            self._worker._landed_outbox, self._worker._git_ops,
+            task_id=req.task_id,
+            branch_tip_sha=self._branch_tip,
+            advanced_sha=merge.merge_sha,
+            merge_wt=merge.merge_wt,
+            request_id=req.request_id,
+            branch=req.branch.full_name,
+            max_attempts=req.config.max_advance_attempts,
+            expected_main=expected_main,
+            reverify_on_rebase=True,
+        )
+
+    async def settle(self, req: MergeRequest, merge: DocsMerge, advance: AdvanceOutcome) -> MergeOutcome:
+        worker = self._worker
+        await worker._cleanup_owned_merge_worktree(merge.merge_wt)
+        if advance.result != 'advanced':
+            return await _map_advance_failure(
+                worker._git_ops, advance.result,
+                task_id=req.task_id,
+                merge_commit_fallback=merge.merge_sha,
+                halt=worker.halt_for_wip,
+                unhalt=worker.unhalt_wip,
+                cas_retries=worker._cas_retries,
+                advanced_sha=advance.advanced_sha,
+            )
+        return await _finalize_advanced_merge(
+            worker._git_ops, req, worker._event_store,
+            merge_commit_fallback=merge.merge_sha,
+            base_sha=merge.base_sha,
+            started_monotonic=self._started,
+            cas_retries=worker._cas_retries,
+            timeouts=worker._post_merge_verify_timeouts,
+            enospc_retries=worker._post_merge_verify_enospc_retries,
+            log_label=' (docs lane)',
+            merged_branch_tip=self._branch_tip,
+            advanced_sha=advance.advanced_sha,
+        )
+
+    async def discard(self, merge: DocsMerge) -> None:
+        await self._worker._cleanup_owned_merge_worktree(merge.merge_wt)
+
+    def abandoned(self, req: MergeRequest) -> bool:
+        return self._worker._request_abandoned(req)
+
+    def halted(self) -> bool:
+        return self._worker._docs_landing_halted()
 
 
 class MergeMetrics:
@@ -5163,6 +5292,8 @@ class SpeculativeMergeWorker:
         # None until first _ensure_host_allocator(config) call — lazily built
         # because config arrives per-MergeRequest, not at __init__ time.
         self._host_allocator: HostAllocator | None = None
+        # The docs-lane request whose landing waits for the local verify host, shown as awaiting_host.
+        self._docs_awaiting_host: str | None = None
         # Tests supply verify hosts here; production builds them from config.
         self._remote_runners: tuple[VerifyRunner, ...] | None = (
             None if remote_runners is None else tuple(remote_runners)
@@ -5644,27 +5775,30 @@ class SpeculativeMergeWorker:
         test_merge_queue_lifecycle_registry.py's
         ``TestRequeueRecipeHasASingleChokepoint``, which fails if any
         ``_queue.put_nowait`` or ``on_requeued`` call site appears outside this
-        method. Its nine requeue sites are the head-failure cascade's downstream
+        method. Its eleven requeue sites are the head-failure cascade's downstream
         self-requeue, the operator-halt mid-verify abort, the dead-verify
         no-progress abort, the ``MergeVerifyLeaseContended`` defer, the
         pre-dispatch operator/admission halt in :meth:`VerifyDispatcher.dispatch`, the
-        admission-halted declared train in :meth:`_stand_down_train`
-        (the one MERGING -> QUEUED caller, task 5371), a gate-rebased head
+        admission-halted declared train in :meth:`_stand_down_train` (task 5371),
+        the docs-lane request a halt held in :meth:`_hold_docs_request` or that
+        was not docs-only in :meth:`_return_docs_request` (task 10996), those
+        three being the MERGING -> QUEUED callers, a gate-rebased head
         whose worktree could not be made in :meth:`_rebased_head_worktree`
         (the one GATE_REVERIFY -> QUEUED caller, task 8525), and — task 3185,
         PRD γ, narrowed by task 3186, PRD δ — the deep-tip verify's two
         NON-ADOPTING exits in :meth:`VerifyDispatcher.run_inflight_verify`: the tip-FAIL exit
         and (review fix 3) the chain-arm ``except Exception`` exit. Those last
-        two are the odd ones out in WHY they defer: the other five are all
+        two are the odd ones out in WHY they defer: the others are all
         "something went wrong, come back later", while these defer because the
         verdict is about the WRONG TREE. A tip verdict proves the cumulative
         tree, never any individual member's own subset tree — so a red tip
         names no culprit to blame (the fail arm) and an infra error is not a
         verdict about anyone at all (the error arm).
 
-        Every site but the train and the rebased head requeues a built item,
-        so it arrives through :meth:`_requeue_built_item`, which records that
-        item's merge commit dead first (task 8933); those two call here directly.
+        Every site but the train, the two docs-lane sites and the rebased head
+        requeues a built item, so it arrives through :meth:`_requeue_built_item`,
+        which records that item's merge commit dead first (task 8933); those four
+        call here directly.
 
         The tip-PASS exit used to be a third such caller and is NOT one any
         more: δ adopts there, because the cumulative tree that went green is a
@@ -6535,7 +6669,7 @@ class SpeculativeMergeWorker:
 
     def relane(
         self,
-        lane: Literal['normal', 'high'],
+        lane: MergeLaneName,
         *,
         request_id: str | None = None,
         task_id: str | None = None,
@@ -6559,8 +6693,10 @@ class SpeculativeMergeWorker:
         owner's: the intake re-buckets at the top of
         ``MergeIntake.pop_next_pickable``, and the merger is woken to reach
         it.  A request the merger has already taken is refused, since no lane
-        orders it any more and the frozen prefix is never reordered.  No
-        await: lookup and write are one atomic step on the loop.
+        orders it any more and the frozen prefix is never reordered.  A move
+        into the queue-assigned docs lane is refused (``'not_docs_only'``) for
+        a request the queue did not classify docs-only.  No await: lookup and
+        write are one atomic step on the loop.
         """
         if lane not in MERGE_LANES:
             raise ValueError(f'unknown merge lane {lane!r}; expected one of {list(MERGE_LANES)}')
@@ -6569,6 +6705,11 @@ class SpeculativeMergeWorker:
         found = self._intake.relane_waiting(lane, request_id, task_id)
         if found is None:
             return self._relane_refusal(lane, request_id, task_id)
+        if isinstance(found, RelaneRefused):
+            return RelaneOutcome(
+                relaned=False, lane=lane, request_id=found.request.request_id,
+                from_lane=found.request.lane, refusal=found.refusal,
+            )
         target, from_lane = found
         is_train = isinstance(target, GroupMergeRequest)
         via_train = target.train_id if is_train else None
@@ -6585,7 +6726,7 @@ class SpeculativeMergeWorker:
 
     def _relane_refusal(
         self,
-        lane: Literal['normal', 'high'],
+        lane: MergeLaneName,
         request_id: str | None,
         task_id: str | None,
     ) -> RelaneOutcome:
@@ -6761,7 +6902,8 @@ class SpeculativeMergeWorker:
         whose outcome is already decided (its result future is done) and one
         whose next dispatch must verify un-chained (task 10617). That is the
         twin invariant's second caveat: it holds item for item only while none
-        of these is live.
+        of these is live. The docs lane is never chained: a docs-lane request
+        lands alone on the main tip (task 10996), the twin invariant's third caveat.
 
         Returns the UNFROZEN suffix only (the lane buffers) — never
         frozen/in-flight items.  The frozen prefix is the immutable head that
@@ -6769,7 +6911,7 @@ class SpeculativeMergeWorker:
         """
         items: list[MergeRequest] = []
         for lane in MERGE_LANES:  # high → normal, FIFO within lane
-            if self.is_lane_halted(lane):
+            if lane == 'docs' or self.is_lane_halted(lane):
                 continue
             items.extend(
                 req for req in self._intake.buffered(lane)
@@ -6872,9 +7014,10 @@ class SpeculativeMergeWorker:
         )
 
     def _fresh_dequeue_offer(self, req: MergeRequest) -> LiveTip | None:
-        """The base offered to a fresh dequeue of *req*: none for a train,
-        which skips the speculative pipeline, else :func:`fresh_dequeue_offer`'s."""
-        if isinstance(req, GroupMergeRequest):
+        """The base offered to a fresh dequeue of *req*: none for a train or a
+        docs-lane request, which skip the speculative pipeline, else
+        :func:`fresh_dequeue_offer`'s."""
+        if isinstance(req, GroupMergeRequest) or req.lane == 'docs':
             return None
         return fresh_dequeue_offer(
             self._merger_build_awaiting_dispatch(), self._dead_base_commits,
@@ -8791,6 +8934,8 @@ class SpeculativeMergeWorker:
             (plans/merge-pool-batches-prd.md §6.1).
         State values: queued, merging, awaiting_host, awaiting_verify,
           dispatching, verifying, passthrough, gate_reverify, finalizing.
+          awaiting_host also marks a docs-lane request whose landing waits
+          for the local verify host (task 10996).
           A request still waiting for the merger whose outcome is already
           decided (its future resolved or cancelled) is never listed.
           (task 2435 kappa-b: 'remerging' collapsed into 'merging' now that
@@ -8934,7 +9079,7 @@ class SpeculativeMergeWorker:
             _obj = self._live_items[_rid]
             if isinstance(_obj, MergeRequest):
                 entries.append(_entry(
-                    _obj, _REGISTRY_STATE_TO_WIRE[_state],
+                    _obj, self._request_wire_state(_rid, _state),
                     worktree_path=None, position=len(entries),
                 ))
             elif isinstance(_obj, InflightEntry):
@@ -9527,6 +9672,7 @@ class SpeculativeMergeWorker:
             'task_id': head['task_id'],
             'state': head['state'],
             'age_secs': head['age_secs'],
+            'lane': head['lane'],
         }
 
         occ = snap['occupancy']
@@ -10605,6 +10751,76 @@ class SpeculativeMergeWorker:
                 return f'recent_terminal_{rec["state"]}'
         return None
 
+    async def _land_docs_lane_request(self, req: MergeRequest, actual_main: str, started: float) -> None:
+        """Land docs-lane *req* through :func:`land_docs_request`, outside the speculative pipeline.
+
+        Under a halt it is requeued in the docs lane, before any git work or
+        when the landing is held. Once settled (landed, decided at the merge,
+        red or blocked), its outcome rides the verifier queue as a train's
+        does; a merge that is not docs-only sends it back to the normal lane.
+        """
+        self._speculation_controller.on_abort()
+        if self._docs_landing_halted():
+            self._hold_docs_request(req)
+            return
+        result = await land_docs_request(
+            _WorkerDocsLandingPorts(self, req, started), req, max_cas_retries=self.MAX_CAS_RETRIES,
+        )
+        if isinstance(result, DocsReturned):
+            self._return_docs_request(req, result.miss)
+        elif isinstance(result, DocsHeld):
+            self._hold_docs_request(req)
+        elif isinstance(result, DocsAbandoned):
+            self._drift_base.pop(req.request_id, None)
+            self._retire_item(req.request_id)
+        else:
+            decided = DecidedItem(
+                request=req, base_sha=actual_main, speculative=False,
+                immediate_outcome=result.outcome,
+                failure_diagnostic=result.outcome.failure_diagnostic,
+                started_monotonic=started,
+            )
+            await self._verifier_queue.put(decided)
+            self._note_transition(
+                req.request_id, ItemLifecycleState.MERGING,
+                ItemLifecycleState.AWAITING_VERIFY, live_obj=decided,
+            )
+
+    def _request_wire_state(self, request_id: str, state: ItemLifecycleState) -> str:
+        """The snapshot state of a request not yet merged: 'awaiting_host' while its docs landing waits for a host."""
+        if request_id == self._docs_awaiting_host:
+            return 'awaiting_host'
+        return _REGISTRY_STATE_TO_WIRE[state]
+
+    def _docs_landing_halted(self) -> bool:
+        """Whether a halt holds a docs landing: the operator halt or the restart drain's admission halt."""
+        return self.is_operator_halted or self.is_admission_halted
+
+    def _hold_docs_request(self, req: MergeRequest) -> None:
+        """Requeue docs-lane *req*, whose landing a halt held before main advanced, in the docs lane."""
+        logger.warning('Task %s: a halt held its docs-lane landing; requeued in the docs lane', req.task_id)
+        self._drift_base.pop(req.request_id, None)
+        self._requeue_request(req)
+
+    def _return_docs_request(self, req: MergeRequest, miss: GateMiss) -> None:
+        """Requeue docs-lane *req*, whose merge *miss* shows was not docs-only, in the normal lane at its age."""
+        assignment = req.lane_assignment or LaneAssignment(submitted='normal', docs_only=True)
+        req.lane = 'normal'
+        req.lane_assignment = dataclasses.replace(assignment, returned_from_docs=miss.reason)
+        logger.info(
+            'Task %s: docs-lane merge is not docs-only (%s, %s); returned to the normal lane',
+            req.task_id, miss.reason, miss.path,
+        )
+        if self._event_store is not None:
+            self._event_store.emit(
+                EventType.merge_docs_lane_returned, task_id=req.task_id, phase='merge', data={
+                    'request_id': req.request_id, 'branch': req.branch.bare_id,
+                    'reason': str(miss.reason), 'path': miss.path,
+                },
+            )
+        self._drift_base.pop(req.request_id, None)
+        self._requeue_request(req)
+
     async def _stand_down_train(self, req: GroupMergeRequest, main_sha: str) -> None:
         """Keep a dequeued train from starting its verify under an admission halt (task 5371).
 
@@ -11296,6 +11512,12 @@ class SpeculativeMergeWorker:
                             req.request_id, ItemLifecycleState.MERGING,
                             ItemLifecycleState.AWAITING_VERIFY, live_obj=_train_decided_item,
                         )
+                        continue
+
+                    # ── Docs lane: lands alone on the main tip (task 10996), so no
+                    # look-ahead ever stacks on its merge commit.
+                    if req.lane == 'docs':
+                        await self._land_docs_lane_request(req, actual_main, t0)
                         continue
 
                     # ── Step 0: loop-breaker short-circuit ────────────────────

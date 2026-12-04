@@ -40,6 +40,7 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.main import _install_tool_dispatch_guards
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services.write_journal import WriteJournal
 
 pytestmark = pytest.mark.medium
 
@@ -108,6 +109,7 @@ async def _served_fused_memory(
         known_projects={},
         prefix_resolver=None,
         residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+        write_journal=AsyncMock(spec=WriteJournal),
     )
     server_config = ServerConfig()
     server.settings.stateless_http = server_config.stateless_http

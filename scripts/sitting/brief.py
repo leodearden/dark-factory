@@ -21,7 +21,7 @@ from typing import Any, Literal
 from sitting.gates import RECOMMEND_ONLY, Verdict
 from sitting.inventory import ESC_ID_RE, Glossary, ItemKey, OpenItem
 from sitting.ownership import OwnershipFinding
-from sitting.payloads import ApplyPayload
+from sitting.payloads import ApplyPayload, ResolveIntent
 from sitting.preparation import Manual, NoLean, Preparation, Standing, TaskStatusIs
 
 AUDIT_SAMPLE_EVERY = 5
@@ -177,7 +177,7 @@ def docket_rows(entries: Sequence[BriefEntry]) -> list[dict[str, Any]]:
             'issue': entry.preparation.question if entry.preparation else entry.item.text,
             'options': [
                 {'label': label, 'text': text, 'ramification': ramification}
-                for label, text, ramification in _options(entry)
+                for label, text, ramification, _ in _options(entry)
             ],
             'recommendation': _recommendation_cell(entry.preparation),
             'decision': '',
@@ -189,7 +189,7 @@ def docket_rows(entries: Sequence[BriefEntry]) -> list[dict[str, Any]]:
 
 def options_by_label(entry: BriefEntry) -> dict[str, str]:
     """``{label: text}`` exactly as the brief shows the entry's options, for resolving Leo's answers."""
-    return {label: text for label, text, _ in _options(entry)}
+    return {label: text for label, text, _, _ in _options(entry)}
 
 
 class _Glosser:
@@ -256,11 +256,11 @@ def _entry_lines(entry: BriefEntry, glossary: Glossary, level: int) -> list[str]
     return [*lines, '', *_ownership_lines(entry.ownership, g), *_payload_lines(entry.payloads, g)]
 
 
-def _options(entry: BriefEntry) -> list[tuple[str, str, str]]:
-    """``(label, text, ramification)``: the prepared options, or the raw ones lettered A, B, ... with none."""
+def _options(entry: BriefEntry) -> list[tuple[str, str, str, ResolveIntent | None]]:
+    """``(label, text, ramification, resolve)``: the prepared options, or the raw ones lettered A, B, ... with neither."""
     if entry.preparation is not None:
-        return [(o.label, o.text, o.ramification) for o in entry.preparation.options]
-    return [(_raw_label(n), text, '') for n, text in enumerate(entry.item.options)]
+        return [(o.label, o.text, o.ramification, o.resolve) for o in entry.preparation.options]
+    return [(_raw_label(n), text, '', None) for n, text in enumerate(entry.item.options)]
 
 
 def _raw_label(index: int) -> str:
@@ -269,11 +269,20 @@ def _raw_label(index: int) -> str:
 
 def _option_lines(entry: BriefEntry, g: _Glosser) -> list[str]:
     lines = []
-    for label, text, ramification in _options(entry):
+    for label, text, ramification, intent in _options(entry):
         lines.append(f'- **{label}** — {_indent(g.text(text), "  ")}')
         if ramification:
             lines.append(f'  - _ramification:_ {_indent(g.text(ramification), "    ")}')
+        if (resolve := _resolve_line(intent)) is not None:
+            lines.append(resolve)
     return lines
+
+
+def _resolve_line(intent: ResolveIntent | None) -> str | None:
+    if intent is None:
+        return None
+    recut = ', recut=True' if intent.recut else ''
+    return f'  - _on apply:_ resolve_issue action={intent.action}{recut}'
 
 
 def _recommendation_line(prep: Preparation, g: _Glosser) -> str:

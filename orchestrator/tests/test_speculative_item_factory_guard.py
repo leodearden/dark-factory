@@ -68,8 +68,10 @@ _BACKUP_GLOBS = ('*.tmp.*', '*.py.tmp.*', '*.orig', '*.rej', '*.bak', '*.swp', '
 _EXPECTED_REAL_MERGE_ITEM_SITES = {
     'orchestrator/src/orchestrator/merge_lane/worker.py': 3,
 }
+# Task 10996 added the seventh DECIDED site: a settled docs-lane landing
+# (_land_docs_lane_request) hands its outcome to the verifier as a train does.
 _EXPECTED_DECIDED_ITEM_SITES = {
-    'orchestrator/src/orchestrator/merge_lane/worker.py': 6,
+    'orchestrator/src/orchestrator/merge_lane/worker.py': 7,
 }
 
 

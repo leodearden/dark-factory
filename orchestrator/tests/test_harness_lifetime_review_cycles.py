@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _review_fixtures import review_issue
 from _review_loop_harness import review_loop_workflow
+from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.event_store import EventStore
@@ -46,6 +47,7 @@ def _dispatch(tmp_path: Path, events: EventStore) -> TaskWorkflow:
 
 async def _block_twice_to_exhaustion(tmp_path: Path, events: EventStore) -> None:
     first = _dispatch(tmp_path, events)
+    first.escalation_queue = EscalationQueue(tmp_path / 'esc')
     first._review = AsyncMock(side_effect=[
         _aggregation([review_issue('b1', 'blocking')]),
         _aggregation([review_issue('b2', 'blocking')]),

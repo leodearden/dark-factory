@@ -157,6 +157,10 @@ marked `done` on the strength of an unverified claim.
 | `deterministic-milestone` | A `kind='predicate'` milestone check exited `0` | — |
 | `operational-verified` | A `normal`-task no-code operational ask closed via a resolved escalation, not a merge | `escalation_id` **and** `note` required |
 
+A `found_on_main` close can also file a pure gate for the task's unexecuted
+host half: see §5, "Host-state mutation is deterministic work", "When nobody
+filed it".
+
 The per-kind contract has one home:
 `shared/src/shared/task_metadata.py::DoneProvenance`. It holds the kind
 vocabulary, the fields each kind requires, and the evidence fields a `done`
@@ -912,7 +916,7 @@ its mint journals a `task_created` event with `source:
 
 **The backfill.** Each fused-memory start runs the hold over every known
 project before the server serves
-(`fused-memory/src/fused_memory/server/main.py::backfill_followup_holds_at_startup`,
+(`fused-memory/src/fused_memory/server/background_loops.py::backfill_followup_holds_at_startup`,
 walking the primary root plus `DASHBOARD_KNOWN_PROJECT_ROOTS`). It holds
 every `pending` task the rule matches unless the task already depends on the
 holder or already carries a `followup_hold` record, so a promoted or released
@@ -1051,7 +1055,7 @@ trigger's write landed without it, whether the promotion failed or the
 server stopped in between (`followup_hold.py::repromote`). It runs at
 startup and then every `followup_hold.repromote_interval_seconds` (default
 900) over every known project
-(`fused-memory/src/fused_memory/server/main.py::start_followup_repromote_sweep`).
+(`fused-memory/src/fused_memory/server/background_loops.py::start_followup_repromote_sweep`).
 In a project with held tasks it promotes three kinds, each under that
 project's write lock and re-checked there:
 
@@ -1068,12 +1072,14 @@ The closure does not cross projects, so the sweep is also how the external
 dependencies of a task promoted by citation, combine or release get
 promoted. A combine or a release leaves nothing in the store to re-derive,
 so its escalation is its recovery. A project with no held task reads no
-other project's store. Each failure files the escalation above and names
-what failed:
+other project's store. Each failure files the escalation above in the
+queue of the project whose store or task failed, and names what failed:
 
 - if the project's own store cannot be read, its pass promotes nothing;
 - if another known project's store cannot be read, only the promotions its
-  tasks would drive are skipped, and the escalation names that root;
+  tasks would drive are skipped, and a project sweeping past it files
+  nothing. The escalation lands in that project's own queue, filed by its
+  own pass, which reads its store first, even when it holds no follow-up;
 - if one promotion fails, the escalation names its task (the waiting local
   dependent, or the held task), and the pass goes on.
 
@@ -1434,6 +1440,27 @@ the deploy in deterministic siblings 4543 and 4544. Earlier precedent: tasks
   at `submit_task` (above). File it with
   `metadata.execution_class='operational'` instead, which §4 converts to a
   deterministic pure gate.
+
+**When nobody filed it.** A `found_on_main` close bypasses the planning that
+asks for this split, so fused-memory files it at close time (task 4615). When
+any writer closes a task that is not `task_kind='deterministic'` with
+`done_provenance.kind='found_on_main'`, and its `metadata.files` names a
+host-install artifact (a systemd unit, a unit drop-in, or an `install-*.sh` /
+`install_*.sh` installer; the rule is
+`shared/src/shared/host_half.py::host_install_paths`), the done-write files a
+deterministic pure gate. The gate has `execution_class='operational'`,
+`spawned_from` and a dependency on the closed task, `files` naming the
+host-install paths, and a description that is its runbook. Nothing is filed
+when a deterministic task in the same tag already depends on the closed task
+or names it in `spawned_from`, at any status, so filing the host half yourself
+as above suppresses it. A filing failure logs `host_half_successor_failed:` and never
+fails the close
+(`fused-memory/src/fused_memory/middleware/host_half_successor.py::file_host_half_successor`).
+`reconciliation.file_host_half_successors: false` in fused-memory's config
+switches it off. The read-only sweep
+`fused-memory/scripts/audit_found_on_main_host_half.py --project-root <main checkout>`
+lists the closes still missing their host half in every tag, and exits 1 when
+it finds one.
 
 **Enforcement.** plan-tools flags such a step when it is authored. The
 `add_plan_step`, `add_prerequisite`, `replace_plan_step` and `confirm_plan`
@@ -1919,9 +1946,11 @@ effort/budget_usd/max_turns).
 
 **Role-name caveat:** keys must be the full dispatch role name from
 `orchestrator.agents.roles.ROLES` (e.g. `implementer`,
-`reviewer_comprehensive`), not a collapsed config key. `reviewer`,
-`triage`, and `module_tagger` are accepted by the shape guard
-(`KNOWN_ROLE_NAMES` is a superset covering both `ROLES` and
+`reviewer_comprehensive`), not a collapsed config key.
+`resettled_adjudicator` is also a pinnable full dispatch name, though it is
+outside `ROLES`. `reviewer`, `triage`, and `module_tagger` are accepted by
+the shape guard (`KNOWN_ROLE_NAMES` is a superset covering `ROLES`, the
+dispatch identities outside it such as `resettled_adjudicator`, and
 `ModelsConfig`'s collapsed keys) but are accepted-but-**inert** as
 override keys — the resolver's layer-1 reader keys strictly on the literal
 `role_name` it was invoked with, never the collapsed config key, so an
@@ -1932,7 +1961,8 @@ The full known-role set today (`shared.task_metadata.KNOWN_ROLE_NAMES`):
 
 ```
 architect, implementer, debugger, reviewer, reviewer_comprehensive,
-merger, steward, triage, module_tagger, deep_reviewer, judge, simple_task
+merger, steward, triage, module_tagger, deep_reviewer, judge, simple_task,
+resettled_adjudicator
 ```
 
 Of these, `reviewer`, `triage`, and `module_tagger` are the accepted-but-
@@ -2224,6 +2254,13 @@ request is drained from: `'normal'` (the default) or `'high'`. Every `'high'`
 request is picked ahead of every `'normal'` one; ordering within a lane is
 unaffected (oldest first). It is the only way a task can ask to be merged
 ahead of the queue.
+
+A third lane, `'docs'`, sits between them in the pick order, and only the queue
+assigns it: at intake, a docs-only request submitted to the normal lane is
+placed there (task 10996, `docs/narrow-merge-gate.md` §"The docs merge lane").
+So `metadata.merge_lane: docs` is refused: it is logged as a WARNING and read
+as `'normal'`, where intake classifies the request. The `merge_request` tool's
+`lane='docs'` argument is refused with code `queue_assigned_lane`.
 
 `merge_request` honours it: with no explicit `lane` argument the submitted
 request inherits `metadata.merge_lane`, under the precedence **`lane`
@@ -3014,6 +3051,34 @@ event carrying the advisory plus `writer_source` (`update_task` or
 `curator_combine`) and `agent_id`. That includes a curator combine
 rewriting a planned task's text, which no caller is told about. Contract:
 `plans/task-amendment-delivery-prd.md` §9 C7.
+
+### Declared files follow moved code
+
+When a landing on main moves top-level definitions out of a `.py` file, or
+deletes or renames it, every open task declaring that file has its
+`metadata.files` re-mapped with no human step, on the next tick of the
+ten-minute timer (`OPERATIONS.md` §12, "Declared-files remap"). The task's own
+title, description and details decide it: its `path::symbol` citations of the
+old file, plus bare names that only that file defines among the task's
+declared `.py` files (a plain lowercase word such as `run` never counts, so
+cite `path::symbol` when it matters). If every cited symbol moved, the old
+file is replaced by their new homes; if some stayed, the new homes are added
+after it; if none moved, or none is cited, the files are left unchanged. A
+deleted or renamed file is always replaced, by the cited symbols' new homes,
+or by every file its code went to when none is cited. Only the `files` key is
+written (`update_task` with `metadata_mode='merge'`), so the task's text and
+fingerprint are untouched and no `amendment_advisory` fires. A running or
+lock-holding task is skipped, and every re-map and skip is recorded in
+`data/orchestrator/declared_files_remap.jsonl` in the main checkout. A task
+skipped as running or lock-holding is not retried automatically: to re-map it
+later, re-run the `landing` of its `skipped` record as the range
+`<landing>~1..<landing>`. For a commit range by hand, such as landings from
+before the timer was armed, run this from the main checkout, adding
+`--dry-run` to preview:
+
+```bash
+uv run --no-sync --project shared python scripts/remap_declared_files_after_move.py --range BASE..HEAD
+```
 
 ### Superseding another task's plan
 

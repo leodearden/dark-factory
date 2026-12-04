@@ -471,6 +471,27 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "verify-cache record-run": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root is the tree recorded."
+      ],
+      [
+        "--log-dir PATH",
+        "Where each module's raw output and shards are written (default: <project_root>/.df-verify-cache-record)."
+      ],
+      [
+        "--registry PATH",
+        "The registry the recordings are written to (default: the registry of the tree's main checkout)."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "verify-cache status": {
     "options": [
       [

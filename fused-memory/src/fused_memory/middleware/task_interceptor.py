@@ -6,7 +6,7 @@ import dataclasses
 import json
 import logging
 import uuid as uuid_mod
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
@@ -145,6 +145,12 @@ from fused_memory.middleware.followup_hold import (
 )
 from fused_memory.middleware.followup_parent import with_unfinished_parent_edge
 from fused_memory.middleware.followup_promotion_escalation import file_followup_promotion_failure
+from fused_memory.middleware.host_half_successor import (
+    HOST_HALF_SUCCESSOR_SOURCE,
+    HostHalfOutcomeKind,
+    file_host_half_successor,
+    unexecuted_host_half,
+)
 from fused_memory.middleware.live_task_write_guard import (
     FileFindingFn,
     guarded_recon_task_write,
@@ -2298,6 +2304,22 @@ class TaskInterceptor:
                 project_id=project_id,
             )
 
+        # 5c. A found_on_main close whose files name host-install artifacts
+        # files the host half as a pure gate (task 4615). Like 5b, the filing
+        # takes the project write lock itself.
+        host_paths = unexecuted_host_half(before, resolved_provenance)
+        if host_paths and self._file_host_half_successors():
+            await self._run_shielded_post_write(
+                self._file_host_half_and_journal(
+                    task_id=task_id,
+                    project_root=project_root,
+                    tag=tag,
+                    project_id=project_id,
+                    host_paths=host_paths,
+                ),
+                name=f'host-half-successor-{task_id}',
+            )
+
         # 6. Targeted reconciliation for trigger statuses (fire-and-forget)
         if status in self.STATUS_TRIGGERS and self.reconciler:
             task = asyncio.create_task(
@@ -2373,25 +2395,58 @@ class TaskInterceptor:
         )
         return {**result, **restamp.echo}
 
+    async def _run_shielded_post_write(self, work: Coroutine[Any, Any, None], *, name: str) -> None:
+        """Run *work* after a committed status write, surviving the request's cancellation.
+
+        The status write has already committed, so *work* runs as a tracked
+        background task behind ``asyncio.shield``: a cancelled request leaves
+        it running to completion, and ``drain()`` awaits it at close, instead
+        of silently dropping the write's follow-on.
+        """
+        task = asyncio.create_task(work, name=name)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        await asyncio.shield(task)
+
     async def _mint_recurrence_successor(
         self, *, task_id: str, project_root: str, tag: str | None, project_id: str,
     ) -> None:
-        """Mint a completed carrier's successor link, surviving the request's cancellation.
-
-        The status write has already committed, so the mint runs as a tracked
-        background task behind ``asyncio.shield``: a cancelled request leaves
-        it running to completion, and ``drain()`` awaits it at close, instead
-        of silently leaving the link done with no successor.
-        """
-        mint = asyncio.create_task(
+        """Mint a completed carrier's successor link, surviving the request's cancellation."""
+        await self._run_shielded_post_write(
             self._mint_and_journal(
                 task_id=task_id, project_root=project_root, tag=tag, project_id=project_id,
             ),
             name=f'recurrence-mint-{task_id}',
         )
-        self._background_tasks.add(mint)
-        mint.add_done_callback(self._background_tasks.discard)
-        await asyncio.shield(mint)
+
+    async def _file_host_half_and_journal(
+        self,
+        *,
+        task_id: str,
+        project_root: str,
+        tag: str | None,
+        project_id: str,
+        host_paths: tuple[str, ...],
+    ) -> None:
+        outcome = await file_host_half_successor(
+            await self._ensure_taskmaster(),
+            write_lock=self._write_lock(project_id),
+            parent_id=task_id,
+            project_root=project_root,
+            tag=tag,
+            host_paths=host_paths,
+        )
+        if outcome.kind is HostHalfOutcomeKind.FILED:
+            await self._journal(self._make_event(
+                EventType.task_created,
+                project_root,
+                {
+                    'operation': 'add_task',
+                    'task_id': outcome.successor_id,
+                    'source': HOST_HALF_SUCCESSOR_SOURCE,
+                    'spawned_from': task_id,
+                },
+            ))
 
     async def _mint_and_journal(
         self, *, task_id: str, project_root: str, tag: str | None, project_id: str,
@@ -2426,8 +2481,9 @@ class TaskInterceptor:
     async def repromote_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> tuple[int, ...]:
         """One pass of the repromote sweep over *project_root*; see ``followup_hold.repromote``.
 
-        Each step that failed, and a pass that could not read *project_root*, is logged and
-        escalated like a failed trigger promotion, naming the seed or the root; the next pass retries.
+        Each failed seed, and a pass that could not read *project_root*, is logged and escalated
+        in *project_root*'s queue like a failed trigger promotion, naming the seed or the root; the
+        next pass retries.
         """
         tm = await self._ensure_taskmaster()
         swept = await self._run_promotion(
@@ -2443,7 +2499,7 @@ class TaskInterceptor:
         if swept is None:
             return ()
         for failure in swept.failures:
-            task_id = None if failure.task_id is None else str(failure.task_id)
+            task_id = str(failure.task_id)
             logger.warning(
                 'followup promotion (%s) failed for task %s in %s',
                 PromotionStage.REPROMOTE_SWEEP, task_id, project_root, exc_info=failure.error,
@@ -7105,6 +7161,18 @@ class TaskInterceptor:
             return False
         recon = getattr(cfg, 'reconciliation', None)
         return bool(getattr(recon, 'require_done_provenance', False))
+
+    def _file_host_half_successors(self) -> bool:
+        """True unless config switches off the found_on_main host-half filing (step 5c).
+
+        True when config or its ``reconciliation`` section is absent, the
+        field's schema default; mirrors :meth:`_require_done_provenance`.
+        """
+        cfg = self._config
+        if cfg is None:
+            return True
+        recon = getattr(cfg, 'reconciliation', None)
+        return bool(getattr(recon, 'file_host_half_successors', True))
 
     def _enforce_transitions(self) -> bool:
         """True when the transition-legality gate is enforcing (reject illegal).

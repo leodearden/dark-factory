@@ -1,0 +1,16 @@
+[Unit]
+Description=Every-ten-minutes timer for the declared-files remap after moved code (task 12717)
+
+[Timer]
+# Every 10 minutes, outside the nightly ladder in OPERATIONS.md §12: a task
+# whose declared file just lost code to another file should see its
+# metadata.files follow within minutes, before it is dispatched on stale lock
+# keys. A run with no new landing reads the ledger and one rev-list and exits.
+# Persistent=true catches up a tick missed to a sleeping laptop; the
+# randomized delay keeps it off the exact minute other jobs start on.
+OnCalendar=*:0/10
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

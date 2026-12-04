@@ -2,6 +2,7 @@
 
 import copy
 import errno
+import fnmatch
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ from orchestrator.artifacts import (
     ReviewAggregation,
     ReviewsRootMissing,
     TaskArtifacts,
+    ZeroOutputEvidencePhase,
     _normalize_plan,
     format_issue_section,
     iteration_entry_written_by_orchestrator,
@@ -2414,6 +2416,50 @@ class TestTaskRootFor:
         )
 
 
+class TestTaskRoots:
+    """`task_roots` enumerates exactly the directories `task_root_for` derives,
+    keyed by the task id parsed back off the `task-<id>` name.
+    """
+
+    def test_round_trips_task_root_for(self, tmp_path: Path):
+        ids = ['3155', 'a.b-c_9']
+        for task_id in ids:
+            TaskArtifacts.task_root_for(tmp_path, task_id).mkdir(parents=True)
+
+        assert TaskArtifacts.task_roots(tmp_path) == {
+            task_id: TaskArtifacts.task_root_for(tmp_path, task_id) for task_id in ids
+        }
+
+    def test_excludes_lane_roots_files_symlinks_and_invalid_ids(self, tmp_path: Path):
+        meta = tmp_path / '.task-meta'
+        for lane in ('_lane-0', '3159', '_iact-x'):
+            (meta / lane).mkdir(parents=True)
+        (meta / 'task-7').write_text('not a dir')
+        real_dir = tmp_path / 'elsewhere'
+        real_dir.mkdir()
+        (meta / 'task-8').symlink_to(real_dir, target_is_directory=True)
+        (meta / 'task-').mkdir()
+        (meta / 'task-a b').mkdir()
+        valid = TaskArtifacts.task_root_for(tmp_path, '42')
+        valid.mkdir()
+
+        assert TaskArtifacts.task_roots(tmp_path) == {'42': valid}
+
+    def test_missing_task_meta_dir_is_empty(self, tmp_path: Path):
+        assert TaskArtifacts.task_roots(tmp_path) == {}
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason='root ignores directory modes')
+    def test_unlistable_task_meta_raises_oserror(self, tmp_path: Path):
+        meta = tmp_path / '.task-meta'
+        TaskArtifacts.task_root_for(tmp_path, '1').mkdir(parents=True)
+        meta.chmod(0o000)
+        try:
+            with pytest.raises(OSError):
+                TaskArtifacts.task_roots(tmp_path)
+        finally:
+            meta.chmod(0o755)
+
+
 class TestReadLaneTaskId:
     """`read_lane_task_id` resolves lane -> task off `metadata.json` ONLY, and
     a missing, undecodable, corrupt or malformed file is a miss, never a raise.
@@ -3013,6 +3059,23 @@ class TestDualRootRouting(_DualRootLayout):
         assert arts.review_archives_root == task
         assert arts.zero_output_evidence_path(3) == task / 'zero_output_evidence-iter3.json'
 
+    def test_plan_phase_evidence_routes_to_task(self, arts, task):
+        assert (
+            arts.zero_output_evidence_path(2, phase=ZeroOutputEvidencePhase.PLAN)
+            == task / 'zero_output_evidence-plan2.json'
+        )
+
+    def test_execute_is_the_default_evidence_phase(self, arts):
+        assert arts.zero_output_evidence_path(
+            3, phase=ZeroOutputEvidencePhase.EXECUTE
+        ) == arts.zero_output_evidence_path(3)
+
+    def test_evidence_glob_matches_every_phase_under_the_task_root(self, arts):
+        glob = arts.zero_output_evidence_glob()
+        assert Path(glob).parent == arts.task_root
+        for phase in ZeroOutputEvidencePhase:
+            assert fnmatch.fnmatch(str(arts.zero_output_evidence_path(1, phase=phase)), glob)
+
     def test_root_properties(self, arts, lane, task):
         assert arts.lane_root == lane
         assert arts.task_root == task
@@ -3034,6 +3097,10 @@ class TestDualRootRouting(_DualRootLayout):
         assert arts.review_archive_dir('amend-1') == root / 'reviews-amend-1'
         assert arts.review_archives_root == root
         assert arts.zero_output_evidence_path(1) == root / 'zero_output_evidence-iter1.json'
+        assert (
+            arts.zero_output_evidence_path(1, phase=ZeroOutputEvidencePhase.PLAN)
+            == root / 'zero_output_evidence-plan1.json'
+        )
 
     def test_lane_plan_symlink_targets_the_task_plan(self, arts, wt, task):
         arts.ensure_lane_symlinks()

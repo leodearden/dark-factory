@@ -3119,6 +3119,36 @@ class TestWorkingTreeSync:
             'pre-existing human stash entry must survive the merge worker untouched'
         )
 
+    async def test_overlapping_advances_never_contend_for_the_park_ref(self, git_ops: GitOps):
+        """Two in-process advances over a dirty main checkout run one after the other.
+
+        The merge worker has two main writers (the verifier's CAS and a
+        docs-lane landing, task 10996).  Overlapping them must not make the
+        second find the first's MERGE_PARK_REF ('stash_failed', which halts the
+        queue) or its index.lock ('park_lock_contended').
+        """
+        merges = []
+        for branch, filename in (('overlap-a', 'overlap_a.py'), ('overlap-b', 'overlap_b.py')):
+            worktree_info = await git_ops.create_worktree(branch)
+            (worktree_info.path / filename).write_text('x = 1\n')
+            await git_ops.commit(worktree_info.path, f'Add {filename}')
+            merged = await git_ops.merge_to_main(worktree_info.path, branch)
+            assert merged.success and merged.merge_commit is not None
+            merges.append(merged.merge_commit)
+        wip_content = '# overlapping WIP\n'
+        (git_ops.project_root / 'README.md').write_text(wip_content)
+
+        outcomes = await asyncio.gather(*(git_ops.advance_main(sha) for sha in merges))
+
+        results = [outcome.result for outcome in outcomes]
+        assert results[0] == 'advanced'
+        assert not {'stash_failed', 'park_lock_contended'} & set(results), results
+        assert (git_ops.project_root / 'README.md').read_text() == wip_content
+        rc, _, _ = await _run(
+            ['git', 'rev-parse', '--verify', '--quiet', MERGE_PARK_REF], cwd=git_ops.project_root,
+        )
+        assert rc != 0, 'MERGE_PARK_REF must not outlive the advances'
+
     async def test_worker_wip_roundtrips_via_private_ref(self, git_ops: GitOps):
         """Worker WIP round-trips exactly via MERGE_PARK_REF, cleaned up afterward."""
         wip_content = '# exact roundtrip content\n'

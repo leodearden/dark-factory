@@ -70,7 +70,10 @@ from escalation.grant_delivery import GrantDelivery, grant_delivery_for, shortfa
 from escalation.guard_storm_alarm import GuardStormAlarm, file_storm_once
 from escalation.merge_lane_resolution import (
     InvalidMergeLane,
+    QueueAssignedLane,
+    durable_relane_lane,
     resolve_merge_lane,
+    validate_relane_target,
     validate_requested_lane,
 )
 from escalation.merge_status_answer import (
@@ -4246,8 +4249,9 @@ def create_server(
         - ``0`` (default): return immediately — dispatched branch returns
           ``status='queued'``; coalesced branch returns ``status='attached'``.
           Shape: ``{status, request_id, snapshot_tip, generation, position,
-          queue_depth, eta_seconds, lane, lane_source, lane_applied}``, where
-          ``position`` is ``int | None`` (see the Queued shape below).
+          queue_depth, eta_seconds, lane, lane_source, lane_assigned_by,
+          lane_applied}``, where ``position`` is ``int | None`` (see the
+          Queued shape below).
         - ``>0``: server-clamped to ``≤_MAX_WAIT_SECS`` (100 s); bounded
           wait via ``asyncio.wait_for(asyncio.shield(future), clamp)``.
           Resolves within clamp → terminal outcome shape.
@@ -4284,7 +4288,11 @@ def create_server(
         **``lane`` > ``metadata.merge_lane`` > ``'normal'``**, and an explicit
         argument wins even when it EQUALS the default — passing
         ``lane='normal'`` deliberately holds a ``metadata.merge_lane='high'``
-        task back to the normal lane.
+        task back to the normal lane.  The third lane, ``'docs'``, only the
+        queue assigns, to a docs-only request at intake
+        (``orchestrator/src/orchestrator/merge_lane/lane_assignment.py``);
+        naming it returns ``{error, code='queue_assigned_lane', hint}`` and
+        enqueues nothing.
 
         Omitting it is not free: honouring ``metadata.merge_lane`` means
         reading the task, which costs one Taskmaster ``get_task`` with an
@@ -4328,17 +4336,11 @@ def create_server(
         it because ``'normal'`` alone cannot distinguish "the task asked for
         normal" from "nothing asked at all" from "the task-store read failed"
         (``'unavailable'``, task 5564).  The rest of the audit trail is
-        elsewhere, and deliberately so: ``get_merge_queue`` already carries
-        ``lane`` per queue item (from the worker snapshot,
-        ``orchestrator/src/orchestrator/merge_queue.py::
-        SpeculativeMergeWorker::snapshot``), while the ``merge_queued`` EVENT
-        does NOT and cannot — ``merge_queue.py`` is frozen by
-        ``orchestrator/tests/test_merge_lane_ratchet.py`` against a
-        line/prose/cognitive baseline that a single added line would break, so
-        extending the event is unavailable at any price this change can pay
-        (task 4888 design decision 4).  The response covers the half
-        ``get_merge_queue`` cannot: which source won, and anything at all
-        about a coalesced submission that never becomes a queue item.
+        elsewhere: ``get_merge_queue`` carries ``lane`` per queue item, and
+        the ``merge_queued`` event carries ``lane``, ``lane_assigned_by`` and
+        ``submitted_lane``.  The response covers the half neither can: which
+        source won, and anything at all about a coalesced submission that
+        never becomes a queue item.
 
         Response shapes:
         - Normal outcome: ``{status, request_id, reason, conflict_details,
@@ -4352,9 +4354,12 @@ def create_server(
           (e.g. ``'mr-a1b2c3d4'``).
         - Queued: ``{status='queued', request_id, snapshot_tip, generation,
           position, queue_depth, eta_seconds, lane, lane_source,
-          lane_applied}``.  Branch was
+          lane_assigned_by, lane_applied}``.  Branch was
           freshly dispatched (or wait_secs timeout expired).  ``lane`` is the
-          resolved merge lane and ``lane_source`` names which input won it —
+          lane the request was queued in; ``lane_assigned_by`` is
+          ``'queue'`` when intake placed it in a queue-assigned lane
+          (``'docs'``), else ``'submitter'``.  ``lane_source`` names which
+          input won the submitter's lane —
           ``'argument'``, ``'task_metadata'``, ``'default'`` (the task was
           read and asked for nothing) or ``'unavailable'`` (the task-store
           read failed, so the lane fell open to ``'normal'`` without finding
@@ -4364,8 +4369,9 @@ def create_server(
           ``None`` means the live merge-worker snapshot was unavailable, so
           render it as "unknown" — NEVER as front-of-queue (task 5368).
         - Attached: ``{status='attached', request_id, snapshot_tip, generation,
-          position, queue_depth, eta_seconds, lane, lane_source, lane_applied,
-          inflight_task_id, source, inflight_request_id, poll_by, pollable}``.
+          position, queue_depth, eta_seconds, lane, lane_source,
+          lane_assigned_by, lane_applied, inflight_task_id, source,
+          inflight_request_id, poll_by, pollable}``.
           Branch is
           already in-flight; request_id is the *existing* entry's id (D8), not
           the submitting call's id.  ``lane``/``lane_source`` describe THIS
@@ -4454,6 +4460,15 @@ def create_server(
         # returning its 'not available' answer.
         try:
             validated_lane = validate_requested_lane(lane)
+        except QueueAssignedLane as exc:
+            return {
+                'error': f'merge lane {exc.value!r} is assigned by the queue',
+                'code': 'queue_assigned_lane',
+                'hint': (
+                    f"the queue assigns {exc.value!r} to docs-only requests: submit "
+                    "'normal' or omit the lane"
+                ),
+            }
         except InvalidMergeLane as exc:
             # Same {error, code, hint} envelope as the duplicate_in_verify
             # reject below; callers branch on `code`, never on the prose.  The
@@ -4481,6 +4496,7 @@ def create_server(
         from orchestrator.merge_lane.landing_evidence import (
             branch_is_degenerate,
         )
+        from orchestrator.merge_lane.lane_assignment import lane_assigned_by
 
         # Single git_ops handle reused for both the already_merged fast-path
         # (below) and the coalesce-gate disk-scan (coalesce_or_enqueue call).
@@ -4894,7 +4910,9 @@ def create_server(
             evaporate while the response appeared to confirm it — the same
             silent-loss-of-lane-intent defect this parameter exists to
             remove, one level up.  Derived from ``status`` rather than passed,
-            so neither call site can forget it or disagree with it.
+            so neither call site can forget it or disagree with it.  Where it
+            took effect, ``lane`` is ``req.lane`` as intake left it, which may
+            be a lane the queue assigned in place of the submitter's.
             """
             request_id_val = req_id_override if req_id_override is not None else req.request_id
             worker = _get_merge_worker(harness)
@@ -4925,6 +4943,8 @@ def create_server(
                 # the initialiser above; only position needs to be set.
                 position = max(0, queue_depth - 1)
             eta = _registry.eta_seconds(branch) if _registry is not None else None
+            lane_applied = status == 'queued'
+            reported_lane = req.lane if lane_applied else lane_choice.lane
             return {
                 'status': status,
                 'request_id': request_id_val,
@@ -4933,9 +4953,10 @@ def create_server(
                 'position': position,
                 'queue_depth': queue_depth,
                 'eta_seconds': eta,
-                'lane': lane_choice.lane,
+                'lane': reported_lane,
                 'lane_source': lane_choice.source,
-                'lane_applied': status == 'queued',
+                'lane_assigned_by': lane_assigned_by(reported_lane),
+                'lane_applied': lane_applied,
             }
 
         if dispatch.rejected:
@@ -5629,7 +5650,7 @@ def create_server(
         """
         if raw == 'queued':
             return MergeState.queued
-        if raw in ('merging', 'awaiting_verify', 'verifying'):
+        if raw in ('merging', 'awaiting_host', 'awaiting_verify', 'verifying'):
             return MergeState.verifying
         if raw == 'gate_reverify':
             return MergeState.gate
@@ -5666,6 +5687,7 @@ def create_server(
                 'position': entry.get('position'),
                 'enqueued_at': entry.get('enqueued_at'),
                 'eta_seconds': eta,
+                'lane': entry.get('lane'),
             },
         )
 
@@ -6076,9 +6098,12 @@ def create_server(
         ``lane`` or the task's ``metadata.merge_lane``.  Editing that metadata
         afterwards moves nothing, so this tool is the lever for an
         already-enqueued request.  ``lane='high'`` gets the request picked
-        ahead of every normal-lane request, and ``lane='normal'`` demotes it.
-        It is non-preemptive: a merge or verify already in progress is never
-        touched.
+        ahead of every other lane, and ``lane='normal'`` demotes it.
+        ``lane='docs'`` returns a request the queue classified docs-only to
+        the docs lane; any other request is refused with ``'not_docs_only'``
+        (``orchestrator/src/orchestrator/merge_lane/worker.py::
+        SpeculativeMergeWorker.relane``).  It is non-preemptive: a merge or verify
+        already in progress is never touched.
 
         Name the request with exactly one of *request_id* (as
         ``get_merge_queue`` lists it) or *task_id*.  A task coalesced into a
@@ -6091,8 +6116,10 @@ def create_server(
         only) on every task the entry carries: the request's own task, or
         every member of a train.  A train's live lane is lost when the train
         dissolves (a restart drain dissolves an unstarted one), but its
-        members re-enqueue at the written lane.  ``metadata_writes`` reports
-        each write.  A ``written: False`` entry means that task will
+        members re-enqueue at the written lane.  A relane into ``'docs'``
+        writes ``'normal'``, since task metadata never names a queue-assigned
+        lane (``escalation/src/escalation/merge_lane_resolution.py::
+        durable_relane_lane``).  ``metadata_writes`` reports each write.  A ``written: False`` entry means that task will
         re-enqueue at its old lane, so set its ``metadata.merge_lane`` by
         hand.
         If you relane a request seconds after it was enqueued, re-read
@@ -6104,6 +6131,7 @@ def create_server(
         (orchestrator/src/orchestrator/merge_lane/types.py::RelaneOutcome).
         ``refusal`` is ``'already_picked'`` once the merger has taken the
         request (``state`` names where it is) and nothing is written.
+        ``'not_docs_only'`` refuses a move into the docs lane.
         ``'not_found'`` can be transient while a request passes between two
         of the lane's containers, so re-read ``get_merge_queue`` before
         concluding it is gone.  Bad input or no merge worker returns
@@ -6113,7 +6141,7 @@ def create_server(
         Operator-only: this tool appears in no agent role's allow-list.
         """
         try:
-            validated_lane = validate_requested_lane(lane)
+            validated_lane = validate_relane_target(lane)
         except InvalidMergeLane as exc:
             valid = ', '.join(repr(v) for v in exc.valid_lanes)
             return {
@@ -6138,7 +6166,9 @@ def create_server(
         if outcome.relaned:
             outcome = replace(
                 outcome,
-                metadata_writes=await _write_merge_lane_metadata(outcome.task_ids, outcome.lane),
+                metadata_writes=await _write_merge_lane_metadata(
+                    outcome.task_ids, durable_relane_lane(outcome.lane),
+                ),
             )
         answer = asdict(outcome)
         if outcome.refusal == 'not_found' and request_id is not None:

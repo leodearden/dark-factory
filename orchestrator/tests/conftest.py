@@ -52,6 +52,7 @@ from df_pytest_isolation import (
     arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
+from df_verify_cache_plugin import arm_verify_cache_plugin
 
 # Insert this worktree's src directories at the front of sys.path so that
 # `import orchestrator` and `import shared` load the local (possibly modified)
@@ -110,6 +111,7 @@ from orchestrator.config import (  # noqa: E402
     OrchestratorConfig,
     ReviewConfig,
     SandboxConfig,
+    TaskMetaGcConfig,
 )
 from orchestrator.merge_lane import worker  # noqa: E402
 
@@ -666,6 +668,7 @@ def pytest_configure(config: pytest.Config) -> None:
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
+    arm_verify_cache_plugin(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
     from shared import usage_gate
@@ -1369,6 +1372,8 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     config.warm_lane_gc_interval_secs = 600.0
     config.ptodo_liveness_sweep_enabled = False
     config.ptodo_liveness_sweep_interval_secs = 21600.0
+    # Disabled like warm-lane-gc; a real model so its interval is a float (task 3159).
+    config.task_meta_gc = TaskMetaGcConfig(enabled=False)
     # Gates both the deterministic recon sweep and the scheduled-deploy
     # settler, which share this interval.
     config.deterministic_recon_sweep_enabled = False

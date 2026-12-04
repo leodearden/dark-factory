@@ -32,7 +32,7 @@ from fused_memory.middleware.followup_hold import (
     unregister_promotion_guard,
 )
 from fused_memory.models.reconciliation import EventType
-from fused_memory.server import main as server_main
+from fused_memory.server import background_loops
 
 pytestmark = pytest.mark.medium
 
@@ -232,21 +232,26 @@ async def test_an_unreadable_home_store_promotes_nothing_and_escalates_naming_it
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_other_store_is_escalated_by_name_and_the_local_seeds_still_promote(
+@pytest.mark.defect('explore:20261201T051006:1')
+async def test_an_unreadable_other_store_is_escalated_in_its_own_queue_only_and_the_local_seeds_still_promote(
     two_projects: TwoProjects, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home = await _project(two_projects.home)
     held = await home.held('The retry loop swallows the timeout')
     dependent = await home.plain('Ship the retry budget', dependencies=[held])
+    other = _Project(stack=two_projects.other, holder=home.holder)
     unreadable = two_projects.other.root
     monkeypatch.setattr(two_projects.home.backend, 'get_tasks', _FailingReads(two_projects.home, unreadable))
 
     assert await home.sweep(unreadable) == (held,)
+    assert await other.sweep(home.stack.root) == ()
 
     await home.assert_promoted(held, by='dependent', ref=str(dependent))
-    [escalation] = pending_promotion_escalations(home.stack.root)
-    assert 'stage=repromote_sweep' in escalation.detail
-    assert f'cannot read {unreadable}: RuntimeError: store locked' in escalation.detail
+    assert pending_promotion_escalations(home.stack.root) == []
+    [escalation] = pending_promotion_escalations(unreadable)
+    assert escalation.summary == f'Follow-up repromote sweep failed in {unreadable}'
+    assert f'project_root={unreadable!r}' in escalation.detail
+    assert 'store locked' in escalation.detail
 
 
 @pytest.mark.asyncio
@@ -341,7 +346,7 @@ async def test_a_disabled_sweep_is_not_started() -> None:
     repromoter = _RecordingRepromoter(expected_calls=1)
     config = FusedMemoryConfig.model_validate({'followup_hold': {'repromote_enabled': False}})
 
-    assert server_main.start_followup_repromote_sweep(config, repromoter, ['/a']) is None
+    assert background_loops.start_followup_repromote_sweep(config, repromoter, ['/a']) is None
     assert repromoter.calls == []
 
 
@@ -353,7 +358,7 @@ async def test_the_started_sweep_passes_over_every_real_root(tmp_path: pathlib.P
     phantom = str(tmp_path / 'phantom')
     repromoter = _RecordingRepromoter(expected_calls=len(real_roots))
 
-    task = server_main.start_followup_repromote_sweep(
+    task = background_loops.start_followup_repromote_sweep(
         FusedMemoryConfig(), repromoter, [real_roots[0], phantom, real_roots[1]],
     )
     assert task is not None

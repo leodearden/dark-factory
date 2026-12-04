@@ -53,8 +53,9 @@ incident bypassed it end-to-end:
   outage.
 - **Phase 3 (breaker + watchdog):** a process-wide `ApiHealthGate` (rate-windowed 5xx breaker
   with probe-driven close), dispatch throttling + steward/watcher suppression while open, a
-  single auto-resolving `api_degraded` fleet escalation, evidence-gated park-stop auto-resume,
-  and a two-regime startup grace so the CLI's internal 529 recovery is not preempted.
+  single auto-resolving `api_degraded` fleet escalation, ~~evidence-gated park-stop
+  auto-resume~~ (**RETIRED, task 4688**; see decision 11), and a two-regime startup grace so the
+  CLI's internal 529 recovery is not preempted.
 
 ## Mechanisms and consumers (G1)
 
@@ -65,7 +66,7 @@ incident bypassed it end-to-end:
 | M3 | REQUEUED-from-execute/review/planning/simple_task/debugfix for 5xx-attributed failures (via existing `_requeue` path) | scheduler requeue lane (existing, harness.py:7487→8276→scheduler.py:7226); park-stop protection is a consequence (no `blocked` write) |
 | M4 | Jittered exponential transient cooldown | existing `_requeue_until` dispatch-eligibility reader (scheduler.py:4478-4480) |
 | M5 | Evidence/forensics: `api_error_status` + output tail in `zero_output_evidence-*.json`; steward-prompt API_ERROR guidance fix; stale-comment fixes; OPERATIONS.md row update | operator forensics; steward behaviour; maintainers |
-| M6 | `ApiHealthGate` (Phase 3) + `api_error` account-event row | scheduler dispatch throttle; workflow steward-spawn gate; harness watcher-rotation gate; `api_degraded` escalation lifecycle; park-stop auto-resolve; dashboard provider-health strip |
+| M6 | `ApiHealthGate` (Phase 3) + `api_error` account-event row | scheduler dispatch throttle; workflow steward-spawn gate; harness watcher-rotation gate; `api_degraded` escalation lifecycle; ~~park-stop auto-resolve~~ (**RETIRED, task 4688**; see decision 11); dashboard provider-health strip |
 | M7 | Two-regime startup grace (Phase 3) | watchdog kill decision in `_run_subprocess` |
 
 No orphan mechanisms; every consumer exists today or is introduced with its producer in the same
@@ -110,13 +111,21 @@ phase and wired by a named task below.
     probe trickle (not halted — partial degradation must not strand the healthy fraction),
     steward spawns for 5xx-attributed L0s suppressed, watcher rotation deferred unless
     non-API-attributed L1s are pending.
-11. **Park-stop auto-resume is evidence-gated and config-gated (default ON)**: only when the
-    scheduler pause is park-stop-originated AND ≥50% of the window's blocked transitions were
-    5xx-attributed AND the gate has been closed ≥ `park_stop_resume_settle_secs`. Resolution goes
-    through the existing sentinel-L1 resolve → auto-resume path (harness.py:11437-11448) with a
-    resolution note naming the evidence — loud trail, no silent state flip (INV-2/INV-3).
-    AFK-operator preference (correctness + self-healing) drives the ON default; the off-switch is
-    the escape for operators who want manual resume.
+11. **RETIRED (task 4688)** by `plans/scheduler-pause-halt-retirement-prd.md` decision 3
+    (ratified by Leo 2026-08-24; that PRD owns this seam per its §5; leaf γ = task 4688). The
+    park-stop halt this decision auto-resumes no longer exists: a park-stop trip files a
+    `park_stop_exceeded` escalation and never pauses, because its predicate counts `blocked`
+    transitions and a halt stops them. With no halt there is nothing to resume, so nothing here
+    is built (task 3328 item 2 is dropped). M3 is unaffected; see the Cross-PRD relationship
+    (G4) section. The original decision, kept as history:
+
+    > **Park-stop auto-resume is evidence-gated and config-gated (default ON)**: only when the
+    > scheduler pause is park-stop-originated AND ≥50% of the window's blocked transitions were
+    > 5xx-attributed AND the gate has been closed ≥ `park_stop_resume_settle_secs`. Resolution goes
+    > through the existing sentinel-L1 resolve → auto-resume path (harness.py:11437-11448) with a
+    > resolution note naming the evidence — loud trail, no silent state flip (INV-2/INV-3).
+    > AFK-operator preference (correctness + self-healing) drives the ON default; the off-switch is
+    > the escape for operators who want manual resume.
 12. **Storm escapes** (INV-4): transient requeues → cap → `blocked` + `retry_cap_exhausted` L1
     (existing, with n_transient/n_genuine breakdown, scheduler.py:7291-7306); breaker open >
     `max_open_before_l2_hours` → promote `api_degraded` to L2; steward suppression ends at
@@ -143,6 +152,16 @@ watchdog, or account state. Related-but-disjoint: `plans/capability-delivered-ch
 (decompose mechanics only); the sibling host-overload investigation (journal-volume anomaly)
 is explicitly out of scope here. The escalation vocabulary gains one category (`api_degraded`)
 owned by this PRD.
+
+One seam was added after approval, and this PRD consumes it:
+
+| Other PRD | Direction | Seam mechanism | Owner | Status |
+|---|---|---|---|---|
+| `plans/scheduler-pause-halt-retirement-prd.md` | consumes | decision 11 + boundary row 12 (`park_stop_auto_resume`): an auto-resume for the park-stop halt that PRD retires (its decision 3) | **that PRD** (ratified by Leo 2026-08-24; owner per its §5) | done — task 4688 marked decision 11, row 12 and their mentions RETIRED |
+
+M3 (5xx failures requeue instead of writing `blocked`, so park-stop never trips) is the
+**primary** remedy for the reify park-stop incident. It is untouched by that retirement and
+remains correct; only decision 11's belt-and-braces auto-resume is moot.
 
 ## Contract section (G5: B+H)
 
@@ -188,11 +207,13 @@ owned by this PRD.
   scheduler (throttle new dispatches to ≤1 concurrent probe), workflow (suppress steward spawn
   for 5xx-attributed L0s), harness (defer watcher rotation unless non-API L1s pending),
   escalation lifecycle (file `api_degraded` on open; auto-resolve on close; promote to L2 after
-  `max_open_before_l2_hours`), park-stop auto-resolve per decision 11.
+  `max_open_before_l2_hours`), ~~park-stop auto-resolve per decision 11~~ (**RETIRED, task
+  4688**, with decision 11).
 - Persistence: in-memory state + `api_error` rows in `account_events` for forensics/dashboard.
   Config block `api_health.*`: `enabled=true, window_secs=600, min_failures=8,
-  min_distinct_tasks=3, failure_rate_threshold=0.5, max_open_before_l2_hours=2.0,
-  park_stop_auto_resume=true, park_stop_resume_settle_secs=300`.
+  min_distinct_tasks=3, failure_rate_threshold=0.5, max_open_before_l2_hours=2.0`,
+  ~~`park_stop_auto_resume=true, park_stop_resume_settle_secs=300`~~ (these two keys are
+  **RETIRED, task 4688**, with decision 11, and are never built).
 
 ### C5 — Two-regime startup grace (shared; Phase 3)
 
@@ -217,7 +238,7 @@ owned by this PRD.
 | 9 | Fast 529 (<5s, zero cost) | non-timed-out 529 result in cap-retry loop | classified ServerError; account NOT marked capped; no failover |
 | 10 | 429 / 401 regression | cap-body 429; auth 403 | 429 → cap machinery unchanged; 401/403 → auth failover unchanged |
 | 11 | Breaker trip + recovery (Phase 3) | injected 5xx storm ≥ thresholds, then recovery | exactly 1 `api_degraded` escalation filed then auto-resolved; dispatch throttled to probe trickle while open; steward spawns suppressed; full dispatch resumes on close |
-| 12 | Park-stop auto-resume (Phase 3) | park-stop tripped with ≥50% 5xx-attributed blocks; gate closes | sentinel L1 resolved with evidence note; scheduler resumes within settle window; non-5xx park-stop pauses never auto-resume |
+| 12 | **RETIRED (task 4688)**: ~~Park-stop auto-resume (Phase 3)~~ | ~~park-stop tripped with ≥50% 5xx-attributed blocks; gate closes~~ | **RETIRED by `plans/scheduler-pause-halt-retirement-prd.md` decision 3: no implementation, no test** (task 3328 item 2 dropped), because park-stop no longer halts. Original expectation, kept as history: ~~sentinel L1 resolved with evidence note; scheduler resumes within settle window; non-5xx park-stop pauses never auto-resume~~ |
 | 13 | Watchdog two-regime (Phase 3) | (a) startup-complete then silent stall; (b) pre-startup wedge | (a) survives 120s, killed at extended bound, classified per C1; (b) killed at 120s as today |
 | 14 | Debugfix: 529-killed debugger | verify fails; debugger AgentResult timed_out=True, transcript_turns=0, api_error_status=529 | verify/debugfix loop returns REQUEUED with marker/field on the FIRST such result; no further verify attempts; no `Verification attempts exhausted` block; no L0/steward; a done/cancelled row seen by the re-pend is never turned into a green verify |
 
@@ -296,17 +317,20 @@ owned by this PRD.
   dispatch drops to ≤1 concurrent, steward spawns suppressed for 5xx-attributed L0s, all restored
   on close. *Prereqs*: μ.
 - **ο — operator surface** (`orchestrator` + `escalation` + `dashboard`): `api_degraded`
-  escalation lifecycle (file/auto-resolve/L2-promote per C4), park-stop auto-resume per decision
-  11, dashboard provider-health strip from `api_error` events. *Signal*: boundary rows 11
-  (escalation half), 12 green; dashboard page renders the 5xx-rate strip from a seeded
-  `account_events` fixture. *Prereqs*: μ, ξ.
+  escalation lifecycle (file/auto-resolve/L2-promote per C4),
+  ~~park-stop auto-resume per decision 11~~ (**RETIRED, task 4688**, with decision 11),
+  dashboard provider-health strip from `api_error` events. *Signal*: boundary rows 11
+  (escalation half), ~~12~~ green (row 12 **RETIRED, task 4688**); dashboard page renders the
+  5xx-rate strip from a seeded `account_events` fixture. *Prereqs*: μ, ξ.
 - **π — Phase-3 integration gate** (leaf, `orchestrator`): full-storm simulation across roles +
-  steward + watcher invocations. *Signal*: boundary rows 11-13 green in one harness run: ≤1 fleet
-  escalation, no per-task L1 storm, throttled dispatch, auto-recovery, park-stop either never
-  trips or auto-resumes with evidence note. *Prereqs*: ν, ξ, ο.
+  steward + watcher invocations. *Signal*: boundary rows 11-13 (row 12 **RETIRED, task 4688**)
+  green in one harness run: ≤1 fleet escalation, no per-task L1 storm, throttled dispatch,
+  auto-recovery, park-stop never trips ~~or auto-resumes with evidence note~~ (the auto-resume
+  arm is **RETIRED, task 4688**, with decision 11). *Prereqs*: ν, ξ, ο.
 
 G7 walk (advisory, this session): INV-1 satisfied by M2 (field over regex); INV-2 by ε/θ/ο
-(structured status at every failure surface); INV-3 by decision 11's live-gate corroboration;
+(structured status at every failure surface); ~~INV-3 by decision 11's live-gate
+corroboration~~ (**RETIRED, task 4688**, with decision 11);
 INV-4 by decision 12's escapes; INV-5 by `is_server_error_status` single-sourcing. No waivers
 anticipated; decompose re-walks per gate order.
 

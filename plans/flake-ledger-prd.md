@@ -313,7 +313,20 @@ real fix prevents, so a fixed test's row stays open until task θ (3792) lands t
 sweep. (Amended 2026-11-24: the eager close landed separately as task 8409,
 `flake_debt_drain.py::DebtResolutionSweep`, hourly; 3792 keeps the health classes.) The agent's duty is the same either way: keep the test's pytest node-id byte-identical, since
 `flake_debt.test_id` is the primary key and a renamed, parametrized or re-classed test orphans the row
-and hides a recurrence.
+and hides a recurrence. (Amended 2026-12-04, task 12682 from esc-12570-1: any task can rename a test
+while its debt row is open, not only the owner; task 8031's commit 5113eb84ff renamed 12570's test. By
+decision the ledger neither detects nor carries such a rename. The orphaned row closes once its owner
+is `done`, because the close is keyed on the owner task, not on the id still collecting:
+`orchestrator/src/orchestrator/flake_debt_drain.py::DebtResolutionSweep` resolves every owned open row
+through `flake_ledger.py::resolve_debt`. A cancelled owner leaves it open for good, breaching the
+invariant above for that row: only `open_debt` replaces an owner, on a suppression of the same id, and
+a renamed-away id gets no more of them. So the owner of a renamed-away test finishes on the successor test,
+as 12570 did, rather than cancelling. A recurrence under the new id still opens a row and files a
+de-flake task for it, so the invariant holds for the new row. What is lost is cycle continuity: the new
+row starts at cycle 1, with no `regressed_after_resolution` report and no carried prior resolving
+commit. Revisit on §11 Q2's trigger: when a rename is observed to hide a recurrence. Nothing in the
+ledger observes that, so re-run the vanished-id census in task 12682's step-1 commit message when κ
+(3794) decides §11 Q2.)
 
 ### 5.10 Chronic 3-in-20 is retired as a gate, repurposed as severity
 
@@ -560,7 +573,8 @@ flake_ledger:
    surprises.
 2. **`test_id` normalisation across producers.** A pytest node-id and a reify script-suite test name
    are both `test_id`s. **Suggested resolution:** store verbatim as observed; normalise only if the
-   recurrence trigger is observed to miss a chain. Decide during κ.
+   recurrence trigger is observed to miss a chain. Decide during κ. A renamed test is the limiting case
+   of this question; §5.9's 2026-12-04 amendment applies the same rule to it.
 3. **Exact gate-blind window/threshold.** The §10 defaults are first estimates with a
    minimum-observations floor. **Suggested resolution:** ship, then re-derive from real
    `unconfirmable` counts after ~30 days, alongside T's own re-derivation (§5.6).

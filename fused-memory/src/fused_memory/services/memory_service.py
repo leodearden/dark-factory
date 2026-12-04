@@ -71,8 +71,10 @@ from fused_memory.middleware.referent_repair_storm_escalator import (
     emit_referent_repair_storm_escalation,
 )
 from fused_memory.models.enums import (
+    CATEGORY_SOURCE_METADATA_KEY,
     GRAPHITI_PRIMARY,
     MEM0_PRIMARY,
+    CategorySource,
     ClassificationFallback,
     MemoryCategory,
     SourceStore,
@@ -6185,6 +6187,7 @@ class MemoryService:
 
         metadata = {
             'category': classification.primary.value,
+            CATEGORY_SOURCE_METADATA_KEY: CategorySource.auto.value,
             'source': 'episode_extraction',
             'confidence': classification.confidence,
         }
@@ -6626,6 +6629,7 @@ class MemoryService:
 
         # Resolve category
         classification_fallback: ClassificationFallback | None = None
+        category_source = CategorySource.auto if category is None else CategorySource.explicit
         if category is None:
             classification = await self.classifier.classify(content)
             resolved_category = classification.primary
@@ -6641,6 +6645,7 @@ class MemoryService:
         stores_queued: list[SourceStore] = []
         stores_pending_retry: list[SourceStore] = []
         meta['category'] = resolved_category.value
+        meta[CATEGORY_SOURCE_METADATA_KEY] = category_source.value
         _stamp_unverified_claim(meta, unverified_claim)
 
         # Normalize metadata.task_id to str at this shared write boundary
@@ -6742,6 +6747,7 @@ class MemoryService:
             {
                 'content': content[:200],
                 'category': resolved_category.value,
+                CATEGORY_SOURCE_METADATA_KEY: category_source.value,
                 **journal_params(classification_fallback),
             },
             source=_source, project_id=project_id, agent_id=agent_id,
@@ -7237,6 +7243,7 @@ class MemoryService:
         resolved_category = MemoryCategory(category) if isinstance(category, str) else category
 
         meta['category'] = resolved_category.value
+        meta[CATEGORY_SOURCE_METADATA_KEY] = CategorySource.explicit.value
         # No completion-claim gate runs on this path, so it never tags.
         _stamp_unverified_claim(meta, False)
 

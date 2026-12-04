@@ -80,7 +80,14 @@ from shared.mcp_session import McpCallError, SyncMcpSession
 from sitting import audits, brief, payloads, ports
 from sitting import ledger as ledgers
 from sitting.inventory import AUDIT_KIND, ESCALATION_KIND, index_queue, key_str, parse_key
-from sitting.payloads import AgreedMarker, ApplyPayload, PreparedMarker, Ruling
+from sitting.payloads import (
+    CLOSING_ACTIONS,
+    AgreedMarker,
+    ApplyPayload,
+    PreparedMarker,
+    ResolveIntent,
+    Ruling,
+)
 from sitting.ports import PortUnknown, QueuePort
 from sitting.preparation import (
     NIGHTLY_CONFINEMENT_ENV,
@@ -106,8 +113,6 @@ IDENTITY_HEADER = 'X-Escalation-Identity'
 CLIENT_NAME = 'sitting-apply'
 MEMORY_AGENT_ID = 'sitting-apply'
 REGISTRY_TIMEOUT_SECS = 120
-CLOSING_ACTIONS: tuple[str, ...] = tuple(action for action in payloads.RESOLVE_ACTIONS if action != 'park')
-"""The resolve actions that close a record; ``park`` leaves it open, so it is no answer to apply."""
 
 ESCALATION_TOOLS = frozenset({'stamp_triage', 'resolve_issue', 'get_escalation'})
 FUSED_MEMORY_TOOLS = frozenset({'get_task', 'update_task', 'add_memory'})
@@ -326,7 +331,7 @@ def run_apply(
         echo = ledgers.render_echo_table(ledgers.ResolvedAnswers(turn.resolved.rows, ask_back))
         return ApplyReport(EXIT_ASK_BACK, echo=echo)
     targets = [*_open_targets(turn), *_gone_targets(loaded, gone, answers)]
-    problems = _action_problems(turn, targets, actions)
+    intents, problems = _resolve_intents(turn, targets, actions)
     if problems:
         return ApplyReport(EXIT_CONFIG, messages=tuple(problems))
     with contextlib.ExitStack() as stack:
@@ -337,7 +342,7 @@ def run_apply(
                 f'nothing applied: {len(refused)} item(s) refused at pre-flight',))
         context = _ApplyContext(turn, sessions, fleet_root, now)
         rows = tuple(
-            context.apply_item(row, actions.get(str(row.number)), cleared.get(row.number))
+            context.apply_item(row, intents.get(row.number), cleared.get(row.number))
             for row in turn.resolved.rows
         )
     ledgers.save(ledger_path, turn.persisted)
@@ -396,7 +401,27 @@ def _target(number: int, queue_dir: str, escalation_id: str, *, still_open: bool
     return _Target(number, queue_dir, escalation_id, ports.queue_port(queue_dir), still_open)
 
 
-def _action_problems(turn: AnswerTurn, targets: Sequence[_Target], actions: Mapping[str, str]) -> list[str]:
+def _resolve_intents(
+    turn: AnswerTurn, targets: Sequence[_Target], actions: Mapping[str, str],
+) -> tuple[dict[int, ResolveIntent], list[str]]:
+    """Each still-open escalation item's resolve intent, its answered option's ``resolve`` else its ``--action``, and every problem refusing the batch.
+
+    A gone target needs none: pre-flight refuses it with the code naming why.
+    """
+    problems = _action_flag_problems(turn, targets, actions)
+    rows = {row.number: row for row in turn.resolved.rows}
+    intents: dict[int, ResolveIntent] = {}
+    for row in (rows[target.number] for target in targets if target.still_open):
+        recorded = _ruled_intent(_entry(turn, row.key).preparation, row.option_label)
+        outcome = _item_intent(row.number, row.option_label, recorded, actions.get(str(row.number)))
+        if isinstance(outcome, ResolveIntent):
+            intents[row.number] = outcome
+        else:
+            problems.append(outcome)
+    return intents, problems
+
+
+def _action_flag_problems(turn: AnswerTurn, targets: Sequence[_Target], actions: Mapping[str, str]) -> list[str]:
     answered = [row.number for row in turn.resolved.rows] + [t.number for t in targets if not t.still_open]
     needing = {t.number for t in targets}
     problems = [f'item {n} is answered more than once in this turn' for n in sorted(set(answered))
@@ -405,11 +430,34 @@ def _action_problems(turn: AnswerTurn, targets: Sequence[_Target], actions: Mapp
                  for ref, action in actions.items() if not ref.isdigit() or int(ref) not in answered]
     problems += [f'--action {ref}={action}: item {ref} is a decision, not an escalation; it takes no action'
                  for ref, action in actions.items() if ref.isdigit() and int(ref) in set(answered) - needing]
-    problems += [f'--action {ref}={action}: {action!r} is not one of {list(CLOSING_ACTIONS)}'
-                 for ref, action in actions.items() if action not in CLOSING_ACTIONS]
-    problems += [f'item {n} is an escalation; give its resolve action with --action {n}=ACTION '
-                 f'(one of {list(CLOSING_ACTIONS)})' for n in sorted(needing) if str(n) not in actions]
     return problems
+
+
+def _item_intent(
+    number: int, option_label: str, recorded: ResolveIntent | None, given: str | None,
+) -> ResolveIntent | str:
+    """Item *number*'s intent, or the problem refusing the batch."""
+    if given is not None and given not in CLOSING_ACTIONS:
+        return f'--action {number}={given}: {given!r} is not one of {list(CLOSING_ACTIONS)}'
+    if recorded is None:
+        if given is None:
+            return (f'item {number} is an escalation; give its resolve action with --action {number}=ACTION '
+                    f'(one of {list(CLOSING_ACTIONS)}) or record it as the option\'s resolve')
+        return ResolveIntent(given)
+    if given is not None and given != recorded.action:
+        recut = ' with recut=True' if recorded.recut else ''
+        return (f'--action {number}={given}: item {number}\'s answered option {option_label} records resolve '
+                f'action {recorded.action!r}{recut}; drop --action {number} or make it match')
+    if recorded.action not in CLOSING_ACTIONS:
+        return (f'item {number}\'s answered option {option_label} records resolve action {recorded.action!r}, '
+                f'which leaves the record open, so it is no answer to apply')
+    return recorded
+
+
+def _ruled_intent(prep: Preparation | None, option_label: str) -> ResolveIntent | None:
+    if prep is None:
+        return None
+    return next((option.resolve for option in prep.options if option.label == option_label), None)
 
 
 def _preflight(
@@ -465,11 +513,11 @@ class _ApplyContext:
         self._fleet_root = fleet_root
         self._now = now
 
-    def apply_item(self, row: ledgers.EchoRow, action: str | None, cleared: _Cleared | None) -> ItemResult:
+    def apply_item(self, row: ledgers.EchoRow, intent: ResolveIntent | None, cleared: _Cleared | None) -> ItemResult:
         """Run *row*'s steps; *cleared* is its escalation as pre-flight read it, None for a decision item."""
         item = _entry(self._turn, row.key).item
         steps: list[StepResult] = []
-        for name, build in self._plan(row, action, cleared):
+        for name, build in self._plan(row, intent, cleared):
             if any(step.outcome.halts for step in steps):
                 steps.append(StepResult(name, StepOutcome.SKIPPED, 'an earlier step did not complete'))
             else:
@@ -477,7 +525,7 @@ class _ApplyContext:
         return ItemResult(row.number, item.escalation_id, item.decision_id, item.queue_dir, tuple(steps))
 
     def _plan(
-        self, row: ledgers.EchoRow, action: str | None, cleared: _Cleared | None,
+        self, row: ledgers.EchoRow, intent: ResolveIntent | None, cleared: _Cleared | None,
     ) -> list[tuple[str, StepBuilder]]:
         entry = _entry(self._turn, row.key)
         item = entry.item
@@ -495,15 +543,16 @@ class _ApplyContext:
             return payloads.stamp_markers_payload(cleared.escalation_id, note, prepared, agreed)
 
         def resolve() -> ApplyPayload | _Skip:
-            if cleared is None or action is None:
+            if cleared is None or intent is None:
                 return no_escalation
-            return payloads.resolve_issue_payload(cleared.escalation_id, ruling_text, action,
+            return payloads.resolve_issue_payload(cleared.escalation_id, ruling_text, intent.action,
+                                                  recut=intent.recut,
                                                   resolved_by=COORDINATOR_IDENTITY, resolution_turns=turns,
                                                   resolution_class=payloads.SITTING_RULING_CLASS,
                                                   ruled_by_human=True)
 
         def x_ruling() -> ApplyPayload | _Skip | _Failed:
-            if cleared is None or action is None:
+            if cleared is None or intent is None:
                 return no_escalation
             task_id = item.store_task_id
             if task_id is None:
@@ -516,7 +565,8 @@ class _ApplyContext:
             if 'error' in task:
                 return _Failed(f'get_task {task_id} could not read the prior ruling: {task["error"]}')
             existing = (task.get('metadata') or {}).get(payloads.X_RULING_KEY)
-            ruling = Ruling(cleared.escalation_id, action, ruling_text, COORDINATOR_IDENTITY, self._now.isoformat())
+            ruling = Ruling(cleared.escalation_id, intent.action, ruling_text, COORDINATOR_IDENTITY,
+                            self._now.isoformat())
             return payloads.update_task_payload(task_id, root, ruling, existing=existing)
 
         def close() -> ApplyPayload:
@@ -819,7 +869,8 @@ def _parser() -> argparse.ArgumentParser:
     apply_cmd.add_argument('--ledger', type=Path, required=True)
     apply_cmd.add_argument('--answer', action='append', required=True, help="repeatable 'N=OPTION[:note]' token")
     apply_cmd.add_argument('--action', action='append', default=[],
-                           help=f"repeatable 'N=ACTION' per escalation item; ACTION one of {list(CLOSING_ACTIONS)}")
+                           help="repeatable 'N=ACTION' for an escalation item whose answered option records no "
+                                f"resolve, and must match it when it does; ACTION one of {list(CLOSING_ACTIONS)}")
     apply_cmd.add_argument('--source', choices=sorted(ledgers.ANSWER_SOURCES), default='terminal')
     apply_cmd.set_defaults(handler=_cmd_apply)
 

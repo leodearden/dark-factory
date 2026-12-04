@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 from pathlib import Path
 
 import pytest
-from escalation.models import RESOLUTION_CLASSES
+from escalation.models import RESOLUTION_CLASSES, recut_action_conflict
 from escalation.shadow_ruling import SHADOW_RULING_MARKER
 from orchestrator.decision_registry import (
     DecisionRecord,
@@ -98,8 +99,8 @@ def _argvs(payload: mod.ApplyPayload) -> list[list[str]]:
 
 def _all_builder_payloads() -> list[mod.ApplyPayload]:
     return [
-        mod.resolve_issue_payload('esc-4803-2', 'ruled B', 'resume', resolved_by='leo', resolution_turns=2,
-                                  **PROVENANCE),
+        mod.resolve_issue_payload('esc-4803-2', 'ruled B', 'restart', recut=True, resolved_by='leo',
+                                  resolution_turns=2, **PROVENANCE),
         mod.update_task_payload('4803', PROJECT_ROOT, RULING, existing=None),
         mod.append_details_payload('5255', PROJECT_ROOT, FINDING),
         mod.add_dependency_payload('5255', '4803', PROJECT_ROOT),
@@ -180,6 +181,67 @@ class TestResolveIssuePayload:
         with pytest.raises(ValueError, match='ruled_by_human'):
             mod.resolve_issue_payload('esc-1-1', 'r', 'resume', resolved_by='leo', resolution_turns=1,
                                       resolution_class='actionable', ruled_by_human=flag)
+
+    def test_a_restart_carries_recut(self):
+        payload = mod.resolve_issue_payload('esc-1-1', 'r', 'restart', recut=True, resolved_by='leo',
+                                            resolution_turns=1, **PROVENANCE)
+
+        assert _args(payload)['action'] == 'restart'
+        assert _args(payload)['recut'] is True
+
+    @pytest.mark.parametrize('action', sorted(set(mod.RESOLVE_ACTIONS) - {'restart'}))
+    def test_recut_with_any_other_action_is_refused_in_the_servers_words(self, action):
+        with pytest.raises(ValueError) as refused:
+            mod.resolve_issue_payload('esc-1-1', 'r', action, recut=True, resolved_by='leo', resolution_turns=1,
+                                      **PROVENANCE)
+
+        conflict = recut_action_conflict(action, True)
+
+        assert conflict is not None and conflict in str(refused.value)
+
+    def test_an_omitted_recut_is_stated_false(self):
+        payload = mod.resolve_issue_payload('esc-1-1', 'r', 'restart', resolved_by='leo', resolution_turns=1,
+                                            **PROVENANCE)
+
+        assert _args(payload)['recut'] is False
+
+    @pytest.mark.parametrize('recut', ['true', 1, None])
+    def test_a_non_bool_recut_is_refused(self, recut):
+        with pytest.raises(ValueError, match='recut'):
+            mod.resolve_issue_payload('esc-1-1', 'r', 'restart', recut=recut, resolved_by='leo', resolution_turns=1,
+                                      **PROVENANCE)
+
+
+class TestResolveIntent:
+    @pytest.mark.parametrize('intent', [('restart', True), ('resume', False)])
+    def test_a_legal_intent_constructs(self, intent):
+        action, recut = intent
+
+        built = mod.ResolveIntent(action, recut=recut)
+
+        assert (built.action, built.recut) == (action, recut)
+
+    def test_recut_defaults_to_false(self):
+        assert mod.ResolveIntent('resume').recut is False
+
+    def test_recut_without_restart_is_refused_in_the_servers_words(self):
+        with pytest.raises(ValueError) as refused:
+            mod.ResolveIntent('resume', recut=True)
+
+        conflict = recut_action_conflict('resume', True)
+
+        assert conflict is not None and conflict in str(refused.value)
+
+    def test_an_unknown_action_is_refused_naming_the_legal_actions(self):
+        with pytest.raises(ValueError) as refused:
+            mod.ResolveIntent('dismiss')
+
+        assert all(legal in str(refused.value) for legal in mod.RESOLVE_ACTIONS)
+
+    def test_it_is_frozen(self):
+        intent = mod.ResolveIntent('restart', recut=True)
+
+        pytest.raises(dataclasses.FrozenInstanceError, setattr, intent, 'recut', False)
 
 
 class TestUpdateTaskPayload:

@@ -207,6 +207,7 @@ from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorizat
 from fused_memory.server.near_duplicate_guard import (
     build_near_duplicate_block,
     build_topic_cluster_block,
+    cosine_of,
     find_matching_topic_cluster,
     find_near_duplicate_memory,
     resolve_near_dup_guard_enabled,
@@ -215,6 +216,7 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_topic_cluster_autoseed_enabled,
     resolve_topic_guard_clusters,
 )
+from fused_memory.server.rejected_write_recording import record_rejected_write
 from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
     resolver_unavailable_body,
@@ -224,6 +226,7 @@ from fused_memory.server.task_facts_reply import (
     episode_task_facts,
     node_task_facts,
     task_facts_field,
+    written_task_facts,
 )
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.topic_cluster_store import TopicClusterStore, seed_topic_cluster
@@ -281,6 +284,7 @@ from fused_memory.services.read_telemetry import (
     summarize_search_query,
     summarize_search_results,
 )
+from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
 from fused_memory.services.supersession_mark import mark_superseded
 from fused_memory.utils.clip_disclosure import truncation_fields
 from fused_memory.utils.mem0_content_keys import payload_without_text
@@ -469,8 +473,8 @@ async def _checkpoint_overrides_db(project_root: str) -> CheckpointResult:
     Callers drive this helper to bound WAL growth on the override DB.  It is
     invoked from the periodic checkpoint loop via the existence-guarded wrapper
     :func:`_checkpoint_overrides_db_if_exists`, which is registered per known
-    project in ``server.main._collect_checkpoint_targets`` and driven by
-    ``_periodic_checkpoint_loop`` on the standard ``_CHECKPOINT_INTERVAL`` cadence.
+    project in ``server.background_loops.collect_checkpoint_targets`` and driven by
+    ``periodic_checkpoint_loop`` on the standard ``CHECKPOINT_INTERVAL`` cadence.
 
     Returns:
         ``CheckpointResult(busy, log, checkpointed)`` — same shape as
@@ -503,7 +507,7 @@ async def _checkpoint_overrides_db_if_exists(project_root: str) -> CheckpointRes
     :func:`_checkpoint_overrides_db`.
 
     The existence check is re-evaluated on every call (every
-    ``_CHECKPOINT_INTERVAL`` cycle) so a DB created after startup is picked up
+    ``CHECKPOINT_INTERVAL`` cycle) so a DB created after startup is picked up
     on the next tick.  The TOCTOU window between ``exists()`` and
     ``_connect_overrides_db`` is benign: a racing create yields a harmless
     empty-DB checkpoint.
@@ -3337,6 +3341,9 @@ def create_mcp_server(
         :mod:`fused_memory.services.completion_claim_gate` for why the fail
         direction is inverted there.
 
+        A reply whose content names or declares a task carries ``task_facts``,
+        as add_memory's does; its ``result_ids`` name the ``episode_id``.
+
         Optionally DECLARE what the episode is about with `entities`. A
         declaration outranks the referents scanned out of the content, so it is
         how you correct prose that names a task ambiguously or not at all. A
@@ -3571,6 +3578,19 @@ def create_mcp_server(
             )
             if isinstance(payload, dict):
                 payload[UNVERIFIED_CLAIM_TAG] = unverified_flag
+        if isinstance(payload, dict):
+            episode_id = payload.get('episode_id')
+            task_facts = await written_task_facts(
+                content,
+                written_ids=[episode_id] if isinstance(episode_id, str) else [],
+                declared=entities,
+                metadata=None,
+                project_id=project_id,
+                reader=_task_facts_reader,
+                known_projects=_kp,
+            )
+            if task_facts is not None:
+                payload['task_facts'] = task_facts
         return payload
 
     @mcp.tool()
@@ -3725,6 +3745,14 @@ def create_mcp_server(
         ``unverified_claim`` response key, with ``escalation_id`` when an
         operator escalation was filed.
 
+        A reply whose content names a task, or whose ``entities`` declares one,
+        carries ``task_facts``, the field ``search`` returns: each task's live
+        status, title, unfinished dependencies and how it finished, declared
+        tasks bound ``structural`` and the ones the text names ``mentioned``.
+        It is ``{'unavailable': <reason>}`` when no task store is configured.
+        The write is stored either way. Status words in your text are history;
+        ``task_facts`` is what the task store says now.
+
         Content carrying a raw MCP envelope fragment is REJECTED outright
         (error_type=mcp_markup_detected, or mcp_markup_unrepairable when the
         residue cannot be parsed) — a harness serialization bug has been leaking
@@ -3844,6 +3872,14 @@ def create_mcp_server(
             declaration_recorded=declaration_recorded,
         ):
             return err
+        submitted = SubmittedWrite(
+            content=content,
+            category=category,
+            metadata=metadata,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+        )
         # MCP-markup rejection no longer happens here: task 4458 retired this
         # tool body's in-line gate in favour of the ONE boundary guard
         # (fused_memory.server.markup_guard), which runs before this function is
@@ -3864,24 +3900,34 @@ def create_mcp_server(
             and agent_id.startswith('recon-stage-')
             and is_count_snapshot(content)
         ):
-            return {
-                'error': 'count_snapshot_write_blocked',
-                'error_type': 'ReconSnapshotWriteRejected',
-                'agent_id': agent_id,
-                **excerpt_fields(content_excerpt=content),
-            }
+            return await record_rejected_write(
+                write_journal,
+                submitted,
+                RejectingGate.RECON_COUNT_SNAPSHOT,
+                {
+                    'error': 'count_snapshot_write_blocked',
+                    'error_type': 'ReconSnapshotWriteRejected',
+                    'agent_id': agent_id,
+                    **excerpt_fields(content_excerpt=content),
+                },
+            )
         if (
             category == 'temporal_facts'
             and isinstance(agent_id, str)
             and agent_id.startswith('recon-stage-')
             and is_mixed_temporal_framing(content)
         ):
-            return {
-                'error': 'mixed_temporal_framing_write_blocked',
-                'error_type': 'ReconMixedFramingWriteRejected',
-                'agent_id': agent_id,
-                **excerpt_fields(content_excerpt=content),
-            }
+            return await record_rejected_write(
+                write_journal,
+                submitted,
+                RejectingGate.RECON_MIXED_TEMPORAL_FRAMING,
+                {
+                    'error': 'mixed_temporal_framing_write_blocked',
+                    'error_type': 'ReconMixedFramingWriteRejected',
+                    'agent_id': agent_id,
+                    **excerpt_fields(content_excerpt=content),
+                },
+            )
         if (
             category == 'temporal_facts'
             and isinstance(agent_id, str)
@@ -3889,29 +3935,41 @@ def create_mcp_server(
         ):
             conflicting_task_ids = find_conflicting_task_status_ids(content)
             if conflicting_task_ids:
-                return {
-                    'error': 'conflicting_task_status_framing_write_blocked',
-                    'error_type': 'ReconConflictingTaskStatusWriteRejected',
-                    'agent_id': agent_id,
-                    **excerpt_fields(content_excerpt=content),
-                    'conflicting_task_ids': sorted(conflicting_task_ids),
-                    'hint': _CONFLICTING_TASK_STATUS_HINT,
-                }
+                return await record_rejected_write(
+                    write_journal,
+                    submitted,
+                    RejectingGate.RECON_CONFLICTING_TASK_STATUS,
+                    {
+                        'error': 'conflicting_task_status_framing_write_blocked',
+                        'error_type': 'ReconConflictingTaskStatusWriteRejected',
+                        'agent_id': agent_id,
+                        **excerpt_fields(content_excerpt=content),
+                        'conflicting_task_ids': sorted(conflicting_task_ids),
+                        'hint': _CONFLICTING_TASK_STATUS_HINT,
+                    },
+                )
         if (block := _flag_kind_refusal_block(agent_id, content, metadata)) is not None:
-            return block
+            return await record_rejected_write(
+                write_journal, submitted, RejectingGate.FLAG_MARKER, block
+            )
         if (
             category in _LIVE_STATUS_GATED_CATEGORIES
             and isinstance(agent_id, str)
             and agent_id.startswith('recon-stage-')
             and frames_live_task_status_as_current_fact(content)
         ):
-            return {
-                'error': 'live_task_status_current_fact_write_blocked',
-                'error_type': 'ReconLiveTaskStatusWriteRejected',
-                'agent_id': agent_id,
-                **excerpt_fields(content_excerpt=content),
-                'hint': _LIVE_TASK_STATUS_HINT,
-            }
+            return await record_rejected_write(
+                write_journal,
+                submitted,
+                RejectingGate.RECON_LIVE_TASK_STATUS,
+                {
+                    'error': 'live_task_status_current_fact_write_blocked',
+                    'error_type': 'ReconLiveTaskStatusWriteRejected',
+                    'agent_id': agent_id,
+                    **excerpt_fields(content_excerpt=content),
+                    'hint': _LIVE_TASK_STATUS_HINT,
+                },
+            )
         # task 2824: reject a recon-stage present-tense completion claim ("task N
         # has landed / is done / now enforces X") naming a task whose LIVE status
         # is still non-terminal. Ordered after the 2628 live-status gate; fails
@@ -3923,7 +3981,12 @@ def create_mcp_server(
         ):
             premature_block = await _premature_completion_block(content, agent_id, project_id)
             if premature_block is not None:
-                return premature_block
+                return await record_rejected_write(
+                    write_journal,
+                    submitted,
+                    RejectingGate.RECON_PREMATURE_COMPLETION,
+                    premature_block,
+                )
         allow_near_duplicate = (
             isinstance(metadata, dict) and metadata.get('allow_near_duplicate') is True
         )
@@ -4051,12 +4114,17 @@ def create_mcp_server(
                 topic_match = find_matching_topic_cluster(content, topic_clusters)
                 if topic_match is not None:
                     matched_cluster, matched_phrases = topic_match
-                    return {
-                        **build_topic_cluster_block(
-                            agent_id, content, matched_cluster, matched_phrases
-                        ),
-                        'category': category,
-                    }
+                    return await record_rejected_write(
+                        write_journal,
+                        submitted,
+                        RejectingGate.TOPIC_CLUSTER,
+                        {
+                            **build_topic_cluster_block(
+                                agent_id, content, matched_cluster, matched_phrases
+                            ),
+                            'category': category,
+                        },
+                    )
         # Cosine near-duplicate search — kept procedural_knowledge-only. Unlike
         # the topic pre-check above (task 3430 widened that one to also cover
         # preferences_and_norms), this path stays scoped to procedural_knowledge:
@@ -4120,8 +4188,15 @@ def create_mcp_server(
                 near_dup_results = []
             near_dup_match = find_near_duplicate_memory(near_dup_results, near_dup_threshold)
             if near_dup_match is not None:
-                return build_near_duplicate_block(
-                    agent_id, content, near_dup_match, near_dup_threshold
+                return await record_rejected_write(
+                    write_journal,
+                    submitted,
+                    RejectingGate.NEAR_DUPLICATE,
+                    build_near_duplicate_block(
+                        agent_id, content, near_dup_match, near_dup_threshold
+                    ),
+                    matched_memory_id=near_dup_match.id,
+                    similarity=cosine_of(near_dup_match),
                 )
         # task 4715: checked after every tool-level reject guard above, so a
         # write they reject pays no authority I/O; for every writer, like
@@ -4382,6 +4457,17 @@ def create_mcp_server(
                     # can find the filed record without grepping logs — the
                     # same convention add_episode uses for its own escalation.
                     ack[FAIL_OPEN_ESCALATION_ID_KEY] = esc_id
+        task_facts = await written_task_facts(
+            content,
+            written_ids=ack.get('memory_ids') or [],
+            declared=entities,
+            metadata=cleaned_meta,
+            project_id=project_id,
+            reader=_task_facts_reader,
+            known_projects=_kp,
+        )
+        if task_facts is not None:
+            ack['task_facts'] = task_facts
         return ack
 
     @mcp.tool()
@@ -6117,6 +6203,9 @@ def create_mcp_server(
         metadata is fixable by reshaping the patch, a canonical collision is
         not, and its message names the incumbent record to go look at.
 
+        A content amend that names a task carries add_memory's ``task_facts``
+        field.
+
         Args:
             memory_id: The memory ID (from search results)
             store: Must be "mem0"
@@ -6227,7 +6316,7 @@ def create_mcp_server(
             return err
 
         causation_id, source, _ = _extract_causation(metadata, agent_id)
-        return await memory_service.update_memory(
+        reply = await memory_service.update_memory(
             memory_id=memory_id,
             project_id=project_id,
             content=content,
@@ -6240,6 +6329,18 @@ def create_mcp_server(
             causation_id=causation_id,
             _source=source,
         )
+        if content is None or not isinstance(reply, dict) or 'error_type' in reply:
+            return reply
+        task_facts = await written_task_facts(
+            content,
+            written_ids=[memory_id],
+            declared=None,
+            metadata=None,
+            project_id=project_id,
+            reader=_task_facts_reader,
+            known_projects=_kp,
+        )
+        return reply if task_facts is None else {**reply, 'task_facts': task_facts}
 
     @mcp.tool()
     @mcp_tool_errors()

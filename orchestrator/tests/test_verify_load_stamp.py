@@ -21,6 +21,7 @@ consumer, so the stamp cannot drift from its neighbour.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import shlex
@@ -28,6 +29,8 @@ from typing import Any
 
 import pytest
 from _serial_recovery_helpers import xdist_offenders
+from _verify_virtual_clock import virtual_clock_leg_io
+from shared.testing_virtual_clock import virtual_clock_test
 
 pytestmark = pytest.mark.medium
 
@@ -779,13 +782,14 @@ def _module_config(
 
 async def _drive_run_verification(
     tmp_path, module_config, *, segmented, reader,
-    on_load_sample=None, on_run_cmd=None, admission_slot=None,
+    on_load_sample=None, on_run_cmd=None, admission_slot=None, run_cmd=None,
 ):
     """Drive the REAL `run_verification` with only `_run_cmd` and the /proc read faked.
 
-    Every command returns rc 0 at once. *on_run_cmd* is called with each
-    command's `capture` (None for a spawn that takes none), and
-    *on_load_sample* before each sample is drawn.
+    Every command returns rc 0 at once, unless *run_cmd* is given to stand in
+    for `_run_cmd` instead. *on_run_cmd* observes each command's `capture`
+    (None for a spawn that takes none) before the command runs, whichever of
+    the two runs it. *on_load_sample* is called before each sample is drawn.
 
     *reader* is handed to the REAL `_load_sample`, so its never-raise wrapper
     and its read_ok -> None mapping are the ones under test here. Patching
@@ -797,7 +801,6 @@ async def _drive_run_verification(
     *admission_slot*, when given, turns admission on and stands in for
     `_admission_slot`; otherwise admission is off.
     """
-    import contextlib
     from unittest.mock import patch
 
     from orchestrator import verify as verify_mod
@@ -810,19 +813,22 @@ async def _drive_run_verification(
             on_load_sample()
         return real_load_sample(read=reader)
 
-    async def fake_run_cmd(
-        cmd, cwd, timeout, env=None, log_path=None, capture=None, **_kw,
-    ):
+    async def instant_success(*_args, **_kwargs):
+        return 0, 'ok', False
+
+    async def observed_run_cmd(*args, capture=None, **kwargs):
         if on_run_cmd is not None:
             on_run_cmd(capture)
-        return 0, 'ok', False
+        return await (run_cmd or instant_success)(*args, capture=capture, **kwargs)
 
     (tmp_path / '.task').mkdir(parents=True, exist_ok=True)
     config = OrchestratorConfig(
         project_root=tmp_path, verify_admission_enabled=admission_slot is not None,
     )
     with contextlib.ExitStack() as patches:
-        patches.enter_context(patch('orchestrator.verify._run_cmd', side_effect=fake_run_cmd))
+        patches.enter_context(
+            patch('orchestrator.verify._run_cmd', side_effect=observed_run_cmd),
+        )
         patches.enter_context(
             patch('orchestrator.verify._load_sample', side_effect=scripted_load_sample),
         )
@@ -844,10 +850,11 @@ async def _drive_run_verification(
         )
 
 
-async def _run_and_read_summary(tmp_path, *, segmented, reader):
+async def _run_and_read_summary(tmp_path, *, segmented, reader, run_cmd=None):
     """Drive the REAL `run_verification` and return (result, parsed summary.json)."""
     result = await _drive_run_verification(
         tmp_path, _module_config(segmented=segmented), segmented=segmented, reader=reader,
+        run_cmd=run_cmd,
     )
 
     summary_path = tmp_path / '.task' / 'verify' / 'attempt-1.__fallback__.summary.json'
@@ -1166,7 +1173,7 @@ class TestTheWindowClosesWhenTheCommandDoes:
             f'a sample was drawn outside the slot entirely: {events}'
         )
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_the_clock_closes_with_the_command_not_after_the_diagnostics(
         self, tmp_path,
     ):
@@ -1175,57 +1182,53 @@ class TestTheWindowClosesWhenTheCommandDoes:
 
         Driven through `_report_ruff_config_escape`, the one post-run step that
         genuinely blocks: it is gated to ruff-bearing LINT legs and spawns a
-        subprocess. Every command advances verify's monotonic clock by a minute
-        and the probe's stub advances it by an hour, neither by sleeping, so
-        the verdict cannot depend on host load. The minute is the positive
-        control: a `duration_secs` read on any other clock reads neither.
+        subprocess. Stubbed here with a sleep against a command that returns
+        instantly. It runs on the virtual clock, so the verdict cannot depend
+        on host load: the instant command reads 0.0, and a clock closed after
+        the probe reads the probe's duration, give or take float rounding of
+        the clock's jumps. The bound sits at half the probe, clear of both.
         """
-        import time
-        from unittest.mock import patch
+        import asyncio
 
-        command_secs = 60.0
-        probe_cost_secs = 3600.0
+        probe_secs = 0.5
 
-        class ClockTheLegAdvances:
-            """`time` as verify sees it; its monotonic reading jumps by `offset`."""
+        async def slow_escape_probe(worktree):
+            await asyncio.sleep(probe_secs)
 
-            offset = 0.0
-
-            def __getattr__(self, name):
-                return getattr(time, name)
-
-            def monotonic(self):
-                return time.monotonic() + self.offset
-
-        clock = ClockTheLegAdvances()
-
-        def command_spends_a_minute(_capture):
-            clock.offset += command_secs
-
-        async def costly_escape_probe(worktree):
-            clock.offset += probe_cost_secs
-
-        with patch('orchestrator.verify.time', clock), patch(
-            'orchestrator.verify._report_ruff_config_escape',
-            side_effect=costly_escape_probe,
-        ):
-            await _drive_run_verification(
-                tmp_path, _module_config(segmented=False), segmented=False,
-                reader=_rising_reader(), on_run_cmd=command_spends_a_minute,
+        with virtual_clock_leg_io(slow_escape_probe):
+            _result, summary = await _run_and_read_summary(
+                tmp_path, segmented=False, reader=_rising_reader(),
             )
 
-        summary_path = tmp_path / '.task' / 'verify' / 'attempt-1.__fallback__.summary.json'
-        summary = json.loads(summary_path.read_text(encoding='utf-8'))
         lint = next(c for c in summary['commands'] if c['label'] == 'lint')
-        assert lint['duration_secs'] >= command_secs, (
-            f'the lint command spent {command_secs}s on the clock this test '
-            'drives, so duration_secs is read on some other clock and this '
-            f"test no longer pins it. Measured {lint['duration_secs']}s"
+        assert lint['duration_secs'] < probe_secs / 2, (
+            f'the lint leg spent {probe_secs}s in a post-run DIAGNOSTIC that its '
+            'duration_secs must not describe; the command itself returned '
+            f"instantly. Measured {lint['duration_secs']}s"
         )
-        assert lint['duration_secs'] < probe_cost_secs, (
-            f'the lint leg spent {probe_cost_secs}s in a post-run DIAGNOSTIC '
-            'that its duration_secs must not describe. '
-            f"Measured {lint['duration_secs']}s"
+
+    @virtual_clock_test
+    async def test_the_clock_is_the_loop_clock_the_command_budget_runs_on(self, tmp_path):
+        import asyncio
+
+        async def lint_spends_thirty_seconds(
+            cmd, cwd, timeout, env=None, log_path=None, capture=None, **_kw,
+        ):
+            if 'ruff' in cmd:
+                await asyncio.sleep(30.0)
+            return 0, 'ok', False
+
+        with virtual_clock_leg_io():
+            _result, summary = await _run_and_read_summary(
+                tmp_path, segmented=False, reader=_rising_reader(),
+                run_cmd=lint_spends_thirty_seconds,
+            )
+
+        lint = next(c for c in summary['commands'] if c['label'] == 'lint')
+        assert lint['duration_secs'] == pytest.approx(30.0), (
+            'duration_secs must be read on the event loop clock, the one '
+            "`_run_cmd` enforces the leg's timeout on; the lint command spent 30s "
+            f"on it. Measured {lint['duration_secs']}s"
         )
 
     @pytest.mark.asyncio

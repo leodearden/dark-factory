@@ -42,6 +42,7 @@ from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor, TicketStoreNotConfiguredError
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
+from server.pre_write_reads import reads_before
 
 pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -220,6 +221,7 @@ class TestAddEpisodeUnverifiedClaimTagging:
             task_interceptor=task_interceptor,
             known_projects=_KNOWN_PROJECTS,
         )
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         await server._tool_manager.call_tool(
             'add_episode',
@@ -230,8 +232,8 @@ class TestAddEpisodeUnverifiedClaimTagging:
             },
         )
 
-        task_interceptor.get_task_facts.assert_awaited_once()
-        kwargs = task_interceptor.get_task_facts.call_args.kwargs
+        assert len(gate_reads) == 1, gate_reads
+        [kwargs] = gate_reads
         assert kwargs.get('project_root') == _KNOWN_PROJECTS[_PROJECT_ID], (
             f'Status read must target the claimed project root; got: {kwargs!r}'
         )
@@ -507,6 +509,7 @@ class TestNoClaimPathIsUntouched:
             task_interceptor=task_interceptor,
             known_projects=_KNOWN_PROJECTS,
         )
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         with caplog.at_level(logging.DEBUG):
             result = await server._tool_manager.call_tool(
@@ -518,7 +521,7 @@ class TestNoClaimPathIsUntouched:
                 },
             )
 
-        task_interceptor.get_task_facts.assert_not_awaited()
+        assert gate_reads == [], f'the gate read task facts for no-claim content: {gate_reads!r}'
         task_interceptor.get_ticket_row.assert_not_awaited()
         # A plain (sync) MagicMock, so call_count rather than an assert_not_*
         # helper: the task-525 style check forbids mixing assert_not_called with
@@ -875,6 +878,7 @@ class TestCrossProjectClaims:
         server, task_interceptor = _cross_project_server(
             mock_service, statuses={'3142': 'in-progress'},
         )
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         result = await server._tool_manager.call_tool(
             'add_episode',
@@ -885,8 +889,8 @@ class TestCrossProjectClaims:
             },
         )
 
-        task_interceptor.get_task_facts.assert_awaited_once()
-        kwargs = task_interceptor.get_task_facts.call_args.kwargs
+        assert len(gate_reads) == 1, gate_reads
+        [kwargs] = gate_reads
         assert kwargs.get('project_root') == '/df-root', (
             "The status read must target the CLAIMED project's root, not the "
             f'writer\'s; got: {kwargs!r}'
@@ -904,6 +908,7 @@ class TestCrossProjectClaims:
         server, task_interceptor = _cross_project_server(
             mock_service, statuses={'3142': 'in-progress', '5638': 'in-progress'},
         )
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         await server._tool_manager.call_tool(
             'add_episode',
@@ -916,10 +921,8 @@ class TestCrossProjectClaims:
             },
         )
 
-        reads = {
-            call.kwargs.get('project_root'): sorted(call.kwargs.get('ids') or [])
-            for call in task_interceptor.get_task_facts.await_args_list
-        }
+        assert len(gate_reads) == 2, gate_reads
+        reads = {kwargs.get('project_root'): sorted(kwargs.get('ids') or []) for kwargs in gate_reads}
         assert reads == {'/df-root': ['3142'], '/reify-root': ['5638']}, (
             f'Expected one batched read per claimed project; got: {reads!r}'
         )
@@ -935,6 +938,7 @@ class TestCrossProjectClaims:
         server, task_interceptor = _cross_project_server(
             mock_service, statuses={'3142': 'done'},
         )
+        gate_reads = reads_before(mock_service.add_episode, task_interceptor.get_task_facts)
 
         result = await server._tool_manager.call_tool(
             'add_episode',
@@ -945,7 +949,8 @@ class TestCrossProjectClaims:
             },
         )
 
-        kwargs = task_interceptor.get_task_facts.call_args.kwargs
+        assert len(gate_reads) == 1, gate_reads
+        [kwargs] = gate_reads
         assert kwargs.get('project_root') == '/reify-root', (
             f"An unrecognised qualifier falls back to the writer's project; got: {kwargs!r}"
         )

@@ -1,0 +1,22 @@
+[Unit]
+Description=Re-map open tasks' declared files after landings on main moved code out of them (task 12717)
+Documentation=file:///home/leo/src/dark-factory/scripts/remap_declared_files_after_move.py
+Documentation=file:///home/leo/src/dark-factory/OPERATIONS.md
+
+[Service]
+Type=oneshot
+# All logic lives in the committed wrapper, which always exits 0: a recurring
+# oneshot that fails stays failed and silently stops the timer. A failed run
+# leaves its landing unprocessed for the next tick, and the outcome of each
+# landing is in data/orchestrator/declared_files_remap.jsonl.
+WorkingDirectory=/home/leo/src/dark-factory
+# The wrapper runs `uv`, which the user manager's minimal PATH does not reach
+# on a boot catch-up run. The fleet's one spelling, copied verbatim from
+# scripts/lock-charter-drift-check.service.
+Environment=PATH=/home/leo/.cargo/bin:/home/leo/.local/npm-global/bin:/usr/local/cuda-12.6/bin:/home/leo/.local/bin:/home/leo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+ExecStart=/home/leo/src/dark-factory/scripts/declared-files-remap.sh
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=timers.target

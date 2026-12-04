@@ -106,6 +106,17 @@ def build_repo(dest: Path, seed: RepoSeed) -> Path:
     return dest
 
 
+def copy_repo(source: Path, dest: Path) -> Path:
+    """Copy committed repo *source*, untracked files included, into an absent or empty *dest*, refreshing the index so plumbing sees the copy clean; one git spawn."""
+    if dest.exists() and any(dest.iterdir()):
+        raise ValueError(
+            f'refusing to copy {source} into non-empty {dest}: the copy would merge into it'
+        )
+    shutil.copytree(source, dest, symlinks=True, dirs_exist_ok=True)
+    _git(dest, 'update-index', '--refresh')
+    return dest
+
+
 class RepoTemplates:
     """One committed template per seed under *root*, built on first use."""
 
@@ -131,9 +142,7 @@ class RepoTemplates:
         return self._copy_template(dest, seed)
 
     def _copy_template(self, dest: Path, seed: RepoSeed) -> Path:
-        shutil.copytree(self._template(seed), dest, symlinks=True, dirs_exist_ok=True)
-        _git(dest, 'update-index', '--refresh')
-        return dest
+        return copy_repo(self._template(seed), dest)
 
     def _template(self, seed: RepoSeed) -> Path:
         if seed not in self._templates:

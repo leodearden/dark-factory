@@ -1,7 +1,8 @@
 """Harness-level tests for scheduler-pause digest ergonomics (task 5311).
 
-Covers the EWA-trip storm annotation on the pause reason, the paused re-pend
-marker on a resolution, and the digest's '## Paused, waiting' section.
+Covers the paused re-pend marker on a resolution and the digest's
+'## Paused, waiting' section. The EWA trip's storm annotation moved to the
+ewa_rate_exceeded escalation with task 4687 (test_ewa_rate_escalation.py).
 """
 
 from __future__ import annotations
@@ -18,12 +19,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from _harness_mock_rig import make_harness_with_mocks, query_events
 from _orch_helpers import claimant_row, wire_scheduler_liveness_mock
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
 from shared.project_layout import escalation_queue_dir
-from test_harness_park_stop import _make_harness_with_mocks, _query_events
 
 import orchestrator.harness as harness_mod
 from orchestrator.config import OrchestratorConfig
@@ -60,74 +61,11 @@ def _digest_files(tmp_path: Path) -> list[Path]:
     return sorted((tmp_path / 'data' / 'digests').glob('digest-*.md'))
 
 
-def _tripping_harness(tmp_path: Path, cost_store: CostStore, lifecycle_events: int):
-    harness, mock_run_store, event_store = _make_harness_with_mocks(tmp_path)
-    harness.config = OrchestratorConfig(
-        project_root=tmp_path,
-        digest_every_n_escalations=1,
-        digest_ewa_threshold=0.01,
-        digest_ewa_alpha=1.0,
-    )
-    harness.cost_store = cost_store
-    harness._escalation_event_count = lifecycle_events
-    harness._last_digest_event_count = 0
-    harness._escalation_submit_count = lifecycle_events
-    harness._last_digest_submit_count = 0
-    return harness, mock_run_store, event_store
-
-
 def _queue_for(harness: Harness, tmp_path: Path) -> EscalationQueue:
     return EscalationQueue(escalation_queue_dir(harness.config.project_root))
 
 
-class TestEwaTripStormAnnotation:
-    @pytest.mark.asyncio
-    async def test_trip_reason_names_the_dominant_category(
-        self, tmp_path: Path, cost_store: CostStore,
-    ) -> None:
-        harness, mock_run_store, event_store = _tripping_harness(tmp_path, cost_store, 4)
-        queue = _queue_for(harness, tmp_path)
-        for task_id in ('101', '102', '103'):
-            _submit(queue, task_id, category='retry_cap_exhausted', level=1)
-        _submit(queue, '104', category='design_concern', level=0)
-
-        await harness._maybe_write_digest()
-
-        assert harness.scheduler.is_paused is True
-        reason = harness.scheduler.pause_reason
-        assert reason is not None
-        assert re.match(r'^ewa_trip_\d+\.\d{4} · storm: 3/4 retry_cap_exhausted$', reason)
-        assert reason.startswith('ewa_trip_')
-
-        assert mock_run_store.save_scheduler_pause.call_args.kwargs['reason'] == reason
-
-        [digest_file] = _digest_files(tmp_path)
-        markdown = digest_file.read_text()
-        assert '**TRIPPED**' in markdown
-        assert '3/4 retry_cap_exhausted' in markdown
-
-        [paused_row] = _query_events(event_store, 'scheduler_paused')
-        assert json.loads(paused_row['data'])['reason'] == reason
-
-        harness._ewa_value = 5.0
-        await harness.resume_scheduler()
-        assert harness._ewa_value == 0.0
-
-    @pytest.mark.asyncio
-    async def test_empty_window_reason_carries_no_storm_suffix(
-        self, tmp_path: Path, cost_store: CostStore,
-    ) -> None:
-        harness, _, _ = _tripping_harness(tmp_path, cost_store, 1)
-
-        await harness._maybe_write_digest()
-
-        assert harness.scheduler.is_paused is True
-        reason = harness.scheduler.pause_reason
-        assert reason is not None
-        assert re.match(r'^ewa_trip_\d+\.\d{4}$', reason)
-
-
-PAUSE_REASON = 'ewa_trip_29.1818 · storm: 22/29 retry_cap_exhausted'
+PAUSE_REASON = 'watcher_crashloop: 5 exits in 600s'
 
 
 class _ResolutionRig(NamedTuple):
@@ -182,7 +120,7 @@ async def _resolve_stranded(
 
 
 def _repend_rows(event_store: EventStore) -> list[dict]:
-    return _query_events(event_store, 'repend_while_paused')
+    return query_events(event_store, 'repend_while_paused')
 
 
 def _resolution(queue: EscalationQueue, esc_id: str) -> str:
@@ -284,7 +222,7 @@ class _DigestRig(NamedTuple):
 def digest_rig(
     tmp_path: Path, cost_store: CostStore, monkeypatch: pytest.MonkeyPatch,
 ) -> _DigestRig:
-    harness, _, _ = _make_harness_with_mocks(tmp_path)
+    harness, _, _ = make_harness_with_mocks(tmp_path)
     harness.config = OrchestratorConfig(
         project_root=tmp_path,
         digest_every_n_escalations=1,
@@ -318,7 +256,7 @@ async def _pause_with_overdue_l1_and_repend(rig: _DigestRig) -> tuple[str, str]:
         rig.queue, Harness._SCHEDULER_PAUSE_SENTINEL,
         category='scheduler_paused', level=1, timestamp=_hours_ago(3),
     )
-    await rig.harness.pause_scheduler(PAUSE_REASON, PauseClass.EWA_RATE)
+    await rig.harness.pause_scheduler(PAUSE_REASON, PauseClass.WATCHER_GUARD)
     assert len(rig.queue.get_pending()) == 1
     repend_esc_id = await _resolve_stranded(rig.harness, rig.queue)
     return pause_esc_id, repend_esc_id
@@ -431,8 +369,23 @@ async def _pause_and_repend_in_first_process(
     await _resolve_stranded(rig.harness, rig.queue)
 
 
+def _relabel_as_a_legacy_ewa_rate_hold(rig: _DigestRig) -> None:
+    run_store = RunStore(_runs_db(rig.tmp_path))
+    project_id = rig.harness.config.fused_memory.project_id
+    row = run_store.load_scheduler_pause(project_id)
+    assert row is not None
+    run_store.save_scheduler_pause(
+        project_id,
+        reason=row['reason'],
+        pause_at_iso=row['pause_at'],
+        set_by_run_id=row['set_by_run_id'],
+        ewa_value=row['ewa_value'],
+        pause_class=PauseClass.EWA_RATE,
+    )
+
+
 async def _restart_second_process(rig: _DigestRig, cost_store: CostStore) -> _DigestRig:
-    restarted, _, event_store = _make_harness_with_mocks(rig.tmp_path)
+    restarted, _, event_store = make_harness_with_mocks(rig.tmp_path)
     restarted._run_store = RunStore(_runs_db(rig.tmp_path))
     restarted.config = OrchestratorConfig(
         project_root=rig.tmp_path,
@@ -451,12 +404,15 @@ class TestPauseEndedByRestart:
     async def test_declined_restore_does_not_carry_repends_into_the_next_pause(
         self, digest_rig: _DigestRig, cost_store: CostStore,
     ) -> None:
-        await _pause_and_repend_in_first_process(digest_rig, PAUSE_REASON, PauseClass.EWA_RATE)
+        await _pause_and_repend_in_first_process(
+            digest_rig, PAUSE_REASON, PauseClass.WATCHER_GUARD,
+        )
+        _relabel_as_a_legacy_ewa_rate_hold(digest_rig)
 
         restarted = await _restart_second_process(digest_rig, cost_store)
         assert restarted.harness.scheduler.is_paused is False
         await restarted.harness.pause_scheduler(
-            'park_stop_trip: later', PauseClass.PARK_STOP, file_escalation=False,
+            'watcher_crashloop: later', PauseClass.WATCHER_GUARD, file_escalation=False,
         )
         section = _paused_waiting(await _write_digest(restarted))
 
@@ -467,7 +423,7 @@ class TestPauseEndedByRestart:
         self, digest_rig: _DigestRig, cost_store: CostStore,
     ) -> None:
         await _pause_and_repend_in_first_process(
-            digest_rig, 'park_stop_trip: test', PauseClass.PARK_STOP,
+            digest_rig, 'watcher_crashloop: test', PauseClass.WATCHER_GUARD,
         )
 
         restarted = await _restart_second_process(digest_rig, cost_store)

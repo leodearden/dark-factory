@@ -640,6 +640,7 @@ def _validate_verdict_role(role: str) -> None:
 
 
 _VALID_TASK_ID_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+_TASK_ROOT_PREFIX = 'task-'
 
 
 def _validate_task_id(task_id: str) -> None:
@@ -675,8 +676,17 @@ _REVIEW_ARCHIVE_PREFIX = 'reviews-'
 _REVIEW_ARCHIVE_FAMILY = f'{_REVIEW_ARCHIVE_PREFIX}<label>/'
 _RETIRED_LINEAGES_KEY = 'retired_lineages'
 _RETIRED_REVIEWS_DIR = 'retired-reviews'
-_ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE = 'zero_output_evidence-iter{}.json'
-_ZERO_OUTPUT_EVIDENCE_FAMILY = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format('<n>')
+
+
+class ZeroOutputEvidencePhase(StrEnum):
+    """Which workflow phase a zero-output timeout happened in; the value is its file-name token."""
+
+    EXECUTE = 'iter'
+    PLAN = 'plan'
+
+
+_ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE = 'zero_output_evidence-{phase}{n}.json'
+_ZERO_OUTPUT_EVIDENCE_FAMILY = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase='<phase>', n='<n>')
 
 ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     'metadata.json': ArtifactRoot.LANE,
@@ -935,12 +945,16 @@ class TaskArtifacts:
         """Where the round archives of the lineage parked as *parking_name* were retired to."""
         return self._root_for(_RETIRED_REVIEWS_DIR) / _RETIRED_REVIEWS_DIR / parking_name
 
-    def zero_output_evidence_path(self, iteration: int) -> Path:
-        return self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(iteration)
+    def zero_output_evidence_path(
+        self, iteration: int, *, phase: ZeroOutputEvidencePhase = ZeroOutputEvidencePhase.EXECUTE
+    ) -> Path:
+        name = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase=phase.value, n=iteration)
+        return self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / name
 
     def zero_output_evidence_glob(self) -> str:
-        """Every iteration's ``zero_output_evidence_path``, as one glob, for operator-facing text."""
-        return str(self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format('*'))
+        """Every phase's and iteration's ``zero_output_evidence_path``, as one glob, for operator-facing text."""
+        name = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase='', n='*')
+        return str(self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / name)
 
     def read_title(self) -> str | None:
         """metadata.json's title, else plan.json's; None unless a non-blank str."""
@@ -982,7 +996,30 @@ class TaskArtifacts:
             ValueError: *task_id* fails ``_validate_task_id``.
         """
         _validate_task_id(task_id)
-        return worktree_base / TASK_META_DIRNAME / f'task-{task_id}'
+        return worktree_base / TASK_META_DIRNAME / f'{_TASK_ROOT_PREFIX}{task_id}'
+
+    @staticmethod
+    def task_roots(worktree_base: Path) -> dict[str, Path]:
+        """Existing TASK roots by task id: the inverse of ``task_root_for``.
+
+        Raises:
+            OSError: ``.task-meta`` exists but cannot be listed. A missing one
+                is ``{}``.
+        """
+        try:
+            entries = list(os.scandir(worktree_base / TASK_META_DIRNAME))
+        except FileNotFoundError:
+            return {}
+        roots: dict[str, Path] = {}
+        for entry in entries:
+            task_id = entry.name.removeprefix(_TASK_ROOT_PREFIX)
+            if (
+                entry.name.startswith(_TASK_ROOT_PREFIX)
+                and _VALID_TASK_ID_RE.fullmatch(task_id)
+                and entry.is_dir(follow_symlinks=False)
+            ):
+                roots[task_id] = Path(entry.path)
+        return dict(sorted(roots.items()))
 
     @staticmethod
     def read_lane_task_id(meta_root: Path) -> str | None:

@@ -36,6 +36,8 @@ class MainProbeHarness:
     (no junit collected) or an exception to raise. ``whole_tree_ids`` left at
     ``None`` means the whole-tree probe must not run. Install the doubles with
     :meth:`patched`.
+
+    ``leg_categories[prefix]`` is that module's recorded failing-leg categories on main.
     """
 
     def __init__(self, config: OrchestratorConfig, main_sha: str, probe_dir: Path) -> None:
@@ -43,6 +45,7 @@ class MainProbeHarness:
         self.main_sha = main_sha
         self.main_ids: dict[str, list[str] | None | Exception] = {}
         self.whole_tree_ids: list[str] | None = None
+        self.leg_categories: dict[str, list[str]] = {}
         self.worktrees: list[tuple[WorktreeKind, str, bool]] = []
         self.module_runs: list[tuple[ModuleConfig, dict]] = []
         self.whole_tree_runs: list[dict] = []
@@ -93,6 +96,7 @@ class MainProbeHarness:
             failing_test_ids_by_module=(
                 None if outcome is None else {module_config.prefix: outcome}
             ),
+            failing_leg_categories=self.leg_categories.get(module_config.prefix),
         )
 
     async def run_scoped_verification(self, worktree, config, module_configs, task_files=None, **kwargs):

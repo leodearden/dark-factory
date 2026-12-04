@@ -12,7 +12,7 @@ construction-contract test: a service built without recon_ledger= has no
 ledger. The actual
 server/main.py call site (wiring the built store into memory_service inside
 the recon_ledger_enabled branch, before the same local is passed to
-_collect_checkpoint_targets) is a one-line addition verified by code review,
+collect_checkpoint_targets) is a one-line addition verified by code review,
 not by a source-inspection meta-test — see commit da8e5a4c96 (TDD-architect
 rule 5: grep-source meta-tests break on benign refactors with no real
 regression) for why this repo removed that pattern previously.
@@ -644,7 +644,7 @@ async def test_checkpoint_returns_three_int_tuple(store):
     """checkpoint() runs PRAGMA wal_checkpoint(TRUNCATE) directly and returns
     a (busy, log, checkpointed) tuple of three ints — locks the return
     contract independently of its indirect coverage via
-    _collect_checkpoint_targets membership."""
+    collect_checkpoint_targets membership."""
     result = await store.checkpoint()
 
     assert isinstance(result, tuple)

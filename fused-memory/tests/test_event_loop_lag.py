@@ -1,4 +1,4 @@
-"""Tests for the on-loop event-loop-lag heartbeat in ``server/main.py`` (task 3778).
+"""Tests for the on-loop event-loop-lag heartbeat in ``server/background_loops.py`` (task 3778).
 
 The defect this heartbeat exists to name: the reconciliation payload renderer
 fanned ~500 synchronous ``git`` probes out on the event loop thread, wedging it
@@ -18,11 +18,11 @@ Covers:
     decision, extracted for exactly the reason ``_thread_monitor_iteration``'s
     docstring gives (unit-testable without mocking ``asyncio.sleep``)
   * ``_loop_lag_monitor(threshold_ms, interval=None)`` — the sampling coroutine
-  * ``_start_loop_lag_monitor(config)`` — the retained-handle spawn helper
+  * ``start_loop_lag_monitor(config)`` — the retained-handle spawn helper
   * ``ServerConfig.loop_lag_warn_ms`` — the operator-tunable threshold
 
 Pattern mirrors tests/test_thread_monitor.py (call the extracted pure iteration
-function directly; ``caplog.at_level(..., logger='fused_memory.server.main')``;
+function directly; ``caplog.at_level(..., logger='fused_memory.server.background_loops')``;
 assert on rendered substrings).
 """
 
@@ -33,16 +33,16 @@ import asyncio
 import contextlib
 import inspect
 import logging
-import pathlib
 import time
 
 import pytest
-from _ast_guard import calls_named, parse_python_module
+from _ast_guard import calls_named
+from _run_server_ast import run_server_ast
 from pydantic import ValidationError
 from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.config.schema import ServerConfig
-from fused_memory.server import main as server_main
+from fused_memory.server import background_loops
 
 pytestmark = pytest.mark.medium
 
@@ -98,23 +98,23 @@ class TestLoopLagIteration:
     """_loop_lag_iteration(overshoot_ms, threshold_ms) decides the log level."""
 
     def test_below_threshold_emits_info(self, caplog):
-        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.main'):
-            server_main._loop_lag_iteration(12.5, 1000.0)
+        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.background_loops'):
+            background_loops._loop_lag_iteration(12.5, 1000.0)
         records = _lag_records(caplog)
         assert len(records) == 1
         assert records[0].levelno == logging.INFO
 
     def test_at_threshold_emits_warning(self, caplog):
         """At/above, not merely above — a lag exactly at the operator's bar is a hit."""
-        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.main'):
-            server_main._loop_lag_iteration(1000.0, 1000.0)
+        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.background_loops'):
+            background_loops._loop_lag_iteration(1000.0, 1000.0)
         records = _lag_records(caplog)
         assert len(records) == 1
         assert records[0].levelno == logging.WARNING
 
     def test_above_threshold_emits_warning(self, caplog):
-        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.main'):
-            server_main._loop_lag_iteration(29_200.0, 1000.0)
+        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.background_loops'):
+            background_loops._loop_lag_iteration(29_200.0, 1000.0)
         records = _lag_records(caplog)
         assert len(records) == 1
         assert records[0].levelno == logging.WARNING
@@ -126,22 +126,22 @@ class TestLoopLagIteration:
         operator grepping the journal must be able to read the magnitude off
         the line itself.
         """
-        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.main'):
-            server_main._loop_lag_iteration(29_200.0, 1000.0)
+        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.background_loops'):
+            background_loops._loop_lag_iteration(29_200.0, 1000.0)
         message = _lag_records(caplog)[0].getMessage()
         assert '29200' in message.replace(',', '').replace('_', ''), message
         assert 'ms' in message
 
     def test_warning_message_names_the_threshold_that_was_crossed(self, caplog):
         """Without the threshold the reader cannot tell how far over the bar it is."""
-        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.main'):
-            server_main._loop_lag_iteration(4321.0, 1500.0)
+        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.background_loops'):
+            background_loops._loop_lag_iteration(4321.0, 1500.0)
         message = _lag_records(caplog)[0].getMessage()
         assert '1500' in message.replace(',', '').replace('_', ''), message
 
     def test_is_not_a_coroutine_function(self):
         """Pure and synchronous, so tests need not mock asyncio.sleep."""
-        assert not inspect.iscoroutinefunction(server_main._loop_lag_iteration)
+        assert not inspect.iscoroutinefunction(background_loops._loop_lag_iteration)
 
 
 # ---------------------------------------------------------------------------
@@ -167,12 +167,12 @@ class TestLoopLagMonitorMeasurement:
         interval = 0.01
         recorded: list[tuple[float, float]] = []
         monkeypatch.setattr(
-            server_main, '_loop_lag_iteration',
+            background_loops, '_loop_lag_iteration',
             lambda overshoot_ms, threshold_ms: recorded.append((overshoot_ms, threshold_ms)),
         )
 
         task = asyncio.create_task(
-            server_main._loop_lag_monitor(threshold_ms=1.0, interval=interval),
+            background_loops._loop_lag_monitor(threshold_ms=1.0, interval=interval),
         )
         try:
             await asyncio.sleep(0)  # let the monitor take its first timestamp
@@ -203,19 +203,19 @@ class TestLoopLagMonitorMeasurement:
         """
         interval = 0.01
         recorded: list[tuple[float, float]] = []
-        real_iteration = server_main._loop_lag_iteration
+        real_iteration = background_loops._loop_lag_iteration
 
         def _spy(overshoot_ms: float, threshold_ms: float) -> None:
             recorded.append((overshoot_ms, threshold_ms))
             real_iteration(overshoot_ms, threshold_ms)
 
-        monkeypatch.setattr(server_main, '_loop_lag_iteration', _spy)
-        monkeypatch.setattr(server_main, '_LOOP_LAG_INFO_EVERY', 1)
+        monkeypatch.setattr(background_loops, '_loop_lag_iteration', _spy)
+        monkeypatch.setattr(background_loops, '_LOOP_LAG_INFO_EVERY', 1)
 
         threshold_ms = float(ServerConfig().loop_lag_warn_ms)
-        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.main'):
+        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.background_loops'):
             task = asyncio.create_task(
-                server_main._loop_lag_monitor(threshold_ms=threshold_ms, interval=interval),
+                background_loops._loop_lag_monitor(threshold_ms=threshold_ms, interval=interval),
             )
             try:
                 await asyncio.sleep(interval * 8)
@@ -246,13 +246,13 @@ class TestLoopLagMonitorMeasurement:
         whole_intervals = 5
         recorded: list[float] = []
         monkeypatch.setattr(
-            server_main, '_loop_lag_iteration',
+            background_loops, '_loop_lag_iteration',
             lambda overshoot_ms, threshold_ms: recorded.append(overshoot_ms),
         )
-        monkeypatch.setattr(server_main, '_LOOP_LAG_INFO_EVERY', 1)
+        monkeypatch.setattr(background_loops, '_LOOP_LAG_INFO_EVERY', 1)
 
         task = asyncio.create_task(
-            server_main._loop_lag_monitor(threshold_ms=10_000.0, interval=interval),
+            background_loops._loop_lag_monitor(threshold_ms=10_000.0, interval=interval),
         )
         try:
             await asyncio.sleep(interval * (whole_intervals + 0.5))
@@ -284,11 +284,11 @@ class TestLoopLagMonitorMeasurement:
             calls.append(overshoot_ms)
             raise RuntimeError('logging backend exploded')
 
-        monkeypatch.setattr(server_main, '_loop_lag_iteration', _boom)
-        monkeypatch.setattr(server_main, '_LOOP_LAG_INFO_EVERY', 1)
+        monkeypatch.setattr(background_loops, '_loop_lag_iteration', _boom)
+        monkeypatch.setattr(background_loops, '_LOOP_LAG_INFO_EVERY', 1)
 
         task = asyncio.create_task(
-            server_main._loop_lag_monitor(threshold_ms=1.0, interval=interval),
+            background_loops._loop_lag_monitor(threshold_ms=1.0, interval=interval),
         )
         try:
             # ~15 samples' worth of wall clock; two are enough to prove the
@@ -306,7 +306,7 @@ class TestLoopLagMonitorMeasurement:
 
 # ---------------------------------------------------------------------------
 # (d) retained handle + clean cancellation (the checkpoint_task pattern, NOT
-#     _thread_monitor's fire-and-forget).
+#     thread_monitor_loop's fire-and-forget spawn).
 # ---------------------------------------------------------------------------
 
 
@@ -317,14 +317,14 @@ class TestLoopLagMonitorLifecycle:
     async def test_start_returns_a_named_task_handle(self):
         """Returning the handle is the structural difference from fire-and-forget.
 
-        ``asyncio.create_task(_thread_monitor())`` at main.py:975 keeps no
-        reference: the task can be GC'd mid-flight and emits a 'Task was
-        destroyed but it is pending' line on shutdown.  That is a pre-existing
-        wart, not a pattern to copy — ``checkpoint_task`` (:1038/:1216-1219) is
-        the correct in-file precedent.
+        ``server/main.py::run_server`` spawns ``thread_monitor_loop`` with a
+        bare ``asyncio.create_task`` that keeps no reference: the task can be
+        GC'd mid-flight and emits a 'Task was destroyed but it is pending' line
+        on shutdown.  That is a pre-existing wart, not a pattern to copy —
+        ``run_server``'s retained ``checkpoint_task`` is the correct precedent.
         """
         config = _StubConfig(ServerConfig())
-        task = server_main._start_loop_lag_monitor(config)
+        task = background_loops.start_loop_lag_monitor(config)
         try:
             assert isinstance(task, asyncio.Task)
             assert task.get_name(), 'task must be named so it is identifiable in a task dump'
@@ -337,9 +337,9 @@ class TestLoopLagMonitorLifecycle:
     @pytest.mark.asyncio
     async def test_cancellation_is_clean(self, monkeypatch):
         """cancel() + await must settle as cancelled, raising nothing else."""
-        monkeypatch.setattr(server_main, '_LOOP_LAG_INTERVAL', 0.01)
+        monkeypatch.setattr(background_loops, '_LOOP_LAG_INTERVAL', 0.01)
         config = _StubConfig(ServerConfig())
-        task = server_main._start_loop_lag_monitor(config)
+        task = background_loops.start_loop_lag_monitor(config)
         await asyncio.sleep(0.02)
 
         task.cancel()
@@ -368,18 +368,7 @@ class TestLoopLagMonitorLifecycle:
         move as the `inspect.getsource` tripwires already retired elsewhere in
         this suite.
         """
-        tree = parse_python_module(
-            pathlib.Path(server_main.__file__).resolve()
-        )
-        run_server = next(
-            (
-                node for node in ast.walk(tree)
-                if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
-                and node.name == 'run_server'
-            ),
-            None,
-        )
-        assert run_server is not None, 'run_server not found in server/main.py'
+        run_server = run_server_ast()
 
         # `ast.AnnAssign` as well as `ast.Assign`: the spawn is annotated
         # (`loop_lag_task: asyncio.Task[None] = ...`) and dropping the
@@ -388,7 +377,7 @@ class TestLoopLagMonitorLifecycle:
             node for node in ast.walk(run_server)
             if isinstance(node, ast.Assign | ast.AnnAssign)
             and node.value is not None
-            and calls_named(node.value, '_start_loop_lag_monitor')
+            and calls_named(node.value, 'start_loop_lag_monitor')
         ]
         assert len(spawns) == 1, (
             'run_server must spawn the loop-lag heartbeat exactly once and keep '
@@ -457,16 +446,16 @@ class TestLoopLagThresholdIsConfigSourced:
         iteration function for a deliberately non-default config value — a
         module literal would keep reporting 1000 here.
         """
-        monkeypatch.setattr(server_main, '_LOOP_LAG_INTERVAL', 0.01)
-        monkeypatch.setattr(server_main, '_LOOP_LAG_INFO_EVERY', 1)
+        monkeypatch.setattr(background_loops, '_LOOP_LAG_INTERVAL', 0.01)
+        monkeypatch.setattr(background_loops, '_LOOP_LAG_INFO_EVERY', 1)
         seen: list[float] = []
         monkeypatch.setattr(
-            server_main, '_loop_lag_iteration',
+            background_loops, '_loop_lag_iteration',
             lambda overshoot_ms, threshold_ms: seen.append(threshold_ms),
         )
 
         config = _StubConfig(ServerConfig(loop_lag_warn_ms=137))
-        task = server_main._start_loop_lag_monitor(config)
+        task = background_loops.start_loop_lag_monitor(config)
         try:
             await asyncio.sleep(0.05)
             await _await_samples(seen, 1)
@@ -486,11 +475,11 @@ class TestLoopLagThresholdIsConfigSourced:
         default and a WARNING under a 25 ms operator override, which is what
         "tunable" has to mean.
         """
-        monkeypatch.setattr(server_main, '_LOOP_LAG_INTERVAL', 0.01)
+        monkeypatch.setattr(background_loops, '_LOOP_LAG_INTERVAL', 0.01)
         config = _StubConfig(ServerConfig(loop_lag_warn_ms=25))
 
-        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.main'):
-            task = server_main._start_loop_lag_monitor(config)
+        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.background_loops'):
+            task = background_loops.start_loop_lag_monitor(config)
             try:
                 await asyncio.sleep(0)
                 time.sleep(0.15)
@@ -526,15 +515,15 @@ class TestLoopLagReportingCadence:
         every one of those samples at INFO would be thousands of lines a day.
         """
         interval = 0.01
-        monkeypatch.setattr(server_main, '_LOOP_LAG_INFO_EVERY', 5)
+        monkeypatch.setattr(background_loops, '_LOOP_LAG_INFO_EVERY', 5)
         reported: list[float] = []
         monkeypatch.setattr(
-            server_main, '_loop_lag_iteration',
+            background_loops, '_loop_lag_iteration',
             lambda overshoot_ms, threshold_ms: reported.append(overshoot_ms),
         )
 
         task = asyncio.create_task(
-            server_main._loop_lag_monitor(threshold_ms=10_000.0, interval=interval),
+            background_loops._loop_lag_monitor(threshold_ms=10_000.0, interval=interval),
         )
         try:
             await asyncio.sleep(interval * 20)
@@ -552,15 +541,15 @@ class TestLoopLagReportingCadence:
     async def test_above_threshold_samples_are_never_throttled(self, monkeypatch):
         """A crossing is reported on the sample it happens — never deferred."""
         interval = 0.01
-        monkeypatch.setattr(server_main, '_LOOP_LAG_INFO_EVERY', 1_000_000)
+        monkeypatch.setattr(background_loops, '_LOOP_LAG_INFO_EVERY', 1_000_000)
         reported: list[float] = []
         monkeypatch.setattr(
-            server_main, '_loop_lag_iteration',
+            background_loops, '_loop_lag_iteration',
             lambda overshoot_ms, threshold_ms: reported.append(overshoot_ms),
         )
 
         task = asyncio.create_task(
-            server_main._loop_lag_monitor(threshold_ms=0.0, interval=interval),
+            background_loops._loop_lag_monitor(threshold_ms=0.0, interval=interval),
         )
         try:
             # ~15 samples' worth of wall clock. Only two reports are required:

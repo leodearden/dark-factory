@@ -30,7 +30,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from _merge_tool_calls import call_merge_request
+from _merge_tool_calls import call_merge_request, call_merge_status
 from shared.task_read import TaskFound
 
 from escalation.queue import EscalationQueue
@@ -263,6 +263,58 @@ class TestInvalidLaneIsRejectedLoudly:
 
         harness.scheduler.read_task.assert_not_awaited()
         git_ops.resolve_branch_sha.assert_not_awaited()
+
+
+class TestTheQueueAssignedDocsLane:
+    """'docs' is a real lane, but only the queue assigns it (task 10996)."""
+
+    async def test_a_docs_lane_argument_is_refused_with_its_own_code(self, tmp_path: Path):
+        mq: asyncio.Queue = asyncio.Queue()
+        server = _make_server(tmp_path, _make_harness(), mq)
+
+        result = await call_merge_request(
+            server, task_id='4888', branch='4888', worktree=str(tmp_path / 'wt'),
+            wait_secs=5, lane='docs',
+        )
+
+        assert result.get('code') == 'queue_assigned_lane', result
+        assert 'docs' in result['hint'] and 'normal' in result['hint'], result
+        assert 'status' not in result, result
+        assert mq.empty(), 'a refused lane must leave nothing on the queue'
+
+    async def test_the_queued_response_reports_the_lane_the_queue_assigned(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        from orchestrator.merge_lane.lane_assignment import LaneAssignment
+
+        async def docs_only(_req: Any) -> LaneAssignment:
+            return LaneAssignment(submitted='normal', docs_only=True)
+
+        monkeypatch.setattr('orchestrator.merge_lane.intake.assign_queue_lane', docs_only)
+
+        result = await _submit_nonblocking(tmp_path, _make_harness(metadata={}))
+
+        assert result.get('status') == 'queued', result
+        assert (result['lane'], result['lane_assigned_by'], result['lane_source']) == (
+            'docs', 'queue', 'default',
+        ), result
+
+    async def test_a_submitter_lane_is_reported_as_the_submitter_s(self, tmp_path: Path):
+        result = await _submit_nonblocking(tmp_path, _make_harness(), lane='high')
+
+        assert (result['lane'], result['lane_assigned_by']) == ('high', 'submitter'), result
+
+    async def test_merge_status_reports_a_queued_docs_request_s_lane(self, tmp_path: Path):
+        harness = _make_harness()
+        harness._merge_worker = types.SimpleNamespace(snapshot=lambda: {'entries': [{
+            'request_id': 'mr-docs', 'branch': '4888', 'task_id': '4888', 'state': 'queued',
+            'position': 0, 'enqueued_at': 1_700_000_100.0, 'waiter_alive': True, 'lane': 'docs',
+        }]})
+        server = _make_server(tmp_path, harness, asyncio.Queue())
+
+        result = await call_merge_status(server, branch='4888')
+
+        assert (result['source'], result['state'], result.get('lane')) == ('live', 'queued', 'docs'), result
 
 
 # ---------------------------------------------------------------------------

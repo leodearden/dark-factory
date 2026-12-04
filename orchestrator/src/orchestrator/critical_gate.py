@@ -11,7 +11,7 @@ must be corroborated by EITHER:
 - a consecutive-failure streak reaching an explicit threshold
   (``streak >= threshold``).
 
-Two live callers delegate here:
+Three live callers delegate here:
 
 - ``MergeQueue._record_runner_unavailable`` — counts a persistent per-host
   consecutive-failure streak and passes an int ``threshold``
@@ -23,6 +23,8 @@ Two live callers delegate here:
   red main).  It passes ``rerun_confirmed`` (task 2370's subset re-run AND the
   current tip still being the observed bad SHA) with ``threshold=None`` so the
   streak arm is inert.
+- ``task_meta_gc.py::TaskMetaGc.run_pass`` — counts consecutive failed GC passes
+  against ``task_meta_gc.failure_streak_threshold``; streak arm only.
 """
 
 from __future__ import annotations

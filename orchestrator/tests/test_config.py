@@ -33,6 +33,7 @@ from orchestrator.config import (
     OrchestratorConfig,
     PriceEntry,
     SccacheConfig,
+    TaskMetaGcConfig,
     TimeoutsConfig,
     TurnsConfig,
     _deep_merge,
@@ -535,11 +536,32 @@ class TestDefaults:
 
 
 class TestYamlLoading:
-    def test_load_config_raises_when_explicit_path_nonexistent(self, tmp_path: Path):
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_raises_when_explicit_path_nonexistent(
+        self, tmp_path: Path, path_type: type,
+    ):
         """Explicit --config pointing at a missing file raises ConfigRequiredError."""
-        nonexistent = tmp_path / 'nonexistent.yaml'
         with pytest.raises(ConfigRequiredError, match='Config file not found'):
-            load_config(nonexistent)
+            load_config(path_type(tmp_path / 'nonexistent.yaml'))
+
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_loads_explicit_path(self, tmp_path: Path, path_type: type):
+        cfg = tmp_path / 'config.yaml'
+        cfg.write_text(yaml.dump({'max_concurrent_tasks': 7}))
+        config = load_config(path_type(cfg))
+        assert config.max_concurrent_tasks == 7
+
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_raises_when_explicit_path_is_directory(
+        self, tmp_path: Path, path_type: type,
+    ):
+        with pytest.raises(ConfigRequiredError, match='Config file not found'):
+            load_config(path_type(tmp_path))
+
+    def test_load_config_raises_when_explicit_path_is_empty_str(self):
+        """'' would otherwise resolve to cwd, which load_config never discovers from."""
+        with pytest.raises(ConfigRequiredError, match='Config file not found'):
+            load_config('')
 
     def test_load_config_uses_orch_config_path_env_var(self, tmp_path: Path, monkeypatch):
         """ORCH_CONFIG_PATH alone (no --config flag) loads the right config."""
@@ -2913,6 +2935,40 @@ class TestWarmLaneGcConfig:
         )
 
 
+class TestTaskMetaGcConfig:
+    """The task-meta GC sweep's knobs (task 3159): one submodel on OrchestratorConfig."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_ships_enabled_with_six_hour_cadence_and_fourteen_day_grace(self):
+        config = OrchestratorConfig()
+
+        gc = config.task_meta_gc
+        assert gc.enabled is True
+        assert gc.interval_secs == 21600.0
+        assert gc.grace_days == 14.0
+        assert gc.failure_streak_threshold == 3
+
+    @pytest.mark.parametrize(
+        'field', ['grace_days', 'interval_secs', 'failure_streak_threshold'],
+    )
+    def test_zero_is_rejected(self, field: str):
+        with pytest.raises(ValidationError):
+            TaskMetaGcConfig.model_validate({field: 0})
+
+    def test_grace_secs_is_grace_days_in_seconds(self):
+        assert TaskMetaGcConfig.model_validate({'grace_days': 1.5}).grace_secs == 129600.0
+
+    def test_yaml_stanza_overrides_the_defaults(self, monkeypatch, tmp_path: Path):
+        config_path = tmp_path / 'orchestrator.yaml'
+        config_path.write_text(yaml.dump({'task_meta_gc': {'grace_days': 21, 'enabled': False}}))
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
+
+        gc = OrchestratorConfig().task_meta_gc
+
+        assert gc.grace_days == 21.0
+        assert gc.enabled is False
+
+
 # ---------------------------------------------------------------------------
 # task/5796: the PTODO liveness sweep — opt-in, every six hours
 # ---------------------------------------------------------------------------
@@ -3032,25 +3088,47 @@ class TestConfigReload:
         'digest_dir',
         'digest_ewa_alpha',
         'digest_ewa_threshold',
+        'digest_ewa_streak_threshold',
+        'digest_ewa_streak_window_secs',
     ])
     def test_digest_knobs_are_reloadable(self, path):
         """Task 4559: the EWA breaker's own knobs are green-tier.
 
         Closes an asymmetry that is worse than inert: `recovery_emission.*` is
         already green-tier, so an operator can silence a noisy alarm live — but
-        the breaker that alarm competes with HALTS FLEET-WIDE DISPATCH and,
-        until this entry existed, could only be retuned by restarting every
-        orchestrator.
+        the breaker that alarm competes with HALTED FLEET-WIDE DISPATCH until
+        task 4687 retired the halt and, until this entry existed, could only
+        be retuned by restarting every orchestrator.
 
-        Safe by construction: all five are read FRESH inside
-        `_maybe_write_digest` (harness.py:15036, 15046, 15106, 15110, 15125),
-        so no in-flight state can be split by a mid-process change.
+        Safe by construction: all seven are read FRESH on each digest check,
+        inside `harness.py::Harness._maybe_write_digest` and the trip filer it
+        calls, `harness.py::Harness._escalate_ewa_rate_trip`, so no in-flight
+        state can be split by a mid-process change.
 
         Reload TIER only — `digest_ewa_threshold`'s VALUE is untouched.
         """
         assert path in RELOADABLE_FIELDS, (
             f'{path!r} is read fresh on every digest check and is expected to be '
             f'hot-reloadable, but is missing from RELOADABLE_FIELDS'
+        )
+
+    @pytest.mark.parametrize('path', [
+        'park_stop_enabled',
+        'park_stop_parked_threshold',
+        'park_stop_parked_window_hours',
+        'park_stop_streak_threshold',
+        'park_stop_streak_window_secs',
+    ])
+    def test_park_stop_knobs_are_reloadable(self, path):
+        """Task 12749: the park-stop trip knobs share the tier of their digest_ewa_* siblings.
+
+        `scheduler.py::Scheduler._maybe_fire_park_stop_trip`, `_record_blocked_transition`
+        and `harness.py::Harness._escalate_park_stop_trip` read them fresh off the shared
+        config object.
+        """
+        assert path in RELOADABLE_FIELDS, (
+            f'{path!r} is read fresh at each blocked write or park-stop trip and is '
+            f'expected to be hot-reloadable, but is missing from RELOADABLE_FIELDS'
         )
 
 

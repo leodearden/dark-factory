@@ -1,0 +1,18 @@
+{
+  "task_id": "10996",
+  "reason": "Review amendment, net-additive: land_docs_request now discards its merge worktree when the landing raises or is cancelled after the merge. The new _land_merge holds that cleanup in an except BaseException arm, which adds 1 cognitive to docs_landing.py. Before this, a raised or cancelled landing left the worktree on disk and registered in the liveness ledger.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/docs_landing.py",
+      "baseline": 26,
+      "current": 27
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5698,
+      "current": 5699
+    }
+  ]
+}

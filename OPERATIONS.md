@@ -3068,6 +3068,22 @@ write it.
   not an invitation to retune: the threshold's default stays 24.6, which the
   field's own comment in that file calls a held constant, not an empirical
   number (task 4559 deliberately declined a retune).
+- `park_stop_enabled`, `park_stop_parked_threshold`,
+  `park_stop_parked_window_hours`, `park_stop_streak_threshold` and
+  `park_stop_streak_window_secs` (tasks 4688, 12749): the park-stop trip, which
+  files a `park_stop_exceeded` escalation on `__park_stop__` (its streak record
+  on `__park_stop_streak__`) when that many distinct tasks go blocked within the
+  window. It never pauses dispatch. All five are read fresh. Each blocked write
+  reads the window in
+  `orchestrator/src/orchestrator/scheduler.py::Scheduler._record_blocked_transition`
+  and the enable flag and threshold in
+  `orchestrator/src/orchestrator/scheduler.py::Scheduler._maybe_fire_park_stop_trip`.
+  Each trip reads the two streak knobs in
+  `orchestrator/src/orchestrator/harness.py::Harness._escalate_park_stop_trip`.
+  Green-tier for the same reason as the `digest_*` knobs: a detector you can
+  only retune by restarting gets silenced by ignoring it. A widened window does
+  not restore transitions already evicted under the narrower one; the count
+  catches up over the new window.
 - `review.*` checkpoint knobs
 - `unblock_auto.*`
 - `session_resume.*` (whole submodel, including the `restore_from_archive`
@@ -5297,10 +5313,10 @@ critical path — so a cold cache degrades to the previous behaviour exactly.
 | An agent reports `AttributeError` / assertion mismatches **in its own shell** for code it just wrote in a worktree | An interactive session inherits its launching shell's environment, often the MAIN checkout's `VIRTUAL_ENV`, so a first-party `import` resolves main's editable source rather than the worktree's edits. Dispatched agents are scrubbed of Python-env selection (`shared/src/shared/python_env.py::without_python_env_selection`, which Claude spawns reach via `shared/src/shared/secret_env.py::agent_subprocess_env`; task 7399), so they hit this only by naming main's `.venv/bin/python` in a worktree without its own `.venv`; a bare `python` there is the system interpreter, which fails the import instead. A worktree gets its own `.venv` only once it has been cold-verified (`verify_cold_preprovision_command`, `uv sync --all-packages && npm ci …`, runs inside it). **Verify itself is insulated and this cannot cause a VERIFY-stage failure**: every verify command is spawned through `orchestrator/src/orchestrator/verify.py::_target_subprocess_env`, which strips `VIRTUAL_ENV` and drops the venv's `bin` from `PATH` so the target resolves its OWN `.venv` (the 2026-05-29 ghost-venv fix) | Trust verify's result over a hand-run import — verify is the one reading the worktree. In a dispatched agent, name the worktree's own `.venv/bin/python`. Use the one-line provenance check in `### Locating installed code` in `CLAUDE.md` to see which tree a shell import actually came from. A genuine verify-stage interpreter fault looks nothing like this (hundreds of `could not be resolved` imports, `pytest` among them); it is detected by `orchestrator/src/orchestrator/verify_classify.py::is_interpreter_missing_workspace_packages` and held as an infra issue rather than blamed on the branch |
 | A fused-memory offline-lane pass is recorded as an outage on a line starting `falkordb: ` (with the container stopped, measured: `falkordb: connect: ConnectionError`), or a fused-memory test session under the lane exits 4 at start with `the scratch FalkorDB at redis://localhost:6380 is not reachable` | The scratch FalkorDB (compose service `falkordb-scratch`, `127.0.0.1:6380`) is not running. Docker restarts it on its own unless someone stopped it, and nothing else starts it; see [§8 The scratch FalkorDB](#the-scratch-falkordb) | `docker compose -f /home/leo/src/dark-factory/fused-memory/docker/docker-compose.yml up -d --no-deps falkordb-scratch`, then `docker exec docker-falkordb-scratch-1 redis-cli ping`. If `GRAPH.LIST` there lacks `evalmem_lme_ref_incumbent_a`, seed it with `scripts/seed_scratch_reference_graph.py`. The next lane pass runs normally |
 | All work across the fleet stalls; every account shows capped | The multi-account usage gate is **all-or-nothing per scope**: capacity in a scope only frees up once at least one account is uncapped for it | Check account-level cap/reset times; this self-heals once any single account resets — it is not a per-request failure to retry individually |
-| A burst of zero-output invocations across many tasks at once | Usually a transient upstream 5xx (529 overloaded), not a real failure. Since task 3316 an execute-phase zero-output result carrying a 5xx requeues through the scheduler's transient lane instead of blocking | Read the task's `zero_output_evidence-iter<N>.json` under its TASK root, `<worktree base>/.task-meta/task-<id>/` (for this repo `.worktrees/.task-meta/task-<id>/`; path owner `orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.zero_output_evidence_path`). A `ZERO_OUTPUT_HANG_REASON` block's detail names the exact glob. `api_error_status` in 500-599, with the provider's error in `output_tail`, is a provider outage: wait it out, and do not switch accounts or treat it as a code regression. `api_error_status: null` with `transcript_turns: 0` is a local wedge: read `proc_tree` and `stderr_tail`. Check host health via PSI (`full` pressure), not load average |
+| A burst of zero-output invocations across many tasks at once | Usually a transient upstream 5xx (529 overloaded), not a real failure. Since task 3316 an execute-phase zero-output result carrying a 5xx requeues through the scheduler's transient lane instead of blocking | Read the task's evidence under its TASK root, `<worktree base>/.task-meta/task-<id>/` (for this repo `.worktrees/.task-meta/task-<id>/`; path owner `orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.zero_output_evidence_path`): execute writes `zero_output_evidence-iter<N>.json` and planning writes `zero_output_evidence-plan<N>.json`, and both carry `proc_tree` (its WCHAN column shows where a local wedge is blocked). A `ZERO_OUTPUT_HANG_REASON` block's detail names the exact glob. `api_error_status` in 500-599, with the provider's error in `output_tail`, is a provider outage: wait it out, and do not switch accounts or treat it as a code regression. `api_error_status: null` with `transcript_turns: 0` is a local wedge: read `proc_tree` and `stderr_tail`. Check host health via PSI (`full` pressure), not load average |
 | Every open Claude session's fused-memory MCP calls fail at once, each within a second, with the harness's `Unable to connect. Is the computer able to access the url?`; on Claude Code ≥2.1.280 the server's tools can then be withdrawn from the session until a manual `/mcp` | Port 8002 is **closed**: the request never reaches the server, so no backing store is involved, and nothing is worktree-specific (8002 is host-global). Under socket activation a `restart`, a watchdog revive (`scripts/orchestrator-watchdog.py::restart_unit`) or a crash keeps 8002 bound, and a client waits rather than being refused. The port closes only on a deliberate `systemctl --user stop`/`disable` of `fused-memory.service` (its `ExecStopPost` stops the socket), on the port-change stop-then-start, when a crash loop exhausts the service's `StartLimitBurst` (systemd fails the socket with result `service-start-limit-hit`; the crash is in `journalctl --user -u fused-memory.service`), or on a host where `fused-memory.socket` is not installed — see [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts) and [§8 fused-memory liveness revive](#fused-memory-liveness-revive). Before 2026-09-29 every restart closed it for the whole restart; the 2026-09-19 sighting (codebook `entry-cand-20260919-3`) was two calls refused during a watchdog revive's 40s start | Check that `systemctl --user show fused-memory.service -p TriggeredBy` prints `TriggeredBy=fused-memory.socket`; if it does not, install the socket per [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts). Prefer `restart` over `stop` then `start`. Run `/mcp` in any session whose fused-memory tools were withdrawn, then retry the failed call: its payload never left the client. A **manual** stop or restart of fused-memory still needs explicit operator sign-off, because it is one shared process and affects the whole fleet, not one project |
 | `Permission denied` reading `/proc/<pid>/environ` while diagnosing a systemd --user unit's `PATH` or environment, or a unit failing `ENOENT` on a binary that `which` finds | That pid is the user manager, whose environ is readable or not depending on its capabilities, and is the wrong layer anyway. Or the unit is `DRIFTED`: it still has the environment of its last start | [§3 Inspecting a unit's live environment](#inspecting-a-units-live-environment) |
-| `escalation-watcher-auto` rotations respawn continuously while the L1 queue shows only `esc-task-path-guard*` records, and each rotation resolves nothing | The path-scope guard files its rejection / advisory audit records at `level=1` under a **synthetic anchor** `task_id` — no such task exists. Until the record reaches a terminal state it stays `pending`, and the supervisor's pre-boot precheck (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) counts any pending un-promoted L1 as actionable, so it keeps spawning rotations. A `stamp_triage` does **not** clear it: that precheck reads `status`/`level` only, never `triaged_at` | Expected, and clears on the first rotation that actually reaches the record — the watcher's `scope_violation` recipe has an audit-only branch that closes these `close_only`/`benign` (see `skills/escalation-watcher-auto/SKILL.md`). **Do not `stamp_triage` these records**: a stamp reaches no terminal state, so it cannot clear the precheck, but its fresh `triaged_at` makes the next rotation drop the record at the drain filter before the auto-close branch is consulted — the loop then persists for as long as the stamp stays fresh (~6h). The recipe carves these out of that skip; a rotation running an older copy will not. If they persist beyond that, check the drain-filter carve-out is present, then compare the branch's tokens against `_ANCHOR_TASK_ID` / `_AGENT_ROLE` in `fused-memory/src/fused_memory/middleware/scope_violation_escalator.py` for producer drift. Do **not** "fix" this by re-gating the producer — the guard is the census, and the one deliberate bypass (`routing_override_reason`) already returns before any verdict or escalation fires (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._path_guard_or_skip`), so there is nothing left to gate |
+| `escalation-watcher-auto` rotations respawn continuously while the L1 queue shows only `esc-task-path-guard*` records, and each rotation resolves nothing | The path-scope guard files its rejection / advisory audit records at `level=1` under a **synthetic anchor** `task_id` — no such task exists. Until the record reaches a terminal state it stays `pending`, and the supervisor's pre-boot precheck (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) counts any pending un-promoted L1 whose triage stamp is not current as actionable, so it keeps spawning rotations. The respawn symptom therefore comes from UNSTAMPED records: a `stamp_triage` hides a record from the precheck for up to `escalation/src/escalation/triage_ack.py::TRIAGE_ACK_STALENESS` (6 h), after which a rotation's carve-out closes it | Expected, and clears on the first rotation that actually reaches the record — the watcher's `scope_violation` recipe has an audit-only branch that closes these `close_only`/`benign` (see `skills/escalation-watcher-auto/SKILL.md`). **Do not `stamp_triage` these records**: a stamp reaches no terminal state, so the record only sits uncleared, hidden from the precheck, until the stamp goes stale, and a rotation that does run before then drops it at the drain filter before the auto-close branch is consulted. The recipe carves these out of that skip; a rotation running an older copy will not. If they persist beyond that, check the drain-filter carve-out is present, then compare the branch's tokens against `_ANCHOR_TASK_ID` / `_AGENT_ROLE` in `fused-memory/src/fused_memory/middleware/scope_violation_escalator.py` for producer drift. Do **not** "fix" this by re-gating the producer — the guard is the census, and the one deliberate bypass (`routing_override_reason`) already returns before any verdict or escalation fires (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._path_guard_or_skip`), so there is nothing left to gate |
 | Two branches that each moved `orchestrator/tests/merge_lane_ratchet_baseline.json` conflict on it (a probe bounce or a stopped merge), although they moved different code | The structured merge driver `.gitattributes` names (`merge=ratchet-baseline`) is not installed in this host's `.git/config`, so git falls back to its line merge, which conflicts whenever two branches touch one baseline row; or the driver REFUSED this pair (it says why on stderr: two different changes to one scalar, a row deleted on one side and changed on the other, two insertions at one place in a path list) and wrote git's own text merge with markers. The probe (`git merge-tree` at `project_root`) reads attributes from `project_root`'s working tree, so it composes only once `.gitattributes` is on main and `project_root` has re-synced | `git config --get merge.ratchet-baseline.driver` on the host: empty means run `python3 scripts/merge_lane_ratchet_merge.py install` from the main checkout (it writes the shared `.git/config`, so it covers every linked worktree; `scripts/setup-host.sh` step 9 does the same on a new host). A merge or probe that instead DIES with `fatal: custom merge driver ratchet-baseline lacks command line` (exit 128) means a `merge.ratchet-baseline` section without its `driver` key: `git config --remove-section merge.ratchet-baseline`, then install. A refusal is an ordinary conflict: resolve the code, then regenerate the baseline with `python scripts/merge_lane_metrics.py --write-baseline orchestrator/tests/merge_lane_ratchet_baseline.json`. While a driver merge runs under the probe, git leaves transient `.merge_file_*` files in `project_root`; they are untracked and gone when the probe returns. A raise is never authorized in the baseline file itself: it is one new file under `orchestrator/tests/merge_lane_ratchet_raises/`, which never conflicts |
 | `git commit` finishing a merge (one stopped on another file) is refused by the ratchet commit gate for a baseline raise over its 3-way bound, and `--write-baseline --authorize-raise` then prints `no measure rose; nothing recorded` | The staged baseline holds more than merging both parents can (`scripts/merge_lane_ratchet.py::_both_moved_bound`; two raises of one measure compose, so the ratchet-baseline merge driver's own `ours + theirs - base` passes), and the excess is the merge's own raise; but the file on disk already holds that value, so the write gate sees nothing rising | `git checkout HEAD -- orchestrator/tests/merge_lane_ratchet_baseline.json` (ours; `--ours` does nothing once the driver resolved the file), then `python scripts/merge_lane_metrics.py --write-baseline orchestrator/tests/merge_lane_ratchet_baseline.json --authorize-raise <task-id> --reason "<why>"`: it measures from ours, records the merge's own entry file, and the commit passes. The gate's refusal prints the same recipe |
 | `scripts/setup-host.sh` §11 prints a `Network exposure:` FAIL, or `python3 scripts/check_network_exposure.py` exits 1 | Read the kind on each tagged line. `[exposed]`: a listener is bound to a wildcard address. That is `fused-memory.socket`'s `ListenStream` (`scripts/fused-memory.socket.template`), fused-memory's `server.host`, which binds `:8003` itself (`fused-memory/config/config.yaml`), or a compose `ports` entry without a `127.0.0.1:` prefix (`fused-memory/docker/docker-compose.yml`). `[not-listening]`: the named owner is down, or bound somewhere other than `127.0.0.1`. `[timed-out]`: an off-loopback connect was neither accepted nor refused, typically because a DROP rule hides whatever listens there; a timeout counts as a failure. `[unverified]`: an off-loopback connect failed with the errno the line names, so that address was not checked. `[source-error]`: `systemctl`, `ip` or the `docker container ls` query could not be read, usually because there is no user bus for `systemctl --user`, no `ip` binary, or no reachable docker daemon; every port it could still find was probed, and when the docker query failed, the port it asked about stays a `[not-listening]` failure. `[no-container]` is informational and never the cause of exit 1: an optional compose service has no container on this host, so nothing is expected on its port yet ([§8 Network exposure check](#network-exposure-check)) | Bind the named owner to `127.0.0.1` in its committed home and restart it. A socket's `ListenStream` change needs the stop-then-start in [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts); for fused-memory that is `scripts/restart-fused-memory.sh --rebind-socket`. `plans/mcp-network-exposure-prd.md` tracks the loopback flip of today's known wildcard binds. Start a not-listening owner. For an unverified address, read the errno (a link going down, say) and rerun once the link has settled. For a source error, run the check as the login user with `XDG_RUNTIME_DIR` set; for the docker query, also check that this user can run `docker ps`. How to run the check: [§8 Network exposure check](#network-exposure-check) |
@@ -5440,6 +5456,53 @@ How to read the columns:
   `add_episode` and `add_memory_graphiti` stay distinct.
   `backend_ops.operation` reads `add_episode` for both.
 
+### Rejected add_memory writes (`rejected_writes`)
+
+The same write journal,
+`/home/leo/src/dark-factory/data/reconciliation/write_journal.db` (the server's
+`reconciliation.data_dir`), has a `rejected_writes` table. Each row is one
+add_memory write that a gate soft-blocked: the full submitted content and
+metadata, the project and agent, the session where it is known, which gate
+refused it, and what the caller was told.
+
+- **`gate`** holds one of the nine
+  `fused-memory/src/fused_memory/services/rejected_writes.py::RejectingGate`
+  values: `mcp_markup` (the boundary markup guard), the six recon and flag
+  gates in the add_memory tool body, `topic_cluster` and `near_duplicate`.
+- **`refusal`** is the JSON block or guard payload the caller received, and
+  **`error_type`** is its `error_type`. `near_duplicate` rows also fill
+  `matched_memory_id` and `similarity` (the cosine the block reported).
+- **`mcp_markup`** rows are recorded at the dispatch boundary, before the
+  add_memory body runs. Their `category`, `project_id`, `agent_id`,
+  `session_id` and `metadata` are what the caller sent or, for a parameter the
+  leak swallowed into the content, the value the guard recovered into
+  `refusal`'s `repaired_call`. `project_id` is canonicalized as the tool-body
+  gates record it, except a path-shaped one, which is kept as sent. `content`
+  is always the raw submission. Unlike
+  the eight tool-body gates they get no fallback from the MCP session: no
+  client-name `agent_id` and no `mcp-session-id` `session_id`
+  (`fused-memory/src/fused_memory/server/tools.py::_resolve_identity`), so a
+  markup row's `session_id` is usually empty.
+- The startup retention sweep never prunes the table
+  (`fused-memory/src/fused_memory/services/journal_retention.py::TABLES_WITHOUT_RETENTION`).
+
+In code, read it with `WriteJournal.get_rejected_writes(since=..., until=...,
+gate=...)` or `WriteJournal.count_rejected_writes_by_gate(since=..., until=...)`
+(`fused-memory/src/fused_memory/services/write_journal.py`). Ad hoc, a read-only
+sqlite3 query works against the live journal; `created_at` is indexed:
+
+```bash
+sqlite3 -readonly /home/leo/src/dark-factory/data/reconciliation/write_journal.db \
+    "SELECT gate, COUNT(*) FROM rejected_writes
+     WHERE created_at >= '2026-12-01T00:00:00+00:00' GROUP BY gate ORDER BY gate"
+```
+
+To get a guard's false-positive rate without agent transcripts, read its rows'
+`content` and `refusal` and judge each refusal. The two procedural_knowledge
+guards (`topic_cluster`, `near_duplicate`) fire only where `write_triage` is
+off. Production runs it on, and there an explicit Mem0-primary write is
+redirected instead of refused, so expect few such rows.
+
 ---
 
 ## 11a. Verify-result cache
@@ -5573,13 +5636,13 @@ Both are `LaneCommand` entries on `git.offline_lane_commands`, run by the
 offline lane at idle nice against the latest landed head. The lane coalesces:
 heads that land while a pass runs collapse into one re-run at the then-current
 head, so an intermediate head gets no pass of its own
-(`orchestrator/src/orchestrator/offline_lane.py::OfflineLaneWorker`). Both
-commands arrive with the tasks named.
+(`orchestrator/src/orchestrator/offline_lane.py::OfflineLaneWorker`). The
+table names the task that landed each command.
 
 | Lane command | Task | What it does |
 |---|---|---|
 | `verify-cache-audit` | 5655 (ε) | Runs every module's test leg uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). Lint and type legs are not audited until task 9094. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once |
-| the separate recording lane command | 5656 (ζ1) | Records per-test input sets from green runs for the per-test tier. It consumes green runs' coverage only, so it does not wait for the audit |
+| `verify-cache-record` | 5656 (ζ1) | Runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module is reported `not recorded` and left to the audit. It exits 1 only when recording itself failed (no verdict, no shard, a malformed shard, or an unreadable tree or registry), never for a red test. It consumes green runs only, so it does not wait for the audit |
 
 The audit plugs into the offline lane's red path through the `on_pass_outcome`
 hook ([`plans/offline-lane-red-path-prd.md`](plans/offline-lane-red-path-prd.md)
@@ -5588,6 +5651,111 @@ PRD (D5, D11); the runbook is "The offline lane's red path" above. A red not
 attributable to a replay (main was red anyway) returns no notes and takes that
 path untouched. The blocker the audit files itself when it trips the kill switch
 is under "Kill switch and re-enabling".
+
+### Per-test recordings
+
+The `verify-cache-record` report prints, per module, one
+`# <module>: recorded N` line, ending `, refused <reason>=<n> …` when any test
+was refused; then, per test whose run saw an unkeyable input, one
+`# unkeyable <module> <nodeid>: <reason>` line.
+Node ids are printed with `::` as `:`, so the lane lifts none of them.
+`orchestrator verify-cache status` prints `recordings: <total> (<module>=<n> …)`.
+A recording keys its test only while it is at most 30 days old and was
+recorded under the current interpreter and uv.lock blob
+(`orchestrator/src/orchestrator/verify_cache/recording.py::liveness`).
+
+`record-run` writes a coverage rc per module
+(`orchestrator/src/orchestrator/verify_cache/recording.py::coverage_rc`) and
+sets `COVERAGE_PROCESS_START` to it, so coverage's installed `a1_coverage.pth`
+starts ctrace coverage at interpreter startup, in pytest and in every xdist
+worker. The root plugin `df_verify_cache_plugin.py`, which every test-root
+conftest arms, records on that coverage and never starts coverage itself. A
+recording keys its test by:
+
+- its test file and conftest chain, by object id (as
+  `orchestrator/src/orchestrator/verify_cache/tree_objects.py::keyed_ids` reads
+  it: an executable or a symlink's id is led by its git mode, so a mode-only
+  change moves it);
+- the files it covered, by object id, including the setup of every fixture
+  scoped wider than a test that is visible from it (defined in its file, or
+  in a conftest whose directory holds it);
+- its repository reads, by object id (a path absent when read keys as absent;
+  a read through a symlink keys the link and also the file it leads to whenever
+  either end lies in the repository, so a tracked link leading outside the
+  repository and the scratch dirs is unkeyable), existence and stat probes (`os.path.exists`/`isfile`/`isdir`/
+  `lexists`/`islink`/`getsize`/`getmtime`/`getatime`/`getctime`, `os.access`,
+  `Path.exists`/`is_file`/`is_dir`/`stat`/`lstat`/`is_symlink`, and `os.stat`/
+  `os.lstat` called by repository code) among them;
+- each tracked repository directory it listed (`os.scandir`, `os.listdir`,
+  and through them `os.walk`, `glob` and `Path.glob`/`rglob`/`iterdir`), by
+  tree object id, so a file added there moves the key;
+- the session reads, by object id: the root plugins, the ini file, files read
+  at collection, and files a function body of which may have run at import or
+  collection (see the one-line def residual below);
+- the import print
+  (`orchestrator/src/orchestrator/verify_cache/keys.py::import_print`) of every
+  other imported module that is not a collected test module. The print keeps
+  each function's name, signature (defaults and annotations included),
+  decorators and docstring and drops its body, so a body-only edit reruns only
+  the tests that ran it.
+
+An unkeyable access at collection, or an import of an untracked repository
+file, refuses every test of that shard as unkeyable. So does, for its test, a
+listing of a repository directory git tracks nothing in, and a subprocess
+that runs in the repository, runs Python (a child imports repository code
+through the editable install), or names a repository path in its argv or in
+`GIT_DIR`/`GIT_WORK_TREE`, wherever it runs. The plugin hides
+`DF_VERIFY_CACHE_RECORD`, `DF_VERIFY_CACHE_RECORD_DIR`,
+`DF_VERIFY_CACHE_ENFORCE_REPO_STATE` and `COVERAGE_PROCESS_START` from each
+test, so a test's child processes neither record nor enforce.
+An access a test makes through a helper in `df_pytest_isolation.py` or
+`df_pytest_child_env.py` (`run_in_new_session` and its siblings) is the test's;
+their guard fixtures and hooks, which pytest calls, are attributed to no test.
+Work a test hands to a thread or to the event loop (`asyncio.to_thread`, an
+executor, a gathered Task under pytest-asyncio) is the test's too.
+An access the observer itself cannot place (a relative path, or a spawn with no
+`cwd`, after the test removed its working directory) is unkeyable; the call it
+observed runs exactly as it would unobserved.
+
+Known residuals:
+
+- Function bodies run during a lazy first import inside a test are attributed
+  to that test only.
+- A shared fixture's teardown is attributed to the test whose teardown ran it.
+- A test module's import-time side effects on other files' tests are not keyed.
+- A listing of a tracked directory is keyed by its tree, so untracked or
+  ignored entries there (`__pycache__`, a stray untracked file) are not keyed.
+- A non-Python child that reads the repository without naming a repository
+  path (a path it derives itself, or one passed on stdin) is not seen.
+- `os.stat`/`os.lstat` called by library code are not probes (`realpath`
+  lstats every ancestor of what it resolves), so a library helper without its
+  own patch that stats a repository path on a test's behalf is not seen.
+- Any thread whose stack holds only library frames is attributed to the test
+  running when it acts: a thread or loop callback still running work of an
+  earlier test, and equally a background thread a library starts on its own
+  (a telemetry or exporter thread), which is no test's work. An unkeyable
+  access by such a thread refuses, and once enforcement is on fails, whichever
+  test it lands in, nondeterministically. Before marking a test
+  `repo_state` (task 11957), check that its flag repeats across record runs
+  and names its own access, not such a thread's.
+- A one-line def (`def m(self) -> int: ...`, `def f(): return x`) shares its
+  def line with its body, so line data cannot tell defining it at import from
+  calling it. A file whose import defines one is therefore a session read keyed
+  by object id, and a body-only edit to any function of it reruns every test of
+  the shard, not only the tests that ran it. That costs hit rate, never
+  soundness; ζ2's hit-rate measurement should expect it (77 source files under
+  `orchestrator/`, `shared/` and `fused-memory/` hold a one-line def).
+- Accesses made before the plugin is armed (modules imported by initial
+  conftests, data files read in `pytest_configure` hooks) are not observed;
+  startup coverage keys their code, but not a data file they read.
+
+Setting `DF_VERIFY_CACHE_ENFORCE_REPO_STATE: "1"` in
+`verify_env` makes a **task-role** verify fail an unmarked test that reads
+outside the tracked tree, runs a subprocess in the repository or opens a
+network connection. It is OFF until the tests the record report flags carry
+`@pytest.mark.repo_state`. Design:
+[`plans/verify-result-cache-prd.md`](plans/verify-result-cache-prd.md)
+§ Per-test tier (DF), amendments A3 and A4.
 
 ### Kill switch and re-enabling
 
@@ -5628,9 +5796,9 @@ blocker. `orchestrator verify-cache status` shows the switch meanwhile
 - A remote dispatch that carries no view decides nothing; its cacheable units
   report `unavailable`.
 - An entry recorded under a different spec hash never serves another spec's unit.
-- Per-test tier (arrives with tasks 5656 and 5657, ζ1/ζ2; neither the tier nor
-  the `repo_state` marker exists yet):
-  - Tests marked `repo_state`.
+- Per-test tier (recordings from task 5656, ζ1; replay arrives with task 5657, ζ2):
+  - Tests marked `repo_state`, and tests whose recorded run saw an unkeyable
+    input: neither has a recording.
   - A test whose file or conftest chain differs in object id from the one it
     was recorded against has no recording and runs.
 
@@ -5673,7 +5841,8 @@ cases, the same backing stores. **Check this table before adding a job** —
 committed to main installs nothing; only running it does. So a timer job is
 done when its timer is armed, not when its installer lands.
 `scripts/user_timers.py check` reads every timer declared in
-`scripts/expected_user_timers.py` (each row here, plus the load sampler) and
+`scripts/expected_user_timers.py` (each row here, plus the load sampler and
+the ten-minute [declared-files remap](#declared-files-remap-every-10-minutes-outside-the-ladder)) and
 exits non-zero naming each one that is not loaded, enabled and active, with
 the installer that arms it. `scripts/user_timers.py arm` runs the installer of
 each unarmed one and leaves a masked one alone; `scripts/setup-host.sh` §7b
@@ -5711,7 +5880,7 @@ declared registry and its `LoadState`-aware detector).
 | 06:00 | INV-12 owner sweep | `exception-owner-sweep.timer` |
 | Sun 06:30 (weekly) | Duplicate-cluster report (detector per category, report + regrowth diff; files nothing) | `fused-memory-duplicate-audit.timer` |
 
-All timers carry `Persistent=true` (a night missed to a sleeping laptop is
+All ladder timers carry `Persistent=true` (a night missed to a sleeping laptop is
 caught up on next boot/login rather than silently skipped) and
 `RandomizedDelaySec=300`.
 
@@ -7647,6 +7816,83 @@ The ladder row above is a host claim. An agent cannot run the installer (see
 "The nightly ladder"), so the job is installed only once
 `systemctl --user list-timers --all` lists
 `fused-memory-duplicate-audit.timer`.
+
+### Declared-files remap (every 10 minutes, outside the ladder)
+
+This job has no ladder slot. It runs every ten minutes (`OnCalendar=*:0/10`,
+`Persistent=true`, `RandomizedDelaySec=60`), so that a task whose declared
+file just lost code to another file has its `metadata.files` follow before it
+is dispatched (task 12717). The script is
+`scripts/remap_declared_files_after_move.py`, which decides with
+`scripts/declared_files_remap.py` on what `scripts/moved_symbols.py` reports a
+landing moved. Its four files are
+`scripts/declared-files-remap.{sh,service,timer}` and
+`scripts/install-declared-files-remap-timer.sh`, which kicks no immediate run.
+Which citations decide replace, add or unchanged is the authoring contract in
+`docs/task-authoring.md` §9, "Declared files follow moved code".
+
+- **What it writes.** It reads main's first-parent landings, oldest first, so
+  every route to main is covered: merges, trains and direct commits. For each
+  landing that moved top-level definitions out of a `.py` file, or deleted or
+  renamed one, it reads the open tasks (every status but `done` and
+  `cancelled`) declaring that file. A task whose files would change gets
+  `update_task(metadata={'files': [...]}, metadata_mode='merge')` under agent
+  id `declared-files-remap`, through the reconciling write path. No text field
+  is supplied, so no `amendment_advisory` fires. A running task (`in-progress`,
+  or a live claimant) and a lock holder named in
+  `data/orchestrator/scheduler_state.json` are skipped, not written.
+- **The ledger.** Every outcome is appended to
+  `data/orchestrator/declared_files_remap.jsonl` in the main checkout: one
+  `remapped` record per changed task (old and new files, and the moves that
+  justified them), one `skipped` record per skipped task with its `reason`
+  (`running`, `holds_locks`, `write_refused`, `write_failed` or
+  `lock_state_unknown`, a refused or failed write also carrying the reply's
+  `error` and `error_type`), and one `landing_processed` record per landing
+  with its moves. A task whose files would not change gets no record.
+- **The cursor.** A follow run starts after the newest follow-mode
+  `landing_processed` or `cursor_initialized` record in the ledger. With no
+  ledger it starts after the first-parent commit that added the script to
+  main, so its first run covers every landing since. A `--range` run never
+  moves the cursor.
+- **Exit status.** The script exits 0 when every landing was processed. It
+  exits 2 when an MCP tool call or a git call failed, or when a task needing a
+  write was skipped as `lock_state_unknown` (`scheduler_state.json`
+  unreadable) or `write_failed` (`update_task` answered an error that is not a
+  deliberate refusal). That landing then stays unprocessed and the next tick
+  retries it, so a write that keeps failing narrates `remap=2` every tick
+  until its cause is fixed. The wrapper always exits 0, for the reason every
+  §12 job shares, and narrates `declared-files-remap: done (remap=<rc>)` in
+  the journal.
+- **Skips that are not retried.** A task skipped as `running`, `holds_locks`
+  or `write_refused` (a deliberate refusal: `LockCharterViolation`, for a task
+  whose files already hold a directory entry) is not revisited: its landing
+  counts as processed and the cursor moves on. If such a task is later
+  requeued still declaring the old file, re-run its landing by hand with
+  `--range <landing>~1..<landing>`, taking `<landing>` from its `skipped`
+  record.
+- **Lock keys can lag.** Once a running orchestrator has scored a task, it
+  serves that task's lock keys from memory
+  (`orchestrator/src/orchestrator/scheduler.py::Scheduler._get_modules`). A
+  remapped task that was already scored keeps its old lock keys until the
+  orchestrator restarts. A task not yet scored sees the new files at once. The
+  metadata is correct either way.
+
+To look now, writing nothing, run this from the main checkout. It prints each
+record a run would write:
+
+```bash
+uv run --no-sync --project shared python scripts/remap_declared_files_after_move.py --follow --dry-run
+```
+
+`--range BASE..HEAD` in place of `--follow` covers an explicit range, such as
+landings from before the timer was armed. For a real run now,
+`systemctl --user start declared-files-remap.service`, and read it with
+`journalctl --user -u declared-files-remap.service`.
+
+**Installing** needs no human: `scripts/user_timers.py arm` runs the installer
+of every unarmed timer in `scripts/expected_user_timers.py`, this one
+included, and a deterministic deploy task filed by task 12717 runs it after
+this lands. This section does not claim the timer is armed.
 
 ### Plan-decision cross-pairing scan (on demand, no timer)
 

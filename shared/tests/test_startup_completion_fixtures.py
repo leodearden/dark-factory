@@ -244,7 +244,7 @@ class TestReportedCountsMatchTheCorpus:
 
     def test_no_build_or_uv_wedge_is_killed_today(self):
         # F2's load-bearing negative claim: today's kill is already inert on the
-        # wedge shapes its own source comment says it catches.
+        # wedge shapes the kill was originally believed to catch.
         for row in scf.load_startup_completion_corpus():
             if row['wedge_shape'] in {'from_source_build', 'uv_resolving'}:
                 assert row['substrate_returns']['count_transcript_turns'] is None, (

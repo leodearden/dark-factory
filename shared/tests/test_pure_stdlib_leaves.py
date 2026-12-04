@@ -74,6 +74,7 @@ PURE_STDLIB_LEAVES = (
     'eval_lane',
     'git_async',
     'governed_exceptions',
+    'host_half',
     'locking',
     'mcp_envelope',
     'mcp_idempotency',
@@ -104,6 +105,7 @@ PURE_STDLIB_LEAVES = (
     'secret_env',
     'secret_redaction',
     'session_liveness',
+    'spawned_from',
     'sqlite_durability',
     'streak',
     'task_claimant',
@@ -132,6 +134,7 @@ PURE_STDLIB_LEAVES = (
     'transcript_archive',
     'verify_admission',
     'verify_scope_tag',
+    'watchdog_bounds',
     'whole_tree_guard_family',
     'write_queue_statuses',
 )

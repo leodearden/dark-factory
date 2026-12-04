@@ -21,6 +21,7 @@ from __future__ import annotations
 import pytest
 from shared.task_metadata import KNOWN_ROLE_NAMES, parse_metadata
 
+from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.roles import ROLES
 from orchestrator.config import ModelsConfig, OrchestratorConfig
 from orchestrator.routing import RoleDefaults, RouteInputs, resolve_route
@@ -35,21 +36,36 @@ class TestModelOverridesTypedFieldRoundTripsIntoResolver:
     added by dependency ε against the typed field added by ζ, with no
     resolver code change in between."""
 
-    def test_typed_field_round_trip_wins_at_resolve_time(self):
-        blob = {'model_overrides': {'implementer': 'haiku'}}
-        model, warnings = parse_metadata(blob, direction='write', enforce=True)
+    @pytest.mark.parametrize(
+        ('role_name', 'model', 'budget_usd', 'max_turns'),
+        [
+            pytest.param('implementer', 'opus', 5.0, 50, id='implementer'),
+            pytest.param(
+                RESETTLED_ADJUDICATOR.name,
+                RESETTLED_ADJUDICATOR.default_model,
+                RESETTLED_ADJUDICATOR.default_budget,
+                RESETTLED_ADJUDICATOR.default_max_turns,
+                id=RESETTLED_ADJUDICATOR.name,
+            ),
+        ],
+    )
+    def test_typed_field_round_trip_wins_at_resolve_time(
+        self, role_name, model, budget_usd, max_turns,
+    ):
+        blob = {'model_overrides': {role_name: 'haiku'}}
+        parsed, warnings = parse_metadata(blob, direction='write', enforce=True)
         assert warnings == []
-        task_metadata = model.model_dump()
 
         inputs = RouteInputs(
-            role_name='implementer',
+            role_name=role_name,
             task_id='1',
-            task_metadata=task_metadata,
+            task_metadata=parsed.model_dump(),
             plan_shape=None,
             routing_tier=0,
             dispatch_count=0,
             role_defaults=RoleDefaults(
-                model='opus', effort='high', budget_usd=5.0, max_turns=50,
+                model=model, effort='high', budget_usd=budget_usd,
+                max_turns=max_turns,
             ),
         )
         cfg = OrchestratorConfig(models=ModelsConfig(implementer='opus'))

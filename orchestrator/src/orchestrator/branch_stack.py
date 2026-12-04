@@ -23,6 +23,14 @@ The ledger's record lifetime (pruning a deleted branch's records, and
 carrying a record across a branch rename) is the shared
 ``orchestrator/src/orchestrator/ref_ledger.py`` mechanics.
 
+The ledger also keeps the edges of a base made from main and several branch
+tips: which task's tip it was built on, and why (task 12587).  They are keyed
+by the base commit, in the sibling namespace
+:data:`BASE_EDGES_REF_NAMESPACE`, and written once by
+``orchestrator/src/orchestrator/stack_base_builder.py::build_base``; a
+branch's edges are the edges of its recorded base (PRD
+``plans/start-on-queued-work-prd.md`` section 5.3).
+
 Layering: this module sits BELOW ``orchestrator/src/orchestrator/git_ops.py``,
 which imports it, and above ``orchestrator/src/orchestrator/rebase_drops.py``,
 which it imports so the un-stack rebase reports the commits it drops.  The
@@ -36,6 +44,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -50,6 +60,7 @@ from orchestrator.rebase_recovery import (
 from orchestrator.ref_ledger import (
     GitReadError,
     GitRunner,
+    delete_ref,
     git_lines,
     git_out,
     move_branch_records,
@@ -60,12 +71,40 @@ logger = logging.getLogger(__name__)
 
 STACK_BASE_REF_NAMESPACE = 'refs/dark-factory/stack-base/'
 
+#: ``<namespace><base>/base`` names the base; ``<namespace><base>/edges/<kind>/<task>``
+#: names the tip of *task* the base was built on.  A sibling of
+#: :data:`STACK_BASE_REF_NAMESPACE`, whose every ref is read as a branch record.
+BASE_EDGES_REF_NAMESPACE = 'refs/dark-factory/stack-base-edges/'
+
+_BASE_REF = 'base'
+_EDGES_DIR = 'edges'
+
+#: How long a base's edges outlive no branch record naming the base: the
+#: builder writes them before the worktree that records the base exists.
+ORPHANED_EDGES_GRACE_SECS = 24 * 60 * 60
+
 STACKED_ON_UNLANDED_BASE_REASON_PREFIX = 'Branch is stacked on an unlanded base'
 
 #: A git read needed to decide the foreign-commit cut failed.
 StackInspectionError = GitReadError
 
 _FULL_SHA = re.compile(r'[0-9a-f]{40}(?:[0-9a-f]{24})?')
+
+_REF_COMPONENT = re.compile(r'[0-9A-Za-z][0-9A-Za-z._-]*')
+
+
+def _is_one_ref_component(name: str) -> bool:
+    return (
+        _REF_COMPONENT.fullmatch(name) is not None
+        and '..' not in name
+        and not name.endswith(('.', '.lock'))
+    )
+
+
+def require_full_sha(sha: str, what: str) -> None:
+    """ValueError naming *what* and *sha* unless *sha* is a full hex sha."""
+    if not _FULL_SHA.fullmatch(sha):
+        raise ValueError(f'{what} must be a full hex sha, got {sha!r}')
 
 
 @dataclass(frozen=True)
@@ -105,6 +144,61 @@ class StackBaseRead:
 
     def names(self, sha: str) -> bool:
         return self.base == sha
+
+
+class EdgeKind(StrEnum):
+    """Why a base was built on a task's tip: it holds a key the task takes,
+    or the task depends on it."""
+
+    LOCK = 'lock'
+    DEPENDENCY = 'dependency'
+
+
+@dataclass(frozen=True)
+class BaseEdge:
+    """A base was built on *task*'s branch tip *tip*, for *kind*."""
+
+    task: str
+    tip: str
+    kind: EdgeKind
+
+    def __post_init__(self) -> None:
+        if not _is_one_ref_component(self.task):
+            raise ValueError(f'an edge task must be one ref-name component, got {self.task!r}')
+        require_full_sha(self.tip, 'an edge tip')
+        if not isinstance(self.kind, EdgeKind):
+            raise ValueError(f'an edge kind must be an EdgeKind, got {self.kind!r}')
+
+
+@dataclass(frozen=True)
+class BaseEdgesRead:
+    """What the ledger says of one base's edges: RECORDED carries at least one.
+    UNREADABLE is a failed, malformed or unfinished read, which is NOT "no
+    record".  ``detail`` says why."""
+
+    state: StackRecordState
+    edges: frozenset[BaseEdge] = frozenset()
+    detail: str = ''
+
+    def __post_init__(self) -> None:
+        if (self.state is StackRecordState.RECORDED) != bool(self.edges):
+            raise ValueError(f'a {self.state} base-edges read cannot carry {len(self.edges)} edges')
+
+    def names(self, edges: Iterable[BaseEdge]) -> bool:
+        return self.state is StackRecordState.RECORDED and self.edges == frozenset(edges)
+
+
+def one_edge_per_task(edges: Iterable[BaseEdge]) -> frozenset[BaseEdge]:
+    """*edges* as a base's edge set: at least one, and one per task, counting a
+    repeated edge too.  ValueError naming the tasks otherwise."""
+    listed = list(edges)
+    if not listed:
+        raise ValueError('a base needs at least one edge, got none')
+    tasks = [edge.task for edge in listed]
+    twice = sorted({task for task in tasks if tasks.count(task) > 1})
+    if twice:
+        raise ValueError(f'a base has one edge per task, got several for {", ".join(map(repr, twice))}')
+    return frozenset(listed)
 
 
 @dataclass(frozen=True)
@@ -165,26 +259,57 @@ class StackBaseLedger:
         which :meth:`read` tells apart."""
         return (await self.read(full_branch)).base
 
-    async def forget(self, full_branch: str) -> None:
-        """Drop *full_branch*'s record, if any.  Never raises."""
-        rc, _, err = await self.run(
-            ['git', 'update-ref', '-d', self.ref_for(full_branch)],
-            cwd=self.repo_root,
-        )
+    async def forget(self, full_branch: str, *, expected: str | None = None) -> None:
+        """Drop *full_branch*'s record, if any; given *expected*, only while the
+        record names it, in one compare-and-delete.  Never raises."""
+        command = ['git', 'update-ref', '-d', self.ref_for(full_branch)]
+        if expected is not None:
+            command.append(expected)
+        rc, _, err = await self.run(command, cwd=self.repo_root)
         if rc != 0:
             logger.debug(
                 'Could not clear stack base of %s: %s', full_branch, err.strip(),
             )
 
-    async def prune_orphans(self) -> tuple[str, ...]:
+    async def prune_orphans(self, *, now: float | None = None) -> tuple[str, ...]:
         """Drop every record whose branch no longer exists; return those branches.
 
         A record lives no longer than its branch, however the branch ended.
+        A base's edges live no longer than a record naming the base, once the
+        base is :data:`ORPHANED_EDGES_GRACE_SECS` old at *now* (default: the
+        clock); edges that lost their ``base`` ref are dropped at any age.
         A failed git command is logged, not raised.
         """
-        return await prune_orphaned_records(
+        pruned = await prune_orphaned_records(
             self.run, self.repo_root, STACK_BASE_REF_NAMESPACE, branch_of=lambda key: key,
         )
+        await self._prune_orphaned_edges(time.time() if now is None else now)
+        return pruned
+
+    async def _prune_orphaned_edges(self, now: float) -> None:
+        """Judge every edge set against ONE listing of both namespaces, so a set
+        written after the listing is never judged by it."""
+        rc, out, err = await self.run(
+            [
+                'git', 'for-each-ref',
+                '--format=%(refname) %(objectname) %(committerdate:unix)',
+                STACK_BASE_REF_NAMESPACE, BASE_EDGES_REF_NAMESPACE,
+            ],
+            cwd=self.repo_root,
+        )
+        if rc != 0:
+            logger.warning('Could not list stack-base records and edges: %s', err.strip())
+            return
+        orphans = _orphaned_edge_sets(out.splitlines(), cutoff=now - ORPHANED_EDGES_GRACE_SECS)
+        for base, refnames in orphans.items():
+            deleted = [await delete_ref(self.run, self.repo_root, refname) for refname in refnames]
+            if all(deleted):
+                logger.info('Pruned the edges of base %s: no stack-base record names it', base)
+            else:
+                logger.warning(
+                    'Could not prune the edges of base %s: %d of its %d refs remain',
+                    base, deleted.count(False), len(deleted),
+                )
 
     async def move_branch(self, old_branch: str, new_branch: str) -> None:
         """Re-key *old_branch*'s record to *new_branch*, which it was renamed to.
@@ -194,6 +319,161 @@ class StackBaseLedger:
         await move_branch_records(
             self.run, self.repo_root, self.ref_for(old_branch), self.ref_for(new_branch),
         )
+
+    def edges_ref_prefix(self, base: str) -> str:
+        require_full_sha(base, 'a base')
+        return _edges_prefix(base)
+
+    async def edges_of(self, base: str) -> BaseEdgesRead:
+        """The edges recorded for *base*: none, exactly a set, or unreadable."""
+        prefix = self.edges_ref_prefix(base)
+        rc, out, err = await self.run(
+            ['git', 'for-each-ref', '--format=%(refname) %(objectname) %(objecttype)', prefix],
+            cwd=self.repo_root,
+        )
+        if rc != 0:
+            return BaseEdgesRead(
+                StackRecordState.UNREADABLE,
+                detail=err.strip() or f'git for-each-ref {prefix} exited {rc}',
+            )
+        rows = out.splitlines()
+        if not rows:
+            return BaseEdgesRead(StackRecordState.ABSENT)
+        try:
+            edges = _edges_of_listing(base, rows)
+        except ValueError as exc:
+            return BaseEdgesRead(StackRecordState.UNREADABLE, detail=str(exc))
+        return BaseEdgesRead(StackRecordState.RECORDED, edges)
+
+    async def record_edges(self, base: str, edges: Iterable[BaseEdge]) -> BaseEdgesRead:
+        """Record *edges* as *base*'s, once, and return the read-back.
+
+        The ``base`` ref is created first and create-only: a base that already
+        has a record gets no new edge ref, and a write that loses that create
+        reads back the winner's progress.  A failed git command is logged, not
+        raised; the caller asks the answer's ``names(edges)``.
+        """
+        require_full_sha(base, 'a base')
+        edge_set = one_edge_per_task(edges)
+        if await self._create_ref(_base_ref(base), base):
+            for edge in sorted(edge_set, key=lambda edge: (edge.kind, edge.task)):
+                await self._create_ref(_edge_ref(base, edge), edge.tip)
+        return await self.edges_of(base)
+
+    async def _create_ref(self, ref: str, sha: str) -> bool:
+        rc, _, err = await self.run(['git', 'update-ref', ref, sha, ''], cwd=self.repo_root)
+        if rc != 0:
+            logger.warning('Could not create ledger ref %s -> %s: %s', ref, sha, err.strip())
+        return rc == 0
+
+
+def _edges_prefix(base: str) -> str:
+    return f'{BASE_EDGES_REF_NAMESPACE}{base}/'
+
+
+def _base_ref(base: str) -> str:
+    return f'{_edges_prefix(base)}{_BASE_REF}'
+
+
+def _edge_ref(base: str, edge: BaseEdge) -> str:
+    return f'{_edges_prefix(base)}{_EDGES_DIR}/{edge.kind}/{edge.task}'
+
+
+def _split_edges_ref(refname: str) -> tuple[str, str]:
+    """The base a ref under :data:`BASE_EDGES_REF_NAMESPACE` belongs to, and
+    its name below :func:`_edges_prefix`: ``base`` or ``edges/<kind>/<task>``."""
+    base, _, name = refname.removeprefix(BASE_EDGES_REF_NAMESPACE).partition('/')
+    return base, name
+
+
+def _edge_of_ref(base: str, refname: str, sha: str) -> BaseEdge | None:
+    """The edge *refname* records, or None for the base's own ``base`` ref:
+    the inverse of :func:`_base_ref` and :func:`_edge_ref`."""
+    if refname == _base_ref(base):
+        if sha != base:
+            raise ValueError(f'{refname} names {sha}, not its base')
+        return None
+    parts = _split_edges_ref(refname)[1].split('/')
+    if len(parts) != 3 or parts[0] != _EDGES_DIR:
+        raise ValueError(f'{refname} is neither the base ref nor an edge ref')
+    try:
+        return BaseEdge(parts[2], sha, EdgeKind(parts[1]))
+    except ValueError as exc:
+        raise ValueError(f'{refname} is not an edge: {exc}') from exc
+
+
+def _orphaned_edge_sets(rows: list[str], *, cutoff: float) -> dict[str, list[str]]:
+    """Each base no record names whose edges have expired at *cutoff*, mapped
+    to its refs with the ``base`` ref FIRST: a delete cut short then leaves a
+    set without it, which the next prune drops.
+
+    *rows* are ``%(refname) %(objectname) %(committerdate:unix)`` over both
+    namespaces."""
+    listed = [row.split(' ') for row in rows]
+    recorded = {sha for refname, sha, _ in listed if refname.startswith(STACK_BASE_REF_NAMESPACE)}
+    refs_of_base: dict[str, list[str]] = {}
+    base_committed: dict[str, str] = {}
+    for refname, _, committed in listed:
+        if not refname.startswith(BASE_EDGES_REF_NAMESPACE):
+            continue
+        base, _ = _split_edges_ref(refname)
+        refs_of_base.setdefault(base, []).append(refname)
+        if refname == _base_ref(base):
+            base_committed[base] = committed
+    return {
+        base: _base_ref_first(base, refs)
+        for base, refs in refs_of_base.items()
+        if base not in recorded and _edges_expired(base_committed.get(base), cutoff)
+    }
+
+
+def _base_ref_first(base: str, refs: list[str]) -> list[str]:
+    return sorted(refs, key=lambda ref: ref != _base_ref(base))
+
+
+def _edges_expired(base_committed: str | None, cutoff: float) -> bool:
+    """A set without its ``base`` ref is a prune's leftover; one with it
+    expires once the base was committed at or before *cutoff*."""
+    if base_committed is None:
+        return True
+    return base_committed.isdecimal() and int(base_committed) <= cutoff
+
+
+def _edges_of_listing(base: str, rows: list[str]) -> frozenset[BaseEdge]:
+    """Parse the ``%(refname) %(objectname) %(objecttype)`` rows under *base*'s
+    :func:`_edges_prefix`.
+
+    Raises ValueError, naming the ref, for anything but one ``base`` ref naming
+    *base* and at least one edge ref of a known kind naming a commit, one per
+    task.  A ``base`` ref alone is a write still in progress, or one cut short.
+    """
+    has_base_ref = False
+    ref_of_task: dict[str, str] = {}
+    edges: set[BaseEdge] = set()
+    for row in rows:
+        refname, sha, object_type = row.split(' ')
+        if object_type != 'commit':
+            raise ValueError(f'{refname} names {object_type} {sha}, not a commit')
+        edge = _edge_of_ref(base, refname, sha)
+        if edge is None:
+            has_base_ref = True
+            continue
+        if edge.task in ref_of_task:
+            raise ValueError(
+                f'task {edge.task!r} is recorded twice, by {ref_of_task[edge.task]} and {refname}',
+            )
+        ref_of_task[edge.task] = refname
+        edges.add(edge)
+    if not has_base_ref:
+        raise ValueError(
+            f'the edges under {_edges_prefix(base)} have no {_BASE_REF} ref, so a prune left them',
+        )
+    if not edges:
+        raise ValueError(
+            f'the edges under {_edges_prefix(base)} are only their {_BASE_REF} ref: '
+            'a write is in progress, or was interrupted',
+        )
+    return frozenset(edges)
 
 
 async def foreign_commit_cut(
@@ -391,7 +671,7 @@ async def rebase_own_delta(
     rebased = await run_rebase_reporting_drops(run, worktree, onto=onto, upstream=cut)
     if rebased.ok:
         return OwnDeltaRebase(ok=True, conflicted_paths=(), stderr='')
-    conflicted = await _conflicted_paths(run, worktree)
+    conflicted = await conflicted_paths(run, worktree)
     abort_rc, _, _ = await guarded_abort('rebase', worktree, run)
     abort_failed = abort_rc != 0 and await asyncio.to_thread(
         operation_still_in_progress, worktree,
@@ -474,12 +754,17 @@ class RestackResult:
             clauses.append(f'conflicted paths: {", ".join(self.conflicted_paths)};')
         clauses.append(f'{self.detail}.' if self.detail else 'no further detail.')
         if self.outcome is RestackOutcome.ABORT_FAILED:
-            clauses.append(
-                'Recovery: python -m orchestrator.rebase_recovery preflight --worktree '
-                f'{self.worktree}, then git -C {self.worktree} {" ".join(RECOVERY_GIT[1:])} '
-                'rebase --abort',
-            )
+            clauses.append(abort_recovery_hint(self.worktree))
         return ' '.join(clauses)
+
+
+def abort_recovery_hint(worktree: Path) -> str:
+    """How an operator recovers *worktree* when a guarded rebase abort left it mid-rebase."""
+    return (
+        'Recovery: python -m orchestrator.rebase_recovery preflight --worktree '
+        f'{worktree}, then git -C {worktree} {" ".join(RECOVERY_GIT[1:])} '
+        'rebase --abort'
+    )
 
 
 class RestackFailed(Exception):
@@ -629,10 +914,64 @@ async def _roll_back(
     )
 
 
+class TreeMergeOutcome(StrEnum):
+    CLEAN = 'clean'
+    CONFLICT = 'conflict'
+    UNKNOWN = 'unknown'
+
+
+@dataclass(frozen=True)
+class ObjectStoreMerge:
+    """A three-way merge written to the object store.  ``tree`` is set whenever
+    git wrote one; CONFLICT names its conflicted paths; ``detail`` says why an
+    UNKNOWN merge has no answer."""
+
+    outcome: TreeMergeOutcome
+    tree: str | None = None
+    conflicted_paths: tuple[str, ...] = ()
+    detail: str = ''
+
+    def __post_init__(self) -> None:
+        if self.outcome is not TreeMergeOutcome.UNKNOWN and self.tree is None:
+            raise ValueError(f'a {self.outcome} object-store merge needs the tree it wrote')
+
+
+async def merge_in_object_store(
+    run: GitRunner, repo_root: Path, *, ours: str, theirs: str, merge_base: str | None = None,
+) -> ObjectStoreMerge:
+    """Merge *theirs* into *ours* in the object store only: no ref, index or
+    worktree moves.  Without *merge_base*, git computes it.
+
+    git answers rc 1 both for a conflict and for an object it cannot merge, so
+    only an rc 1 that wrote a tree is a CONFLICT.
+    """
+    command = ['git', 'merge-tree', '--write-tree', '--name-only', '--no-messages', '-z']
+    if merge_base is not None:
+        command += ['--merge-base', merge_base]
+    rc, out, err = await run([*command, ours, theirs], cwd=repo_root)
+    first, *paths = out.split('\x00') if out else ('',)
+    tree = first if _FULL_SHA.fullmatch(first) else None
+    if rc == 0 and tree is not None:
+        return ObjectStoreMerge(TreeMergeOutcome.CLEAN, tree)
+    if rc == 1 and tree is not None:
+        conflicted = tuple(dict.fromkeys(path for path in paths if path))
+        return ObjectStoreMerge(TreeMergeOutcome.CONFLICT, tree, conflicted_paths=conflicted)
+    return ObjectStoreMerge(
+        TreeMergeOutcome.UNKNOWN, tree, detail=err.strip() or f'git merge-tree exited {rc}',
+    )
+
+
 class RestackTrialOutcome(StrEnum):
     CLEAN = 'clean'
     CONFLICT = 'conflict'
     UNKNOWN = 'unknown'
+
+
+_TRIAL_OUTCOME_OF_MERGE = {
+    TreeMergeOutcome.CLEAN: RestackTrialOutcome.CLEAN,
+    TreeMergeOutcome.CONFLICT: RestackTrialOutcome.CONFLICT,
+    TreeMergeOutcome.UNKNOWN: RestackTrialOutcome.UNKNOWN,
+}
 
 
 @dataclass(frozen=True)
@@ -647,30 +986,17 @@ async def restack_trial(
 ) -> RestackTrial:
     """Would moving *tip*'s commits after *base* onto *onto* conflict?
 
-    A three-way merge in the object store only: no ref, index or worktree
-    moves.  git answers rc 1 both for a conflict and for an object it cannot
-    merge, so only an rc 1 that wrote a tree is a CONFLICT.
+    A three-way merge in the object store only (:func:`merge_in_object_store`).
     """
-    rc, out, err = await run(
-        [
-            'git', 'merge-tree', '--write-tree', '--name-only', '--no-messages', '-z',
-            '--merge-base', base, onto, tip,
-        ],
-        cwd=repo_root,
-    )
-    tree, *paths = out.split('\x00') if out else ('',)
-    wrote_tree = _FULL_SHA.fullmatch(tree) is not None
-    if rc == 0 and wrote_tree:
-        return RestackTrial(RestackTrialOutcome.CLEAN)
-    if rc == 1 and wrote_tree:
-        conflicted = tuple(dict.fromkeys(path for path in paths if path))
-        return RestackTrial(RestackTrialOutcome.CONFLICT, conflicted_paths=conflicted)
+    merged = await merge_in_object_store(run, repo_root, ours=onto, theirs=tip, merge_base=base)
     return RestackTrial(
-        RestackTrialOutcome.UNKNOWN, detail=err.strip() or f'git merge-tree exited {rc}',
+        _TRIAL_OUTCOME_OF_MERGE[merged.outcome],
+        conflicted_paths=merged.conflicted_paths,
+        detail=merged.detail,
     )
 
 
-async def _conflicted_paths(run: GitRunner, worktree: Path) -> tuple[str, ...]:
+async def conflicted_paths(run: GitRunner, worktree: Path) -> tuple[str, ...]:
     _, out, _ = await run(
         [
             'git', '-c', 'core.quotePath=false', 'diff', '--name-only', '-z',

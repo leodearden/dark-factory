@@ -9,6 +9,12 @@ under 50 ms: INV-8 (``docs/legibility/design-invariants.md``) bounds event-loop
 wall time, and merge_status's cross-run reads run synchronously inside its
 async resolver.  The PRD's B10 row records why these bounds replaced a p99
 bound.  Git is deliberately not touched: B10 is scoped to the cross-run read.
+The seed writes the store once, without fsync, and hands it back in WAL mode
+itself, so EventStore's reopen switches no journal mode; every replayed read
+then runs on it with production pragmas, while a connection held open for the
+module, as the running orchestrator holds runs.db, keeps each read's close from
+unlinking the -wal and -shm files, so the median times the indexed read and not
+file creation.
 """
 from __future__ import annotations
 
@@ -18,7 +24,7 @@ import sqlite3
 import statistics
 import time
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,6 +36,7 @@ from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
 from shared.merge_state import MergeState
+from shared.sqlite_durability import require_wal_journal_mode
 
 from orchestrator.event_store import EventStore, EventType
 
@@ -53,15 +60,40 @@ _INSERT = (
     '(timestamp, run_id, task_id, event_type, phase, role, data, cost_usd, duration_ms) '
     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
 )
+_WRITE_AMPLIFICATION_BOUND = 1.25
+_WAL_HEADER_VERSIONS = (2, 2)
 
 
 @dataclass(frozen=True)
 class _SeededStore:
-    """A restarted run's view of the seeded store, with the sizes B10's premise names."""
+    """A restarted run's view of the seeded store, with the sizes B10's premise names, what seeding it wrote and the header the seed left behind."""
 
     store: EventStore
     events: int
     merge_finalized: int
+    written_bytes: int
+    store_bytes: int
+    header_versions_after_seed: tuple[int, int]
+
+
+def _bytes_this_process_wrote() -> int:
+    """The ``write_bytes`` counter of ``/proc/self/io``: bytes this process has sent toward storage."""
+    counters = dict(line.split(': ') for line in Path('/proc/self/io').read_text().splitlines())
+    return int(counters['write_bytes'])
+
+
+def _header_versions(db: Path) -> tuple[int, int]:
+    """The SQLite header's file-format write and read version bytes (offsets 18, 19): (1, 1) is a rollback-journal file, (2, 2) a WAL file."""
+    with db.open('rb') as f:
+        f.seek(18)
+        write, read = f.read(2)
+    return (write, read)
+
+
+def _wal_file_inodes(db: Path) -> dict[str, int]:
+    """The inode of each of *db*'s -wal and -shm files that exists, keyed by file name."""
+    paths = (db.with_name(db.name + '-wal'), db.with_name(db.name + '-shm'))
+    return {path.name: path.stat().st_ino for path in paths if path.exists()}
 
 
 def _task_id(n: int) -> str:
@@ -123,27 +155,76 @@ def _rows(start: datetime) -> Iterator[tuple[object, ...]]:
         )
 
 
+def _drop_durability(conn: sqlite3.Connection) -> None:
+    """Make the seed write the disposable store once, unsynced (test_b10_seeding_writes_the_store_once)."""
+    (journal_mode,) = conn.execute('PRAGMA journal_mode=OFF').fetchone()
+    assert journal_mode == 'off', (
+        f'seed connection read back journal_mode={journal_mode!r}, not off; '
+        'another connection may still hold the WAL'
+    )
+    conn.execute('PRAGMA synchronous=OFF')
+    (synchronous,) = conn.execute('PRAGMA synchronous').fetchone()
+    assert synchronous == 0, f'seed connection read back synchronous={synchronous}, not 0 (OFF)'
+
+
+def _return_to_wal(conn: sqlite3.Connection) -> None:
+    """Hand the seeded store back in WAL mode, unsynced, so EventStore's reopen has no mode switch to fsync (test_b10_seed_hands_over_a_wal_store)."""
+    require_wal_journal_mode(conn.execute('PRAGMA journal_mode=WAL').fetchone())
+
+
+@contextmanager
+def _held_open(db: Path) -> Iterator[None]:
+    """Hold *db* open as the running orchestrator holds runs.db, so no replayed read's close unlinks its -wal and -shm files (test_b10_a_replayed_read_neither_creates_nor_unlinks_the_wal_files)."""
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute('SELECT 1 FROM events LIMIT 1').fetchone()
+        yield
+
+
 @pytest.fixture(scope='module')
-def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededStore:
+def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_SeededStore]:
     db = tmp_path_factory.mktemp('merge_status_boundary_b10') / 'runs.db'
+    before = _bytes_this_process_wrote()
     EventStore(db, 'run-seed')
-    conn = sqlite3.connect(db)
-    try:
+    with closing(sqlite3.connect(db)) as conn:
+        _drop_durability(conn)
         with conn:
             conn.executemany(_INSERT, _rows(datetime(2026, 1, 1, tzinfo=UTC)))
+        _return_to_wal(conn)
         events, merge_finalized = conn.execute(
             'SELECT COUNT(*), SUM(event_type = ?) FROM events',
             (EventType.merge_finalized.value,),
         ).fetchone()
-    finally:
-        conn.close()
     assert events >= 300_000 and merge_finalized >= 2_500, (
         f'B10 needs >= 300,000 events and >= 2,500 merge_finalized rows; '
         f'seeded {events} and {merge_finalized}'
     )
     assert merge_finalized == _MERGE_FINALIZED_ROWS, (merge_finalized, _MERGE_FINALIZED_ROWS)
-    return _SeededStore(
-        store=EventStore(db, 'run-current'), events=events, merge_finalized=merge_finalized,
+    header_versions_after_seed = _header_versions(db)
+    store = EventStore(db, 'run-current')
+    seeded = _SeededStore(
+        store=store, events=events, merge_finalized=merge_finalized,
+        written_bytes=_bytes_this_process_wrote() - before, store_bytes=db.stat().st_size,
+        header_versions_after_seed=header_versions_after_seed,
+    )
+    with _held_open(db):
+        yield seeded
+
+
+def test_b10_seeding_writes_the_store_once(production_sized_store: _SeededStore) -> None:
+    seeded = production_sized_store
+    ratio = seeded.written_bytes / seeded.store_bytes
+    assert seeded.written_bytes <= _WRITE_AMPLIFICATION_BOUND * seeded.store_bytes, (
+        f'seeding wrote {seeded.written_bytes} bytes for a {seeded.store_bytes}-byte store, '
+        f'{ratio:.2f}x against a bound of {_WRITE_AMPLIFICATION_BOUND}x'
+    )
+
+
+def test_b10_seed_hands_over_a_wal_store(production_sized_store: _SeededStore) -> None:
+    versions = production_sized_store.header_versions_after_seed
+    assert versions == _WAL_HEADER_VERSIONS, (
+        f'the seed left runs.db with header versions {versions}, not {_WAL_HEADER_VERSIONS} (WAL); '
+        "EventStore(db, 'run-current') must then switch the store back to WAL, "
+        'which fsyncs the pages the unsynced seed left dirty'
     )
 
 
@@ -335,6 +416,23 @@ async def test_b10_cross_run_lookup_median_is_under_50_ms(
         f'{shape}: median {median_ms:.2f} ms (max {max(durations_ms):.2f} ms) of {_SAMPLES} '
         f'wall-clock replays of {len(reads)} read(s) on a store of {seeded.events} events / '
         f'{seeded.merge_finalized} merge_finalized rows; load average {os.getloadavg()}'
+    )
+
+
+@pytest.mark.asyncio
+async def test_b10_a_replayed_read_neither_creates_nor_unlinks_the_wal_files(
+    production_sized_store: _SeededStore, tmp_path: Path,
+) -> None:
+    store = production_sized_store.store
+    reads = await _recorded_reads(store, 'request_id_miss', tmp_path / 'escalations')
+    before = _wal_file_inodes(store.db_path)
+    _replay(store, reads)
+    after = _wal_file_inodes(store.db_path)
+    assert sorted(before) == ['runs.db-shm', 'runs.db-wal'] and after == before, (
+        f'-wal/-shm inodes before a replay {before}, after it {after}. '
+        "Production's orchestrator holds runs.db open, so a cross-run read's close "
+        'neither checkpoints nor unlinks those files; B10 must time the read in that '
+        'state, not per-read file creation'
     )
 
 

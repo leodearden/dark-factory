@@ -27,12 +27,18 @@ Structured-evidence field (default-empty; task 2558):
 Pause-detector trip facts (default None; task 4686):
   ewa_rate_trip / park_stop_trip:
               EwaRateTripFacts / ParkStopTripFacts carried by the escalation
-              a non-halting pause detector files instead of halting
+              a non-halting pause detector files instead of halting; the EWA
+              facts include the window's dominant CategoryShareFacts (task 4687)
 
 Retry-cap trip facts (default None; task 6771):
   retry_cap_trip:
               RetryCapTripFacts of a `retry_cap_exhausted` record: the
               structured cause of the requeue that tripped the cap
+
+Task-meta GC failure facts (default None; task 3159):
+  task_meta_gc_failure:
+              TaskMetaGcFailureFacts carried by the task-meta GC sweep's
+              failed-pass-streak escalation
 
 Human-gate payload (default None; task 6390):
   review_due: ReviewDueState of a `review_due` record, the trigger chain's
@@ -243,6 +249,23 @@ class ReviewDueState(TypedDict):
     launched_from: str
 
 
+class CauseShareFacts(TypedDict):
+    """One structured sub-cause's count within its category."""
+
+    cause: str
+    count: int
+
+
+class CategoryShareFacts(TypedDict):
+    """One escalation category's share of a digest window's escalations, with its
+    top sub-cause; the EWA trip's storm annotation."""
+
+    category: str
+    count: int
+    total: int
+    top_cause: CauseShareFacts | None
+
+
 class EwaRateTripFacts(TypedDict):
     """The EWA submission-rate detector's facts at the moment it tripped.
 
@@ -260,6 +283,7 @@ class EwaRateTripFacts(TypedDict):
     window_secs: float         # the digest window the ratio was measured over
     dones_in_window: int       # tasks that reached done in that window
     submissions_in_step: int   # tasks submitted in that step
+    dominant_category: CategoryShareFacts | None  # the window's most frequent category, or None for an empty window
 
 
 class ParkStopTripFacts(TypedDict):
@@ -291,6 +315,37 @@ class RetryCapTripFacts(TypedDict):
     requeue_cause: str         # orchestrator RequeueCause value of the requeue that tripped the cap
     cap: int                   # the ceiling that fired
     requeue_count: int         # requeue history length at the trip
+
+
+TaskMetaGcFailureKind = Literal['list', 'status_read', 'remove']
+
+
+class TaskMetaGcFailedPath(TypedDict):
+    """One path the task-meta GC sweep could not list, read status for, or remove.
+
+    INV-2's first-class carrier for a single failure of
+    orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc.
+    """
+
+    kind: TaskMetaGcFailureKind
+    path: str                  # the path the failure is about
+    errno: int | None          # the OSError errno; None for a status-read error
+    reason: str                # the error's own message
+
+
+class TaskMetaGcFailureFacts(TypedDict):
+    """The task-meta GC sweep's facts when its failed-pass streak escalates.
+
+    INV-2's first-class carrier for
+    orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc. ``failed`` is
+    capped; ``failed_total`` is the full count of the pass's failures.
+    """
+
+    reclaimed: int                  # task roots the failing pass still removed
+    consecutive_failed_passes: int  # the streak that reached the threshold
+    threshold: int                  # the configured failure_streak_threshold
+    failed_total: int               # every failure in the pass
+    failed: list[TaskMetaGcFailedPath]
 
 
 class EvidenceEntry(TypedDict):
@@ -890,6 +945,9 @@ class Escalation:
     # Sole writer: orchestrator/src/orchestrator/scheduler.py::Scheduler.trigger_retry_cap_exhausted.
     # None for every other escalation; zero migration via the from_dict filter.
     retry_cap_trip: RetryCapTripFacts | None = None
+    # Task-meta GC failure facts (task 3159). None for every other escalation;
+    # zero migration via the from_dict filter.
+    task_meta_gc_failure: TaskMetaGcFailureFacts | None = None
     # Cancel-with-children facts as plain JSON (contract:
     # shared/src/shared/cancel_dispositions.py). Writers: the residue record (γ)
     # and the abandon persistence (δ). cancel_children holds rows_to_json

@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     # nothing at import time.
     from orchestrator.artifacts import TaskArtifacts
     from orchestrator.config import ModelsConfig
+    from orchestrator.review_outcome import ReviewRoundCounts
     from orchestrator.routing import DispatchedRoute
     from orchestrator.workflow import FailedInvocation
 
@@ -112,6 +113,13 @@ class DispatchRecord(TypedDict):
     rejected: list[str]
 
 
+class ReviewRoundRecord(TypedDict):
+    """The persisted, JSON-safe counts of one decided review round."""
+
+    blocking: int
+    suggestions: int
+
+
 @dataclass
 class EvalMetrics:
     """Metrics collected from a single eval run."""
@@ -188,6 +196,12 @@ class EvalMetrics:
     # Quality signals
     review_blocking_issues: int = 0
     review_suggestions: int = 0
+    # One entry per decided review round, in order, and the implementer amendment
+    # passes, suggestion- or blocker-driven. None means not recorded: a cell before
+    # task 9921, an architect cell, or a collection that raised. The two counts
+    # above stay final-round.
+    review_rounds: list[ReviewRoundRecord] | None = None
+    amendment_rounds: int | None = None
     lines_changed: int = 0
     files_changed: int = 0
 
@@ -417,14 +431,45 @@ def dispatched_models(
     return by_role
 
 
+def review_round_records(rounds: Iterable[ReviewRoundCounts]) -> list[ReviewRoundRecord]:
+    """The persisted form of each decided review round's counts, in order."""
+    return [
+        ReviewRoundRecord(blocking=r.blocking, suggestions=r.suggestions) for r in rounds
+    ]
+
+
+class ReviewRoundStamps(TypedDict):
+    """The :class:`EvalMetrics` fields that record a workflow cell's review rounds and amendments."""
+
+    review_rounds: list[ReviewRoundRecord]
+    amendment_rounds: int
+
+
+def review_round_stamps(
+    rounds: tuple[ReviewRoundCounts, ...], amendment_rounds: int,
+) -> ReviewRoundStamps:
+    """The review-round fields of a workflow cell with these decided *rounds* and *amendment_rounds*.
+
+    Raises TypeError unless *rounds* is a tuple and *amendment_rounds* an int.
+    """
+    if not isinstance(rounds, tuple):
+        raise TypeError(f'not a tuple of review rounds: {rounds!r}')
+    if not isinstance(amendment_rounds, int):
+        raise TypeError(f'not an amendment count: {amendment_rounds!r}')
+    return ReviewRoundStamps(
+        review_rounds=review_round_records(rounds), amendment_rounds=amendment_rounds,
+    )
+
+
 def off_pin_roles(dispatched: Mapping[str, list[DispatchRecord]] | None) -> list[str] | None:
     """THE consumer accessor for :attr:`EvalMetrics.dispatched_models`.
 
     In an eval cell the config pins a role's model only through its ModelsConfig
     seat, so the off-pin roles are the sorted roles with a seat that ran any model
     other than the seated one. A role with no seat (e.g.
-    workflow.py::_RESETTLED_ADJUDICATOR) runs its role default and is never
-    off-pin. ``None`` when the dispatches were not recorded.
+    agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR) runs its role
+    default and is never off-pin. ``None`` when the dispatches were not
+    recorded.
     """
     if dispatched is None:
         return None

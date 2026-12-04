@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _review_fixtures import review_issue
 from _review_loop_harness import review_loop_workflow
+from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.event_store import EventStore
@@ -91,6 +92,7 @@ async def test_block_then_pass_records_both_cycles_without_issue_text(tmp_path: 
 
 async def test_blocking_review_at_the_cap_is_recorded_before_the_exit(tmp_path: Path):
     wf = _recording_workflow(tmp_path, max_review_cycles=1)
+    wf.escalation_queue = EscalationQueue(tmp_path / 'esc')
     wf._review = AsyncMock(return_value=_aggregation([review_issue('b1', 'blocking')], []))
     wf._exit_review_cycles_exhausted = AsyncMock(return_value=WorkflowOutcome.ESCALATED)
 

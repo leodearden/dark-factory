@@ -20,7 +20,9 @@ the lane's public ``snapshot()`` census, and ``slot_states`` each verify
 host's slot state. ``make_lane`` builds a lane on all three at once, so a test
 that owns its worker never falls back to a production adapter by omission;
 ``running_lane`` runs such a lane for the body of a block and
-``merge_through_lane`` until it resolves one request; ``drive_merge`` plays
+``merge_through_lane`` until it resolves one request; the ``LaneRun`` that
+``running_lane`` yields waits, with no clock, for a barrier the lane must
+reach (``LaneRun.reaches``); ``drive_merge`` plays
 the merger for a caller that enqueues onto a queue
 nothing is draining. ``main_health_probe_spawned`` reads off a red
 ``MergeOutcome`` whether it left a detached main-health probe running, and
@@ -59,7 +61,7 @@ from collections.abc import (
     Mapping,
 )
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol
 
 import pytest_asyncio
 from _merge_worker_drive import make_merge_request
@@ -889,17 +891,65 @@ def make_lane(
     )
 
 
+class PendingRequest(Protocol):
+    """A submitted request as ``LaneRun`` watches it; ``MergeRequest`` is one."""
+
+    @property
+    def task_id(self) -> str: ...
+
+    @property
+    def result(self) -> asyncio.Future[Any]: ...
+
+
+class LaneStoppedBeforeBarrier(AssertionError):
+    """The lane's ``run()`` ended before it reached the barrier named *label*."""
+
+    def __init__(self, label: str) -> None:
+        super().__init__(f'{label}: the lane stopped before reaching the barrier')
+        self.label = label
+
+
+class LaneStoppedBeforeResolving(AssertionError):
+    """The lane's ``run()`` ended before it resolved request *task_id*."""
+
+    def __init__(self, task_id: str) -> None:
+        super().__init__(f'the lane stopped before resolving request {task_id!r}')
+        self.task_id = task_id
+
+
+class RequestResolvedBeforeBarrier(AssertionError):
+    """Request *task_id* was resolved with *outcome* before the barrier named *label*."""
+
+    def __init__(self, label: str, task_id: str, outcome: object) -> None:
+        super().__init__(
+            f'{label}: request {task_id!r} was resolved before the barrier, with {outcome!r}',
+        )
+        self.label = label
+        self.task_id = task_id
+        self.outcome = outcome
+
+
+def _resolution(future: asyncio.Future[Any]) -> object:
+    """What a done *future* holds: its result, or the exception it ended with."""
+    if future.cancelled():
+        return asyncio.CancelledError()
+    error = future.exception()
+    return future.result() if error is None else error
+
+
 @dataclasses.dataclass(frozen=True)
 class LaneRun:
     """A lane's ``run()`` task, as ``running_lane`` yields it."""
 
     task: asyncio.Task[None]
 
-    async def outcome(self, request: Any, *, timeout: float = 120.0) -> MergeOutcome:
+    async def outcome(
+        self, request: PendingRequest, *, timeout: float = 120.0,
+    ) -> MergeOutcome:
         """The outcome the lane resolves *request* with.
 
-        Watches the ``run()`` task while waiting, so a lane that crashes or
-        returns first raises that, instead of surfacing as a timeout.
+        Watches the ``run()`` task while waiting, so a lane that stops first
+        fails at once instead of surfacing as a timeout.
         """
         done, _ = await asyncio.wait(
             {self.task, request.result}, timeout=timeout,
@@ -907,10 +957,45 @@ class LaneRun:
         )
         if request.result in done:
             return request.result.result()
-        if self.task in done:
-            self.task.result()
-            raise AssertionError('the lane stopped before resolving the request')
+        self._raise_if_stopped(LaneStoppedBeforeResolving(request.task_id))
         raise TimeoutError(f'the lane did not resolve the request within {timeout}s')
+
+    async def reaches(
+        self,
+        barrier: asyncio.Event,
+        *,
+        label: str,
+        unresolved: Iterable[PendingRequest] = (),
+    ) -> None:
+        """Return once *barrier* is set, reading no clock.
+
+        Fails at once if the lane's ``run()`` ends first, or if a request in
+        *unresolved* is resolved first. A lane that stays alive without
+        reaching the barrier is a real hang, left to the per-test timeout.
+        """
+        watched = tuple(unresolved)
+        waiting = asyncio.create_task(barrier.wait())
+        try:
+            await asyncio.wait(
+                {waiting, self.task, *(request.result for request in watched)},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if waiting.done() or barrier.is_set():
+                return
+            self._raise_if_stopped(LaneStoppedBeforeBarrier(label))
+            resolved = next(request for request in watched if request.result.done())
+            raise RequestResolvedBeforeBarrier(
+                label, resolved.task_id, _resolution(resolved.result),
+            )
+        finally:
+            waiting.cancel()
+            await asyncio.wait({waiting})
+
+    def _raise_if_stopped(self, stopped: AssertionError) -> None:
+        """Once ``run()`` has ended, raise its own exception, or else *stopped*."""
+        if self.task.done():
+            self.task.result()
+            raise stopped
 
 
 @contextlib.asynccontextmanager

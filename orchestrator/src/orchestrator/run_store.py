@@ -15,7 +15,6 @@ from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import CheckpointResult, apply_full_durability_pragmas_sync
 
 from orchestrator.pause_policy import (
-    STORED_EWA_PREDICATE_CLASSES,
     PauseClass,
     stored_pause_class,
 )
@@ -641,8 +640,8 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
     set_by_run_id  TEXT NOT NULL,
     -- Task 4559: the live EWA value at pause time, recorded for EVERY pause
     -- class as operator evidence.  Nullable on purpose: NULL means "row
-    -- predates task 4559", which the restart predicate treats as unknowable
-    -- and therefore restores the halt blind.
+    -- predates task 4559".  Evidence only: nothing restores or re-tests it
+    -- (task 4687).
     ewa_value      REAL,
     -- Task 4686: the hold's pause_policy.PauseClass value, its owner and its
     -- ISO expiry.  Declared last because ALTER can only append (migrated by
@@ -1137,56 +1136,6 @@ class RunStore:
                 ),
             )
             conn.commit()
-        finally:
-            conn.close()
-
-    def refresh_scheduler_pause_ewa(self, project_id: str, ewa_value: float) -> bool:
-        """Update ONLY ``ewa_value``, and only on a held row whose stored EWA is its predicate.
-
-        Returns True if such a row existed and was updated.  Which classes
-        qualify is ``pause_policy.STORED_EWA_PREDICATE_CLASSES`` (today:
-        ewa_rate alone).
-
-        Task 4559 amendment.  ``save_scheduler_pause`` writes a trip-TIME
-        snapshot, and it is the only writer, so once a halt is asserted the
-        stored scalar freezes at the tripping value even as the live EWA decays
-        across subsequent digest steps.  That froze two things solid: the
-        restart-time predicate re-check in
-        ``Harness._load_persisted_scheduler_pause`` could essentially never
-        fire (a stored value is by construction >= the threshold at write
-        time), and a restart re-seeded live ``_ewa_value`` with the stale high
-        number, discarding whatever decay the drain had achieved.  On the 8h
-        fleet-redeploy cadence a paused unit therefore reset its healing
-        progress on every restart.
-
-        This is deliberately an UPDATE, never an upsert: with no pause row
-        there is nothing to refresh, and inserting one would fabricate a halt
-        out of a routine digest step.  ``reason``, ``pause_at`` and
-        ``set_by_run_id`` are left untouched so the row keeps recording WHEN
-        and WHY the halt was asserted while ``ewa_value`` tracks the live
-        statistic.  The bool return lets the caller distinguish "refreshed"
-        from "no qualifying row to refresh" without a second read.
-
-        The class scope is enforced HERE, in the WHERE clause, not only at the
-        call site.  ``_maybe_write_digest`` step (13b) pre-filters on the
-        IN-MEMORY ``scheduler.pause_class``, which is first-wins, while this
-        row is last-wins (INSERT OR REPLACE): a held ewa_rate halt plus a later
-        park-stop ``pause_scheduler`` leaves memory saying ewa_rate over a
-        park_stop row.  For a qualifying class alone the stored scalar IS the
-        live statistic; for every other class (and a legacy NULL-class row, which
-        reads as operator) it is evidence about that pause and is kept.
-        """
-        predicate_values = sorted(c.value for c in STORED_EWA_PREDICATE_CLASSES)
-        placeholders = ', '.join('?' * len(predicate_values))
-        conn = self._connect()
-        try:
-            cursor = conn.execute(
-                'UPDATE scheduler_state SET ewa_value = ? '
-                f'WHERE project_id = ? AND pause_class IN ({placeholders})',
-                (ewa_value, project_id, *predicate_values),
-            )
-            conn.commit()
-            return cursor.rowcount > 0
         finally:
             conn.close()
 

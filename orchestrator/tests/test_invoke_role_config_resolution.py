@@ -51,6 +51,7 @@ from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE, ROLES, SIMPLE_TASK
 from orchestrator.config import (
     BackendsConfig,
@@ -69,7 +70,7 @@ from orchestrator.harness import Harness
 from orchestrator.routing import _config_key
 from orchestrator.run_store import RunStore
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.workflow import _RESETTLED_ADJUDICATOR, TaskWorkflow
+from orchestrator.workflow import TaskWorkflow
 
 pytestmark = pytest.mark.medium
 
@@ -254,7 +255,7 @@ class TestInvokeReviewerVariantOverrideStaysGreen:
 
 @pytest.mark.asyncio
 class TestInvokeResettledAdjudicatorTimeout:
-    """The production ``_RESETTLED_ADJUDICATOR`` role (task 7382) resolves its
+    """The production ``RESETTLED_ADJUDICATOR`` role (task 7382) resolves its
     per-role ceiling from its own ``timeouts.resettled_adjudicator`` field
     rather than inheriting the 7200 s ``invocation_timeout`` fallback, and a
     role with no such field still gets that fallback but logs it.
@@ -272,7 +273,7 @@ class TestInvokeResettledAdjudicatorTimeout:
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
             call_kwargs, _workflow = await _invoke_probe(
-                _RESETTLED_ADJUDICATOR, config, git_ops, task_assignment,
+                RESETTLED_ADJUDICATOR, config, git_ops, task_assignment,
             )
 
         assert call_kwargs.get('timeout_seconds') == 321.0, (
@@ -294,7 +295,7 @@ class TestInvokeResettledAdjudicatorTimeout:
         config = OrchestratorConfig(**_base_config_kwargs(git_repo))
 
         call_kwargs, _workflow = await _invoke_probe(
-            _RESETTLED_ADJUDICATOR, config, git_ops, task_assignment,
+            RESETTLED_ADJUDICATOR, config, git_ops, task_assignment,
         )
 
         assert call_kwargs.get('timeout_seconds') == 1200.0
@@ -305,7 +306,7 @@ class TestInvokeResettledAdjudicatorTimeout:
         self, git_repo, git_ops, task_assignment, caplog,
     ):
         unseated = dataclasses.replace(
-            _RESETTLED_ADJUDICATOR, name='unseated_probe_role',
+            RESETTLED_ADJUDICATOR, name='unseated_probe_role',
         )
         config = OrchestratorConfig(
             **_base_config_kwargs(git_repo), invocation_timeout=4321.0,
@@ -340,7 +341,7 @@ class TestInvokeResettledAdjudicatorTimeout:
 _OUT_OF_BAND_ROLE_NAMES = frozenset({'steward', 'deep_reviewer'})
 _INVOKE_DISPATCHED_ROLES = [
     *(role for name, role in ROLES.items() if name not in _OUT_OF_BAND_ROLE_NAMES),
-    _RESETTLED_ADJUDICATOR,
+    RESETTLED_ADJUDICATOR,
 ]
 
 
