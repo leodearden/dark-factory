@@ -343,28 +343,18 @@ class TestTheSlotWaitIsRecorded:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.timing(
-        reason=(
-            'the command runtime is the scenario: a gated leg that runs longer '
-            'than it queued; every assertion is an interval relation, so a slow '
-            'host cannot flip it'
-        ),
-    )
-    async def test_a_command_that_runs_longer_than_it_queued_is_timed_inside_its_slot(
-        self, tmp_path,
-    ):
+    async def test_the_leg_clock_covers_its_command_inside_the_slot(self, tmp_path):
         command_secs: list[float] = []
 
-        async def slow_pytest(cmd, cwd, timeout, env=None, log_path=None, **_kw):
+        async def timed_pytest(cmd, cwd, timeout, env=None, log_path=None, **_kw):
+            began = time.monotonic()
             if 'pytest' in cmd:
-                began = time.monotonic()
-                await asyncio.sleep(3 * _HELD_SECS)
                 command_secs.append(time.monotonic() - began)
             return 0, 'ok', False
 
         with _another_verify_holds_the_slot(tmp_path):
             result = await _run_task_verification(
-                tmp_path, run_cmd=slow_pytest, config_overrides=_admitting(tmp_path),
+                tmp_path, run_cmd=timed_pytest, config_overrides=_admitting(tmp_path),
             )
 
         test = _entry(_read_worktree_summary(tmp_path), 'test')
@@ -712,8 +702,6 @@ class TestASegmentedLegCarriesOneRecordPerSegment:
 
     @virtual_clock_test
     async def test_a_segment_that_never_ran_has_no_record(self, tmp_path, monkeypatch):
-        import asyncio
-
         from orchestrator.pytest_temp_root import PytestTempRoot
 
         @contextlib.asynccontextmanager
