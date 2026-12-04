@@ -69,6 +69,7 @@ from shared.pure_gate_provenance import (
     is_pure_gate_shape,
     pure_gate_stamped,
 )
+from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 
@@ -89,6 +90,41 @@ _TRIGGER_BY_EXECUTION_CLASS: Mapping[str, PureGateTrigger] = MappingProxyType(
     {
         'operational': PureGateTrigger.EXECUTION_CLASS_OPERATIONAL,
         'decision': PureGateTrigger.EXECUTION_CLASS_DECISION,
+    }
+)
+
+_AGENT_EXECUTABLE_HINT = (
+    "If an agent can execute this work (including a docs, comment or rename "
+    "edit), file it with task_kind='normal' and metadata.complexity='simple' "
+    'instead, without an operational/decision execution_class '
+    '(docs/task-authoring.md §4).'
+)
+
+
+def _hint_table(hints: dict[PureGateTrigger, str]) -> Mapping[PureGateTrigger, str]:
+    missing = [trigger.name for trigger in PureGateTrigger if trigger not in hints]
+    if missing:
+        raise RuntimeError(
+            f'pure_gate_routing_notice has no hint for PureGateTrigger member(s): {", ".join(missing)}'
+        )
+    return MappingProxyType(hints)
+
+
+_HINT_BY_TRIGGER: Mapping[PureGateTrigger, str] = _hint_table(
+    {
+        PureGateTrigger.EXECUTION_CLASS_OPERATIONAL: _AGENT_EXECUTABLE_HINT,
+        PureGateTrigger.EXECUTION_CLASS_DECISION: _AGENT_EXECUTABLE_HINT,
+        PureGateTrigger.OPERATIONAL_ASK_REGISTRY: _AGENT_EXECUTABLE_HINT,
+        PureGateTrigger.GITIGNORED_DELIVERABLE: (
+            'Every declared metadata.files path is gitignored, so no commit can deliver '
+            'this task. If a code deliverable really is intended, declare at least one '
+            'committable path in metadata.files (docs/task-authoring.md §5).'
+        ),
+        PureGateTrigger.HUMAN_CURATOR_GATE: (
+            f'The {HUMAN_CURATOR_GATE_KEY} marker declares a human curation deliverable, '
+            'so this task is a human gate. If an agent can do the work, refile it without '
+            f'the {HUMAN_CURATOR_GATE_KEY} marker (docs/task-authoring.md §4).'
+        ),
     }
 )
 
@@ -148,11 +184,6 @@ def pure_gate_routing_notice(metadata: object) -> dict[str, Any]:
                 f'pure gate because of {trigger.value}: a task created from it escalates '
                 f'to a HUMAN at dispatch, and no agent executes it.'
             ),
-            'hint': (
-                "If an agent can execute this work (including a docs, comment or rename "
-                "edit), file it with task_kind='normal' and metadata.complexity='simple' "
-                'instead, without an operational/decision execution_class '
-                '(docs/task-authoring.md §4).'
-            ),
+            'hint': _HINT_BY_TRIGGER[trigger],
         },
     }
