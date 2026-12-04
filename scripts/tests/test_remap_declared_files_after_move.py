@@ -12,7 +12,8 @@ from typing import Any
 import pytest
 from git_move_fixture import GitMoveRepo
 from real_task_store import FixtureStore
-from remap_declared_files_after_move import RunMode, ledger_path, remap_landings
+from remap_declared_files_after_move import RunMode, ledger_path, main, remap_landings
+from shared.mcp_session import McpCallError, McpFailureKind
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.task_text_fingerprint import task_text_fingerprint
@@ -178,3 +179,109 @@ def test_a_whole_file_rename_moves_every_open_declarer_to_the_new_path(store, f_
 
     assert files_of(store, citing) == ['c.py']
     assert files_of(store, silent) == ['x.md', 'c.py']
+
+
+# ── The command line: lock state, the follow cursor, dry runs and failures ──
+
+SCRIPT_PATH = 'scripts/remap_declared_files_after_move.py'
+
+
+def run_main(store: FixtureStore, *args: str, tool_call: Any = None) -> int:
+    return main(['--project-root', store.root, *args], tool_call=tool_call or store.call_tool)
+
+
+def just(landing: str) -> str:
+    return f'{landing}~1..{landing}'
+
+
+def processed(root: str) -> list[tuple[str, str]]:
+    return [(record['landing'], record['mode']) for record in of_kind(ledger(root), 'landing_processed')]
+
+
+@pytest.fixture
+def script_then_move(store: FixtureStore) -> MoveLanding:
+    """A history where this script lands, then a landing moves f out of a.py."""
+    repo = GitMoveRepo(store.root)
+    repo.write('a.py', _defs('f', 'g', 'h'))
+    repo.commit('one')
+    repo.write(SCRIPT_PATH, '# the remap script\n')
+    repo.commit('land the remap script')
+    repo.write('a.py', _defs('g', 'h'))
+    repo.write('b.py', _defs('f'))
+    publish_lock_state(store.root)
+    return MoveLanding(repo, repo.commit('move f'))
+
+
+def test_unknown_lock_state_writes_nothing_and_leaves_the_landing_unprocessed(store, f_and_g_moved, seeded):
+    scheduler_state_json(store.root).unlink()
+
+    assert run_main(store, '--range', just(f_and_g_moved.sha)) == 2
+
+    assert files_of(store, seeded.t1) == ['a.py']
+    assert files_of(store, seeded.t2) == ['a.py']
+    records = ledger(store.root)
+    assert {record['task_id']: record['reason'] for record in of_kind(records, 'skipped')} == {
+        str(seeded.t1): 'lock_state_unknown',
+        str(seeded.t2): 'lock_state_unknown',
+        str(seeded.t5): 'lock_state_unknown',
+        str(seeded.t6): 'running',
+    }
+    assert of_kind(records, 'landing_processed') == []
+
+
+def test_follow_processes_landings_after_this_script_landed_then_resumes_from_its_cursor(store, script_then_move):
+    assert run_main(store, '--follow') == 0
+    repo = script_then_move.repo
+    repo.write('a.py', _defs('h'))
+    repo.write('c.py', _defs('g'))
+    second = repo.commit('move g')
+
+    assert run_main(store, '--follow') == 0
+
+    assert processed(store.root) == [(script_then_move.sha, 'follow'), (second, 'follow')]
+
+
+def test_follow_with_no_cursor_and_no_landing_of_this_script_starts_at_main(store, f_and_g_moved, seeded):
+    assert run_main(store, '--follow') == 0
+
+    records = ledger(store.root)
+    assert [(record['kind'], record['landing'], record['mode']) for record in records] == [
+        ('cursor_initialized', f_and_g_moved.sha, 'follow'),
+    ]
+    assert files_of(store, seeded.t1) == ['a.py']
+
+    f_and_g_moved.repo.write('a.py', '')
+    f_and_g_moved.repo.write('c.py', _defs('h'))
+    later = f_and_g_moved.repo.commit('move h')
+    assert run_main(store, '--follow') == 0
+    assert processed(store.root) == [(later, 'follow')]
+
+
+def test_a_range_run_is_recorded_as_range_and_leaves_the_follow_cursor(store, script_then_move):
+    assert run_main(store, '--range', just(script_then_move.sha)) == 0
+    assert run_main(store, '--follow') == 0
+
+    assert processed(store.root) == [(script_then_move.sha, 'range'), (script_then_move.sha, 'follow')]
+
+
+def test_a_dry_run_writes_nothing_and_prints_the_would_be_records(store, f_and_g_moved, seeded, capsys):
+    assert run_main(store, '--range', just(f_and_g_moved.sha), '--dry-run') == 0
+
+    assert not ledger_path(store.root).exists()
+    assert files_of(store, seeded.t1) == ['a.py']
+    assert files_of(store, seeded.t2) == ['a.py']
+    printed = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert {record['task_id'] for record in printed if record.get('kind') == 'remapped'} == {
+        str(seeded.t1), str(seeded.t2),
+    }
+
+
+def test_a_failing_tool_call_fails_the_run_and_leaves_the_landing_unprocessed(store, f_and_g_moved, seeded):
+    def failing_writes(name: str, arguments: dict[str, object]) -> Mapping[str, object]:
+        if name == 'update_task':
+            raise McpCallError(McpFailureKind.TRANSPORT, 'connection refused')
+        return store.call_tool(name, arguments)
+
+    assert run_main(store, '--range', just(f_and_g_moved.sha), tool_call=failing_writes) == 2
+
+    assert of_kind(ledger(store.root), 'landing_processed') == []
