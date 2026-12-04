@@ -328,6 +328,7 @@ def test_explicit_level_still_filters(tmp_path):
     )
 
 
+@pytest.mark.timing(reason='--level 1 --timeout expiry (exit 124, CEILING) is the behaviour under test')
 def test_level_one_ignores_an_l1_covered_by_a_pending_l2(tmp_path):
     """The escalation-watcher-auto caller's --level 1 wait must not fire on
     an L1 a pending L2 already holds: only an actionable L1 is work."""

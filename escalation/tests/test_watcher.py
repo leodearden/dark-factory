@@ -910,15 +910,17 @@ def _pending_l2(esc_id: str, members: list[str], **fields) -> Escalation:
     return _esc(esc_id, level=2, members=members, **fields)
 
 
-def _covered_set(queue_dir: Path) -> tuple[Escalation, Escalation, Escalation]:
-    """An L2-member L1 with its pending L2, plus a triaged-unchanged-fresh L1.
+def _covered_set(
+    queue_dir: Path, *, triaged_at: datetime = T,
+) -> tuple[Escalation, Escalation, Escalation]:
+    """An L2-member L1 with its pending L2, plus an L1 triaged at `triaged_at`, unchanged.
 
     The covered records are the oldest on disk, so a level-1 wait that still
     fired on them would return one of them first.
     """
     member = _l1('esc-90-1', minutes=-30)
     cluster = _pending_l2('esc-91-1', [member.id])
-    acked = _triaged_l1('esc-92-1', minutes=-20)
+    acked = _triaged_l1('esc-92-1', minutes=-20, triaged_at=triaged_at)
     for esc in (member, cluster, acked):
         _write_esc(queue_dir, esc)
     return member, cluster, acked
@@ -991,8 +993,11 @@ class TestWatchLevelOneActionable:
         acked = _triaged_l1('esc-97-1')
         _write_esc(queue_dir, acked)
         cluster = _pending_l2('esc-97-2', [acked.id])
+        changed_since_triage = _triaged_l1(
+            acked.id, updated_at=(T + timedelta(minutes=5)).isoformat(),
+        )
         source = ScriptedSource([
-            lambda: [_arrive(queue_dir, cluster), _arrive(queue_dir, acked)],
+            lambda: [_arrive(queue_dir, cluster), _arrive(queue_dir, changed_since_triage)],
         ])
 
         assert _watch_l1(queue_dir, source) is None
@@ -1188,11 +1193,11 @@ class TestMain:
         delivery.join(timeout=5)
         assert json.loads(capsys.readouterr().out) == esc.to_dict()
 
-
+    @pytest.mark.timing(reason='--level 1 --timeout expiry (exit 124) is the behaviour under test')
     def test_level_one_with_only_covered_l1s_exits_124(
         self, queue_dir: Path, capsys: pytest.CaptureFixture[str],
     ):
-        _real_clock_covered_set(queue_dir)
+        _covered_set(queue_dir, triaged_at=datetime.now(UTC) - timedelta(minutes=1))
 
         assert _exit_code(['--queue-dir', str(queue_dir), '--level', '1', '--timeout', '0.05']) == 124
         assert capsys.readouterr().out == ''
@@ -1224,8 +1229,9 @@ class TestMain:
         capsys: pytest.CaptureFixture[str],
         extra: Callable[[datetime], list[Escalation]],
     ):
-        _real_clock_covered_set(queue_dir)
-        added = extra(datetime.now(UTC))
+        now = datetime.now(UTC)
+        _covered_set(queue_dir, triaged_at=now - timedelta(minutes=1))
+        added = extra(now)
         for esc in added:
             _write_esc(queue_dir, esc)
 
@@ -1239,20 +1245,9 @@ class TestMain:
     def test_other_levels_still_fire_on_any_pending_record(
         self, queue_dir: Path, level_argv: list[str],
     ):
-        _real_clock_covered_set(queue_dir)
+        _covered_set(queue_dir, triaged_at=datetime.now(UTC) - timedelta(minutes=1))
 
         assert _exit_code(['--queue-dir', str(queue_dir), '--timeout', '5', *level_argv]) == 0
-
-
-def _real_clock_covered_set(queue_dir: Path) -> None:
-    """_covered_set's shape, stamped a minute before the real wall clock."""
-    member = _l1('esc-110-1', minutes=-30)
-    acked = _l1(
-        'esc-112-1', minutes=-20,
-        triaged_at=(datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
-    )
-    for esc in (member, _pending_l2('esc-111-1', [member.id]), acked):
-        _write_esc(queue_dir, esc)
 
 
 class TestExclusions:
