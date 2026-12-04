@@ -47,6 +47,8 @@ from shared.mcp_idempotency import maybe_inject_client_op_id
 from shared.project_layout import scheduler_state_json
 from shared.psi import PsiSample, read_psi_sample
 from shared.scheduler_state import (
+    BuiltOnRecord,
+    HolderRoles,
     OverrideRecord,
     ParkRecord,
     PinQueueEntry,
@@ -8370,6 +8372,14 @@ class Scheduler:
             held_by_task=held_by_task,
             holder_limits=self.lock_table.snapshot_holder_limits(),
             successor_of=self.lock_table.snapshot_successor_of(),
+            holder_roles={
+                key: HolderRoles(writers=writers, sealed=sealed)
+                for key, (writers, sealed) in self.lock_table.snapshot_holder_roles().items()
+            },
+            built_on={
+                task_id: tuple(BuiltOnRecord(task_id=other, kind=kind) for other, kind in edges)
+                for task_id, edges in self.lock_table.snapshot_built_on().items()
+            },
             lock_depth=self.config.lock_depth,
             is_paused=self.is_paused,
             pause_reason=self.pause_reason,

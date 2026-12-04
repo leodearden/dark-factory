@@ -1237,6 +1237,26 @@ class ModuleLockTable:
         """The edges of *task_id*'s live attempt, ordered by built-on attempt; empty for none. A READ."""
         return self._edges.get(task_id, ())
 
+    def snapshot_holder_roles(self) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
+        """``{key: (sorted writers, sorted sealed holders)}`` for every held key, split by the count's own :meth:`_sealed_for_count`."""
+        roles: dict[str, tuple[set[str], set[str]]] = {}
+        for task_id, keys in self._held.items():
+            sealed = self._sealed_for_count(task_id)
+            for key in keys:
+                writers, sealed_holders = roles.setdefault(key, (set(), set()))
+                (sealed_holders if sealed else writers).add(task_id)
+        return {
+            key: (tuple(sorted(writers)), tuple(sorted(sealed_holders)))
+            for key, (writers, sealed_holders) in roles.items()
+        }
+
+    def snapshot_built_on(self) -> dict[str, tuple[tuple[str, str], ...]]:
+        """``{task_id: ((built-on task, edge kind value), ...)}`` for every task with edges, ordered by built-on attempt."""
+        return {
+            task_id: tuple((edge.built_on.task_id, edge.kind.value) for edge in edges)
+            for task_id, edges in self._edges.items()
+        }
+
     def snapshot_successor_of(self) -> dict[str, str]:
         """``{task: dependency}`` for each task built on exactly one attempt by a dependency edge, as a fresh dict."""
         result: dict[str, str] = {}

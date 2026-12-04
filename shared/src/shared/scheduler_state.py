@@ -41,7 +41,9 @@ from pydantic import (
 from shared.project_layout import StrPath, runs_db, scheduler_state_json
 
 __all__ = [
+    'BuiltOnRecord',
     'CheckedSchedulerState',
+    'HolderRoles',
     'MalformedSnapshotError',
     'OverrideRecord',
     'ParkRecord',
@@ -113,6 +115,24 @@ class RequeueCooldown(BaseModel):
     expires_at: str
 
 
+class HolderRoles(BaseModel):
+    """The holders of one lock key, split into writers and sealed holders, each sorted."""
+
+    model_config = _RECORD_CONFIG
+
+    writers: tuple[str, ...] = ()
+    sealed: tuple[str, ...] = ()
+
+
+class BuiltOnRecord(BaseModel):
+    """One edge of a task: the task it is built on, and the edge kind's wire value ('lock' or 'dependency')."""
+
+    model_config = _RECORD_CONFIG
+
+    task_id: str
+    kind: str
+
+
 class SchedulerStateSnapshot(BaseModel):
     """``parks`` maps each owner to the modules it tops; ``park_stacks`` maps each
     module to its whole stack, bottom to top, as open entry records; ``lock_depth``
@@ -123,9 +143,11 @@ class SchedulerStateSnapshot(BaseModel):
     key, while ``current_holders`` names one holder per key, for display.
     ``holder_limits`` maps each held key to the producer lock table's holder
     limit (a very large int for a key taking unlimited holders), so a reader
-    compares ``len(holders) >= limit``. ``successor_of`` maps each early-started
-    dependent to its predecessor; both appear as holders of their shared keys in
-    ``held_by_task``.
+    compares ``len(holders) >= limit``. ``holder_roles`` splits each held key's
+    holders into writers and sealed holders exactly as the producer's count does
+    (plans/start-on-queued-work-prd.md section 5.1), and ``built_on`` lists each
+    task's edges. ``successor_of`` maps a task built on exactly one attempt by a
+    dependency edge to that attempt's task.
 
     Frozen means no field can be reassigned. The mappings are plain dicts that
     validation copies from its input, so a snapshot never aliases its producer's
@@ -145,6 +167,8 @@ class SchedulerStateSnapshot(BaseModel):
     held_by_task: Mapping[str, tuple[str, ...]] = Field(default_factory=dict)
     holder_limits: Mapping[str, int] = Field(default_factory=dict)
     successor_of: Mapping[str, str] = Field(default_factory=dict)
+    holder_roles: Mapping[str, HolderRoles] = Field(default_factory=dict)
+    built_on: Mapping[str, tuple[BuiltOnRecord, ...]] = Field(default_factory=dict)
     lock_depth: StrictInt | None = None
     is_paused: bool = False
     pause_reason: str | None = None
