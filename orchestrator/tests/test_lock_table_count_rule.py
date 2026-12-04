@@ -25,12 +25,13 @@ import pytest
 from orchestrator.attempt_register import AttemptId, AttemptOrigin, AttemptRegister
 from orchestrator.config import EarlyStartConfig, OrchestratorConfig
 from orchestrator.lock_table import Edge, EdgeKind, ModuleLockTable, UncontestedAcquisition
-from orchestrator.pin_reservation import Blocker, BlockerKind
+from orchestrator.pin_reservation import Blocker, BlockerKind, PinOrder
 
 pytestmark = pytest.mark.usefixtures('code_default_config')
 
 LOCK, DEPENDENCY = EdgeKind.LOCK, EdgeKind.DEPENDENCY
-HELD, SEALED = BlockerKind.HELD, BlockerKind.SEALED
+HELD, SEALED, PARKED = BlockerKind.HELD, BlockerKind.SEALED, BlockerKind.PARKED
+PIN = PinOrder(0)
 
 
 def _config(*, switch: bool, config_type: type[OrchestratorConfig] = OrchestratorConfig) -> OrchestratorConfig:
@@ -38,7 +39,7 @@ def _config(*, switch: bool, config_type: type[OrchestratorConfig] = Orchestrato
         max_per_module=1,
         lock_depth=12,
         max_concurrent_tasks=36,
-        module_overrides={'two.py': 2, 'doc.md': 99},
+        module_overrides={'two.py': 2, 'doc.md': 99, 'lib': 99, 'lib/k.py': 2},
         early_start=EarlyStartConfig(enabled=switch),
     )
 
@@ -400,6 +401,83 @@ class TestEdgeLifecycle:
 
         assert rig.table.built_on_of('N') == recorded
         assert rig.table.try_acquire_additional('N', ['a.py'])
+
+
+class TestReservationColumn:
+    """The reservation gate counts writers where the limit is above 1 (PRD 5.1); P's pin reservation is on the key."""
+
+    def _parked(self, *, switch: bool, holder: str, key: str = 'two.py', depends=()) -> _Rig:
+        """*holder* holds *key*: S sealed, W or D a writer, or nobody ('none'); then P reserves *key* at a pin rank."""
+        rig = _Rig(switch=True, depends=depends)
+        if holder == 'sealed':
+            rig.sealed('S', key)
+        elif holder == 'writer':
+            rig.writer('W', key)
+        elif holder == 'dependent':
+            rig.writer('D', key)
+        rig.table.install_parks('P', [key], PIN)
+        rig.config.early_start.enabled = switch
+        return rig
+
+    def test_row_38_with_the_switch_off_the_reservation_counts_the_sealed_holder(self):
+        rig = self._parked(switch=False, holder='sealed')
+
+        assert rig.table.park_owners_blocking('T', ['two.py']) == ['P']
+        assert rig.table.blockers('T', ['two.py']) == _blocker('two.py', 'P', PARKED)
+        assert not rig.table.try_acquire('T', ['two.py'])
+
+    def test_row_12_the_reservation_does_not_count_a_sealed_holder(self):
+        rig = self._parked(switch=True, holder='sealed')
+
+        assert rig.table.park_owners_blocking('T', ['two.py']) == []
+        assert not rig.table.try_acquire('T', ['two.py'])
+        assert rig.table.blockers('T', ['two.py']) == _blocker('two.py', 'S', SEALED)
+
+    def test_row_12_the_owner_takes_the_key_built_on_the_sealed_holder(self):
+        rig = self._parked(switch=True, holder='sealed')
+
+        assert rig.built_on('P', 'two.py', on=('S',))
+        assert rig.table.held_modules('P') == {'two.py'}
+
+    @pytest.mark.parametrize('switch', [True, False], ids=['switch-on', 'switch-off'])
+    def test_a_writer_still_counts_in_the_reservation(self, switch):
+        rig = self._parked(switch=switch, holder='writer')
+
+        assert rig.table.park_owners_blocking('T', ['two.py']) == ['P']
+        assert rig.table.blockers('T', ['two.py']) == _blocker('two.py', 'P', PARKED)
+        assert not rig.table.try_acquire('T', ['two.py'])
+
+    @pytest.mark.parametrize('holder', ['sealed', 'none'])
+    @pytest.mark.parametrize('switch', [True, False], ids=['switch-on', 'switch-off'])
+    def test_a_one_holder_reservation_admits_no_new_occupant(self, switch, holder):
+        rig = self._parked(switch=switch, holder=holder, key='a.py')
+
+        assert rig.table.park_owners_blocking('T', ['a.py']) == ['P']
+        assert not rig.table.try_acquire('T', ['a.py'])
+
+    def test_a_sealed_holder_leaves_the_owner_its_slot(self):
+        """T takes the wide parent lib, whose own limit leaves room: only the owner's-slot term on lib/k.py can fire."""
+        rig = self._parked(switch=True, holder='sealed', key='lib/k.py')
+
+        assert rig.table.park_owners_blocking('T', ['lib']) == []
+        assert rig.table.try_acquire('T', ['lib'])
+
+    def test_a_writer_takes_the_owners_slot(self):
+        rig = self._parked(switch=True, holder='writer', key='lib/k.py')
+
+        assert rig.table.park_owners_blocking('T', ['lib']) == ['P']
+        assert not rig.table.try_acquire('T', ['lib'])
+
+    def test_a_holder_that_depends_on_the_owner_leaves_the_owner_its_slot(self):
+        rig = self._parked(switch=True, holder='dependent', key='lib/k.py', depends={('D', 'P')})
+
+        assert rig.table.park_owners_blocking('T', ['lib']) == []
+        assert rig.table.try_acquire('T', ['lib'])
+
+    def test_with_the_switch_off_the_dependent_takes_the_owners_slot(self):
+        rig = self._parked(switch=False, holder='dependent', key='lib/k.py', depends={('D', 'P')})
+
+        assert rig.table.park_owners_blocking('T', ['lib']) == ['P']
 
 
 class _LimitReadFails(OrchestratorConfig):
