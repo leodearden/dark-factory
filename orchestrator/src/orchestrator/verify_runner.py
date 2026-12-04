@@ -67,7 +67,7 @@ from orchestrator import flake_ledger, verify
 from orchestrator.config import EnvProbeConfig, ModuleConfig, VerifyCacheConfig, VerifyHostPolicy
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.event_store import EventType
-from orchestrator.leg_timings import case_timings_from_wire, case_timings_of
+from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_plan import NarrowGateDecision
 from orchestrator.remote_gate import (
@@ -1129,14 +1129,14 @@ REMOTE_TOOL_PATH_PRELUDE = 'PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"'
 _ENSURE_STDERR_TAIL_CHARS = 1500
 
 
-def _sanitize_runner_name(name: str) -> str:
-    """Sanitize a runner name for filesystem use in archive filenames.
+def _safe_name_component(name: str) -> str:
+    """*name* (a runner name or a module prefix) made safe as one component of an archive filename.
 
     Applies the same ``/`` and `` `` → ``_`` replacement as ``_make_infix``
     in verify.py (without the leading dot, which is local-log-specific).
-    Runner names originate from trusted operator config, so other path-hostile
-    characters are not expected; this single policy ensures remote and local
-    archive filename conventions stay aligned.
+    Runner names and module prefixes originate from trusted operator config,
+    so other path-hostile characters are not expected; this single policy
+    ensures remote and local archive filename conventions stay aligned.
     """
     return name.replace('/', '_').replace(' ', '_')
 
@@ -1965,8 +1965,11 @@ class RemoteRunner:
         (task 1920).  Symmetrically, when the result has passed=True and both are
         provided, a JSON pass-summary (scope+result+timing) is archived best-effort
         to ``<archive_root>/<task_id>/attempt-1.remote-<name>.pass-summary-<utc_ts>.json``
-        (task 2822 fix c) so a remote GREEN is auditable.  Any archival error is
-        swallowed so the VerifyResult is always returned unchanged (PRD §A Invariant 5).
+        (task 2822 fix c) so a remote GREEN is auditable.  Every parsed verdict,
+        either colour, also archives its test legs' timings tables as
+        ``attempt-1.remote-<name><infix>[.<segment>].timings-<utc_ts>.json``.
+        Any archival error is swallowed so the VerifyResult is always returned
+        unchanged (PRD §A Invariant 5).
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, given both *task_id* and *archive_root*,
@@ -2025,8 +2028,10 @@ class RemoteRunner:
         *archive_root*, a red archives the remote stderr, the
         ``attempt-<spec.attempt_id>.remote-<name>.{test,lint,type}-<stamp>.log``
         streams and their ``.summary-<stamp>.json`` (role 'task'); a green archives
-        one ``.pass-summary-<stamp>.json``.  The result's archive_log_paths name
-        exactly those workstation files and worktree_log_paths is emptied, since
+        one ``.pass-summary-<stamp>.json``; either also archives each test leg's
+        ``<infix>[.<segment>].timings-<stamp>.json`` table, which is a cost
+        record, not a log.  The result's archive_log_paths name exactly those
+        log and summary workstation files and worktree_log_paths is emptied, since
         laptop paths mean nothing here.  *task_id* must equal ``spec.task_id``.
 
         Raises RunnerUnavailable when the host produced no usable verdict.  A
@@ -2225,6 +2230,10 @@ class RemoteRunner:
         before the verify ssh starts makes it raise RunnerUnavailable
         ('transport') instead of starting the verify.
 
+        Every parsed verdict, of any colour, first archives its test legs'
+        timings tables to *archive* (when given), before the callers stamp
+        their pass-summary or no-verdict record.
+
         Raises RunnerUnavailable, whose ``kind`` says why, whenever the host
         produced no usable verdict — a parseable no-verdict result included,
         whose output is first archived best-effort to *archive* (when given).
@@ -2242,6 +2251,8 @@ class RemoteRunner:
             await self._push(self._git_remote, f'{sha}:{ref}', cwd=self._cwd)
             try:
                 outcome = await self._run_gate_verify(sha, subcommand, spec_json, request_id)
+                if archive is not None:
+                    self._archive_case_timings(archive, outcome.result)
                 if verify.is_no_verdict_summary(outcome.result.summary):
                     raise self._no_verdict_unavailable(outcome, sha, archive)
                 return outcome
@@ -2373,7 +2384,7 @@ class RemoteRunner:
 
         The one home of the remote archive file naming that this runner owns:
         the directory, the ``attempt-<attempt_id>.remote-<safe_name>`` stem
-        (_sanitize_runner_name) and the microsecond UTC stamp
+        (_safe_name_component) and the microsecond UTC stamp
         (_STDERR_ARCHIVE_TS_FMT), co-located with local verify archives for
         side-by-side triage.  The I/O is synchronous, matching the local-archive
         convention; payloads are bounded by the ssh output buffer.
@@ -2386,7 +2397,7 @@ class RemoteRunner:
             target_dir = archive.root / archive.task_id
             target_dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(UTC).strftime(_STDERR_ARCHIVE_TS_FMT)
-            stem = f'attempt-{archive.attempt_id}.remote-{_sanitize_runner_name(self.name)}'
+            stem = f'attempt-{archive.attempt_id}.remote-{_safe_name_component(self.name)}'
             path = target_dir / f'{stem}{name_tail(stamp)}'
             path.write_text(render(), encoding='utf-8')
             return path
@@ -2395,6 +2406,29 @@ class RemoteRunner:
                 'RemoteRunner %r: best-effort %s archival failed: %s', self.name, what, exc,
             )
             return None
+
+    def _archive_case_timings(
+        self, archive: _RemoteArchiveTarget, result: VerifyResult,
+    ) -> list[Path]:
+        """Archive each of *result*'s test legs' timings tables, one file per leg.
+
+        Named ``attempt-<attempt_id>.remote-<safe_name><infix>[.<segment>].timings-<stamp>.json``,
+        the infix and raw segment label spelled as ``verify._archive_junit_report``
+        spells a local junit's, so ``scripts/verify_log_junits.py`` reads the
+        two side by side.  A cost record, as a local junit is, never a log path.
+        """
+        archived = (self._archive_leg_timings(archive, timings) for timings in result.case_timings or ())
+        return [path for path in archived if path is not None]
+
+    def _archive_leg_timings(
+        self, archive: _RemoteArchiveTarget, timings: LegCaseTimings,
+    ) -> Path | None:
+        infix = f'.{_safe_name_component(timings.module_prefix)}' if timings.module_prefix is not None else ''
+        segment = f'.{timings.segment_label}' if timings.segment_label is not None else ''
+        return self._archive_file(
+            archive, 'timings', lambda stamp: f'{infix}{segment}.timings-{stamp}.json',
+            lambda: json.dumps(timings.table.to_wire(), sort_keys=True),
+        )
 
     def _archive_failure_stderr(
         self, archive: _RemoteArchiveTarget, stderr_text: str,
