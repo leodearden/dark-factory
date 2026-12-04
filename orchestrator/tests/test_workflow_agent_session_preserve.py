@@ -18,12 +18,21 @@ import asyncio
 import logging
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
-from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from _workflow_helpers import (
+    FakeBriefing,
+    FakeMcp,
+    FakeScheduler,
+    fixed_prompt,
+    parking_usage_gate,
+    start_session,
+)
 from shared.config_dir import TaskConfigDir
+from shared.testing import make_gate_mock
+from shared.testing_resume_rejection import measured_resume_rejection
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import SIMPLE_TASK
@@ -126,8 +135,9 @@ class TestSidecarV2Wiring:
         seen: dict[str, Any] = {}
 
         def _side_effect(**kwargs):
-            # Mid-invocation: the sidecar was written before the try/await, so
-            # it is on disk now. Capture what _invoke bound.
+            # Mid-invocation: the attempt has started, so the sidecar is on
+            # disk now. Capture what _invoke bound.
+            start_session(kwargs)
             assert workflow.artifacts is not None
             session = workflow.artifacts.read_agent_session()
             assert session is not None
@@ -238,11 +248,16 @@ class TestPreserveOnCancellation:
         caplog.set_level(logging.INFO)
         config = _config(git_repo)
         workflow, cwd = await _make_workflow(config, git_ops, task_assignment)
+        started: list[str] = []
+
+        def _start_then_cancel(**kwargs):
+            started.append(start_session(kwargs))
+            raise asyncio.CancelledError
 
         with patch(
             'orchestrator.workflow.invoke_with_cap_retry',
             new_callable=AsyncMock,
-            side_effect=asyncio.CancelledError,
+            side_effect=_start_then_cancel,
         ), pytest.raises(asyncio.CancelledError):
             await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
 
@@ -251,6 +266,7 @@ class TestPreserveOnCancellation:
         assert workflow.artifacts is not None
         session = workflow.artifacts.read_agent_session()
         assert session is not None
+        assert session.session_id == started[0]
         assert session.task_id == str(workflow.task_id)
         assert session.schema_version == 2
 
@@ -291,3 +307,167 @@ class TestPreserveOnCancellation:
         assert workflow.artifacts is not None
         assert workflow.artifacts.read_agent_session() is None
         assert _preserve_records(caplog) == []
+
+
+def _cancelled_before_start_records(caplog) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if getattr(r, 'event', None) == 'agent_cancelled_before_start'
+    ]
+
+
+def _open_gate() -> MagicMock:
+    return make_gate_mock(scope_capacity_snapshot=MagicMock(return_value={}))
+
+
+async def _cancel_while_parked(workflow: TaskWorkflow, cwd: Path, parked: asyncio.Event) -> None:
+    invocation = asyncio.create_task(workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd))
+    await asyncio.wait_for(parked.wait(), timeout=10)
+    invocation.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await invocation
+
+
+def _seed_transcript(workflow: TaskWorkflow, session_id: str) -> None:
+    assert workflow._config_dir is not None
+    transcript = workflow._config_dir.path / 'projects' / '-enc-cwd' / f'{session_id}.jsonl'
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text('{"type": "user"}\n')
+
+
+_PRIOR = {'session_id': 'prior-sid', 'role': SIMPLE_TASK.name, 'resume_count': 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("code_default_config")
+class TestSidecarFollowsTheStartedSession:
+    """Task 4802: the sidecar of a FRESH invocation appears only once
+    invoke_with_cap_retry dispatches an attempt, and always names the session
+    that attempt runs. These drive the REAL invoke_with_cap_retry; only the
+    agent spawn (invoke_agent) and the usage gate are doubles."""
+
+    async def test_a_fresh_invocation_parked_in_the_gate_leaves_no_sidecar(
+        self, caplog, git_repo, git_ops, task_assignment,
+    ):
+        caplog.set_level(logging.INFO)
+        workflow, cwd = await _make_workflow(_config(git_repo), git_ops, task_assignment)
+        workflow.usage_gate, parked = parking_usage_gate()
+
+        with patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock) as spawn:
+            await _cancel_while_parked(workflow, cwd, parked)
+
+        assert workflow.artifacts is not None
+        assert workflow.artifacts.read_agent_session() is None
+        spawn.assert_not_awaited()
+        assert _preserve_records(caplog) == []
+        records = _cancelled_before_start_records(caplog)
+        assert len(records) == 1
+        assert getattr(records[0], 'task_id', None) == str(workflow.task_id)
+        assert getattr(records[0], 'role', None) == SIMPLE_TASK.name
+
+    async def test_a_fresh_invocation_clears_a_stale_sidecar(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        workflow, cwd = await _make_workflow(_config(git_repo), git_ops, task_assignment)
+        assert workflow.artifacts is not None
+        workflow.artifacts.write_agent_session(
+            'stale-sid', SIMPLE_TASK.name, '2026-01-01T00:00:00+00:00',
+            task_id=str(workflow.task_id),
+        )
+        workflow.usage_gate, parked = parking_usage_gate()
+
+        with patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock):
+            await _cancel_while_parked(workflow, cwd, parked)
+
+        assert workflow.artifacts.read_agent_session() is None
+
+    async def test_a_resume_parked_in_the_gate_stays_resumable(
+        self, caplog, git_repo, git_ops, task_assignment,
+    ):
+        caplog.set_level(logging.INFO)
+        workflow, cwd = await _make_workflow(
+            _config(git_repo), git_ops, task_assignment, resume_session_id=dict(_PRIOR),
+        )
+        _seed_transcript(workflow, 'prior-sid')
+        workflow.usage_gate, parked = parking_usage_gate()
+
+        with patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock):
+            await _cancel_while_parked(workflow, cwd, parked)
+
+        assert workflow.artifacts is not None
+        session = workflow.artifacts.read_agent_session()
+        assert session is not None
+        assert (session.session_id, session.resume_count) == ('prior-sid', 2)
+        assert [getattr(r, 'session_id', None) for r in _preserve_records(caplog)] == [
+            'prior-sid',
+        ]
+
+    async def test_a_started_session_cancelled_mid_flight_is_preserved(
+        self, caplog, git_repo, git_ops, task_assignment,
+    ):
+        caplog.set_level(logging.INFO)
+        workflow, cwd = await _make_workflow(_config(git_repo), git_ops, task_assignment)
+        workflow.usage_gate = _open_gate()
+        artifacts = workflow.artifacts
+        assert artifacts is not None
+        seen: dict[str, Any] = {}
+
+        async def _spawn_then_sigterm(**kwargs):
+            seen['session_id'] = kwargs['session_id']
+            seen['midflight'] = artifacts.read_agent_session()
+            raise asyncio.CancelledError
+
+        with (
+            patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock,
+                  side_effect=_spawn_then_sigterm),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+
+        assert seen['midflight'] is not None
+        assert seen['midflight'].session_id == seen['session_id']
+        preserved = artifacts.read_agent_session()
+        assert preserved is not None
+        assert preserved.session_id == seen['session_id']
+        assert [getattr(r, 'session_id', None) for r in _preserve_records(caplog)] == [
+            seen['session_id'],
+        ]
+
+    async def test_a_fresh_retry_after_a_rejected_resume_names_the_session_that_ran(
+        self, git_repo, git_ops, task_assignment,
+    ):
+        workflow, cwd = await _make_workflow(
+            _config(git_repo), git_ops, task_assignment, resume_session_id=dict(_PRIOR),
+        )
+        _seed_transcript(workflow, 'prior-sid')
+        workflow.usage_gate = _open_gate()
+        artifacts = workflow.artifacts
+        assert artifacts is not None
+        calls: list[dict[str, Any]] = []
+
+        async def _reject_then_succeed(**kwargs):
+            calls.append({
+                'session_id': kwargs.get('session_id'),
+                'resume_session_id': kwargs.get('resume_session_id'),
+                'midflight': artifacts.read_agent_session(),
+            })
+            if len(calls) == 1:
+                return measured_resume_rejection('prior-sid')
+            return AgentResult(success=True, output='')
+
+        with (
+            patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock,
+                  side_effect=_reject_then_succeed),
+            patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
+        ):
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+
+        first, retry = calls
+        assert first['resume_session_id'] == 'prior-sid'
+        assert retry['resume_session_id'] is None
+        assert retry['session_id'] != 'prior-sid'
+        assert retry['midflight'] is not None
+        assert (retry['midflight'].session_id, retry['midflight'].resume_count) == (
+            retry['session_id'], 0,
+        )
+        assert workflow._last_invoke_session_id == retry['session_id']

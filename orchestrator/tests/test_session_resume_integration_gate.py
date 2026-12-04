@@ -34,6 +34,7 @@ the invoke-driver's ``TaskArtifacts(cwd)`` uses the legacy ``.task`` root that
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import errno
@@ -50,7 +51,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _code_default_hatch import require_code_default_config
 from _git_fixtures import LIB_FUNCTION_SEED, RepoSeed, seed_repo
-from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from _workflow_helpers import (
+    FakeBriefing,
+    FakeMcp,
+    FakeScheduler,
+    fixed_prompt,
+    parking_usage_gate,
+    start_session,
+)
 from shared.account_reserve import resolve_work_class
 from shared.cli_invoke import transcript_exists
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
@@ -749,6 +757,7 @@ async def _drive_resumed_invoke(
     snapshot: dict = {}
 
     def _side_effect(**kwargs):
+        start_session(kwargs)
         assert workflow.artifacts is not None
         snapshot['sidecar'] = workflow.artifacts.read_agent_session()
         return AgentResult(success=True, output='', **(result_kwargs or {}))
@@ -2108,6 +2117,70 @@ async def test_b10_completion_clears_sidecar_no_adoption_next_boot(
     assert cap2.resume_session_id is None
     assert cap2.initial_plan is recovered_plan
     assert cap2.emits == []
+    assert _session_resume_emits(harness) == []
+
+
+# ── B12: a cap-parked SIGTERM leaves nothing to resume (task 4802) ───────────
+@pytest.mark.usefixtures("code_default_config")
+@pytest.mark.asyncio
+async def test_b12_cap_parked_sigterm_leaves_no_sidecar_and_no_fallback_next_boot(
+    harness: Harness, tmp_path: Path,
+):
+    """B12 — a FRESH invocation cancelled while parked in the usage gate never
+    started a session, so it leaves no sidecar, and the next boot has nothing
+    to adopt and nothing to report as a ``no_transcript`` fallback.
+
+    Two-way (producer + consumer):
+      PRODUCER: a REAL ``_invoke`` over the REAL ``invoke_with_cap_retry``,
+        parked in the gate's slot entry and then cancelled (a SIGTERM shutdown),
+        leaves ``read_agent_session()`` None, even over a stale sidecar a prior
+        invocation left behind.
+      CONSUMER: that no-sidecar state boots as plan-only: no adopted session,
+        and no ``session_resume*`` event of any reason at dispatch.
+    """
+    # ── PRODUCER: parked in the cap wait, then SIGTERM ──
+    require_code_default_config()
+    repo = seed_repo(tmp_path / 'resume-repo-b12', LIB_FUNCTION_SEED)
+    git_ops = GitOps(
+        GitConfig(
+            main_branch='main', branch_prefix='task/', remote='origin',
+            worktree_dir='.worktrees',
+        ),
+        repo,
+    )
+    workflow, cwd = await _make_resumed_workflow(
+        _config(repo), git_ops, _resume_assignment('42'), None,
+    )
+    assert workflow.artifacts is not None
+    workflow.artifacts.write_agent_session(
+        'stale-sid', IMPLEMENTER.name, '2026-01-01T00:00:00+00:00', task_id='42',
+    )
+    workflow.usage_gate, parked = parking_usage_gate()
+
+    with patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock) as spawn:
+        invocation = asyncio.create_task(
+            workflow._invoke(IMPLEMENTER, fixed_prompt('p'), cwd),
+        )
+        await asyncio.wait_for(parked.wait(), timeout=10)
+        invocation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await invocation
+
+    spawn.assert_not_awaited()
+    assert workflow.artifacts.read_agent_session() is None
+
+    # ── CONSUMER: no sidecar → nothing adopted, no fallback of any reason ──
+    task_id, session_id = '51', 'uuid-b12-never-started'
+    _setup_warm_lane_session(
+        harness, task_id, session_id, role='implementer', with_sidecar=False,
+    )
+    harness.config.session_resume = SessionResumeConfig()
+
+    await harness._recover_crashed_tasks()
+
+    assert task_id not in harness._recovered_sessions
+    cap = await _dispatch_capture(harness, task_id)
+    assert cap.emits == []
     assert _session_resume_emits(harness) == []
 
 
