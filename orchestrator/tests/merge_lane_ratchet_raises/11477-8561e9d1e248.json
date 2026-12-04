@@ -1,0 +1,18 @@
+{
+  "task_id": "11477",
+  "reason": "Task 11477 moves validate_reported_landing's effect step off the decaying survival check onto the patch-id contract (_patch_id_commit_verdict: no-op guard + containment by ancestry); net-additive, reuses net_diff_is_empty and _containment_by_ancestry rather than copying them",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py",
+      "baseline": 192,
+      "current": 196
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5641,
+      "current": 5645
+    }
+  ]
+}
