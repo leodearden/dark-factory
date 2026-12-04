@@ -3,8 +3,8 @@
 A layout is a directory shaped like this repo where it matters to the helper:
 a root ``pyproject.toml`` naming its workspace members, a top-level
 ``dark-factory-orchestrator.yaml`` at merge breadth ``full``, one
-``<prefix>/orchestrator.yaml`` per module, and copies of the REAL helper and
-``scripts/_checkout.py``. ``make_hook_repo`` turns a layout into a git repo
+``<prefix>/orchestrator.yaml`` per module, a reader map (empty unless given),
+and copies of the REAL helper and ``scripts/_checkout.py``. ``make_hook_repo`` turns a layout into a git repo
 committing through the REAL hooks/pre-commit and hooks/project-checks, with a
 PATH-stub ``uv`` that runs python, pytest and pyright with this interpreter.
 Importable by bare name through ``tests/scripts/conftest.py``'s sys.path insert.
@@ -29,6 +29,8 @@ CHECKOUT_SOURCE = REPO_ROOT / 'scripts' / '_checkout.py'
 HOOK_SOURCES = (REPO_ROOT / 'hooks' / 'pre-commit', REPO_ROOT / 'hooks' / 'project-checks')
 TOP_CONFIG_NAME = 'dark-factory-orchestrator.yaml'
 SCREEN_MANIFEST_REL = 'scripts/merge_screen.yaml'
+READER_MAP_REL = 'scripts/hook_file_readers.yaml'
+EMPTY_READER_MAP = 'readers: []\n'
 HELPER_TIMEOUT_SECS = 120
 COMMIT_TIMEOUT_SECS = 600
 _HOSTILE_ENV_KEYS = ('PYTEST_ADDOPTS', 'PYTEST_CURRENT_TEST', 'VIRTUAL_ENV', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE')
@@ -109,9 +111,10 @@ def make_layout(
     modules: Sequence[ModuleSpec] = DEFAULT_MODULES,
     *,
     screen_manifest: str | None = None,
+    reader_map: str | None = EMPTY_READER_MAP,
     top_config: bool = True,
 ) -> Path:
-    """Build a layout at *root* (created if absent) and return it."""
+    """Build a layout at *root* (created if absent) and return it; a None manifest or map writes no file."""
     root.mkdir(parents=True, exist_ok=True)
     members = [m.prefix for m in modules if m.package]
     (root / 'pyproject.toml').write_text(
@@ -129,6 +132,8 @@ def make_layout(
     shutil.copyfile(CHECKOUT_SOURCE, scripts_dir / CHECKOUT_SOURCE.name)
     if screen_manifest is not None:
         (root / SCREEN_MANIFEST_REL).write_text(screen_manifest, encoding='utf-8')
+    if reader_map is not None:
+        (root / READER_MAP_REL).write_text(reader_map, encoding='utf-8')
     return root
 
 
@@ -227,6 +232,7 @@ def make_hook_repo(
     modules: Sequence[ModuleSpec] = DEFAULT_MODULES,
     *,
     screen_manifest: str | None = None,
+    reader_map: str | None = EMPTY_READER_MAP,
     top_config: bool = True,
     copies: Mapping[str, Path] | None = None,
 ) -> HookRepo:
@@ -234,7 +240,9 @@ def make_hook_repo(
 
     *copies* maps a layout-relative path to a REAL file copied there.
     """
-    root = make_layout(tmp_path / 'repo', modules, screen_manifest=screen_manifest, top_config=top_config)
+    root = make_layout(
+        tmp_path / 'repo', modules, screen_manifest=screen_manifest, reader_map=reader_map, top_config=top_config,
+    )
     for source in HOOK_SOURCES:
         target = root / 'hooks' / source.name
         target.parent.mkdir(exist_ok=True)
