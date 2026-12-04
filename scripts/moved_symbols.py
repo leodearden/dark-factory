@@ -7,18 +7,14 @@ blobs on both sides of it. Nothing is read from commit-message text.
 from __future__ import annotations
 
 import ast
-import os
-import subprocess
+import functools
 import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
 
-from git_env import scrubbed_git_env
-
-_GIT_TIMEOUT_S = 60
-
-GitRoot = str | os.PathLike[str]
+from scrubbed_git import GitRoot, git_output
 
 
 @dataclass(frozen=True, order=True)
@@ -47,7 +43,7 @@ class LandingMoves:
     def __post_init__(self) -> None:
         object.__setattr__(self, 'renames', MappingProxyType(dict(self.renames)))
 
-    @property
+    @functools.cached_property
     def sources(self) -> frozenset[str]:
         """Old paths code moved out of: any with a moved symbol, and any vacated with a destination."""
         vacated_with_destination = {path for path in self.vacated if self.destinations(path)}
@@ -60,34 +56,59 @@ class LandingMoves:
         return frozenset(received | ({renamed_to} if renamed_to else set()))
 
 
+class _Kind(StrEnum):
+    FUNCTION = 'function'
+    CLASS = 'class'
+    METHOD = 'method'
+    CONSTANT = 'constant'
+    TYPE_ALIAS = 'type_alias'
+
+
+@dataclass(frozen=True)
+class _Definition:
+    """What a top-level name is bound to: its kind, and for a constant or alias its value's AST."""
+
+    kind: _Kind
+    value: str = ''
+
+
 def top_level_symbols(source: str) -> frozenset[str]:
     """The module-level functions, classes, ``Class.method``s and constants *source* defines.
 
     Dunders are left out. Source that does not parse defines nothing.
     """
+    return frozenset(_top_level_definitions(source))
+
+
+def _top_level_definitions(source: str) -> dict[str, _Definition]:
     try:
         module = ast.parse(source)
     except (SyntaxError, ValueError):
-        return frozenset()
-    names = (name for node in module.body for name in _names_defined_by(node))
-    return frozenset(name for name in names if not _is_dunder(name.rpartition('.')[2]))
+        return {}
+    return {
+        name: definition
+        for node in module.body
+        for name, definition in _definitions_in(node)
+        if not _is_dunder(name.rpartition('.')[2])
+    }
 
 
-def _names_defined_by(node: ast.stmt) -> Iterator[str]:
+def _definitions_in(node: ast.stmt) -> Iterator[tuple[str, _Definition]]:
     match node:
         case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name):
-            yield name
+            yield name, _Definition(_Kind.FUNCTION)
         case ast.ClassDef(name=name, body=body):
-            yield name
+            yield name, _Definition(_Kind.CLASS)
             for member in body:
                 if isinstance(member, ast.FunctionDef | ast.AsyncFunctionDef):
-                    yield f'{name}.{member.name}'
-        case ast.Assign(targets=targets):
-            yield from (target.id for target in targets if isinstance(target, ast.Name))
-        case ast.AnnAssign(target=ast.Name(id=name)):
-            yield name
+                    yield f'{name}.{member.name}', _Definition(_Kind.METHOD)
+        case ast.Assign(targets=targets, value=value):
+            constant = _Definition(_Kind.CONSTANT, ast.dump(value))
+            yield from ((target.id, constant) for target in targets if isinstance(target, ast.Name))
+        case ast.AnnAssign(target=ast.Name(id=name), value=value):
+            yield name, _Definition(_Kind.CONSTANT, ast.dump(value) if value is not None else '')
         case _ if sys.version_info >= (3, 12) and isinstance(node, ast.TypeAlias):
-            yield node.name.id
+            yield node.name.id, _Definition(_Kind.TYPE_ALIAS, ast.dump(node.value))
 
 
 def _is_dunder(name: str) -> bool:
@@ -95,45 +116,49 @@ def _is_dunder(name: str) -> bool:
 
 
 def symbols_at(root: GitRoot, commit: str, path: str) -> frozenset[str]:
-    """``top_level_symbols`` of *path* as it is at *commit*; empty when *commit* has no such path."""
-    shown = _run_git(root, 'cat-file', 'blob', f'{commit}:{path}')
-    return top_level_symbols(shown.stdout) if shown.returncode == 0 else frozenset()
+    """``top_level_symbols`` of *path* as it is at *commit*; empty when *commit* has no such path.
+
+    A git read that fails raises: only a path *commit*'s tree does not list
+    reads as absent.
+    """
+    listed = git_output(root, 'ls-tree', '-z', '--full-tree', '--name-only', commit, '--', path)
+    if path not in listed.split('\0'):
+        return frozenset()
+    return top_level_symbols(_blob(root, commit, path))
 
 
 def landing_moves(root: GitRoot, landing: str) -> LandingMoves:
     """The symbols *landing* moved between .py files, against its first parent.
 
-    A root commit moves nothing.
+    A symbol moved from A to B when it left A's top-level definitions and
+    appeared in B's bound the same way: the same kind of definition, and for a
+    constant or alias an equal value. A root commit moves nothing.
     """
     sha, parent = _commit_and_first_parent(root, landing)
     if parent is None:
         return LandingMoves(sha, '', (), frozenset(), {})
     changes = _tree_changes(root, parent, sha)
-    side = _SideSymbols(root)
-    left = {path: side(parent, path) - side(sha, path) for path in changes.before}
-    appeared = {path: side(sha, path) - side(parent, path) for path in changes.after}
+    before = {path: _top_level_definitions(_blob(root, parent, path)) for path in changes.before}
+    after = {path: _top_level_definitions(_blob(root, sha, path)) for path in changes.after}
+    left = {path: _absent_from(defined, after.get(path, {})) for path, defined in before.items()}
+    appeared = {path: _absent_from(defined, before.get(path, {})) for path, defined in after.items()}
     symbols = sorted(
         MovedSymbol(old, name, new)
         for old, gone in left.items()
         for new, arrived in appeared.items()
         if new != old
-        for name in gone & arrived
+        for name, definition in gone.items()
+        if arrived.get(name) == definition
     )
     return LandingMoves(sha, parent, tuple(symbols), changes.vacated, changes.renames)
 
 
-class _SideSymbols:
-    """``symbols_at`` for one repo, each (commit, path) read from git once."""
+def _absent_from(defined: Mapping[str, _Definition], other: Mapping[str, _Definition]) -> dict[str, _Definition]:
+    return {name: definition for name, definition in defined.items() if name not in other}
 
-    def __init__(self, root: GitRoot) -> None:
-        self._root = root
-        self._read: dict[tuple[str, str], frozenset[str]] = {}
 
-    def __call__(self, commit: str, path: str) -> frozenset[str]:
-        key = (commit, path)
-        if key not in self._read:
-            self._read[key] = symbols_at(self._root, commit, path)
-        return self._read[key]
+def _blob(root: GitRoot, commit: str, path: str) -> str:
+    return git_output(root, 'cat-file', 'blob', f'{commit}:{path}')
 
 
 @dataclass(frozen=True)
@@ -150,7 +175,7 @@ class _TreeChanges:
 
 
 def _tree_changes(root: GitRoot, parent: str, landing: str) -> _TreeChanges:
-    fields = iter(_git(
+    fields = iter(git_output(
         root, 'diff-tree', '-r', '-M', '-z', '--name-status', '--no-commit-id', parent, landing,
     ).split('\0'))
     before: set[str] = set()
@@ -183,19 +208,5 @@ def _python_paths(paths: set[str]) -> frozenset[str]:
 
 
 def _commit_and_first_parent(root: GitRoot, landing: str) -> tuple[str, str | None]:
-    sha, *parents = _git(root, 'rev-list', '--parents', '-n', '1', landing).split()
+    sha, *parents = git_output(root, 'rev-list', '--parents', '-n', '1', landing).split()
     return sha, (parents[0] if parents else None)
-
-
-def _run_git(root: GitRoot, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ['git', '-C', os.fspath(root), *args],
-        capture_output=True, text=True, errors='surrogateescape',
-        timeout=_GIT_TIMEOUT_S, env=scrubbed_git_env(os.environ),
-    )
-
-
-def _git(root: GitRoot, *args: str) -> str:
-    completed = _run_git(root, *args)
-    completed.check_returncode()
-    return completed.stdout

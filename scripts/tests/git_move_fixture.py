@@ -26,6 +26,11 @@ _IDENTITY = (
 )
 
 
+def function_defs(*names: str) -> str:
+    """Python source defining one trivial top-level function per name, in order."""
+    return ''.join(f'def {name}():\n    return {name!r}\n\n\n' for name in names)
+
+
 class GitMoveRepo:
     """A git repo at *root* whose history is built one staged change at a time.
 
@@ -72,3 +77,7 @@ class GitMoveRepo:
         """Commit what is staged on the branch; returns the new commit's sha."""
         self._git('commit', '-q', '--no-verify', '-m', message)
         return self._git('rev-parse', 'HEAD')
+
+    def rev_parse(self, spec: str) -> str:
+        """The object id *spec* (such as ``<commit>:<path>``) names."""
+        return self._git('rev-parse', '--verify', spec)

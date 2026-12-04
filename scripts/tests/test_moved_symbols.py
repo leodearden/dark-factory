@@ -2,21 +2,19 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 from git_move_fixture import GitMoveRepo
-from moved_symbols import MovedSymbol, landing_moves, top_level_symbols
+from git_move_fixture import function_defs as _defs
+from moved_symbols import MovedSymbol, landing_moves, symbols_at, top_level_symbols
 
 
 @pytest.fixture
 def repo(tmp_path: Path) -> GitMoveRepo:
     return GitMoveRepo(tmp_path / 'repo')
-
-
-def _defs(*names: str) -> str:
-    return ''.join(f'def {name}():\n    return {name!r}\n\n\n' for name in names)
 
 
 def test_functions_moved_into_a_new_file_are_reported_and_the_source_is_not_vacated(repo):
@@ -61,6 +59,68 @@ def test_moved_constants_are_reported_and_a_dunder_is_not(repo):
         MovedSymbol('a.py', 'LIMIT', 'b.py'),
         MovedSymbol('a.py', 'TIMEOUT', 'b.py'),
     }
+
+
+def test_a_constant_whose_value_differs_at_the_destination_did_not_move(repo):
+    """Mirrors merge 9422185cbb: a test-local dict left one file as an unrelated
+    same-named str constant appeared in another."""
+    repo.write('tests/test_reply.py', "INVALID_TASK_ID = {'id': 'not-a-task'}\n\n\n" + _defs('keep'))
+    repo.commit('one')
+    repo.write('tests/test_reply.py', _defs('keep'))
+    repo.write('src/errors.py', "INVALID_TASK_ID = 'invalid_task_id'\n")
+    landing = repo.commit('drop the dict, add an unrelated str')
+
+    assert landing_moves(repo.root, landing).symbols == ()
+
+
+def test_a_name_that_changed_kind_did_not_move(repo):
+    repo.write('a.py', _defs('Widget', 'keep') + 'LIMIT = 3\n')
+    repo.commit('one')
+    repo.write('a.py', _defs('keep'))
+    repo.write('b.py', 'class Widget:\n    pass\n\n\ndef LIMIT():\n    return 3\n')
+    landing = repo.commit('reuse the names for other kinds')
+
+    assert landing_moves(repo.root, landing).symbols == ()
+
+
+def test_an_async_function_moved_as_a_function_still_moved(repo):
+    repo.write('a.py', 'async def fetch():\n    return 1\n\n\n' + _defs('keep'))
+    repo.commit('one')
+    repo.write('a.py', _defs('keep'))
+    repo.write('b.py', _defs('fetch'))
+    landing = repo.commit('move fetch, now sync')
+
+    assert landing_moves(repo.root, landing).symbols == (MovedSymbol('a.py', 'fetch', 'b.py'),)
+
+
+def test_an_unreadable_blob_fails_rather_than_reading_as_empty(repo):
+    repo.write('a.py', _defs('f', 'g'))
+    repo.commit('one')
+    repo.write('a.py', _defs('f', 'g', 'h'))
+    repo.write('b.py', _defs('f'))
+    landing = repo.commit('grow a.py and copy f')
+    blob = repo.rev_parse(f'{landing}:a.py')
+    (repo.root / '.git' / 'objects' / blob[:2] / blob[2:]).unlink()
+
+    with pytest.raises(subprocess.CalledProcessError):
+        landing_moves(repo.root, landing)
+
+
+def test_symbols_at_reads_a_nested_path_and_an_absent_path_reads_empty(repo):
+    repo.write('pkg/mod.py', _defs('f') + 'LIMIT = 3\n')
+    commit = repo.commit('one')
+
+    assert symbols_at(repo.root, commit, 'pkg/mod.py') == {'f', 'LIMIT'}
+    assert symbols_at(repo.root, commit, 'pkg/absent.py') == frozenset()
+    assert symbols_at(repo.root, commit, 'mod.py') == frozenset()
+
+
+def test_symbols_at_an_unknown_commit_fails_rather_than_reading_as_empty(repo):
+    repo.write('a.py', _defs('f'))
+    repo.commit('one')
+
+    with pytest.raises(subprocess.CalledProcessError):
+        symbols_at(repo.root, 'f' * 40, 'a.py')
 
 
 def test_a_function_deleted_and_added_nowhere_is_not_reported(repo):
