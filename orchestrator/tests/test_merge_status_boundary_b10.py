@@ -9,8 +9,9 @@ under 50 ms: INV-8 (``docs/legibility/design-invariants.md``) bounds event-loop
 wall time, and merge_status's cross-run reads run synchronously inside its
 async resolver.  The PRD's B10 row records why these bounds replaced a p99
 bound.  Git is deliberately not touched: B10 is scoped to the cross-run read.
-The seed writes the store once, without fsync; every replayed read then runs
-on it reopened by EventStore in WAL mode with production pragmas.
+The seed writes the store once, without fsync, and hands it back in WAL mode
+itself, so EventStore's reopen switches no journal mode; every replayed read
+then runs on it with production pragmas.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
 from shared.merge_state import MergeState
+from shared.sqlite_durability import require_wal_journal_mode
 
 from orchestrator.event_store import EventStore, EventType
 
@@ -56,23 +58,33 @@ _INSERT = (
     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
 )
 _WRITE_AMPLIFICATION_BOUND = 1.25
+_WAL_HEADER_VERSIONS = (2, 2)
 
 
 @dataclass(frozen=True)
 class _SeededStore:
-    """A restarted run's view of the seeded store, with the sizes B10's premise names and what seeding it wrote."""
+    """A restarted run's view of the seeded store, with the sizes B10's premise names, what seeding it wrote and the header the seed left behind."""
 
     store: EventStore
     events: int
     merge_finalized: int
     written_bytes: int
     store_bytes: int
+    header_versions_after_seed: tuple[int, int]
 
 
 def _bytes_this_process_wrote() -> int:
     """The ``write_bytes`` counter of ``/proc/self/io``: bytes this process has sent toward storage."""
     counters = dict(line.split(': ') for line in Path('/proc/self/io').read_text().splitlines())
     return int(counters['write_bytes'])
+
+
+def _header_versions(db: Path) -> tuple[int, int]:
+    """The SQLite header's file-format write and read version bytes (offsets 18, 19): (1, 1) is a rollback-journal file, (2, 2) a WAL file."""
+    with db.open('rb') as f:
+        f.seek(18)
+        write, read = f.read(2)
+    return (write, read)
 
 
 def _task_id(n: int) -> str:
@@ -146,6 +158,11 @@ def _drop_durability(conn: sqlite3.Connection) -> None:
     assert synchronous == 0, f'seed connection read back synchronous={synchronous}, not 0 (OFF)'
 
 
+def _return_to_wal(conn: sqlite3.Connection) -> None:
+    """Hand the seeded store back in WAL mode, unsynced, so EventStore's reopen has no mode switch to fsync (test_b10_seed_hands_over_a_wal_store)."""
+    require_wal_journal_mode(conn.execute('PRAGMA journal_mode=WAL').fetchone())
+
+
 @pytest.fixture(scope='module')
 def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededStore:
     db = tmp_path_factory.mktemp('merge_status_boundary_b10') / 'runs.db'
@@ -155,6 +172,7 @@ def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededS
         _drop_durability(conn)
         with conn:
             conn.executemany(_INSERT, _rows(datetime(2026, 1, 1, tzinfo=UTC)))
+        _return_to_wal(conn)
         events, merge_finalized = conn.execute(
             'SELECT COUNT(*), SUM(event_type = ?) FROM events',
             (EventType.merge_finalized.value,),
@@ -164,10 +182,12 @@ def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededS
         f'seeded {events} and {merge_finalized}'
     )
     assert merge_finalized == _MERGE_FINALIZED_ROWS, (merge_finalized, _MERGE_FINALIZED_ROWS)
+    header_versions_after_seed = _header_versions(db)
     store = EventStore(db, 'run-current')
     return _SeededStore(
         store=store, events=events, merge_finalized=merge_finalized,
         written_bytes=_bytes_this_process_wrote() - before, store_bytes=db.stat().st_size,
+        header_versions_after_seed=header_versions_after_seed,
     )
 
 
@@ -177,6 +197,15 @@ def test_b10_seeding_writes_the_store_once(production_sized_store: _SeededStore)
     assert seeded.written_bytes <= _WRITE_AMPLIFICATION_BOUND * seeded.store_bytes, (
         f'seeding wrote {seeded.written_bytes} bytes for a {seeded.store_bytes}-byte store, '
         f'{ratio:.2f}x against a bound of {_WRITE_AMPLIFICATION_BOUND}x'
+    )
+
+
+def test_b10_seed_hands_over_a_wal_store(production_sized_store: _SeededStore) -> None:
+    versions = production_sized_store.header_versions_after_seed
+    assert versions == _WAL_HEADER_VERSIONS, (
+        f'the seed left runs.db with header versions {versions}, not {_WAL_HEADER_VERSIONS} (WAL); '
+        "EventStore(db, 'run-current') must then switch the store back to WAL, "
+        'which fsyncs the pages the unsynced seed left dirty'
     )
 
 
