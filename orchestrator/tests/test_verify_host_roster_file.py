@@ -172,6 +172,39 @@ class TestHostSideKeys:
         assert 'box-z' in str(raised.value)
         assert str(path) in str(raised.value)
 
+    def test_waived_maps_requirement_ids_to_their_reasons(self, tmp_path: Path) -> None:
+        roster = load_roster(_write(tmp_path, """\
+            hosts:
+              h:
+                ssh_host: s
+                df_checkout_path: /srv/df
+                waived:
+                  memory: "ruled 2026-11-28 (esc-1)"
+                  no_credentials: "operator's own laptop"
+                projects: {}
+            """))
+        assert roster.host('h').waived == {
+            'memory': 'ruled 2026-11-28 (esc-1)',
+            'no_credentials': "operator's own laptop",
+        }
+
+    def test_a_host_without_waived_waives_nothing(self, tmp_path: Path) -> None:
+        assert _two_hosts(tmp_path).host('box-a').waived == {}
+
+    def test_a_bad_waiver_reason_names_the_requirement_id(self, tmp_path: Path) -> None:
+        path = _write(tmp_path, """\
+            hosts:
+              h:
+                ssh_host: s
+                df_checkout_path: /d
+                waived: {memory: 'ruled', no_credentials: '  '}
+                projects: {}
+            """)
+        with pytest.raises(RosterFileError) as raised:
+            load_roster(path)
+        assert 'no_credentials' in str(raised.value)
+        assert "'memory'" not in str(raised.value)
+
 
 class TestYamlMergeKeys:
     """A roster sharing project blocks through anchors loads as plain YAML would."""
@@ -306,6 +339,26 @@ MALFORMED = {
             df_checkout_path: /d
             wrapper_env: {'BAD-NAME': '1'}
             projects: {}
+        """,
+    'waived_reason_empty': """\
+        hosts:
+          h: {ssh_host: s, df_checkout_path: /d, waived: {memory: ''}, projects: {}}
+        """,
+    'waived_reason_blank': """\
+        hosts:
+          h: {ssh_host: s, df_checkout_path: /d, waived: {memory: '   '}, projects: {}}
+        """,
+    'waived_reason_multiline': """\
+        hosts:
+          h: {ssh_host: s, df_checkout_path: /d, waived: {memory: "first\\nsecond"}, projects: {}}
+        """,
+    'waived_reason_not_a_string': """\
+        hosts:
+          h: {ssh_host: s, df_checkout_path: /d, waived: {memory: true}, projects: {}}
+        """,
+    'waived_not_a_mapping': """\
+        hosts:
+          h: {ssh_host: s, df_checkout_path: /d, waived: [memory], projects: {}}
         """,
 }
 

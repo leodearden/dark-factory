@@ -3,7 +3,9 @@
 
 Observes the workstation and, over the dispatcher's own ssh options, the host,
 then prints one row per verify_host_contract.REQUIREMENTS entry: requirement,
-verdict (ok | fail | warn), observed, needed.
+verdict (ok | fail | warn | waived), observed, needed.
+A waived row is a failing row the roster records as a ruled exception for this
+host (its `waived` map); it prints its reason and does not fail the check.
 
 Usage: check_verify_host.py HOST [--roster FILE] [--json]
 Exit 0 iff no row fails; 1 when one does; 2 on a usage or roster error.
@@ -82,19 +84,27 @@ def observe(spec: contract.HostSpec, ssh_bin: str) -> contract.Observation:
     return contract.Observation(network=network, host=host, unobserved_reason=reason)
 
 
-def evaluate(spec: contract.HostSpec, observation: contract.Observation, reference: EnvironmentFacts) -> list[dict[str, str]]:
-    return [
-        {'requirement': row.id, **asdict(row.evaluate(observation, reference, spec))}
-        for row in contract.REQUIREMENTS
-    ]
+Row = tuple[str, contract.Verdict]
 
 
-def _table(rows: list[dict[str, str]]) -> str:
-    width = max(len(row['requirement']) for row in rows)
+def evaluate(spec: contract.HostSpec, observation: contract.Observation, reference: EnvironmentFacts) -> list[Row]:
+    return [(row.id, row.evaluate(observation, reference, spec)) for row in contract.REQUIREMENTS]
+
+
+def _json(host_name: str, rows: list[Row]) -> str:
+    report_rows = [{'requirement': requirement, **asdict(verdict)} for requirement, verdict in rows]
+    return json.dumps({'host': host_name, 'rows': report_rows}, indent=2)
+
+
+def _table_line(requirement: str, verdict: contract.Verdict, width: int) -> str:
+    line = f'{requirement:<{width}}  {verdict.verdict:<7}  {verdict.observed}  [{verdict.needed}]'
+    return line if verdict.waiver_reason is None else f'{line}  (waived: {verdict.waiver_reason})'
+
+
+def _table(rows: list[Row]) -> str:
+    width = max(len(requirement) for requirement, _ in rows)
     lines = [f'{"requirement":<{width}}  verdict  observed  [needed]']
-    lines += [
-        f'{row["requirement"]:<{width}}  {row["verdict"]:<7}  {row["observed"]}  [{row["needed"]}]' for row in rows
-    ]
+    lines += [_table_line(requirement, verdict, width) for requirement, verdict in rows]
     return '\n'.join(lines)
 
 
@@ -118,8 +128,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     ssh_bin = os.environ.get(contract.SSH_BIN_ENV, contract.DEFAULT_SSH_BIN)
     rows = evaluate(spec, observe(spec, ssh_bin), verify_host_observe.observe_environment())
-    print(json.dumps({'host': spec.name, 'rows': rows}, indent=2) if args.json else _table(rows))
-    return 1 if any(row['verdict'] == 'fail' for row in rows) else 0
+    print(_json(spec.name, rows) if args.json else _table(rows))
+    return 1 if any(verdict.verdict == 'fail' for _, verdict in rows) else 0
 
 
 if __name__ == '__main__':

@@ -534,6 +534,21 @@ unknown key, a duplicated key or an empty document rather than reading fewer
 hosts. Anchors and merge keys (`<<: *anchor`) work as in plain YAML, so hosts
 can share a project block and override single keys.
 
+**A host may waive a requirement it is ruled exempt from.** Its optional
+`waived` map takes a requirement id to a one-line reason citing the ruling
+(who ruled, when, and where it is recorded). The parser refuses a blank or
+multi-line reason at every load, an orchestrator start included.
+`check_verify_host.py` and the provisioning script's render refuse an id that
+names no contract requirement. The checker then reports that row's `fail` as
+`waived`, with the reason and what it observed. A waiver never turns an `ok`
+or a `warn` into `waived`, never hides another row's `fail`, and never covers
+a row whose host went unobserved: that row still fails.
+
+Add `waived` to the roster only once every orchestrator on this workstation
+runs a commit whose parser knows the key. An older one refuses the whole
+roster, so its next start or reload fails.
+`scripts/orchestrator-watchdog.py --report` shows which commit each runs.
+
 **The orchestrator reads it at start.** Each orchestrator takes its own
 project's hosts, keyed on `fused_memory.project_id`, as its runner list
 (`orchestrator/src/orchestrator/config.py::load_config`):
@@ -694,8 +709,10 @@ scripts/deploy/check_verify_host.py <host> [--roster FILE] [--json]
 It observes this workstation (the reference a host is held to: time zone,
 locale, uv and node versions) and then the host, over the dispatcher's own
 ssh options, and prints one row per contract requirement: `requirement`,
-`verdict` (`ok`, `fail` or `warn`), `observed` and `needed`. It exits 0 iff
-no row fails, 1 when one does, and 2 on a usage or roster error. Its
+`verdict` (`ok`, `fail`, `warn` or `waived`), `observed` and `needed`. A
+`waived` row failed a requirement the host's roster entry waives, and does not
+fail the check. It exits 0 iff no row fails, 1 when one does, and 2 on a usage
+or roster error. Its
 `network` row is `RemoteRunner.health()`'s `ssh <host> true` under the same
 options, so it fails fast on an unreachable host where a hand-run ssh
 without `ConnectTimeout`/`ServerAlive*` would hang. Its `wrapper` row runs
