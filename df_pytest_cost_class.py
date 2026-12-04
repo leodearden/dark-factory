@@ -139,26 +139,35 @@ def _shell_script(argv: Sequence[str]) -> str | None:
     """The SCRIPT a ``<shell> [options] -c SCRIPT`` argv runs; None for any other argv.
 
     ``-c`` may sit in a short-option cluster (``-lc``, ``-ec``), and a cluster
-    ending in ``o`` or ``O`` takes the next argument as its value.
+    ending in ``o`` or ``O`` takes the next argument as its value. A shell left
+    in noexec mode (``-n``, ``-o noexec``) only parses SCRIPT, so it runs none.
     """
     if os.path.basename(argv[0]) not in _SHELLS:
         return None
-    command_mode = False
+    command_mode = noexec = False
+    script = None
     arguments = iter(argv[1:])
     for argument in arguments:
         if argument == '--':
-            return next(arguments, None) if command_mode else None
+            script = next(arguments, None)
+            break
         if argument in _SHELL_LONG_OPTIONS_WITH_A_VALUE:
             next(arguments, None)
         elif argument.startswith('--'):
             continue
         elif len(argument) > 1 and argument[0] in '-+':
-            command_mode = command_mode or (argument[0] == '-' and 'c' in argument[1:])
+            enabled = argument[0] == '-'
+            command_mode = command_mode or (enabled and 'c' in argument[1:])
+            if 'n' in argument[1:]:
+                noexec = enabled
             if argument[-1] in 'oO':
-                next(arguments, None)
+                value = next(arguments, None)
+                if argument[-1] == 'o' and value == 'noexec':
+                    noexec = enabled
         else:
-            return argument if command_mode else None
-    return None
+            script = argument
+            break
+    return script if command_mode and not noexec else None
 
 
 def _shell_commands(argv: Sequence[str]) -> list[list[str]]:

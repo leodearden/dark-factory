@@ -237,6 +237,26 @@ class TestClassifySpawn:
     def test_a_shell_running_a_script_file_reads_no_script(self, argv: list[str], roots: dict[str, Path]) -> None:
         assert _spawn(argv, roots) is CostClass.MEDIUM
 
+    @pytest.mark.parametrize('argv', [
+        ['/usr/bin/bash', '-n', '-c', 'cd a && uv run pytest tests/ -n 4'],
+        ['bash', '-nc', 'pytest -k "a && b" tests/'],
+        ['sh', '-cn', 'npx pyright'],
+        ['bash', '-o', 'noexec', '-c', 'uv run x'],
+        ['bash', '-n', '-c', '--', 'pytest'],
+    ])
+    def test_a_shell_that_only_parses_its_script_runs_none_of_it(
+        self, argv: list[str], roots: dict[str, Path],
+    ) -> None:
+        assert _spawn(argv, roots) is CostClass.MEDIUM
+
+    @pytest.mark.parametrize('argv', [
+        ['bash', '-n', '+n', '-c', 'uv run x'],
+        ['bash', '-o', 'noexec', '+o', 'noexec', '-c', 'uv run x'],
+        ['bash', '-O', 'noexec', '-c', 'uv run x'],
+    ])
+    def test_a_shell_whose_noexec_is_cleared_runs_its_script(self, argv: list[str], roots: dict[str, Path]) -> None:
+        assert _spawn(argv, roots) is CostClass.LARGE
+
     def test_a_relative_program_path_resolves_against_the_spawn_cwd(self, roots: dict[str, Path]) -> None:
         bin_dir = roots['repo'] / 'node_modules' / '.bin'
         bin_dir.mkdir(parents=True)
