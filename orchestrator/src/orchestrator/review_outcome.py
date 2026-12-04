@@ -1,6 +1,7 @@
-"""The payload of one ``review_completed`` event: counts of a decided review, never issue text.
+"""Counts of a decided review, never issue text: the ``review_completed`` payload and the
+per-round tally.
 
-Its consumer is a client-facing feed (``plans/client-feed-prd.md`` §4 decision 16), so
+The payload's consumer is a client-facing feed (``plans/client-feed-prd.md`` §4 decision 16), so
 descriptions, locations, fixes and reviewer names stay out of it.
 """
 
@@ -8,14 +9,25 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 from shared.defects import issue_kind_of
 
 from orchestrator.artifacts import ReviewAggregation
 
-__all__ = ['UNSPECIFIED', 'review_completed_payload']
+__all__ = ['UNSPECIFIED', 'ReviewRoundCounts', 'review_completed_payload']
 
 UNSPECIFIED = 'unspecified'
+
+
+@dataclass(frozen=True, slots=True)
+class ReviewRoundCounts:
+    blocking: int
+    suggestions: int
+
+    @classmethod
+    def of(cls, reviews: ReviewAggregation) -> ReviewRoundCounts:
+        return cls(blocking=len(reviews.blocking_issues), suggestions=len(reviews.suggestions))
 
 
 def review_completed_payload(cycle: int, reviews: ReviewAggregation) -> dict[str, object]:

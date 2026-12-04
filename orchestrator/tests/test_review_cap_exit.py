@@ -42,13 +42,19 @@ def _make_cap_workflow(
     escalation_queue: EscalationQueue | MagicMock | None = None,
     mcp_url: str = 'http://mcp.invalid:8002',
 ) -> TaskWorkflow:
-    """A workflow whose next blocking review reaches the review-cycle cap."""
+    """A workflow whose next blocking review reaches the review-cycle cap.
+
+    Without *escalation_queue* it gets a real one: only a workflow with a queue takes the
+    escalation exit.
+    """
     wf = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', task_id=TASK_ID).wf
     wf.config.max_review_cycles = 1
     wf.config.max_amendment_rounds = max_amendment_rounds
     wf.config.suppress_resettled_review_suggestions = True
     wf.config.models.reviewer = 'sonnet'
-    wf.escalation_queue = escalation_queue
+    wf.escalation_queue = (
+        EscalationQueue(tmp_path / 'esc') if escalation_queue is None else escalation_queue
+    )
     mcp = MagicMock()
     mcp.url = mcp_url
     wf.mcp = mcp

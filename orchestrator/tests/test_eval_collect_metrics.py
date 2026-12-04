@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ import pytest
 from _campaign_gate_helpers import eval_base_config
 from _eval_diff_repo import repo_with_commit
 from _eval_workflow_cell import executor_task, stub_workflow_cell
+from _review_fixtures import review_aggregation, review_issue
 from _zcode_fixture import refused_stderr
 from shared.cli_invoke import AgentResult, SubprocessResult
 from shared.vllm_bridge_route import BridgeSettings
@@ -24,6 +26,7 @@ from orchestrator.evals.metrics import EndpointKind, EvalMetrics, RoleUnderTest,
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import collect_metrics
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.review_outcome import ReviewRoundCounts
 from orchestrator.routing import DispatchedRoute, RoutingDecision
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import FailedInvocation
@@ -45,6 +48,8 @@ def _workflow() -> MagicMock:
     wf.metrics.dispatched_routes = []
     wf.metrics.bridge_settings = None
     wf.metrics.failed_invocations = ()
+    wf.metrics.review_rounds = ()
+    wf.metrics.amendment_rounds = 0
     wf.config.models = ModelsConfig()
     wf.config.env_overrides = {}
     wf.config.max_execute_iterations = 20
@@ -397,6 +402,92 @@ class TestCollectMetricsRecordsDispatchedModels:
 
 
 @pytest.mark.asyncio
+class TestCollectMetricsRecordsReviewRounds:
+    """collect_metrics persists every decided review round and the amendment count, while
+    review_blocking_issues / review_suggestions keep their final-round meaning (task 9921)."""
+
+    async def _blocked_then_passed(self, tmp_path: Path) -> EvalMetrics:
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+        wf = _workflow()
+        wf.config.prices = {}
+        wf.metrics.review_rounds = (ReviewRoundCounts(1, 7), ReviewRoundCounts(0, 7))
+        wf.metrics.amendment_rounds = 1
+        wf.artifacts.aggregate_reviews.return_value = review_aggregation(
+            [], [review_issue(f's{i}') for i in range(7)],
+        )
+        return await _collect(repo, base, workflow=wf)
+
+    async def test_a_blocked_round_stays_on_the_record_after_a_later_pass(
+        self, tmp_path: Path,
+    ) -> None:
+        m = await self._blocked_then_passed(tmp_path)
+
+        assert m.review_rounds == [
+            {'blocking': 1, 'suggestions': 7}, {'blocking': 0, 'suggestions': 7},
+        ]
+        assert m.amendment_rounds == 1
+        assert m.review_blocking_issues == 0
+        assert m.review_suggestions == 7
+
+    async def test_the_round_fields_survive_a_json_round_trip(self, tmp_path: Path) -> None:
+        m = await self._blocked_then_passed(tmp_path)
+
+        restored = EvalMetrics.from_dict(json.loads(json.dumps(m.to_dict())))
+
+        assert restored.review_rounds == m.review_rounds
+        assert restored.amendment_rounds == m.amendment_rounds
+
+
+def test_unrecorded_review_rounds_and_amendments_read_none() -> None:
+    m = EvalMetrics()
+
+    assert m.review_rounds is None
+    assert m.amendment_rounds is None
+
+
+@pytest.mark.asyncio
+class TestFailedCollectionKeepsItsReviewRounds:
+    """A cell whose metric collection raised still persists its review rounds (task 9921)."""
+
+    async def test_a_cell_whose_collection_raised_still_records_its_review_rounds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch,
+            review_rounds=(ReviewRoundCounts(1, 2), ReviewRoundCounts(0, 2)),
+            amendment_rounds=1,
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.review_rounds == [
+            {'blocking': 1, 'suggestions': 2}, {'blocking': 0, 'suggestions': 2},
+        ]
+        assert m.amendment_rounds == 1
+
+    async def test_an_unreadable_review_round_record_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, review_rounds=object(), amendment_rounds=1,
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.review_rounds is None
+        assert m.amendment_rounds is None
+
+    async def test_an_unreadable_amendment_count_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, review_rounds=(ReviewRoundCounts(1, 2),), amendment_rounds=object(),
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.review_rounds is None
+        assert m.amendment_rounds is None
+
+
+@pytest.mark.asyncio
 class TestBridgeConfoundIsRecorded:
     """What shared.vllm_bridge did to a cell's claude calls reaches its EvalResult (task 9969)."""
 
@@ -464,6 +555,7 @@ async def _raising_collect(
 async def _failed_collection_cell(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     *, bridge_settings: object = None, failed_invocations: object = (),
+    review_rounds: object = (), amendment_rounds: object = 0,
 ) -> EvalResult:
     """The persisted cell of a run whose workflow holds these records and whose metric collection raised."""
     workflow = MagicMock()
@@ -475,6 +567,8 @@ async def _failed_collection_cell(
     workflow.metrics.dispatched_routes = []
     workflow.metrics.bridge_settings = bridge_settings
     workflow.metrics.failed_invocations = failed_invocations
+    workflow.metrics.review_rounds = review_rounds
+    workflow.metrics.amendment_rounds = amendment_rounds
     stub_workflow_cell(monkeypatch, executor_task(tmp_path), workflow, collect=_raising_collect)
     store = ResultStore(tmp_path / 'results')
 

@@ -80,6 +80,7 @@ from .metrics import (
     DispatchRecord,
     EndpointKind,
     EvalMetrics,
+    ReviewRoundStamps,
     RoleUnderTest,
     TaintStamps,
     bridge_stamps,
@@ -91,6 +92,8 @@ from .metrics import (
     off_pin_roles,
     reached_done,
     resolve_cost_usd,
+    review_round_records,
+    review_round_stamps,
     workflow_taint_stamps,
 )
 from .profile import apply_eval_profile
@@ -807,6 +810,7 @@ async def _cell_metrics(
             'dispatched_models': _dispatched_models_or_none(workflow),
             **_bridge_stamps_or_unrecorded(workflow),
             **_taint_stamps_or_unrecorded(workflow),
+            **_review_rounds_or_unrecorded(workflow),
         }
     return metrics.to_dict()
 
@@ -835,6 +839,15 @@ def _taint_stamps_or_unrecorded(workflow: TaskWorkflow) -> TaintStamps | dict[st
         return workflow_taint_stamps(workflow.metrics.failed_invocations)
     except Exception as e:
         logger.warning(f'Failed-invocation record unreadable: {e}')
+        return {}
+
+
+def _review_rounds_or_unrecorded(workflow: TaskWorkflow) -> ReviewRoundStamps | dict[str, Any]:
+    """The workflow's review rounds and amendment count, or neither (not recorded) when reading them raised."""
+    try:
+        return review_round_stamps(workflow.metrics.review_rounds, workflow.metrics.amendment_rounds)
+    except Exception as e:
+        logger.warning(f'Review-round record unreadable: {e}')
         return {}
 
 
@@ -932,6 +945,8 @@ async def collect_metrics(
         cache_create_tokens=wf_metrics.total_cache_create_tokens,
         review_blocking_issues=blocking_issues,
         review_suggestions=suggestions,
+        review_rounds=review_round_records(wf_metrics.review_rounds),
+        amendment_rounds=wf_metrics.amendment_rounds,
         lines_changed=lines_changed,
         files_changed=files_changed,
         tokens_per_second=round(tps, 2),

@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _review_loop_harness import review_loop_workflow
+from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import ReviewAggregation
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
@@ -223,6 +224,7 @@ class TestVerdictRecording:
                 reviews={'analyst': {}},
             )
         )
+        wf.escalation_queue = EscalationQueue(tmp_path / 'esc')
         wf._escalate_review_issues = MagicMock()
 
         outcome = await wf._execute_verify_review_loop()
@@ -316,6 +318,7 @@ class TestLifetimeCounters:
                 reviews={'analyst': {}},
             )
         )
+        wf.escalation_queue = EscalationQueue(tmp_path / 'esc')
         wf._escalate_review_issues = MagicMock()
 
         outcome = await wf._execute_verify_review_loop()
