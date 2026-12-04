@@ -34,8 +34,9 @@ RECORD_ENV = 'DF_VERIFY_CACHE_RECORD'
 RECORD_DIR_ENV = 'DF_VERIFY_CACHE_RECORD_DIR'
 ENFORCE_ENV = 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE'
 ROLE_ENV = 'DF_VERIFY_ROLE'
+COVERAGE_ENV = 'COVERAGE_PROCESS_START'
 REPO_STATE_MARKER = 'repo_state'
-SHARD_FORMAT = 1
+SHARD_FORMAT = 2
 REPO_ROOT = Path(__file__).resolve().parent
 
 #: The plugin's own environment contract, hidden from every test so its child
@@ -379,6 +380,8 @@ def shard_document(
     return {
         'format': SHARD_FORMAT,
         'session_reads': list(session_reads),
+        'import_time': [],
+        'session_unkeyable': [],
         'tests': [
             {
                 'nodeid': record.nodeid,

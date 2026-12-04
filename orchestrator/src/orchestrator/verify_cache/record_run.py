@@ -25,10 +25,12 @@ from orchestrator.verify_cache.audit_run import (
     unlinked,
 )
 from orchestrator.verify_cache.recording import (
+    COVERAGE_ENV,
     RECORD_DIR_ENV,
     RECORD_ENV,
     RecordingError,
     RecordOutcome,
+    coverage_rc,
     read_shards,
     record_module,
 )
@@ -103,13 +105,24 @@ async def _record_module(
     if mc.verify_cache == 'never':
         return _ModuleReport((f'# {mc.prefix}: not recorded: verify_cache never',))
     record_dir = (log_dir / 'record' / mc.prefix.replace('/', '--')).absolute()
-    env = {**module_env_overlay(config, mc), RECORD_ENV: '1', RECORD_DIR_ENV: str(record_dir)}
+    rc_path = await asyncio.to_thread(_write_coverage_rc, recorded.path, record_dir)
+    env = {
+        **module_env_overlay(config, mc), RECORD_ENV: '1', RECORD_DIR_ENV: str(record_dir), COVERAGE_ENV: str(rc_path),
+    }
     run = await run_module(recorded.path, mc, env, module_timeout(config, mc) * RECORD_TIMEOUT_FACTOR, log_dir)
     if not run.completed:
         return _failed(mc.prefix, f'ended={run.ended} rc={run.returncode} log={run.log_path}', tail_lines(run))
     if run.returncode != 0:
         return _ModuleReport((f'# {mc.prefix}: not recorded: its session ended red (rc={run.returncode})',))
     return await _ingest(recorded, mc.prefix, record_dir, registry)
+
+
+def _write_coverage_rc(tree: Path, record_dir: Path) -> Path:
+    """The module's coverage rc, written into *record_dir*; its data goes to the dir's ``coverage``."""
+    rc_path = record_dir / 'coverage.rc'
+    record_dir.mkdir(parents=True, exist_ok=True)
+    rc_path.write_text(coverage_rc(tree, record_dir / 'coverage'), encoding='utf-8')
+    return rc_path
 
 
 async def _ingest(recorded: _RecordedTree, module: str, record_dir: Path, registry: Registry) -> _ModuleReport:

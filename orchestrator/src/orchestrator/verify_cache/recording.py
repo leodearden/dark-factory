@@ -27,7 +27,8 @@ from orchestrator.verify_cache.wire import typed_field, wire_fields
 #: package; test_verify_cache_recording.py::TestContract pins their equality.
 RECORD_ENV = 'DF_VERIFY_CACHE_RECORD'
 RECORD_DIR_ENV = 'DF_VERIFY_CACHE_RECORD_DIR'
-SHARD_FORMAT = 1
+COVERAGE_ENV = 'COVERAGE_PROCESS_START'
+SHARD_FORMAT = 2
 
 #: A recording older than this is re-earned, never keyed.
 RECORDING_MAX_AGE = timedelta(days=30)
@@ -36,7 +37,7 @@ Outcome = Literal['passed', 'failed', 'skipped']
 OUTCOMES: tuple[Outcome, ...] = get_args(Outcome)
 
 _SHARD_GLOB = 'shard-*.json'
-_SHARD_FIELDS = frozenset({'format', 'session_reads', 'tests'})
+_SHARD_FIELDS = frozenset({'format', 'session_reads', 'import_time', 'session_unkeyable', 'tests'})
 _TEST_FIELDS = frozenset({
     'nodeid', 'test_file', 'conftests', 'covered', 'reads', 'unkeyable', 'repo_state', 'outcome',
 })
@@ -50,7 +51,8 @@ class RecordingError(RuntimeError):
 class TestObservation:
     """What the plugin saw one test do: its file and conftest chain, the
     repository files it covered and read (its shard's session reads among
-    them), its unkeyable accesses, its repo_state marker and its outcome."""
+    them), its unkeyable accesses (its shard's among them), its repo_state
+    marker, its outcome, and the repository modules its session imported."""
 
     nodeid: str
     test_file: str
@@ -60,6 +62,7 @@ class TestObservation:
     unkeyable: tuple[str, ...]
     repo_state: bool
     outcome: Outcome
+    import_time: tuple[str, ...]
 
     def __post_init__(self) -> None:
         if '::' not in self.nodeid:
@@ -165,6 +168,22 @@ async def record_module(
     return RecordOutcome(written, tuple(refusals))
 
 
+def coverage_rc(tree: Path, data_dir: Path) -> str:
+    """The coverage rc a recorded session runs under: named by COVERAGE_ENV, it
+    makes coverage's installed ``a1_coverage.pth`` start ctrace coverage of
+    *tree* at interpreter startup in every Python process of the session,
+    each writing its own data file under *data_dir*."""
+    return '\n'.join((
+        '[run]',
+        'core = ctrace',
+        f'include = {tree}/*',
+        f'omit = {tree}/.venv/*',
+        f'data_file = {data_dir}/.coverage',
+        'parallel = true',
+        '',
+    ))
+
+
 def liveness(recording: TestRecording, toolchain: ToolchainFingerprint, now: datetime) -> RecordingLiveness:
     """*recording*'s inputs while it is at most RECORDING_MAX_AGE old and was
     recorded under *toolchain*'s interpreter and uv.lock blob."""
@@ -184,14 +203,24 @@ def _shard_observations(raw: object, where: str) -> tuple[TestObservation, ...]:
     if type(shard_format) is not int or shard_format != SHARD_FORMAT:
         raise ValueError(f'{where}.format is {shard_format!r}; this reader reads format {SHARD_FORMAT}')
     fields = wire_fields(raw, _SHARD_FIELDS, where)
-    session_reads = _strings(fields, 'session_reads', where)
-    tests = typed_field(fields, 'tests', list, where)
-    return tuple(
-        _observation(test, session_reads, f'{where}.tests[{index}]') for index, test in enumerate(tests)
+    session = _SessionFields(
+        reads=_strings(fields, 'session_reads', where),
+        import_time=tuple(sorted(set(_strings(fields, 'import_time', where)))),
+        unkeyable=_strings(fields, 'session_unkeyable', where),
     )
+    tests = typed_field(fields, 'tests', list, where)
+    return tuple(_observation(test, session, f'{where}.tests[{index}]') for index, test in enumerate(tests))
 
 
-def _observation(raw: object, session_reads: tuple[str, ...], where: str) -> TestObservation:
+class _SessionFields(NamedTuple):
+    """What a shard says of its whole session, shared by each of its tests."""
+
+    reads: tuple[str, ...]
+    import_time: tuple[str, ...]
+    unkeyable: tuple[str, ...]
+
+
+def _observation(raw: object, session: _SessionFields, where: str) -> TestObservation:
     fields = wire_fields(raw, _TEST_FIELDS, where)
     outcome = typed_field(fields, 'outcome', str, where)
     if not _is_outcome(outcome):
@@ -201,10 +230,11 @@ def _observation(raw: object, session_reads: tuple[str, ...], where: str) -> Tes
         test_file=typed_field(fields, 'test_file', str, where),
         conftests=_strings(fields, 'conftests', where),
         covered=_strings(fields, 'covered', where),
-        reads=tuple(sorted({*_strings(fields, 'reads', where), *session_reads})),
-        unkeyable=_strings(fields, 'unkeyable', where),
+        reads=tuple(sorted({*_strings(fields, 'reads', where), *session.reads})),
+        unkeyable=tuple(sorted({*_strings(fields, 'unkeyable', where), *session.unkeyable})),
         repo_state=typed_field(fields, 'repo_state', bool, where),
         outcome=outcome,
+        import_time=session.import_time,
     )
 
 
@@ -252,6 +282,7 @@ def _recording(
     recorded_at: datetime,
 ) -> TestRecording:
     pinned = observation.pinned
+    keyed_by_oid = {*pinned, *observation.covered, *observation.reads}
     return TestRecording(
         module=module,
         nodeid=observation.nodeid,
@@ -259,7 +290,7 @@ def _recording(
             test_file=(observation.test_file, present[observation.test_file]),
             conftest_chain=tuple((path, present[path]) for path in observation.conftests),
             reads=tuple(sorted({*observation.covered, *observation.reads}.difference(pinned))),
-            import_time=(),
+            import_time=tuple(sorted(set(observation.import_time) - keyed_by_oid)),
         ),
         interpreter=environment.interpreter,
         uv_lock_blob=environment.uv_lock_blob,
