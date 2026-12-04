@@ -195,6 +195,19 @@ class TestRunRecord:
         assert any(line.startswith('# beta: not recorded') for line in lines), lines
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(('rc', 'why'), [(3, 'internal error'), (4, 'usage error')])
+    async def test_a_session_the_plugin_broke_fails_the_run_rather_than_reading_as_red(self, tree, capsys, rc, why):
+        tree.module('alpha', output=f'INTERNALERROR> {why}\n', rc=rc)
+
+        run_rc, lines = await _record(tree, capsys)
+
+        assert run_rc == 1, lines
+        assert f'rc={rc}' in _failure_line(lines, 'alpha'), lines
+        assert _tail_under(lines, 'alpha') == [f'{_QUOTED}INTERNALERROR> {why}'], lines
+        assert not any(line.startswith('# alpha: not recorded') for line in lines), lines
+        assert await tree.recorded('beta') == {f'{_TEST_FILES["beta"]}::test_one'}
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(('shard', 'why'), [
         (None, 'recorded no test'),
         ('{"format": 1,', 'shard-main-'),

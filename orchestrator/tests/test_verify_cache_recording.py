@@ -447,6 +447,7 @@ def round_trip(tmp_path_factory: pytest.TempPathFactory) -> _RoundTrip:
     return _round_trip(tmp_path_factory.mktemp('round-trip'), RECORD_FIXTURE_FILES, {
         'code': {'pkg/a.py': 'def f():\n    return 1  # edited\n'},
         'data': {'plans/x.yaml': 'x: 2\n'},
+        'source': {'pkg/src.py': RECORD_FIXTURE_FILES['pkg/src.py'].replace('return 3', 'return 3  # edited')},
         'test': {RECORD_FIXTURE_TEST_FILE: RECORD_FIXTURE_FILES[RECORD_FIXTURE_TEST_FILE] + '\n# edited\n'},
     })
 
@@ -474,7 +475,7 @@ class TestRoundTrip:
     async def test_the_green_unmarked_keyable_tests_key_at_their_recorded_tree(self, round_trip, store):
         keyed = await _keys_at(round_trip, store, 'base')
 
-        assert set(keyed) == {f'{_T}1', f'{_T}2'}
+        assert set(keyed) == {f'{_T}1', f'{_T}2', f'{_T}6'}
         assert None not in keyed.values()
 
     @pytest.mark.asyncio
@@ -503,6 +504,14 @@ class TestRoundTrip:
         after = await _keys_at(round_trip, store, 'data')
 
         assert after[f'{_T}2'] != before[f'{_T}2']
+        assert after[f'{_T}1'] == before[f'{_T}1']
+
+    @pytest.mark.asyncio
+    async def test_an_edit_to_a_body_one_test_read_the_source_of_moves_its_key(self, round_trip, store):
+        before = await _keys_at(round_trip, store, 'data')
+        after = await _keys_at(round_trip, store, 'source')
+
+        assert after[f'{_T}6'] != before[f'{_T}6']
         assert after[f'{_T}1'] == before[f'{_T}1']
 
 

@@ -122,9 +122,11 @@ RECORD_FIXTURE_FILES = {
     'pkg/__init__.py': '',
     'pkg/a.py': 'def f():\n    return 1\n',
     'pkg/b.py': 'def g():\n    return 2\n',
+    'pkg/src.py': 'class K:\n    def m(self):\n        return 3\n',
     'plans/x.yaml': 'x: 1\n',
     'tests/conftest.py': _TESTS_CONFTEST,
     'tests/test_x.py': '''\
+import inspect
 import subprocess
 from pathlib import Path
 
@@ -132,6 +134,7 @@ import pytest
 
 import pkg.a
 import pkg.b
+import pkg.src
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -157,6 +160,10 @@ def test_t4():
 @pytest.mark.skip(reason='fixture')
 def test_t5():
     pass
+
+
+def test_t6():
+    assert 'return 3' in inspect.getsource(pkg.src.K.m)
 ''',
 }
 RECORD_FIXTURE_TEST_FILE = 'tests/test_x.py'

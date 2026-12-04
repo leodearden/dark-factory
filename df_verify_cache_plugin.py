@@ -16,6 +16,7 @@ import inspect
 import io
 import ipaddress
 import json
+import linecache
 import os
 import pathlib
 import socket
@@ -231,10 +232,16 @@ class _VerifyCachePlugin:
         self._environment_roots = _environment_roots()
         self._origins = _OriginIndex(self._environment_roots)
         self._bound: set[int] = set()
+        self._tracked: frozenset[str] = frozenset()
         self._scope: ObservationScope | None = None
         self._observation: _ItemObservation | None = None
         self._collection = _ItemObservation()
         self._recorder = None if modes.record_dir is None else _Recorder(modes.record_dir, self._environment_roots)
+
+    def pytest_sessionstart(self, session: pytest.Session) -> None:
+        """Read the tracked paths before any test, so a git failure ends the
+        session as a usage error rather than erroring every test's setup."""
+        self._tracked = _tracked_paths(REPO_ROOT)
 
     @pytest.fixture(scope='session', autouse=True)
     def _df_verify_cache_scope(self, tmp_path_factory: pytest.TempPathFactory) -> ObservationScope:
@@ -243,7 +250,7 @@ class _VerifyCachePlugin:
             test_tmp=tmp_path_factory.getbasetemp(),
             system_tmp=Path(tempfile.gettempdir()),
             environment_roots=self._environment_roots,
-            tracked=_tracked_paths(REPO_ROOT),
+            tracked=self._tracked,
         )
         return self._scope
 
@@ -794,6 +801,18 @@ def _observed_os_open(original: Callable[..., Any], plugin: _VerifyCachePlugin) 
     return observed_os_open
 
 
+def _observed_getlines(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    """linecache reads source through tokenize's own captured ``open``, or from
+    its cache with no open at all, so ``inspect.getsource`` of a body the test
+    never calls is seen here, where every source read lands."""
+    @functools.wraps(original)
+    def observed_getlines(filename: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(filename, str) and os.path.isabs(filename) and os.path.exists(filename):
+            plugin.note_read(sys._getframe(1), filename)
+        return original(filename, *args, **kwargs)
+    return observed_getlines
+
+
 def _observed_popen_init(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
     signature = inspect.signature(original)
 
@@ -833,6 +852,7 @@ _PATCHES: tuple[tuple[object, str, Callable[[Any, _VerifyCachePlugin], Callable[
     (io, 'open', _observed_open),
     (pathlib.Path, 'open', _observed_path_open),
     (os, 'open', _observed_os_open),
+    (linecache, 'getlines', _observed_getlines),
     (subprocess.Popen, '__init__', _observed_popen_init),
     (socket.socket, 'connect', _observed_connect),
     (socket.socket, 'connect_ex', _observed_connect),

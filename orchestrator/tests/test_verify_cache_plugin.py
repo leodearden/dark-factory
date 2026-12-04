@@ -331,7 +331,7 @@ class TestEnforcement:
 
 
 _T = 'tests/test_x.py::test_t'
-_RECORD_NODEIDS = {f'{_T}{n}' for n in range(1, 6)}
+_RECORD_NODEIDS = {f'{_T}{n}' for n in range(1, 7)}
 
 #: A test that re-runs its own node in a pytest child inheriting os.environ,
 #: as fused-memory/tests/test_worker_id_fixture.py does; the child prints
@@ -412,6 +412,13 @@ class TestRecordMode:
     def test_a_tracked_read_is_recorded(self, recorded):
         assert 'plans/x.yaml' in recorded.tests('serial')[f'{_T}2']['reads']
 
+    def test_the_source_of_a_body_the_test_never_called_is_recorded_as_read(self, recorded):
+        tests = recorded.tests('serial')
+
+        assert 'pkg/src.py' in tests[f'{_T}6']['reads']
+        assert 'pkg/src.py' not in tests[f'{_T}6']['covered']
+        assert 'pkg/src.py' not in tests[f'{_T}1']['reads']
+
     def test_a_subprocess_in_the_repo_is_recorded_unkeyable_but_not_enforced(self, recorded):
         t3 = recorded.tests('serial')[f'{_T}3']
 
@@ -463,6 +470,15 @@ class TestRecordMode:
 
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert 'sysmon' in done.stderr and 'ctrace' in done.stderr
+
+    def test_a_tree_git_cannot_list_ends_the_session_as_a_usage_error_not_a_red(self, tmp_path):
+        repo = PluginRepo.create(tmp_path / 'repo', RECORD_FIXTURE_FILES)
+        (repo.root / '.git').rename(tmp_path / 'git-away')
+
+        done = repo.run(record_env(repo, tmp_path / 'record'))
+
+        assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
+        assert 'ls-files' in done.stderr
 
     def test_recording_without_a_record_dir_is_a_usage_error_naming_it(self, recorded):
         done = recorded.repo.run({plugin.RECORD_ENV: '1'})
