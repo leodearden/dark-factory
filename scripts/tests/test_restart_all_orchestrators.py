@@ -2993,11 +2993,10 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     ], f"every unit, after the ceiling too, must hold its own request at its restart. {context}"
 
 
-def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path):
-    """The ceiling can expire while no verify is awaited: here during UNIT_R's
-    busy defer (an unacknowledged request, whose busy grace the ceiling
-    does not cut). UNIT_S then announces it on entry, still gets its request,
-    and is force-restarted at its first acknowledged poll."""
+def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
+    tmp_path, *, spawn_latency_secs=None,
+) -> tuple[float, list]:
+    """Returns how long the sweep itself ran, in seconds, and its poll ledger."""
     ceiling_secs = load_scaled_grace(3, cap_secs=WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS)
     busy_grace_secs = ceiling_secs + 2
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
@@ -3008,37 +3007,77 @@ def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_
             UNIT_SELF: _hb_drain([]),
         },
     )
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
     env["ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS"] = str(ceiling_secs)
     env["ORCH_RESTART_FORCE_FIRE_AFTER_SECS"] = str(busy_grace_secs)
 
+    started = time.monotonic()
     result = _run_script(
         bin_dir, state_path, fleet_dir, "--drain", env=env, timeout=busy_grace_secs + 30,
     )
+    sweep_secs = time.monotonic() - started
 
     polls = read_drain_poll_trace(trace_path)
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.returncode == 0, context
     out = result.stdout
-    assert f"force-restarting {UNIT_R}: mid-merge grace of {busy_grace_secs}s exceeded" in out, context
-    trips = _ceiling_trips(out)
-    assert [t["unit"] for t in trips] == [UNIT_S], (
-        f"the ceiling must be announced once, on {UNIT_S}'s entry. {context}"
+    assert polls == (
+        [("busy", UNIT_R)] * (busy_grace_secs + 1) + [("verifying", UNIT_S), ("idle", UNIT_SELF)]
+    ), (
+        f"{UNIT_R} must be polled once per second of its {busy_grace_secs}s busy grace and "
+        f"once more when it is spent: the {ceiling_secs}s ceiling expires inside that grace "
+        f"without cutting it short. {context}"
     )
-    assert int(trips[0]["elapsed"]) >= ceiling_secs, context
+    assert f"force-restarting {UNIT_R}: mid-merge grace of {busy_grace_secs}s exceeded" in out, context
+    assert _ceiling_trips(out) == [
+        {"ceiling": str(ceiling_secs), "elapsed": str(busy_grace_secs), "unit": UNIT_S},
+    ], (
+        f"the ceiling must be announced once, on {UNIT_S}'s entry, when {UNIT_R}'s "
+        f"{busy_grace_secs}s busy grace has run out. {context}"
+    )
     trip_at = out.index("sweep-wide drain verify-wait ceiling of")
     assert out.index(f"Restarting {UNIT_R}") < trip_at < out.index(
         f"requested a merge-admission drain on {UNIT_S}"
     ), context
-    assert [p for p in polls if p[1] == UNIT_S] == [("verifying", UNIT_S)], context
     assert f"force-restarting {UNIT_S}: sweep-wide drain verify-wait ceiling spent" in out, context
     assert f"awaiting in-flight merge verify on {UNIT_S}" not in out, context
-    assert [p for p in polls if p[1] == UNIT_SELF] == [("idle", UNIT_SELF)], context
     held_at_each_restart = [
         (unit, sorted(held)) for unit, held in _drain_observations(_load_state(state_path))
     ]
     assert held_at_each_restart == [
         (unit, [f"{unit}.drain.json"]) for unit in (UNIT_R, UNIT_S, UNIT_SELF)
     ], context
+    return sweep_secs, polls
+
+
+def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path):
+    """The ceiling can expire while no verify is awaited: here during UNIT_R's
+    busy defer (an unacknowledged request, whose busy grace the ceiling
+    does not cut). UNIT_S then announces it on entry, still gets its request,
+    and is force-restarted at its first acknowledged poll."""
+    _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path)
+
+
+@pytest.mark.timing(
+    reason=(
+        "interpreter-start latency is under test: a starved but progressing sweep must "
+        "reach the same ledger and must not trip the stall bound"
+    ),
+)
+def test_a_ceiling_spent_between_units_is_announced_when_every_interpreter_start_is_starved(
+    tmp_path,
+):
+    """The offline-lane red of task 12611 (pass 20261203T122250-d41eba) made
+    deterministic: the ledger must not depend on how long interpreter starts take."""
+    sweep_secs, polls = _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
+        tmp_path, spawn_latency_secs=_STARVED_SPAWN_LATENCY_SECS,
+    )
+    assert sweep_secs >= len(polls) * _STARVED_SPAWN_LATENCY_SECS, (
+        f"the sweep made {len(polls)} drain_check.py starts in {sweep_secs:.2f}s, under "
+        f"{_STARVED_SPAWN_LATENCY_SECS}s each: the latency shim did not delay the polls, "
+        "so this guard proves nothing"
+    )
 
 
 def _restart_calls(state_path):
