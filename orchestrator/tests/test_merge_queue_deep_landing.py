@@ -2485,7 +2485,7 @@ class TestHeadCancelOnAdoption:
             merge_commit=s['spec_mc'], tip=chained_head.merged_branch_tip, own=True,
         )
         chained_slot = InflightEntrySlot(InflightEntry(
-            item=chained_head, lease=None, verify_task=None,  # type: ignore[arg-type]
+            item=chained_head, lease=None, verify_task=None,
             merge_wt=chained_head.merge_wt, was_speculative=False,
         ))
         chained_slot.publish_tree(resolve_tested_tree(

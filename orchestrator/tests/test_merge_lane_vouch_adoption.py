@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -75,7 +76,7 @@ class _Scene:
 
 async def _scene(
     git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
-    chain_cap: int = 0, scripts: dict[str, VerifyScript] | None = None,
+    chain_cap: int = 0, scripts: Mapping[str | None, VerifyScript] | None = None,
 ) -> _Scene:
     git_ops = _make_git_ops(git_repo, size=2)
     db_path = tmp_path / 'vouch-adoption.db'

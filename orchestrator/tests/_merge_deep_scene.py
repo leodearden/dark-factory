@@ -779,14 +779,14 @@ class StackedFrontier:
         self,
         item: RealMergeItem,
         *,
-        verify_task: asyncio.Future[Any] | None = None,
+        verify_task: asyncio.Task[Any] | None = None,
         lease: Any = None,
         chain: ChainResult | None = None,
     ) -> InflightEntrySlot:
         """Put *item* on the deque at VERIFYING and publish its tree; the slot
         is what its verify is handed."""
         entry = InflightEntry(
-            item=item, lease=lease, verify_task=verify_task,  # type: ignore[arg-type]
+            item=item, lease=lease, verify_task=verify_task,
             merge_wt=item.merge_wt, was_speculative=item.speculative, chain=chain,
             verify_wt=VerifyWorktreeHandle(merge_wt=item.merge_wt),
         )
