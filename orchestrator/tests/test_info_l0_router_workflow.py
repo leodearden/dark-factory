@@ -406,6 +406,19 @@ def _stall_in_the_turn_after_the_scan(
 
 
 @pytest.mark.timing(reason='a loop stall past the wait deadline is the behaviour under test')
+def _stall_inside_the_scan(
+    loop: asyncio.AbstractEventLoop, settle_now: asyncio.Event, stall: float,
+) -> Callable[[], None]:
+    """Release the steward, then stall the loop inside the scan itself, before the wait has yielded."""
+
+    def release_then_stall() -> None:
+        settle_now.set()
+        time.sleep(stall)
+
+    return release_then_stall
+
+
+@pytest.mark.timing(reason='a loop stall past the wait deadline is the behaviour under test')
 async def _wait_through_a_loop_stall(
     tmp_path: Path, *, hook_for: StallHookFactory,
 ) -> tuple[TaskWorkflow, EscalationQueue, Escalation, Escalation, list[str]]:
@@ -446,6 +459,18 @@ class TestALoopStallAtTheDeadlineIsNotAGiveUp:
     ):
         workflow, queue, blocking, info, stops = await _wait_through_a_loop_stall(
             tmp_path, hook_for=_stall_in_the_turn_after_the_scan,
+        )
+
+        assert stops == []
+        assert _status(queue, info) == 'resolved'
+        assert _status(queue, blocking) == 'resolved'
+        assert workflow._steward_wait_expired is False
+
+    async def test_a_loop_stall_inside_the_waits_own_scan_still_runs_the_settle_already_due(
+        self, tmp_path: Path,
+    ):
+        workflow, queue, blocking, info, stops = await _wait_through_a_loop_stall(
+            tmp_path, hook_for=_stall_inside_the_scan,
         )
 
         assert stops == []
