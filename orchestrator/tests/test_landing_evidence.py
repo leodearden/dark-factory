@@ -28,7 +28,7 @@ from operator import attrgetter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import seed_repo
@@ -2741,13 +2741,17 @@ class TestValidateReportedLanding:
     the task's OWN declarations: ``metadata.files`` the commit's diff must
     touch, else a ``metadata.delivered_checks`` entry the commit MADE TRUE
     (the three-leg differential), else nothing to verify the claim against.
-    Only once attributed does it run the same effect-present guard CANDIDATE
-    mode does.
+    Only once attributed is the commit judged, by the patch-id contract (task
+    11477): a no-op guard on its own change, then containment on main.
     """
 
     SHA = 'c' * 40
 
-    def _ops(self, **overrides: Any) -> MagicMock:
+    def _ops(
+        self, *, net_diff_empty: bool | None = False, on_main: bool | None = True,
+        **overrides: Any,
+    ) -> MagicMock:
+        """``net_diff_empty`` / ``on_main`` stub the patch-id step's two GitOps ports."""
         kwargs: dict[str, Any] = {
             'citation': 'must-never-be-discovered',
             'is_ancestor_map': {},
@@ -2755,7 +2759,10 @@ class TestValidateReportedLanding:
             'reported_commit_files': ['pkg/a.py'],
         }
         kwargs.update(overrides)
-        return _git_ops(**kwargs)
+        git_ops = _git_ops(**kwargs)
+        git_ops.net_diff_is_empty = AsyncMock(return_value=net_diff_empty)
+        git_ops.is_ancestor_checked = AsyncMock(return_value=on_main)
+        return git_ops
 
     async def _validate(
         self, git_ops: MagicMock, *, declared_files, delivered_checks,
@@ -2823,7 +2830,7 @@ class TestValidateReportedLanding:
         git_ops.get_merge_commit_diff_files.assert_awaited_once_with(self.SHA)
         git_ops.commit_effect_present_in_main.assert_not_awaited()
 
-    async def test_declared_files_touched_and_effect_present_accepts(self) -> None:
+    async def test_declared_files_touched_and_landed_accepts(self) -> None:
         """The positive control: the commit's diff carries the declared files."""
         git_ops = self._ops(reported_commit_files=['pkg/a.py', 'pkg/b.py'])
 
@@ -2832,19 +2839,19 @@ class TestValidateReportedLanding:
         )
 
         assert verdict.accepted is True
-        assert verdict.reason is LandingReason.ok
+        assert verdict.reason is LandingReason.landed
         assert verdict.method is LandingMethod.reported_claim
         assert verdict.evidence_sha == self.SHA
         assert verdict.probe['attribution_basis'] == 'declared_files'
         assert verdict.probe['declared_files_touched'] == ['pkg/a.py']
         assert verdict.probe['effect_check_sha'] == self.SHA
-        git_ops.commit_effect_present_in_main.assert_awaited_once_with(self.SHA)
+        git_ops.net_diff_is_empty.assert_awaited_once_with(f'{self.SHA}^1', self.SHA, probe=ANY)
+        git_ops.is_ancestor_checked.assert_awaited_once_with(self.SHA, 'main')
         git_ops.find_task_citation_commit.assert_not_awaited()
 
-    async def test_attributed_but_effect_absent_rejects_like_candidate_mode(self) -> None:
-        """Attribution is necessary, not sufficient: the same effect-present
-        guard CANDIDATE mode applies still decides, divergence facts included.
-        """
+    async def test_survival_is_never_consulted(self) -> None:
+        """Line survival that would reject decides nothing: the change is
+        non-empty and on main, so it landed."""
         git_ops = self._ops(
             effect_present=False,
             effect_probe=CommitEffectProbe(
@@ -2857,11 +2864,68 @@ class TestValidateReportedLanding:
             git_ops, declared_files=['pkg/a.py'], delivered_checks=[],
         )
 
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.evidence_sha == self.SHA
+        git_ops.commit_effect_present_in_main.assert_not_awaited()
+        git_ops.describe_commit_effect_in_main.assert_not_awaited()
+
+    async def test_a_no_op_commit_rejects_before_containment_and_runs_no_rescue(
+        self,
+    ) -> None:
+        """The no-op guard runs first, and a commit whose own change is empty
+        cannot make a declared check true, so no check runs."""
+        git_ops = self._ops(net_diff_empty=True)
+        stub, calls = self._made_true_by_the_commit()
+
+        with patch('orchestrator.delivered_checks.run_delivered_check', stub):
+            verdict = await self._validate(
+                git_ops, declared_files=['pkg/a.py'], delivered_checks=[_grep_check()],
+            )
+
         assert verdict.accepted is False
-        assert verdict.reason is LandingReason.effect_absent
+        assert verdict.reason is LandingReason.no_op_landing
         assert verdict.method is LandingMethod.reported_claim
         assert verdict.evidence_sha is None
-        assert verdict.probe['diverged_paths'] == ['pkg/a.py']
+        assert verdict.probe['net_diff_is_empty'] is True
+        git_ops.is_ancestor_checked.assert_not_awaited()
+        assert calls == []
+
+    async def test_an_unanswerable_no_op_guard_is_a_git_error(self) -> None:
+        git_ops = self._ops(net_diff_empty=None)
+
+        verdict = await self._validate(
+            git_ops, declared_files=['pkg/a.py'], delivered_checks=[],
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.git_error
+        assert verdict.probe['git_error_stage'] == 'net_diff_is_empty'
+        git_ops.is_ancestor_checked.assert_not_awaited()
+
+    async def test_an_unanswerable_ancestry_probe_is_a_git_error(self) -> None:
+        git_ops = self._ops(on_main=None)
+
+        verdict = await self._validate(
+            git_ops, declared_files=['pkg/a.py'], delivered_checks=[],
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.git_error
+        assert verdict.probe['git_error_stage'] == 'patch_id_containment'
+        assert verdict.probe['containment_by_ancestry'] is None
+
+    async def test_a_commit_no_longer_on_main_is_not_landed(self) -> None:
+        """The producer re-checks the caller's reachability premise itself."""
+        git_ops = self._ops(on_main=False)
+
+        verdict = await self._validate(
+            git_ops, declared_files=['pkg/a.py'], delivered_checks=[],
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.not_landed
+        assert verdict.probe['containment_by_ancestry'] is False
 
     async def test_a_declared_check_the_commit_made_true_attributes(self) -> None:
         """No files declared: a declared check must flip AT the reported commit."""
@@ -2880,7 +2944,7 @@ class TestValidateReportedLanding:
             ('cap-x', f'{self.SHA}^1'), ('cap-x', self.SHA), ('cap-x', 'main'),
         ]
         git_ops.get_merge_commit_diff_files.assert_not_awaited()
-        git_ops.commit_effect_present_in_main.assert_awaited_once_with(self.SHA)
+        git_ops.commit_effect_present_in_main.assert_not_awaited()
 
     async def test_a_declared_check_already_true_before_the_commit_rejects(
         self,
@@ -2921,24 +2985,6 @@ class TestValidateReportedLanding:
         assert verdict.probe['delivered_checks_outcome'] == 'disabled'
         assert calls == []
         git_ops.commit_effect_present_in_main.assert_not_awaited()
-
-    async def test_disarmed_checks_never_rescue_a_files_attributed_claim(
-        self,
-    ) -> None:
-        """The switch governs the effect step's rescue too, not only attribution."""
-        git_ops = self._ops(effect_present=False)
-        stub, calls = self._made_true_by_the_commit()
-
-        with patch('orchestrator.delivered_checks.run_delivered_check', stub):
-            verdict = await self._validate(
-                git_ops, declared_files=['pkg/a.py'],
-                delivered_checks=[_grep_check()], delivered_checks_enabled=False,
-            )
-
-        assert verdict.accepted is False
-        assert verdict.reason is LandingReason.effect_absent
-        assert verdict.probe['delivered_checks_outcome'] == 'disabled'
-        assert calls == []
 
     async def test_an_unreadable_diff_is_a_git_error_never_a_negative(self) -> None:
         """git failing to answer says nothing about the task (LandingReason.git_error)."""
