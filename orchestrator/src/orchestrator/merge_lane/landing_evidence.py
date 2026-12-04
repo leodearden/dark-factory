@@ -1706,7 +1706,7 @@ async def _containment_rejection(
     if containment is PatchContainment.contained:
         return None
     if containment is PatchContainment.vacuous:
-        return await _vacuous_containment_rejection(git_ops, head, upstream, probe)
+        return await _ancestry_containment_rejection(git_ops, head, upstream, probe)
     if containment is PatchContainment.unreadable:
         probe['git_error_stage'] = 'patch_id_containment'
         return LandingReason.git_error
@@ -1723,10 +1723,33 @@ async def _containment_rejection(
     return LandingReason.not_landed
 
 
-async def _vacuous_containment_rejection(
+async def _no_op_rejection(
+    git_ops: GitOps, left: str, right: str, probe: dict[str, Any],
+) -> LandingReason | None:
+    """The no-op arm: ``no_op_landing`` when *left* to *right* changes nothing, None when it changes something.
+
+    TRI-STATE, and the third state is NOT "not a no-op": collapsing it would
+    launder a broken merge-base or an unreadable commit into a statement about
+    the task, so an unanswered diff is ``git_error``.  The probe out-parameter
+    carries the measured commit's parent shas and merge-base into the verdict,
+    so an escalation body can show whether it is a merge without re-running git.
+    """
+    net_empty = await git_ops.net_diff_is_empty(left, right, probe=probe)
+    probe['net_diff_is_empty'] = net_empty
+    if net_empty is None:
+        probe['git_error_stage'] = 'net_diff_is_empty'
+        return LandingReason.git_error
+    return LandingReason.no_op_landing if net_empty else None
+
+
+async def _ancestry_containment_rejection(
     git_ops: GitOps, head: str, upstream: str, probe: dict[str, Any],
 ) -> LandingReason | None:
-    """The vacuous arm of :func:`_containment_rejection`, decided by :func:`_containment_by_ancestry`."""
+    """Containment decided by :func:`_containment_by_ancestry`: None when *head* is on *upstream*.
+
+    The vacuous arm of :func:`_containment_rejection`, and the whole
+    containment arm of :func:`_patch_id_commit_verdict`.
+    """
     reading = await _containment_by_ancestry(git_ops, head, upstream)
     probe['containment_by_ancestry'] = reading.on_target
     if reading.containment is Containment.UNKNOWN:
@@ -1997,22 +2020,9 @@ async def branch_work_landed(
             probe['git_error_stage'] = 'no_op_baseline'
             return _reject(LandingReason.git_error)
         if question.left is not None and question.right is not None:
-            # The probe out-parameter carries the measured commit's parent shas
-            # and merge-base into the verdict, so an escalation body can show
-            # whether it is a merge without re-running git.
-            net_empty = await git_ops.net_diff_is_empty(
-                question.left, question.right, probe=probe,
-            )
-            probe['net_diff_is_empty'] = net_empty
-            if net_empty is None:
-                # TRI-STATE, and the third state is NOT "not a no-op": collapsing
-                # it would launder a broken merge-base or an unreadable commit
-                # into a statement about the task.  Fully classified in a later
-                # step.
-                probe['git_error_stage'] = 'net_diff_is_empty'
-                return _reject(LandingReason.git_error)
-            if net_empty:
-                return _reject(LandingReason.no_op_landing)
+            no_op = await _no_op_rejection(git_ops, question.left, question.right, probe)
+            if no_op is not None:
+                return _reject(no_op)
 
         rejection = await _containment_rejection(git_ops, head, upstream, probe)
         if rejection is not None:
@@ -2133,20 +2143,12 @@ async def _patch_id_commit_verdict(
     upstream = _main_ref(git_ops)
     probe['effect_check_sha'] = sha
     probe['upstream_ref'] = upstream
-    net_empty = await git_ops.net_diff_is_empty(f'{sha}^1', sha, probe=probe)
-    probe['net_diff_is_empty'] = net_empty
-    if net_empty is None:
-        probe['git_error_stage'] = 'net_diff_is_empty'
-        return _reject_verdict(LandingReason.git_error, probe=probe, method=method)
-    if net_empty:
-        return _reject_verdict(LandingReason.no_op_landing, probe=probe, method=method)
-    reading = await _containment_by_ancestry(git_ops, sha, upstream)
-    probe['containment_by_ancestry'] = reading.on_target
-    if reading.containment is Containment.UNKNOWN:
-        probe['git_error_stage'] = 'patch_id_containment'
-        return _reject_verdict(LandingReason.git_error, probe=probe, method=method)
-    if reading.containment is Containment.NOT_CONTAINED:
-        return _reject_verdict(LandingReason.not_landed, probe=probe, method=method)
+    rejection = (
+        await _no_op_rejection(git_ops, f'{sha}^1', sha, probe)
+        or await _ancestry_containment_rejection(git_ops, sha, upstream, probe)
+    )
+    if rejection is not None:
+        return _reject_verdict(rejection, probe=probe, method=method)
     return _accept_verdict(sha, reason=LandingReason.landed, probe=probe, method=method)
 
 
