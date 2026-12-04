@@ -6,6 +6,7 @@ import dataclasses
 import io
 import json
 import math
+from collections.abc import Callable
 from xml.sax.saxutils import quoteattr
 
 import pytest
@@ -134,30 +135,38 @@ def test_a_table_round_trips_through_its_wire_shape() -> None:
 _SLOW = JunitCase('c', 'n', 12.0, CaseOutcome.PASSED)
 
 
+def _table(
+    *, floor_secs: float = 10.0, rows_below_floor: int = 0, cases: tuple[JunitCase, ...] = (_SLOW,)
+) -> CaseTimingTable:
+    return CaseTimingTable(floor_secs=floor_secs, rows_below_floor=rows_below_floor, cases=cases)
+
+
 @pytest.mark.parametrize(
-    ('kwargs', 'field', 'value'),
+    ('build', 'field', 'value'),
     [
-        ({'floor_secs': -1.0}, 'floor_secs', '-1.0'),
-        ({'floor_secs': math.nan}, 'floor_secs', 'nan'),
-        ({'floor_secs': math.inf}, 'floor_secs', 'inf'),
-        ({'rows_below_floor': -3}, 'rows_below_floor', '-3'),
-        ({'cases': (_SLOW, JunitCase('c', 'test_quick', 4.5, CaseOutcome.PASSED))}, 'cases', '4.5'),
+        (lambda: _table(floor_secs=-1.0), 'floor_secs', '-1.0'),
+        (lambda: _table(floor_secs=math.nan), 'floor_secs', 'nan'),
+        (lambda: _table(floor_secs=math.inf), 'floor_secs', 'inf'),
+        (lambda: _table(rows_below_floor=-3), 'rows_below_floor', '-3'),
+        (
+            lambda: _table(cases=(_SLOW, JunitCase('c', 'test_quick', 4.5, CaseOutcome.PASSED))),
+            'cases',
+            '4.5',
+        ),
     ],
     ids=['negative-floor', 'nan-floor', 'infinite-floor', 'negative-count', 'timed-row-below-floor'],
 )
 def test_a_table_refuses_a_broken_invariant_naming_the_field_and_value(
-    kwargs: dict[str, object], field: str, value: str
+    build: Callable[[], CaseTimingTable], field: str, value: str
 ) -> None:
-    fields: dict[str, object] = {'floor_secs': 10.0, 'rows_below_floor': 0, 'cases': (_SLOW,)} | kwargs
-
     with pytest.raises(ValueError, match=field) as raised:
-        CaseTimingTable(**fields)  # type: ignore[arg-type]
+        build()
 
     assert value in str(raised.value)
 
 
-def _wire() -> dict[str, object]:
-    return json.loads(json.dumps(_projected().to_wire()))
+def _wire(**overrides: object) -> dict[str, object]:
+    return {**json.loads(json.dumps(_projected().to_wire())), **overrides}
 
 
 def _without(key: str) -> dict[str, object]:
@@ -167,9 +176,8 @@ def _without(key: str) -> dict[str, object]:
 
 
 def _with_case(**overrides: object) -> dict[str, object]:
-    wire = _wire()
-    wire['cases'] = [{**wire['cases'][0], **overrides}]  # type: ignore[index]
-    return wire
+    row = {'classname': 'tests.test_a', 'name': 'test_slow', 'seconds': 12.0, 'outcome': 'passed'}
+    return _wire(cases=[{**row, **overrides}])
 
 
 @pytest.mark.parametrize(
@@ -178,9 +186,9 @@ def _with_case(**overrides: object) -> dict[str, object]:
         ('not a table', 'table'),
         (_without('floor_secs'), 'floor_secs'),
         (_without('cases'), 'cases'),
-        ({**_wire(), 'rows_below_floor': 'two'}, 'rows_below_floor'),
-        ({**_wire(), 'floor_secs': '10'}, 'floor_secs'),
-        ({**_wire(), 'cases': 'none'}, 'cases'),
+        (_wire(rows_below_floor='two'), 'rows_below_floor'),
+        (_wire(floor_secs='10'), 'floor_secs'),
+        (_wire(cases='none'), 'cases'),
         (_with_case(outcome='exploded'), 'outcome'),
         (_with_case(seconds='slow'), 'seconds'),
         (_with_case(classname=7), 'classname'),

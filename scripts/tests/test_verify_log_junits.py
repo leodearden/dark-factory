@@ -12,6 +12,7 @@ from xml.sax.saxutils import quoteattr
 import pytest
 import pytest_timeout
 import verify_log_junits as vlj
+from shared.junit_cases import CaseOutcome
 
 _TIP = 'a' * 40
 _BASE = 'b' * 40
@@ -154,25 +155,25 @@ def test_an_xdist_worker_crash_row_is_censored_and_other_outcomes_are_kept(tmp_p
     (run,) = _read(tmp_path, min_seconds=0.0).runs
 
     assert {case.name: case.outcome for case in run.cases} == {
-        'test_worker_id_survives_the_lanes_serial_confirm_rerun': vlj.CaseOutcome.CENSORED,
-        'test_failed': vlj.CaseOutcome.FAILED,
-        'test_errored': vlj.CaseOutcome.FAILED,
-        'test_hung': vlj.CaseOutcome.TIMED_OUT,
-        'test_hung_in_setup': vlj.CaseOutcome.TIMED_OUT,
-        'test_probes_a_child_that_hung': vlj.CaseOutcome.FAILED,
-        'test_xfailed': vlj.CaseOutcome.SKIPPED,
-        'test_skipped': vlj.CaseOutcome.SKIPPED,
-        'test_passed': vlj.CaseOutcome.PASSED,
+        'test_worker_id_survives_the_lanes_serial_confirm_rerun': CaseOutcome.CENSORED,
+        'test_failed': CaseOutcome.FAILED,
+        'test_errored': CaseOutcome.FAILED,
+        'test_hung': CaseOutcome.TIMED_OUT,
+        'test_hung_in_setup': CaseOutcome.TIMED_OUT,
+        'test_probes_a_child_that_hung': CaseOutcome.FAILED,
+        'test_xfailed': CaseOutcome.SKIPPED,
+        'test_skipped': CaseOutcome.SKIPPED,
+        'test_passed': CaseOutcome.PASSED,
     }
 
 
 @pytest.mark.parametrize(
     ('seconds', 'child', 'outcome'),
-    [(0.026, _CRASH, vlj.CaseOutcome.CENSORED), (12.0, _TIMEOUT, vlj.CaseOutcome.TIMED_OUT)],
+    [(0.026, _CRASH, CaseOutcome.CENSORED), (12.0, _TIMEOUT, CaseOutcome.TIMED_OUT)],
     ids=['censored', 'timed-out'],
 )
 def test_a_row_with_no_duration_of_its_own_is_kept_whatever_the_floor(
-    tmp_path: Path, seconds: float, child: str, outcome: vlj.CaseOutcome
+    tmp_path: Path, seconds: float, child: str, outcome: CaseOutcome
 ) -> None:
     """Its junit time is not a duration, so the floor cannot rule it out."""
     _write_junit(

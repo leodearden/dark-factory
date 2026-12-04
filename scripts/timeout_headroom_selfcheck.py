@@ -41,6 +41,7 @@ from dashboard.config import DashboardConfig
 from junit_case_marks import CaseMarks, Unresolved
 from orchestrator.config import load_config
 from orchestrator.verify_plan import FileKind, classify_file
+from shared.junit_cases import CaseOutcome, JunitCase
 from shared.mcp_post import mcp_server_base
 from shared.mcp_session import SyncMcpSession
 from shared.project_layout import default_project_root
@@ -54,7 +55,7 @@ from shared.whole_tree_guard_family import (
     min_leg_budget_for_family,
 )
 from verify_budget_census import Corpus, load_records, sanitise_prefix
-from verify_log_junits import CaseOutcome, JunitCase, JunitCorpus, JunitRun, TreeSource, read_runs
+from verify_log_junits import JunitCorpus, JunitRun, TreeSource, read_runs
 
 __all__ = [
     'AGENT_ROLE',
