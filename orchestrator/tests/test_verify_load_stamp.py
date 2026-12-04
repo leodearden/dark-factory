@@ -1175,30 +1175,46 @@ class TestTheWindowClosesWhenTheCommandDoes:
 
         Driven through `_report_ruff_config_escape`, the one post-run step that
         genuinely blocks: it is gated to ruff-bearing LINT legs and spawns a
-        subprocess. Stubbed here with a 0.5s sleep against a command that
-        returns instantly, so a clock closed after it reads ~0.5s and one
-        closed with the command reads ~0. The 250x margin is deliberate —
-        this must not become a timing-sensitive test.
+        subprocess. Its stub advances verify's monotonic clock by an hour
+        rather than sleeping, so a clock closed after it reads at least that
+        hour whatever the host's load, and one closed with the command reads
+        the command's own instant.
         """
-        import asyncio
+        import time
         from unittest.mock import patch
 
-        async def slow_escape_probe(worktree):
-            await asyncio.sleep(0.5)
+        probe_cost_secs = 3600.0
 
-        with patch(
+        class ClockTheProbeAdvances:
+            """`time` as verify sees it; its monotonic reading jumps during the probe."""
+
+            offset = 0.0
+
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+            def monotonic(self):
+                return time.monotonic() + self.offset
+
+        clock = ClockTheProbeAdvances()
+
+        async def costly_escape_probe(worktree):
+            clock.offset += probe_cost_secs
+
+        with patch('orchestrator.verify.time', clock), patch(
             'orchestrator.verify._report_ruff_config_escape',
-            side_effect=slow_escape_probe,
+            side_effect=costly_escape_probe,
         ):
             _result, summary = await _run_and_read_summary(
                 tmp_path, segmented=False, reader=_rising_reader(),
             )
 
+        assert clock.offset == probe_cost_secs, 'the escape probe never ran'
         lint = next(c for c in summary['commands'] if c['label'] == 'lint')
-        assert lint['duration_secs'] < 0.25, (
-            'the lint leg spent 0.5s in a post-run DIAGNOSTIC that its '
-            'duration_secs must not describe; the command itself returned '
-            f"instantly. Measured {lint['duration_secs']}s"
+        assert lint['duration_secs'] < probe_cost_secs, (
+            f'the lint leg spent {probe_cost_secs}s in a post-run DIAGNOSTIC '
+            'that its duration_secs must not describe; the command itself '
+            f"returned instantly. Measured {lint['duration_secs']}s"
         )
 
     @pytest.mark.asyncio
