@@ -4239,41 +4239,43 @@ def _kill_decision_clock():
 
 
 @pytest.mark.asyncio
+def _make_watchdog_proc(*, flush: tuple[bytes, bytes] | None = None) -> MagicMock:
+    """A fake CLI proc that drives ``run_cli_subprocess``'s watchdog kill path.
+
+    communicate() hangs on its first call until the watchdog cancels it. Its
+    second call, inside the SIGTERM grace, raises TimeoutError when *flush* is
+    None (the SIGKILL branch, so ``terminate_process_group`` is called) and
+    returns *flush* otherwise (the SIGTERM-flush branch).
+    """
+    calls = 0
+
+    async def communicate(input=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.Event().wait()
+        if flush is None:
+            raise TimeoutError
+        return flush
+
+    proc = MagicMock()
+    proc.communicate = communicate
+    proc.terminate = MagicMock()
+    proc.kill = MagicMock()
+    proc.wait = AsyncMock()
+    proc.returncode = None
+    proc.pid = 12345
+    return proc
+
+
 class TestRunSubprocessWatchdog:
     """Two-regime liveness watchdog tests for run_cli_subprocess.
 
     These tests verify that the new watchdog param ``startup_grace_secs``
     enables a fast pre-turn-1 kill when a zero-turn startup wedge is detected,
-    distinct from the per-role post-turn-1 ceiling.
-
-    The key fake communicate pattern used throughout:
-      - First call: hangs via ``asyncio.Event().wait()`` until cancelled by the
-        watchdog kill path (raises CancelledError on cancellation).
-      - Second call (post-SIGTERM): raises TimeoutError immediately to trigger
-        the SIGKILL branch so ``terminate_process_group`` is called.
+    distinct from the per-role post-turn-1 ceiling. They drive the kill path
+    with ``_make_watchdog_proc``'s SIGKILL-branch fake.
     """
-
-    @staticmethod
-    def _make_hanging_proc():
-        """Return (proc, call_count_ref) where communicate hangs on call 1, raises TimeoutError on call 2."""
-        call_count = [0]
-
-        async def communicate_side_effect(input=None):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                # Hang until the watchdog cancels comm_task — CancelledError is raised here.
-                await asyncio.Event().wait()
-            # Second call (inside SIGTERM grace window): raise immediately → SIGKILL path.
-            raise TimeoutError
-
-        proc = MagicMock()
-        proc.communicate = communicate_side_effect
-        proc.terminate = MagicMock()
-        proc.kill = MagicMock()
-        proc.wait = AsyncMock()
-        proc.returncode = None
-        proc.pid = 12345
-        return proc, call_count
 
     async def test_startup_wedge_killed_at_grace_not_ceiling(self, tmp_path):
         """Startup wedge (0 turns) is killed at startup_grace_secs, not the 12s ceiling.
@@ -4289,7 +4291,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
@@ -4336,7 +4338,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4377,7 +4379,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         _write_model_transcript(cfg_dir, sid, [{'type': 'assistant'}] * 5)
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4423,7 +4425,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4466,7 +4468,7 @@ class TestRunSubprocessWatchdog:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
 
         async def fake_exec(*args, **kwargs):
@@ -4512,33 +4514,16 @@ def _parse_kill_stderr(stderr: str) -> tuple[float, str, str, float | None]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing(
+    reason='each watchdog kill tier fires at its own bound; the bound is the behaviour under test'
+)
 class TestWatchdogKillAttribution:
     """Each watchdog kill tier names its own regime, bound and real elapsed time in stderr.
 
-    Drives ``run_cli_subprocess`` with ``TestRunSubprocessWatchdog``'s fake
-    proc: communicate hangs on call 1 until the watchdog cancels it, and its
-    call 2 (inside the SIGTERM grace) either raises TimeoutError (the SIGKILL
-    branch) or returns output (the SIGTERM-flush branch).
+    Drives ``run_cli_subprocess`` with ``_make_watchdog_proc``, through both
+    its SIGKILL and its SIGTERM-flush branch. No poll cadence is patched: in
+    both regimes each poll already wakes at the nearest kill deadline.
     """
-
-    @staticmethod
-    def _make_flushing_proc():
-        call_count = [0]
-
-        async def communicate_side_effect(input=None):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                await asyncio.Event().wait()
-            return b'', b'cli tail'
-
-        proc = MagicMock()
-        proc.communicate = communicate_side_effect
-        proc.terminate = MagicMock()
-        proc.kill = MagicMock()
-        proc.wait = AsyncMock()
-        proc.returncode = None
-        proc.pid = 12345
-        return proc
 
     @staticmethod
     async def _run(tmp_path, proc, *, timeout_seconds, transcript, turns_patch, spawn_secs=0.0):
@@ -4554,8 +4539,6 @@ class TestWatchdogKillAttribution:
             stack.enter_context(
                 patch('shared.cli_invoke.snapshot_process_group', return_value='stubbed tree')
             )
-            stack.enter_context(patch('shared.cli_invoke._WATCHDOG_POLL_SECS', 0.02))
-            stack.enter_context(patch('shared.cli_invoke._WATCHDOG_WORKING_POLL_SECS', 0.02))
             if turns_patch is not None:
                 stack.enter_context(turns_patch)
             return await run_cli_subprocess(
@@ -4594,7 +4577,7 @@ class TestWatchdogKillAttribution:
         return TranscriptWatch(session_id=str(uuid.uuid4()), config_dir=cfg_dir, **bounds)
 
     async def test_startup_grace_sigkill_names_the_grace_not_the_ceiling(self, tmp_path):
-        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+        proc = _make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=12.0,
@@ -4609,7 +4592,7 @@ class TestWatchdogKillAttribution:
 
     async def test_startup_grace_sigterm_flush_keeps_the_cli_tail(self, tmp_path):
         result = await self._run(
-            tmp_path, self._make_flushing_proc(), timeout_seconds=12.0,
+            tmp_path, _make_watchdog_proc(flush=(b'', b'cli tail')), timeout_seconds=12.0,
             transcript=self._watch(tmp_path, startup_grace_secs=0.05),
             turns_patch=patch('shared.cli_invoke.count_transcript_turns', return_value=0),
         )
@@ -4621,7 +4604,7 @@ class TestWatchdogKillAttribution:
         assert result.stderr.endswith('cli tail')
 
     async def test_working_idle_names_the_idle_bound(self, tmp_path):
-        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+        proc = _make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.05,
@@ -4637,7 +4620,7 @@ class TestWatchdogKillAttribution:
         )
 
     async def test_absolute_cap_names_the_cap(self, tmp_path):
-        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+        proc = _make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.05,
@@ -4652,7 +4635,7 @@ class TestWatchdogKillAttribution:
         )
 
     async def test_unreadable_transcript_kill_names_the_role_ceiling(self, tmp_path):
-        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+        proc = _make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.3,
@@ -4665,7 +4648,7 @@ class TestWatchdogKillAttribution:
         )
 
     async def test_flat_path_without_transcript_names_the_role_ceiling(self, tmp_path):
-        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+        proc = _make_watchdog_proc()
 
         result = await self._run(
             tmp_path, proc, timeout_seconds=0.2, transcript=None, turns_patch=None,
@@ -4710,7 +4693,7 @@ class TestWatchdogKillAttribution:
         (``docs/startup-completion-artifact-matrix.md`` F2).
         """
         config_dir, sid = scf.materialize_config_dir(row, tmp_path / row['id'])
-        proc, _ = TestRunSubprocessWatchdog._make_hanging_proc()
+        proc = _make_watchdog_proc()
         startup_killable = row['substrate_returns']['count_transcript_turns'] == 0
 
         result = await self._run(
@@ -4798,28 +4781,6 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         proc.returncode = 0
         proc.pid = 12345
         return proc
-
-    @staticmethod
-    def _make_hanging_proc():
-        """proc whose communicate() hangs until cancelled, then raises TimeoutError
-        on the post-SIGTERM retry.  Mirrors TestRunSubprocessWatchdog._make_hanging_proc.
-        """
-        call_count = [0]
-
-        async def communicate_side_effect(input=None):
-            call_count[0] += 1
-            if call_count[0] == 1:
-                await asyncio.Event().wait()
-            raise TimeoutError
-
-        proc = MagicMock()
-        proc.communicate = communicate_side_effect
-        proc.terminate = MagicMock()
-        proc.kill = MagicMock()
-        proc.wait = AsyncMock()
-        proc.returncode = None
-        proc.pid = 12345
-        return proc, call_count
 
     @staticmethod
     def _always_growing_turns():
@@ -4952,7 +4913,7 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
@@ -5058,7 +5019,7 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
@@ -5106,7 +5067,7 @@ class TestRunSubprocessWorkingRegimeProgressExtension:
         cfg_dir = tmp_path / 'cfg'
         cfg_dir.mkdir()
 
-        proc, _ = self._make_hanging_proc()
+        proc = _make_watchdog_proc()
         terminate_pg_mock = AsyncMock()
         snapshot_side_effect, decided_at = _kill_decision_clock()
 
