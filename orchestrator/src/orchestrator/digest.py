@@ -23,8 +23,9 @@ Design decisions (see plan.json):
   submissions-only gate would fire no digest at all during a drain, freezing a
   tripped EWA forever.  Task 3821: ``counts_toward_ewa_numerator`` keeps the
   starvation watchdog's alarms out of the numerator; they are observations of
-  the queue, not faults (they still advance the gate).  The EWA and park-stop
-  trip reports are kept out the same way (task 12749).
+  the queue, not faults (they still advance the gate).  The EWA detector's own
+  trip report (task 4687) and the park-stop trip report (task 12749) are kept
+  out the same way.
 - EWA state is process-local and starts at 0.0 on every process start.
   scheduler_state.ewa_value is pause-time evidence, never restored.
 - write_digest_entry never raises; digest_dir is auto-created if missing.
