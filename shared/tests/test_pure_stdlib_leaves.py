@@ -130,6 +130,7 @@ PURE_STDLIB_LEAVES = (
     'transcript_archive',
     'verify_admission',
     'verify_scope_tag',
+    'watchdog_bounds',
     'whole_tree_guard_family',
     'write_queue_statuses',
 )

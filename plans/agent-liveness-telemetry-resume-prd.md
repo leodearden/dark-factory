@@ -28,7 +28,9 @@ Cite by symbol; line refs are as-of `main` `d82a1aa732` and drift.
    visible in the journal as `resuming prior session <id>` and in `.task/agent_session.json`.
 2. A genuinely wedged agent (0 assistant turns ever — the original from-source-build /
    `uv` / MCP-startup wedge) is killed within ~`startup_grace_secs` (default 120 s), not
-   after burning the full 1200 s wall.
+   after burning the full 1200 s wall. Correction: per `docs/startup-completion-artifact-matrix.md`
+   F2, this holds only for a wedge that materialises a transcript; a from-source-build / `uv`
+   wedge runs to the per-role ceiling (ruling: task 5287).
 3. `zero_output_evidence-*.json` (and any escalation built from it) carries the **transcript
    turn count + last tool + last ~5 records** — so no downstream human or debugger agent can
    repeat the proc-tree-only misdiagnosis that motivated this PRD.

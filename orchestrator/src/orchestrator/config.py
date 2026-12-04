@@ -399,11 +399,14 @@ class TimeoutsConfig(BaseModel):
     resettled_adjudicator: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
+        ge=0,
         description=(
             "Pre-turn-1 STARTUP grace window (seconds). "
-            "If no assistant turn appears within this period, _run_subprocess "
-            "kills the subprocess fast — this catches genuine from-source-build / "
-            "uv / MCP-startup wedges. "
+            "shared.cli_invoke.run_cli_subprocess kills a run whose transcript "
+            "exists but shows no assistant turn within this window. A run that "
+            "never writes a transcript (a from-source-build / uv wedge) is not "
+            "killed here but at the per-role ceiling; see "
+            "docs/startup-completion-artifact-matrix.md F2. "
             "Distinct from the per-role post-turn-1 ceiling (e.g. implementer=1200s): "
             "once ≥1 assistant turn is observed, liveness is proven and the full "
             "per-role ceiling applies."
@@ -411,6 +414,7 @@ class TimeoutsConfig(BaseModel):
     )
     working_idle_secs: float = Field(
         default=1800.0,
+        ge=0,
         description=(
             "Post-turn-1 no-progress idle bound (seconds). Once the STARTUP "
             "grace window has passed (≥1 assistant turn observed), the "

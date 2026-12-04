@@ -111,6 +111,7 @@ from orchestrator.artifacts import (
     ReviewAggregation,
     ReviewsRootMissing,
     TaskArtifacts,
+    ZeroOutputEvidencePhase,
     iteration_entry_written_by_orchestrator,
     plan_base_commit,
     plan_task_text_fp,
@@ -6223,6 +6224,10 @@ class TaskWorkflow:
                 )
 
                 if not result.success:
+                    if is_zero_output_timeout(result):
+                        self._capture_zero_output_evidence(
+                            result, attempt + 1, phase=ZeroOutputEvidencePhase.PLAN,
+                        )
                     cls = classify_agent_failure(result)
                     # Salvage: the architect may have finalized a complete plan
                     # on disk before the CLI run hit a budget/turn cap (or was
@@ -10483,12 +10488,19 @@ class TaskWorkflow:
         # evidence it was collected for.
         self._archive_then_cleanup_config_dir()
 
-    def _capture_zero_output_evidence(self, result: AgentResult, iteration: int) -> None:
+    def _capture_zero_output_evidence(
+        self,
+        result: AgentResult,
+        iteration: int,
+        *,
+        phase: ZeroOutputEvidencePhase = ZeroOutputEvidencePhase.EXECUTE,
+    ) -> None:
         """Persist forensic evidence for a zero-output CLI timeout.
 
-        Called on EVERY zero-output timeout in ``_execute_iterations``,
-        including the 5xx-attributed one that requeues, before any breaker
-        check.  Writes to ``self.artifacts.zero_output_evidence_path``, which
+        Called on every zero-output timeout in ``_execute_iterations`` (phase
+        EXECUTE) and in ``_run_architect_for_plan`` (phase PLAN), including
+        the 5xx-attributed one that requeues, before any breaker, retry or
+        requeue decision.  Writes to ``self.artifacts.zero_output_evidence_path``, which
         lies under the TASK root (``TaskArtifacts.task_root_for``) outside the
         worktree, so it survives ``TaskConfigDir`` cleanup and worktree reset
         or reuse.
@@ -10513,6 +10525,7 @@ class TaskWorkflow:
                     config_dir_listing = ['<listing failed>']
 
             evidence = {
+                'phase': phase.value,
                 'iteration': iteration,
                 'duration_ms': result.duration_ms,
                 'timed_out': result.timed_out,
@@ -10567,7 +10580,7 @@ class TaskWorkflow:
                         self.task_id, exc,
                     )
 
-            evidence_path = self.artifacts.zero_output_evidence_path(iteration)
+            evidence_path = self.artifacts.zero_output_evidence_path(iteration, phase=phase)
             evidence_path.write_text(json.dumps(evidence, indent=2))
             logger.info(
                 'Task %s: zero-output evidence written → %s',

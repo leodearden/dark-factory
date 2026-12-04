@@ -14,9 +14,11 @@ import contextlib
 import dataclasses
 import json
 import os
+import re
 import signal
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -151,6 +153,50 @@ class TestWrapArgv:
         assert fake.recorded_argv() == []
 
 
+class TestNegativeBounds:
+    """A negative watchdog bound fails before anything is spawned.
+
+    Enforced only at the kill site, it would raise after the watchdog had
+    cancelled its reader but before it terminated the group, leaving an
+    orphaned CLI behind.
+    """
+
+    @pytest.mark.parametrize(
+        'build, bound',
+        [
+            pytest.param(
+                lambda: TranscriptWatch(startup_grace_secs=-450.0), 'startup_grace_secs',
+                id='startup_grace_secs',
+            ),
+            pytest.param(
+                lambda: TranscriptWatch(working_idle_secs=-450.0), 'working_idle_secs',
+                id='working_idle_secs',
+            ),
+            pytest.param(
+                lambda: TranscriptWatch(absolute_cap_secs=-450.0), 'absolute_cap_secs',
+                id='absolute_cap_secs',
+            ),
+        ],
+    )
+    def test_transcript_watch_rejects_a_negative_bound(
+        self, build: Callable[[], TranscriptWatch], bound: str,
+    ) -> None:
+        with pytest.raises(ValueError, match=rf'{bound}.*-450\.0'):
+            build()
+
+    async def test_a_negative_timeout_raises_and_spawns_nothing(self, tmp_path: Path) -> None:
+        fake = install_fake_claude_cli(tmp_path, ['out'])
+
+        with pytest.raises(ValueError, match=r'timeout_seconds.*-1\.0'):
+            await run_cli_subprocess(
+                [str(fake.executable)], tmp_path, _bare_env(),
+                backend='claude', model='m', timeout_seconds=-1.0,
+                transcript=TranscriptWatch(),
+            )
+
+        assert fake.recorded_argv() == []
+
+
 class TestFlatArm:
     @pytest.mark.timeout(30)
     async def test_normal_exit_result_carries_only_the_process_fields(
@@ -183,11 +229,15 @@ class TestFlatArm:
 
             assert result == SubprocessResult(
                 stdout='',
-                stderr='Process killed after 2.0s timeout (SIGTERM+SIGKILL)',
+                stderr=result.stderr,
                 returncode=1,
                 duration_ms=result.duration_ms,
                 timed_out=True,
             )
+            assert re.fullmatch(
+                r'Process killed after \d+\.\ds: role_ceiling timeout \(bound=2\.0s\) \(SIGTERM\+SIGKILL\)',
+                result.stderr,
+            ), result.stderr
             assert await _group_terminated_within(state['pid'])
             assert not pid_running(state['grandchild'])
         finally:
