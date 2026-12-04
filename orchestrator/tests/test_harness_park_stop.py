@@ -686,6 +686,68 @@ class TestSchedulerPauseEscalation:
             'The surviving pre-seeded L1 must remain the single open escalation'
         )
 
+    @staticmethod
+    def _restart_over_a_park_stop_hold(
+        tmp_path: Path,
+    ) -> tuple[Harness, EscalationQueue, Escalation]:
+        """A legacy park_stop row plus the prior run's still-open pause L1."""
+        db_dir = tmp_path / 'data' / 'orchestrator'
+        db_dir.mkdir(parents=True)
+        seeder = RunStore(db_dir / 'runs.db')
+        seeder.save_scheduler_pause(
+            project_id='dark_factory',
+            reason='park-stop: 15 blocked',
+            pause_at_iso='2026-05-27T09:00:00+00:00',
+            set_by_run_id='prior-run-xyz',
+            pause_class=PauseClass.PARK_STOP,
+        )
+        harness, _, _ = _make_harness_with_mocks(tmp_path)
+        harness._run_store = seeder
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        stale = Escalation(
+            id=queue.make_id('__scheduler__'),
+            task_id='__scheduler__',
+            agent_role='orchestrator-scheduler',
+            severity='blocking',
+            category='scheduler_paused',
+            summary='Scheduler paused — dispatch halted: park-stop: 15 blocked',
+            level=1,
+        )
+        queue.submit(stale)
+        return harness, queue, stale
+
+    @pytest.mark.asyncio
+    async def test_a_declined_hold_dismisses_its_stale_l1(self, tmp_path: Path) -> None:
+        """Dismissed, not resolved, so nothing resumes; the next real halt is then announced."""
+        harness, queue, stale = self._restart_over_a_park_stop_hold(tmp_path)
+
+        await harness._load_persisted_scheduler_pause()
+        harness._file_restored_pause_escalation()
+
+        record = queue.get(stale.id)
+        assert record is not None
+        assert record.status == 'dismissed'
+        assert harness.scheduler.is_paused is False
+
+        await harness.pause_scheduler('watcher_crashloop: t', PauseClass.WATCHER_GUARD)
+
+        [announced] = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
+        assert announced.id != stale.id
+
+    @pytest.mark.asyncio
+    async def test_a_declined_hold_keeps_the_l1_once_a_halt_is_held_again(
+        self, tmp_path: Path,
+    ) -> None:
+        """A halt taken before the queue came up deduped against that L1, so it stays."""
+        harness, queue, stale = self._restart_over_a_park_stop_hold(tmp_path)
+
+        await harness._load_persisted_scheduler_pause()
+        harness.scheduler.pause('watcher_crashloop: t', PauseClass.WATCHER_GUARD)
+        harness._file_restored_pause_escalation()
+
+        assert [e.id for e in queue.get_pending() if e.task_id == '__scheduler__'] == [stale.id]
+
 
 class TestHarnessIdleWhilePaused:
     """The main run loop must idle (not exit 0) while the scheduler is paused.
