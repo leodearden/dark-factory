@@ -9,6 +9,7 @@ docs/task-authoring.md §5 "Filing the host half".
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -21,6 +22,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_types import AddTaskResult
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig, TaskmasterConfig
+from fused_memory.middleware.host_half_successor import file_host_half_successor
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
@@ -34,6 +36,7 @@ STRANDED_NOTE = 'reconcile: branch already on main when stranded in-progress'
 PARENT_TITLE = 'Install the x transcript-check timer'
 HOST_HALF = ['scripts/x@.service', 'scripts/x@.timer', 'scripts/install-x-timer.sh']
 PARENT_FILES = [*HOST_HALF, 'scripts/tests/test_install_x_timer.py']
+_EVENT_WAIT_SECONDS = 30
 
 
 class _SuccessorInsertFails(SqliteTaskBackend):
@@ -54,6 +57,36 @@ class _SuccessorInsertFails(SqliteTaskBackend):
     ) -> AddTaskResult:
         if metadata is not None and json.loads(metadata).get('source') == SUCCESSOR_SOURCE:
             raise RuntimeError('boom')
+        return await super().add_task(
+            project_root, prompt, title, description, details, dependencies,
+            priority, metadata, tag, status,
+        )
+
+
+class _SuccessorInsertWaits(SqliteTaskBackend):
+    """Backend whose insert of a host-half successor waits for the test to release it."""
+
+    def __init__(self, config: TaskmasterConfig) -> None:
+        super().__init__(config)
+        self.successor_insert_reached = asyncio.Event()
+        self.release_successor_insert = asyncio.Event()
+
+    async def add_task(
+        self,
+        project_root: str,
+        prompt: str | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        details: str | None = None,
+        dependencies: str | None = None,
+        priority: str | None = None,
+        metadata: str | None = None,
+        tag: str | None = None,
+        status: str = 'pending',
+    ) -> AddTaskResult:
+        if metadata is not None and json.loads(metadata).get('source') == SUCCESSOR_SOURCE:
+            self.successor_insert_reached.set()
+            await self.release_successor_insert.wait()
         return await super().add_task(
             project_root, prompt, title, description, details, dependencies,
             priority, metadata, tag, status,
@@ -168,6 +201,13 @@ def _successor_failures(caplog: pytest.LogCaptureFixture) -> list[str]:
     ]
 
 
+def _successor_skips(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.getMessage().startswith('host_half_successor_skipped:')
+    ]
+
+
 @pytest.mark.asyncio
 async def test_found_on_main_close_files_one_pure_gate_successor(interceptor, backend, root, commit):
     pid = await _seed_in_progress_parent(interceptor, backend, root)
@@ -194,18 +234,26 @@ async def test_found_on_main_close_files_one_pure_gate_successor(interceptor, ba
 
 
 @pytest.mark.asyncio
-async def test_reopen_and_reclose_keeps_exactly_one_successor(interceptor, backend, root, commit):
+async def test_reopen_and_reclose_keeps_exactly_one_successor(
+    interceptor, backend, root, commit, caplog,
+):
     pid = await _seed_in_progress_parent(interceptor, backend, root)
     assert 'error' not in await _close_found_on_main(interceptor, root, pid, commit)
+    [first] = await _successors(backend, root)
 
     reopened = await interceptor.set_task_status(
         pid, 'pending', root, reopen_reason='re-check the landed branch',
     )
     assert 'error' not in reopened, reopened
     assert 'error' not in await interceptor.set_task_status(pid, 'in-progress', root)
-    assert 'error' not in await _close_found_on_main(interceptor, root, pid, commit)
+    with caplog.at_level(logging.INFO, logger=SUCCESSOR_LOGGER):
+        assert 'error' not in await _close_found_on_main(interceptor, root, pid, commit)
 
     assert len(await _successors(backend, root)) == 1
+    assert _successor_failures(caplog) == []
+    assert _successor_skips(caplog) == [
+        f'host_half_successor_skipped: parent={pid} existing={first["id"]}',
+    ]
 
 
 @pytest.mark.asyncio
@@ -244,13 +292,13 @@ async def test_parent_without_an_unexecuted_host_half_files_nothing(
 @pytest.mark.asyncio
 @pytest.mark.parametrize('link', ['dependency', 'spawned_from'])
 async def test_existing_host_half_task_suppresses_the_successor(
-    link, interceptor, backend, root, commit,
+    link, interceptor, backend, root, commit, caplog,
 ):
     pid = await _seed_in_progress_parent(interceptor, backend, root)
     gate_metadata: dict[str, Any] = {'task_kind': 'deterministic', 'always_escalates': True}
     if link == 'spawned_from':
         gate_metadata['spawned_from'] = pid
-    await _seed(
+    gate_id = await _seed(
         backend,
         root,
         title='Run the x installer on the host',
@@ -259,11 +307,14 @@ async def test_existing_host_half_task_suppresses_the_successor(
     )
     count_before = len(await _all_tasks(backend, root))
 
-    result = await _close_found_on_main(interceptor, root, pid, commit)
+    with caplog.at_level(logging.INFO, logger=SUCCESSOR_LOGGER):
+        result = await _close_found_on_main(interceptor, root, pid, commit)
 
     assert 'error' not in result, result
     assert len(await _all_tasks(backend, root)) == count_before
     assert await _successors(backend, root) == []
+    assert _successor_failures(caplog) == []
+    assert _successor_skips(caplog) == [f'host_half_successor_skipped: parent={pid} existing={gate_id}']
 
 
 @pytest.mark.asyncio
@@ -286,6 +337,59 @@ async def test_successor_insert_failure_fails_soft(repo, event_buffer, caplog):
     failures = _successor_failures(caplog)
     assert len(failures) == 1, failures
     assert f'parent={pid}' in failures[0]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_still_files_the_successor(repo, event_buffer, caplog):
+    root, commit = repo
+    waiting_backend = _SuccessorInsertWaits(TaskmasterConfig(project_root=root))
+    await waiting_backend.start()
+    try:
+        interceptor = TaskInterceptor(waiting_backend, None, event_buffer)
+        pid = await _seed_in_progress_parent(interceptor, waiting_backend, root)
+        request = asyncio.create_task(_close_found_on_main(interceptor, root, pid, commit))
+        await asyncio.wait_for(waiting_backend.successor_insert_reached.wait(), _EVENT_WAIT_SECONDS)
+
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        with caplog.at_level(logging.ERROR, logger=SUCCESSOR_LOGGER):
+            waiting_backend.release_successor_insert.set()
+            await asyncio.wait_for(interceptor.drain(), _EVENT_WAIT_SECONDS)
+
+        assert await _status_of(waiting_backend, root, pid) == 'done'
+        [successor] = await _successors(waiting_backend, root)
+        assert successor['metadata']['spawned_from'] == pid
+    finally:
+        await waiting_backend.close()
+    assert _successor_failures(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_filing_logs_the_failure_and_reraises(root, caplog):
+    waiting_backend = _SuccessorInsertWaits(TaskmasterConfig(project_root=root))
+    await waiting_backend.start()
+    try:
+        pid = await _seed(waiting_backend, root)
+        filing = asyncio.create_task(file_host_half_successor(
+            waiting_backend,
+            write_lock=asyncio.Lock(),
+            parent_id=pid,
+            project_root=root,
+            tag=None,
+            host_paths=tuple(HOST_HALF),
+        ))
+        await asyncio.wait_for(waiting_backend.successor_insert_reached.wait(), _EVENT_WAIT_SECONDS)
+
+        with caplog.at_level(logging.ERROR, logger=SUCCESSOR_LOGGER):
+            filing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await filing
+
+        assert await _successors(waiting_backend, root) == []
+    finally:
+        await waiting_backend.close()
+    assert _successor_failures(caplog) == [f'host_half_successor_failed: parent={pid} reason=cancelled']
 
 
 @pytest.mark.asyncio
