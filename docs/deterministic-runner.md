@@ -517,24 +517,21 @@ one shared rule in `_cite_gate_escalation_id`. The two notes still differ — th
 discriminator is deliberate and load-bearing — but neither close is
 uncitable any more, and fused-memory now REFUSES a
 `kind='deterministic-gate'` blob that names no record. Ordering note for
-a fleet redeploy: a unit still carrying pre-5241 code has its pure-gate
-closes refused until it restarts. Until task 11685 this note said the gate
-"simply stays blocked and re-resolves", which was false: the runner raised
-on the refusal, the slot left the task `pending`, and it was re-dispatched
-every tick. Now the refused close leaves the gate `blocked` behind one
-`infra_issue` L2 naming `done_provenance_invalid` (decision B below).
-Once the unit has restarted, resolving that escalation with `resume`
-re-runs the close. No state is lost, which is why the PRD ratifies landing
-the two halves together.
+a fleet redeploy: a unit still carrying pre-5241 code sends pure-gate
+closes that name no record, so fused-memory refuses them. That code also
+lacks decision B below, so the refused gate stays `pending` and is
+re-dispatched every tick until the unit restarts. The restart ends it and
+no state is lost, which is why the PRD ratifies landing the two halves
+together.
 
 ### A resolved gate's close and the phantom-done gate (task 11685)
 
 fused-memory's phantom-done gate refuses a `done` write while
 `metadata.files` names paths missing from the project root, unless the
-provenance vouches for the work another way. Before task 11685 a resolved
-operator gate whose work deleted or moved its declared files was refused
-that way, and was re-dispatched every tick, starving every candidate
-ranked below it.
+provenance vouches for the work another way. An operator gate's work often
+deletes or moves exactly the files it declares. A refused close that left
+the task `pending` would be re-dispatched every tick, starving every
+candidate ranked below it.
 
 **Decision A.** The phantom-done gate does not check `metadata.files` for a
 `deterministic-gate` close. The evidence for that close is the resolved
@@ -543,25 +540,28 @@ operator gate's declared files are often exactly what its work deletes or
 moves. Only orchestrator-allowlisted callers may record the kind, so the
 exemption opens nothing to an arbitrary caller. The rejected alternative
 was to clear the stale paths on resume: it needs an extra write that erases
-the record of what the task declared, and gains nothing. Which kinds are
-exempt has one home,
-`shared/src/shared/task_metadata.py::DoneProvenance`
-(`DECLARED_FILES_EXEMPT_KINDS`), which the interceptor reads beside
-`COMMIT_REQUIRED_KINDS`.
+the record of what the task declared, and gains nothing. The whole skip
+rule, commit-vouched kinds and exempt kinds alike, has one home,
+`shared/src/shared/task_metadata.py::DoneProvenance.vouches_for_declared_files`,
+which the interceptor calls.
 
 **Decision B.** Any refused `done` write, on any runner path, leaves the
-task `blocked` behind one born-at-L2 `infra_issue` escalation, rendered by
-`orchestrator/src/orchestrator/done_refusal.py`. It names the refusal's
-error code and, for `done_gate_missing_files`, the missing files. The task
+task `blocked` behind one born-at-L2 escalation, rendered by
+`orchestrator/src/orchestrator/done_refusal.py`. Its category is
+`infra_issue`, except that a recurrence carrier's predicate close files
+`milestone_check_failed`, as every failure leg of a carrier does
+(`docs/prds/recurring-deterministic-tasks.md` C-5). The escalation names
+the refusal's error code and, for `done_gate_missing_files`, the missing files. The task
 never returns to `pending`. This holds on a dispatch slot and on the
 inline resume alike; the inline path still falls back to the re-pend only
 when the runner raises, as on connection loss. A refusal reporting the row
 already terminal lost a race, so it closes DONE with nothing filed. A
-deploy write-back no longer retries a refusal as if it were a severed
+deploy write-back does not retry a refusal as if it were a severed
 connection.
 
-**Backstop C.** Three consecutive unhandled exceptions from one task's
-workflow slot set the task `blocked` behind one born-at-L2
+**Backstop C.** This one covers every task's workflow slot, normal and
+deterministic alike. Three consecutive unhandled exceptions from one
+task's workflow slot set the task `blocked` behind one born-at-L2
 `slot_exception_repeated` escalation
 (`orchestrator/src/orchestrator/slot_exception_backstop.py`), instead of
 re-arming the flat requeue cooldown without end. Any other slot exit
