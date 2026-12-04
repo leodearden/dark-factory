@@ -161,18 +161,79 @@ def test_t5():
 }
 RECORD_FIXTURE_TEST_FILE = 'tests/test_x.py'
 
-#: A repository whose session, not its tests, runs code and reads files.
-#: Collecting tests/test_limit.py imports pkg.c (only its module lines run),
-#: runs pkg.d's build() and reads plans/y.yaml. The two *_check.py files match
-#: no default test-file pattern, so only a run naming one collects it: one
-#: spawns git in the repository at import, the other imports UNTRACKED_MODULE,
-#: which the recording test writes after the commit.
+#: A repository whose session and shared fixtures, not its tests, run code
+#: and read files. Collecting tests/test_limit.py imports pkg.c (only its
+#: module lines run), runs pkg.d's build() and reads plans/y.yaml. In
+#: tests/test_c.py the module fixture `shared` runs pkg.c.f() and reads
+#: plans/z.yaml; the conftest's session fixture `session_data` reads
+#: plans/s.yaml; tests/test_shared_git.py's module fixture spawns git in the
+#: repository. The two *_check.py files match no default test-file pattern, so
+#: only a run naming one collects it: one spawns git in the repository at
+#: import, the other imports UNTRACKED_MODULE, which the recording test writes
+#: after the commit.
 SESSION_FIXTURE_FILES = {
     'pkg/__init__.py': '',
     'pkg/c.py': 'LIMIT = 3\n\n\ndef f():\n    return 1\n',
     'pkg/d.py': 'def build():\n    return 5\n',
     'plans/y.yaml': 'y: 1\n',
-    'tests/conftest.py': _TESTS_CONFTEST,
+    'plans/z.yaml': 'z: 1\n',
+    'plans/s.yaml': 's: 1\n',
+    'tests/conftest.py': _TESTS_CONFTEST + '''
+import pytest
+
+
+@pytest.fixture(scope='session')
+def session_data():
+    return (Path(__file__).resolve().parent.parent / 'plans' / 's.yaml').read_text()
+''',
+    'tests/test_c.py': '''\
+from pathlib import Path
+
+import pytest
+
+import pkg.c
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(scope='module')
+def shared():
+    (REPO / 'plans' / 'z.yaml').read_text()
+    return pkg.c.f()
+
+
+def test_a(shared):
+    assert shared == 1
+
+
+def test_b(shared, session_data):
+    assert shared == 1
+
+
+def test_plain():
+    pass
+''',
+    'tests/test_shared_git.py': '''\
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(scope='module')
+def head():
+    return subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=REPO, check=True, capture_output=True).stdout
+
+
+def test_g1(head):
+    assert head
+
+
+def test_g2(head):
+    assert head
+''',
     'tests/test_limit.py': '''\
 from pathlib import Path
 

@@ -486,7 +486,7 @@ _LIMIT = 'tests/test_limit.py::test_limit'
 _SERIAL = ('tests', '-n', '0')
 
 
-@pytest.fixture(scope='class')
+@pytest.fixture(scope='module')
 def session_recorded(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
     recorded = RecordRepo(tmp_path_factory.mktemp('session'), SESSION_FIXTURE_FILES)
     (recorded.repo.root / UNTRACKED_MODULE).write_text('X = 1\n')
@@ -534,3 +534,34 @@ class TestSessionInputs:
         shard = session_recorded.shard('untracked', 'tests/untracked_import_check.py', '-n', '0')
 
         assert any(UNTRACKED_MODULE in entry for entry in shard['session_unkeyable']), shard
+
+
+_C = 'tests/test_c.py::test_'
+_G = 'tests/test_shared_git.py::test_g'
+
+
+class TestSharedFixtures:
+    @pytest.mark.parametrize('name', ['a', 'b', 'plain'])
+    def test_a_module_fixture_counts_for_every_test_of_its_file_whichever_set_it_up(self, session_recorded, name):
+        record = session_recorded.tests('serial', *_SERIAL)[f'{_C}{name}']
+
+        assert 'pkg/c.py' in record['covered'], record
+        assert 'plans/z.yaml' in record['reads'], record
+
+    def test_a_module_fixture_counts_for_no_test_of_another_file(self, session_recorded):
+        record = session_recorded.tests('serial', *_SERIAL)[_LIMIT]
+
+        assert 'pkg/c.py' not in record['covered'], record
+        assert 'plans/z.yaml' not in record['reads'], record
+
+    def test_a_session_fixture_of_a_conftest_counts_for_every_test_under_its_directory(self, session_recorded):
+        tests = session_recorded.tests('serial', *_SERIAL)
+
+        assert {f'{_C}a', _LIMIT} <= set(tests)
+        assert [nodeid for nodeid, record in tests.items() if 'plans/s.yaml' not in record['reads']] == []
+
+    def test_an_unkeyable_module_fixture_makes_every_test_of_its_file_unkeyable(self, session_recorded):
+        tests = session_recorded.tests('serial', *_SERIAL)
+
+        for nodeid in (f'{_G}1', f'{_G}2'):
+            assert any(str(session_recorded.repo.root) in entry for entry in tests[nodeid]['unkeyable']), tests[nodeid]

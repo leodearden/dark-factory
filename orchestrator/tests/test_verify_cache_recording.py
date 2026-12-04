@@ -508,6 +508,8 @@ class TestRoundTrip:
 
 _LIMIT = 'tests/test_limit.py::test_limit'
 _D = 'tests/test_limit.py::test_d'
+_A = 'tests/test_c.py::test_a'
+_B = 'tests/test_c.py::test_b'
 _C_BODY_EDITED = SESSION_FIXTURE_FILES['pkg/c.py'].replace('return 1', 'return 0 + 1')
 
 
@@ -518,6 +520,7 @@ def import_round_trip(tmp_path_factory: pytest.TempPathFactory) -> _RoundTrip:
         'limit': {'pkg/c.py': _C_BODY_EDITED.replace('LIMIT = 3', 'LIMIT = 4')},
         'dbody': {'pkg/d.py': 'def build():\n    return 2 + 3\n'},
         'yaml': {'plans/y.yaml': 'y: 2\n'},
+        'zyaml': {'plans/z.yaml': 'z: 2\n'},
     })
 
 
@@ -535,6 +538,29 @@ class TestImportTimeRoundTrip:
         moved = await _moved(import_round_trip, store, 'base', 'cbody')
 
         assert (moved[_LIMIT], moved[_D]) == (False, False)
+
+    @pytest.mark.asyncio
+    async def test_a_body_only_edit_to_a_function_a_shared_fixture_ran_moves_the_keys_of_the_tests_seeing_it(
+        self, import_round_trip, store,
+    ):
+        moved = await _moved(import_round_trip, store, 'base', 'cbody')
+
+        assert (moved[_A], moved[_B], moved[_LIMIT]) == (True, True, False)
+
+    @pytest.mark.asyncio
+    async def test_an_edit_to_a_file_a_shared_fixture_read_moves_only_the_keys_of_the_tests_seeing_it(
+        self, import_round_trip, store,
+    ):
+        moved = await _moved(import_round_trip, store, 'yaml', 'zyaml')
+
+        assert (moved[_A], moved[_LIMIT]) == (True, False)
+
+    @pytest.mark.asyncio
+    async def test_the_tests_of_an_unkeyable_shared_fixture_have_no_recording(self, import_round_trip, store):
+        await _keys_at(import_round_trip, store, 'base')
+
+        nodeids = ['tests/test_shared_git.py::test_g1', 'tests/test_shared_git.py::test_g2']
+        assert await store.test_recordings('fixture', nodeids=nodeids) == {}
 
     @pytest.mark.asyncio
     async def test_an_edit_to_a_module_level_line_moves_the_key_of_a_test_whose_session_imported_it(
