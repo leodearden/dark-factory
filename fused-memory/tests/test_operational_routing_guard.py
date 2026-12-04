@@ -376,6 +376,37 @@ class TestPureGateRoutingNotice:
         assert 'error' not in notice['routing_notice']
         assert 'error_type' not in notice['routing_notice']
 
+    def test_gitignored_deliverable_hint_asks_for_a_committable_path(self):
+        from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
+
+        from fused_memory.middleware.operational_routing_guard import (
+            pure_gate_routing_notice,
+        )
+
+        body = pure_gate_routing_notice(
+            pure_gate_stamped({}, PureGateTrigger.GITIGNORED_DELIVERABLE),
+        )['routing_notice']
+
+        assert body['pure_gate_from'] == 'gitignored_deliverable'
+        assert 'committable' in body['hint']
+        assert "complexity='simple'" not in body['hint'], (
+            'a refile as a normal simple task would be converted again'
+        )
+
+    def test_human_curator_gate_hint_names_the_marker(self):
+        from shared.pure_gate_provenance import PureGateTrigger, pure_gate_stamped
+
+        from fused_memory.middleware.operational_routing_guard import (
+            pure_gate_routing_notice,
+        )
+
+        body = pure_gate_routing_notice(
+            pure_gate_stamped({}, PureGateTrigger.HUMAN_CURATOR_GATE),
+        )['routing_notice']
+
+        assert body['pure_gate_from'] == 'human_curator_gate'
+        assert 'human_curator_gate' in body['hint']
+
     @pytest.mark.parametrize(
         'metadata',
         [
