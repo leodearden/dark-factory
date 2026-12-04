@@ -249,6 +249,21 @@ class TestRunRecord:
         assert (await tree.registry.summary()).recordings_by_module == {}
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('settings', [
+        pytest.param({'verify_cache': 'never'}, id='every-test-leg-never-cached'),
+        pytest.param({'test_command': None}, id='no-test-command'),
+    ])
+    async def test_a_tree_with_no_module_to_record_fails_rather_than_reading_green(self, tree, capsys, settings):
+        for prefix in ('alpha', 'beta'):
+            tree.module(prefix, output=_GREEN, rc=0, shard=_shard(_shard_test(prefix)), **settings)
+
+        rc, lines = await _record(tree, capsys)
+
+        assert rc == 1, lines
+        assert lines == [f'# no module under {tree.root} declares a test_command that may be recorded'], lines
+        assert not tree.ran('alpha') and not tree.ran('beta')
+
+    @pytest.mark.asyncio
     async def test_an_unkeyable_test_is_listed_unlinked_and_no_line_carries_a_node_separator(self, tree, capsys):
         tree.module('alpha', output=_GREEN, rc=0, shard=_shard(
             _shard_test('alpha'),

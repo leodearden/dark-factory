@@ -73,7 +73,12 @@ async def run_record(tree: Path, config: OrchestratorConfig, log_root: Path, reg
     module's tests into *registry*, print the report, and return 0 iff no recording failed.
 
     A red module is reported and not recorded; that is the audit's finding, not this run's.
+    A tree with no module to record is a failure, never a vacuous green.
     """
+    modules = audit_modules(config)
+    if all(mc.verify_cache == 'never' for mc in modules):
+        print(unlinked(f'# no module under {tree} declares a test_command that may be recorded'), flush=True)
+        return 1
     log_dir = await prepare_run(tree, config, log_root)
     if log_dir is None:
         return 1
@@ -82,7 +87,7 @@ async def run_record(tree: Path, config: OrchestratorConfig, log_root: Path, reg
     except (tree_objects.TreeReadError, ToolchainUnavailable, subprocess.CalledProcessError, OSError) as exc:
         print(unlinked(f'# recording failed: cannot read the tree {tree}: {exc}'), flush=True)
         return 1
-    reports = [await _record_module(recorded, config, mc, log_dir, registry) for mc in audit_modules(config)]
+    reports = [await _record_module(recorded, config, mc, log_dir, registry) for mc in modules]
     for line in _report_lines(reports, registry.path):
         print(unlinked(line), flush=True)
     return 1 if any(report.failed for report in reports) else 0
