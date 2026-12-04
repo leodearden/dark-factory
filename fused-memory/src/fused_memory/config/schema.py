@@ -221,13 +221,15 @@ class ServerConfig(BaseModel):
         default=1000,
         description=(
             'Event-loop scheduling overshoot (ms) above which the on-loop heartbeat '
-            '(_loop_lag_monitor) emits a WARNING instead of an INFO line. Sits two '
+            '(server/background_loops.py::_loop_lag_monitor) emits a WARNING instead '
+            'of an INFO line. Sits two '
             'orders of magnitude above the observed idle baseline (a few ms) and an '
             'order of magnitude below the 15-43s stalls of task 3778, so it neither '
             'cries wolf nor misses a real wedge. The complement to '
             'thread_warn_threshold: that one watches thread growth, this one watches '
             'whether the loop is still being scheduled at all. Not hot-reloadable '
-            '(_start_loop_lag_monitor captures it by value at spawn, like '
+            '(server/background_loops.py::start_loop_lag_monitor captures it by value '
+            'at spawn, like '
             'thread_warn_threshold) — a tuned value takes effect at the next restart.'
         ),
     )

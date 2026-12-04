@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING
@@ -30,6 +31,24 @@ logger = logging.getLogger(__name__)
 # 5 min is short enough to bound recovery work on crash to a small
 # WAL window, long enough to avoid I/O churn under steady load.
 CHECKPOINT_INTERVAL = 300.0
+
+# Thread-monitor sampling interval: one thread-count line a minute.
+_THREAD_MONITOR_INTERVAL = 60.0
+
+# Event-loop lag heartbeat sampling interval (task 3778). Deliberately much
+# shorter than thread_monitor_loop's 60s: the signal is how late a timer actually
+# ran, so a stall is only measured when it OVERLAPS a deadline. At 5s, a 15-43s
+# wedge overlaps several deadlines and is reported at close to full magnitude;
+# at 60s it would be caught roughly half the time and under-reported.
+_LOOP_LAG_INTERVAL = 5.0
+
+# How many consecutive BELOW-threshold samples pass before one routine INFO
+# heartbeat is emitted (12 x 5s ≈ 60s, matching thread_monitor_loop's cadence).
+# Frequent sampling is what makes a stall observable; logging every one of
+# those samples would be ~17k INFO lines a day. Threshold CROSSINGS bypass
+# this entirely and are always reported on the sample they occur (INV-4
+# loud-over-silent) — the throttle only bounds routine chatter.
+_LOOP_LAG_INFO_EVERY = 12
 
 
 def collect_checkpoint_targets(
@@ -178,3 +197,217 @@ async def periodic_checkpoint_loop(
                 await growth_alarm.maybe_check()
             except Exception:
                 logger.exception('write_journal growth alarm failed; checkpointing continues')
+
+
+def _snapshot_threads() -> dict[str, int]:
+    """Return a categorised count of live threads plus a ``_total`` key.
+
+    Buckets:
+      - ``main``        — the MainThread
+      - ``asyncio_pool`` — asyncio loop-internal workers (names start with
+                           ``asyncio_``; since CPython 3.9 asyncio's default
+                           :class:`~concurrent.futures.ThreadPoolExecutor` uses
+                           ``thread_name_prefix='asyncio'``, so its workers are
+                           counted here, not in ``executor``)
+      - ``executor``    — user-created :class:`concurrent.futures.ThreadPoolExecutor`
+                           workers that retain the default ``'ThreadPoolExecutor'``
+                           thread name prefix (names start with ``ThreadPoolExecutor``)
+      - ``aiosqlite``   — aiosqlite connection worker threads (name starts with
+                           ``aiosqlite``)
+      - ``timer``       — :class:`threading.Timer` instances (short-lived)
+      - ``other``       — everything else
+
+    ``_total`` equals ``len(threading.enumerate())`` at snapshot time.
+    """
+    threads = threading.enumerate()
+    buckets: dict[str, int] = {
+        'main': 0,
+        'asyncio_pool': 0,
+        'executor': 0,
+        'aiosqlite': 0,
+        'timer': 0,
+        'other': 0,
+    }
+    for t in threads:
+        name = t.name or ''
+        if name == 'MainThread':
+            buckets['main'] += 1
+        elif name.startswith('asyncio_'):
+            buckets['asyncio_pool'] += 1
+        elif name.startswith('ThreadPoolExecutor'):
+            buckets['executor'] += 1
+        elif name.startswith('aiosqlite'):
+            buckets['aiosqlite'] += 1
+        elif isinstance(t, threading.Timer):
+            buckets['timer'] += 1
+        else:
+            buckets['other'] += 1
+    buckets['_total'] = len(threads)
+    return buckets
+
+
+def _thread_monitor_iteration(prev: int, threshold: int) -> int:
+    """Single iteration of the thread-monitor loop.
+
+    Reads ``threading.active_count()``, decides log level, and emits log
+    records. Returns the new *prev* value for the next iteration.
+
+    When above *threshold*, :func:`_snapshot_threads` is called *before*
+    logging so the ``threads=N`` WARNING line and the ``breakdown=`` line
+    are guaranteed to derive from the same :func:`threading.enumerate` call.
+
+    If the snapshot's ``_total`` settles back to ≤ *threshold* and delta is
+    zero (transient burst that resolved between the two reads), one INFO line
+    with ``transient=true`` is emitted so operators can distinguish a resolved
+    spike from a sustained one.  When the spike resolves but delta is non-zero
+    (count changed relative to *prev*), the first branch emits an ordinary INFO
+    line — that is intentional, as the non-zero delta already distinguishes it
+    from steady-state silence.
+
+    Extracted from :func:`thread_monitor_loop` so unit tests can exercise the
+    logging logic without mocking ``asyncio.sleep``.
+    """
+    count = threading.active_count()
+    snapshot: dict[str, int] | None = None
+    if count > threshold:
+        # Snapshot first so the WARNING and breakdown lines are consistent.
+        snapshot = _snapshot_threads()
+        count = snapshot['_total']
+    delta = count - prev
+    if delta != 0 or count > threshold:
+        level = logging.WARNING if count > threshold else logging.INFO
+        logger.log(level, 'thread_monitor: threads=%d delta=%+d', count, delta)
+        if count > threshold and snapshot is not None:
+            breakdown = ' '.join(f'{k}={v}' for k, v in sorted(snapshot.items()))
+            logger.log(level, 'thread_monitor: breakdown %s', breakdown)
+    elif snapshot is not None:
+        # Transient spike: active_count exceeded threshold but settled by snapshot time.
+        # delta is always 0 here (the guarding `if` excludes delta != 0), so it is
+        # omitted from the message to avoid a misleading constant "delta=+0" token.
+        logger.info('thread_monitor: threads=%d transient=true', count)
+    return count
+
+
+async def thread_monitor_loop(threshold: int, interval: float = _THREAD_MONITOR_INTERVAL) -> None:
+    """Log the live thread count every *interval* s, warning above *threshold*, via :func:`_thread_monitor_iteration`."""
+    prev = 0
+    while True:
+        await asyncio.sleep(interval)
+        prev = _thread_monitor_iteration(prev, threshold)
+
+
+def _loop_lag_iteration(overshoot_ms: float, threshold_ms: float) -> None:
+    """Log one event-loop-lag sample: INFO below *threshold_ms*, WARNING at/above.
+
+    *overshoot_ms* is how much LATER than requested a timer callback actually
+    ran — i.e. how long the loop thread was occupied by something that did not
+    yield. It is the on-loop counterpart to
+    ``server/main.py::_watchdog_thread_loop``, which pings systemd from a dedicated OS thread precisely so a wedged loop
+    cannot suppress the heartbeat. That off-loop design is what let task 3778's
+    defect run for days: the watchdog kept pinging, the process stayed alive,
+    and the only visible symptom was ``/health`` timing out for 15-43s while
+    the reconciliation renderer fanned ~500 synchronous ``git`` probes out on
+    the loop thread. This function is the missing half — it reports that the
+    loop itself stopped being scheduled.
+
+    The measured lag is rendered INTO the message rather than only exposed as a
+    queryable field: the failure mode was that nobody was told, so the signal
+    has to be loud at the moment it occurs (INV-4 loud-over-silent).
+
+    At/above (not merely above) the threshold warns, so a lag sitting exactly
+    on an operator's configured bar is not silently rounded into the quiet
+    branch.
+
+    Extracted from the :func:`_loop_lag_monitor` coroutine for the same reason
+    :func:`_thread_monitor_iteration` was extracted from
+    :func:`thread_monitor_loop` — so unit tests can exercise the logging logic without mocking
+    ``asyncio.sleep``.
+    """
+    if overshoot_ms >= threshold_ms:
+        logger.warning(
+            'loop_lag: lag=%.1fms threshold=%.0fms — event loop was blocked '
+            '(on-loop heartbeat; see _watchdog_thread_loop for the off-loop one)',
+            overshoot_ms, threshold_ms,
+        )
+    else:
+        logger.info(
+            'loop_lag: lag=%.1fms threshold=%.0fms', overshoot_ms, threshold_ms,
+        )
+
+
+async def _loop_lag_monitor(threshold_ms: float, interval: float | None = None) -> None:
+    """Sample event-loop scheduling delay forever, reporting via _loop_lag_iteration.
+
+    Each pass records ``loop.time()``, sleeps *interval*, and measures how far
+    past the deadline the callback actually ran. A healthy loop overshoots by
+    microseconds-to-milliseconds; a loop occupied by blocking work overshoots
+    by however long that work took.
+
+    *interval* defaults to the module-level :data:`_LOOP_LAG_INTERVAL` at CALL
+    time (not as a bound default argument) so a test can move the constant.
+
+    Reporting policy: every at/above-threshold sample is reported immediately —
+    a crossing is never deferred or aggregated away — while below-threshold
+    samples are throttled to one INFO per :data:`_LOOP_LAG_INFO_EVERY` samples
+    so the routine heartbeat matches :func:`thread_monitor_loop`'s ~60s cadence
+    instead of logging every sample.
+
+    A raising :func:`_loop_lag_iteration` is caught and logged rather than
+    allowed to end the loop, for the same reason
+    ``server/main.py::_watchdog_thread_loop`` guards its ping (task 1731): a dead heartbeat is indistinguishable from a
+    healthy one, which is exactly the failure class this probe exists to close.
+    """
+    loop = asyncio.get_running_loop()
+    quiet_samples = 0
+    while True:
+        sample_interval = _LOOP_LAG_INTERVAL if interval is None else interval
+        started = loop.time()
+        await asyncio.sleep(sample_interval)
+        overshoot_ms = max(0.0, (loop.time() - started - sample_interval) * 1000)
+        crossed = overshoot_ms >= threshold_ms
+        quiet_samples += 1
+        if crossed or quiet_samples >= _LOOP_LAG_INFO_EVERY:
+            quiet_samples = 0
+            try:
+                _loop_lag_iteration(overshoot_ms, threshold_ms)
+            except Exception:
+                logger.exception(
+                    'loop_lag: heartbeat report failed (lag=%.1fms); continuing',
+                    overshoot_ms,
+                )
+
+
+def start_loop_lag_monitor(config) -> asyncio.Task[None]:
+    """Spawn the loop-lag heartbeat and RETURN its handle for teardown.
+
+    Returning the task is the load-bearing difference from
+    :func:`thread_monitor_loop`, which ``run_server`` spawns with a bare
+    unreferenced ``asyncio.create_task``: an un-referenced task can be
+    garbage-collected mid-flight and emits a "Task was destroyed but it is
+    pending" line on shutdown. ``run_server``'s ``checkpoint_task`` is the
+    correct precedent — retain the handle, then ``cancel()`` + ``await`` it in
+    ``run_server``'s teardown.
+
+    The threshold is read from :class:`ServerConfig` (``loop_lag_warn_ms``)
+    rather than hardcoded, so an operator can tune it per box — across a
+    RESTART, exactly like ``thread_warn_threshold``, which ``run_server`` hands
+    :func:`thread_monitor_loop` by value the same way ``threshold_ms`` is
+    captured below.
+
+    It is deliberately NOT hot-reloadable, and saying so here is the point:
+    ``server.loop_lag_warn_ms`` is absent from
+    :data:`fused_memory.config.reload.RELOADABLE_FIELDS`, so ``reload_config``
+    reports the leaf ``restart_required`` and leaves the running monitor
+    alone. It could not simply be allowlisted either — the value is captured BY
+    VALUE here and closed over by a task that runs for the process lifetime,
+    which is the "captured at construction" shape ``reload.py``'s docstring
+    names as the disqualifying condition. Promoting it to the green tier means
+    BOTH halves: pass the config object down and re-read the leaf per sample,
+    then add the allowlist entry with the live-consumer test its neighbours
+    carry.
+    """
+    threshold_ms = float(config.server.loop_lag_warn_ms)
+    return asyncio.create_task(
+        _loop_lag_monitor(threshold_ms=threshold_ms),
+        name='loop_lag_monitor',
+    )
