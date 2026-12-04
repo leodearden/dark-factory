@@ -1,6 +1,6 @@
 """run_server starts the recurrence re-mint sweep and tears it down (task 6572).
 
-``_start_remint_sweep`` is exercised by behaviour. ``run_server`` binds two
+``server/background_loops.py::start_remint_sweep`` is exercised by behaviour. ``run_server`` binds two
 uvicorn ports and constructs every store, so it cannot be driven from a unit
 test; that it calls the helper unconditionally and cancels the handle is a
 structural check over its PARSED body. The handle's name is derived from the
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import importlib.util
 import pathlib
 
 import pytest
@@ -20,7 +21,7 @@ from _fm_polling import poll_until
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.server import main as server_main
+from fused_memory.server import background_loops
 
 
 class _RecordingRemint:
@@ -54,14 +55,14 @@ async def backend(tmp_path):
 def test_no_sweep_is_started_without_a_task_backend(roots):
     remint = _RecordingRemint(roots)
 
-    assert server_main._start_remint_sweep(None, remint, roots) is None
+    assert background_loops.start_remint_sweep(None, remint, roots) is None
 
 
 @pytest.mark.asyncio
 async def test_the_started_sweep_visits_every_root_and_cancels_cleanly(backend, roots):
     remint = _RecordingRemint(roots)
 
-    task = server_main._start_remint_sweep(backend, remint, iter(roots))
+    task = background_loops.start_remint_sweep(backend, remint, iter(roots))
 
     assert task is not None
     assert task.get_name() == 'recurrence_remint_sweep'
@@ -73,7 +74,9 @@ async def test_the_started_sweep_visits_every_root_and_cancels_cleanly(backend, 
 
 
 def _run_server() -> ast.AsyncFunctionDef | ast.FunctionDef:
-    tree = parse_python_module(pathlib.Path(server_main.__file__).resolve())
+    spec = importlib.util.find_spec('fused_memory.server.main')
+    assert spec is not None and spec.origin is not None
+    tree = parse_python_module(pathlib.Path(spec.origin).resolve())
     run_server = next(
         (
             node for node in ast.walk(tree)
@@ -110,7 +113,7 @@ def test_run_server_starts_the_sweep_unconditionally_and_cancels_it_from_a_final
         node for node in ast.walk(run_server)
         if isinstance(node, ast.Assign | ast.AnnAssign)
         and node.value is not None
-        and calls_named(node.value, '_start_remint_sweep')
+        and calls_named(node.value, 'start_remint_sweep')
     ]
     assert len(spawns) == 1, (
         'run_server must start the recurrence re-mint sweep exactly once and keep '
@@ -119,7 +122,7 @@ def test_run_server_starts_the_sweep_unconditionally_and_cancels_it_from_a_final
     spawn = spawns[0]
     assert spawn in run_server.body, (
         "the sweep must be started from run_server's own top-level body, not under a "
-        'branch: _start_remint_sweep decides itself whether a sweep runs'
+        'branch: start_remint_sweep decides itself whether a sweep runs'
     )
     bound = spawn.targets if isinstance(spawn, ast.Assign) else [spawn.target]
     targets = [t for t in bound if isinstance(t, ast.Name)]

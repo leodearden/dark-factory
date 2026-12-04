@@ -341,7 +341,7 @@ def test_run_server_awaits_the_backfill_after_the_interceptor_starts_and_before_
         'run_server must await backfill_followup_holds_at_startup exactly once, never spawn it'
     )
     [backfill] = backfills
-    [remint_sweep] = calls_named(run_server, '_start_remint_sweep')
+    [remint_sweep] = calls_named(run_server, 'start_remint_sweep')
     assert ast.dump(backfill.args[-1]) == ast.dump(remint_sweep.args[-1]), (
         'the backfill must walk the same known-project roots the re-mint sweep walks'
     )
