@@ -127,6 +127,11 @@ def test_every_protected_clock_env_var_is_redirected_away_from_the_live_checkout
 # teardown has provably finished, and `os.environ` in that same process is the
 # state a later spawner would see. Both observations are handed back as JSON
 # files rather than parsed out of stdout (heuristic 12).
+#
+# The nested session runs under a private basetemp beside its tree, never in
+# the temp root it inherits, whose exit-time sweep would otherwise run in the
+# driver on its own-time budget
+# (test_the_nested_session_leaves_the_temp_root_it_inherits_untouched).
 
 # Minimal ini so the nested run's rootdir is the tmp tree and NOT this repo:
 # without it pytest walks up looking for an inifile and would inherit this
@@ -178,7 +183,9 @@ sys.path.insert(0, str(ROOT))
 
 from df_pytest_isolation import PROTECTED_DEPLOY_CLOCK_ENV_VARS
 
-code = pytest.main(['-q', '-p', 'no:cacheprovider', str(ROOT)])
+code = pytest.main(
+    ['-q', '-p', 'no:cacheprovider', f'--basetemp={{sys.argv[1]}}', str(ROOT)],
+)
 record = {{
     var: os.environ.get(var)
     for var in PROTECTED_DEPLOY_CLOCK_ENV_VARS.values()
@@ -224,7 +231,7 @@ def _nested_session_env(
             env[var] = value
 
     result = run_on_own_time(
-        [sys.executable, '_driver.py'],
+        [sys.executable, '_driver.py', str(_nested_basetemp(root))],
         budget=_NESTED_SESSION_BUDGET_S, cwd=root, env=env,
     )
 
