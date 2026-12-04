@@ -1,4 +1,4 @@
-"""``server/main.py`` runs the service's Mem0 retry pass on its own policy, and marks supersedes whenever a re-issue lands.
+"""``server/background_loops.py`` runs the service's Mem0 retry pass on its own policy, and marks supersedes whenever a re-issue lands.
 
 As in ``tests/test_audit_trail_archive_wiring.py``, the wiring is proved by
 driving what it built against a recording stub, not by a call-args assertion
@@ -16,6 +16,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from fused_memory.memory_metadata import SUPERSEDED_BY_METADATA_KEY
+from fused_memory.server.background_loops import (
+    recover_mem0_intents_at_startup,
+    start_mem0_retry_loop,
+)
 from fused_memory.services.mem0_add_outcome import Mem0AddOutcome
 from fused_memory.services.mem0_write_retry import DEFAULT_MEM0_RETRY_POLICY, Mem0RetryPolicy
 
@@ -78,11 +82,9 @@ def _intent(metadata: dict[str, Any]) -> dict[str, Any]:
 
 async def _run_loop_until(service: _RecordingService, event: asyncio.Event) -> None:
     """Fail unless ``event`` fires sooner than the default policy's first pass could, proving the loop read the service's own policy."""
-    from fused_memory.server.main import _start_mem0_retry_loop
-
     loop = asyncio.get_running_loop()
     started = loop.time()
-    task = _start_mem0_retry_loop(service)
+    task = start_mem0_retry_loop(service)
     try:
         await event.wait()
         assert loop.time() - started < DEFAULT_MEM0_RETRY_POLICY.poll_interval_seconds / 2
@@ -153,11 +155,9 @@ class TestTheBacklogCheckWiring:
 class TestTheStartupRecoveryWiring:
     @pytest.mark.asyncio
     async def test_a_recovered_writes_supersedes_are_marked_when_it_lands(self):
-        from fused_memory.server.main import _recover_mem0_intents_at_startup
-
         service = _RecordingService()
 
-        await _recover_mem0_intents_at_startup(service)
+        await recover_mem0_intents_at_startup(service)
 
         (recover_kwargs,) = service.recover_kwargs
         await _assert_the_hook_marks_supersedes(service, recover_kwargs['on_landed'])
