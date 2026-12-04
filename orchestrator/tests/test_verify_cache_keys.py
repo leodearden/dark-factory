@@ -479,10 +479,6 @@ class TestImportPrint:
     @pytest.mark.parametrize(('before', 'after'), [
         pytest.param('LIMIT = 3\n', '# why\nLIMIT  =  3\n\n\n', id='comment-and-whitespace'),
         pytest.param('def f():\n    return 1\n', 'def f():\n    x = 2\n    return x\n', id='undecorated-body'),
-        pytest.param('LIMIT = 3\n', 'LIMIT = 3\n\n\ndef helper():\n    return 1\n', id='undecorated-added'),
-        pytest.param(
-            'async def f():\n    return 1\n\n\nLIMIT = 3\n', 'LIMIT = 3\n', id='undecorated-async-removed',
-        ),
         pytest.param(
             'class C:\n    def m(self):\n        return 1\n',
             'class C:\n    def m(self):\n        return 1 + 1\n',
@@ -511,6 +507,14 @@ class TestImportPrint:
             id='decorator-expression',
         ),
         pytest.param('@d\ndef f(a):\n    return a\n', '@d\ndef f(a, b):\n    return a\n', id='decorated-signature'),
+        pytest.param(
+            'async def f(timeout: float = 10):\n    return 1\n',
+            'async def f(timeout: float = 999):\n    return 1\n',
+            id='undecorated-default',
+        ),
+        pytest.param('def f(a: int):\n    return a\n', 'def f(a: str):\n    return a\n', id='undecorated-annotation'),
+        pytest.param('def f():\n    """One."""\n', 'def f():\n    """Two."""\n', id='undecorated-docstring'),
+        pytest.param('LIMIT = 3\n', 'LIMIT = 3\n\n\ndef helper():\n    return 1\n', id='undecorated-added'),
         pytest.param('@d\ndef f():\n    return 1\n', '@d\ndef g():\n    return 1\n', id='decorated-name'),
         pytest.param(
             '@d\ndef f():\n    """One."""\n    return 1\n',

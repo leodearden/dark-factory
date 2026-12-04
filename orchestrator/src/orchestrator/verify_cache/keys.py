@@ -250,11 +250,11 @@ async def read_import_prints(repo: Path, tree: str, paths: Iterable[str]) -> dic
 
 
 def import_print(source: bytes) -> str:
-    """What a module's import executes, so an edit to code that runs only when
-    called does not move it: sha256 of the module's AST with every undecorated
-    module-level function dropped and every other function cut to its
-    signature, decorators and docstring. Source that does not parse prints as
-    its bytes."""
+    """What a module's import executes or exposes, so an edit to code that runs
+    only when called does not move it: sha256 of the module's AST with every
+    function cut to its name, signature (defaults and annotations included),
+    decorators and docstring, all of which a test can read without calling it.
+    Source that does not parse prints as its bytes."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError):
@@ -264,12 +264,7 @@ def import_print(source: bytes) -> str:
 
 
 class _ImportSurface(ast.NodeTransformer):
-    """Cuts a module's AST down to what importing it executes."""
-
-    def visit_Module(self, node: ast.Module) -> ast.Module:
-        node.body = [statement for statement in node.body if not _undecorated_function(statement)]
-        self.generic_visit(node)
-        return node
+    """Cuts a module's AST down to what importing it executes or exposes."""
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
         node.body = _signature_body(node.body)
@@ -278,10 +273,6 @@ class _ImportSurface(ast.NodeTransformer):
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AsyncFunctionDef:
         node.body = _signature_body(node.body)
         return node
-
-
-def _undecorated_function(statement: ast.stmt) -> bool:
-    return isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef) and not statement.decorator_list
 
 
 def _signature_body(body: list[ast.stmt]) -> list[ast.stmt]:

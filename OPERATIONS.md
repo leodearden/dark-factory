@@ -5671,8 +5671,10 @@ recording keys its test by:
   collection;
 - the import print
   (`orchestrator/src/orchestrator/verify_cache/keys.py::import_print`) of every
-  other imported module that is not a collected test module. A body-only edit
-  to a function with no decorator therefore reruns only the tests that ran it.
+  other imported module that is not a collected test module. The print keeps
+  each function's name, signature (defaults and annotations included),
+  decorators and docstring and drops its body, so a body-only edit reruns only
+  the tests that ran it.
 
 An unkeyable access at collection, or an import of an untracked repository
 file, refuses every test of that shard as unkeyable. So does, for its test, a
@@ -5683,6 +5685,9 @@ through the editable install), or names a repository path in its argv or in
 `DF_VERIFY_CACHE_RECORD`, `DF_VERIFY_CACHE_RECORD_DIR`,
 `DF_VERIFY_CACHE_ENFORCE_REPO_STATE` and `COVERAGE_PROCESS_START` from each
 test, so a test's child processes neither record nor enforce.
+An access a test makes through a helper in `df_pytest_isolation.py` or
+`df_pytest_child_env.py` (`run_in_new_session` and its siblings) is the test's;
+their guard fixtures and hooks, which pytest calls, are attributed to no test.
 
 Known residuals:
 

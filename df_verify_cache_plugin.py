@@ -66,7 +66,8 @@ _SWITCH_VALUES = ('0', '1')
 _INFRASTRUCTURE_PACKAGES = (
     '_pytest', 'pytest', 'pluggy', 'xdist', 'execnet', 'coverage', 'pytest_cov', 'pytest_timeout',
 )
-_INFRASTRUCTURE_ROOT_FILES = ('df_pytest_isolation.py', 'df_pytest_child_env.py', 'df_verify_cache_plugin.py')
+_INFRASTRUCTURE_ROOT_FILES = ('df_verify_cache_plugin.py',)
+_TRANSPARENT_ROOT_FILES = ('df_pytest_isolation.py', 'df_pytest_child_env.py')
 _ENFORCEMENT_ADVICE = (
     'A test that reads outside the tracked tree, runs a subprocess in the repository or opens a network '
     f'connection must declare it with @pytest.mark.{REPO_STATE_MARKER} '
@@ -813,11 +814,16 @@ class _Origin(Enum):
 
 class _OriginIndex:
     """Whose code a frame runs: the test harness's, a library's, or the test's
-    own; one classification per file."""
+    own; one classification per file. The root test helpers are walked through
+    like a library, so a spawn a test makes through one is the test's, while a
+    guard fixture of theirs is still reached from the harness."""
 
     def __init__(self, environment_roots: tuple[Path, ...]) -> None:
         self._infrastructure = _infrastructure_roots()
-        self._libraries = tuple(os.fspath(root) for root in environment_roots)
+        self._libraries = (
+            *(os.fspath(root) for root in environment_roots),
+            *(os.fspath(REPO_ROOT / name) for name in _TRANSPARENT_ROOT_FILES),
+        )
         self._origins: dict[str, _Origin] = {}
 
     def attributed(self, frame: FrameType | None) -> bool:

@@ -660,13 +660,31 @@ _REACH_FIXTURE_FILES = {
     'pkg/__init__.py': '',
     'pkg/a.py': 'X = 1\n',
     'scripts/tool.py': 'print("tool")\n',
+    'scripts/tool.sh': 'echo tool\n',
+    'df_pytest_isolation.py': '''\
+import subprocess
+
+
+def run_in_new_session(cmd, *, cwd):
+    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True)
+''',
     'tests/conftest.py': RECORD_FIXTURE_FILES['tests/conftest.py'],
     'tests/test_reach.py': '''\
 import subprocess
 import sys
 from pathlib import Path
 
+from df_pytest_isolation import run_in_new_session
+
 REPO = Path(__file__).resolve().parent.parent
+
+
+def test_repo_script_via_helper_in_repo():
+    run_in_new_session(['bash', str(REPO / 'scripts' / 'tool.sh')], cwd=REPO)
+
+
+def test_repo_script_via_helper_in_tmp(tmp_path):
+    run_in_new_session(['bash', str(REPO / 'scripts' / 'tool.sh')], cwd=tmp_path)
 
 
 def test_python_child_in_tmp(tmp_path):
@@ -701,6 +719,12 @@ def reached(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
 class TestRecordModeReach:
     @pytest.mark.parametrize('name', ['python_child_in_tmp', 'git_dash_c_in_tmp'])
     def test_a_child_reaching_the_repo_from_tmp_is_recorded_unkeyable(self, reached, name):
+        record = reached.tests('serial')[f'{_R}{name}']
+
+        assert record['unkeyable'], record
+
+    @pytest.mark.parametrize('name', ['repo_script_via_helper_in_repo', 'repo_script_via_helper_in_tmp'])
+    def test_a_child_spawned_through_a_root_test_helper_is_the_tests(self, reached, name):
         record = reached.tests('serial')[f'{_R}{name}']
 
         assert record['unkeyable'], record
