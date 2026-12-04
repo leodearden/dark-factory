@@ -7169,11 +7169,11 @@ def _roster_verify_runners(
     return roster_runners
 
 
-def load_config(config_path: Path | None = None) -> OrchestratorConfig:
+def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     """Load configuration from an explicit YAML file.
 
     Resolution order:
-    1. ``config_path`` argument (typically from ``--config`` flag)
+    1. ``config_path`` argument, a str or a Path (typically from ``--config`` flag)
     2. ``ORCH_CONFIG_PATH`` environment variable
 
     If neither is set, raises :class:`ConfigRequiredError`. The orchestrator does
@@ -7196,7 +7196,8 @@ def load_config(config_path: Path | None = None) -> OrchestratorConfig:
                 'See skills/orchestrate/references/project-setup.md for setup '
                 'instructions.'
             )
-        config_path = Path(env_path)
+        config_path = env_path
+    config_path = Path(config_path)
 
     if not config_path.exists():
         raise ConfigRequiredError(
