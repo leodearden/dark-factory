@@ -11063,6 +11063,16 @@ async def _wholly_preexisting_after_flake_gate(
     return False, ''
 
 
+def _red_modules_to_probe(
+    failing_result: VerifyResult, config: 'OrchestratorConfig', module_configs: 'list[ModuleConfig]',
+) -> frozenset[str] | None:
+    """The modules *failing_result* is red in, among the task's and the registry's; None probes them all."""
+    if failing_result.units is None:
+        return None
+    candidates = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
+    return verify_evidence.red_modules(failing_result.units, candidates)
+
+
 async def verify_failure_is_preexisting_on_main(
     worktree: Path,
     config: 'OrchestratorConfig',
@@ -11287,15 +11297,19 @@ async def verify_failure_is_preexisting_on_main(
         async with git_ops.ephemeral_worktree(  # type: ignore[union-attr]
             WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True,
         ) as tmp_path:
-            # Probe main with the same scoped commands, no retries. Under
-            # breadth='full' a merge-role caller's probe runs every registered
-            # module, the merge gate's own breadth.
+            # A task-role probe re-runs only the modules red in the failing
+            # verify, each scoped as the full plan scopes it: module level is
+            # sound per the task-4585 note above. Under breadth='full' a
+            # merge-role probe runs every registered module, the gate's breadth.
             try:
                 main_result = await run_scoped_verification(
                     tmp_path, config, module_configs,
                     task_files=task_files,
                     max_retries=0,
                     role=role,
+                    only_modules=(
+                        _red_modules_to_probe(failing_result, config, module_configs) if role == 'task' else None
+                    ),
                 )
             except Exception:
                 logger.debug(
