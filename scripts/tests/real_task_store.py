@@ -49,7 +49,7 @@ class FixtureStore:
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
-        self._backend, self._interceptor, self._server = self._run(self._build())
+        self._backend, self._event_buffer, self._interceptor, self._server = self._run(self._build())
 
     def _run(self, coro: Coroutine[Any, Any, _T]) -> _T:
         return asyncio.run_coroutine_threadsafe(coro, self._loop).result(timeout=_LOOP_TIMEOUT_SECS)
@@ -57,8 +57,10 @@ class FixtureStore:
     async def _build(self):
         backend = SqliteTaskBackend(TaskmasterConfig(project_root=self.root))
         await backend.start()
-        interceptor = TaskInterceptor(backend, None, EventBuffer(db_path=None))
-        return backend, interceptor, create_mcp_server(AsyncMock(), task_interceptor=interceptor)
+        event_buffer = EventBuffer(db_path=None)
+        await event_buffer.initialize()
+        interceptor = TaskInterceptor(backend, None, event_buffer)
+        return backend, event_buffer, interceptor, create_mcp_server(AsyncMock(), task_interceptor=interceptor)
 
     def seed(
         self,
@@ -100,6 +102,7 @@ class FixtureStore:
 
     async def _shutdown(self) -> None:
         await self._interceptor.close()
+        await self._event_buffer.close()
         await self._backend.close()
 
     def close(self) -> None:
