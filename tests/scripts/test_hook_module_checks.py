@@ -269,7 +269,8 @@ def test_a_staged_path_an_entry_names_lists_its_reader_unit_scoped_to_the_node_i
 
     command = dict(run.units).get('reader:orch_reader')
     assert run.rc == 0, run.stderr
-    assert command == _expected_scoped_command(ORCHESTRATOR, ORCH_NODE_IDS), run.units
+    assert command is not None, run.units
+    assert command == _expected_scoped_command(ORCHESTRATOR, ORCH_NODE_IDS)
     assert command.startswith('cd orchestrator && uv run pytest')
     assert all(node_id in command for node_id in ORCH_NODE_IDS)
     assert '-n 0' in command

@@ -4,7 +4,10 @@
 Reads newline-separated staged paths on stdin and prints one ``<unit>\\t<command>``
 line per check: ``module:<prefix>:lint`` and ``module:<prefix>:type`` carry the
 registered module's own commands, verbatim, for every module whose lint or type
-leg the gate would execute for those paths; ``screen:<id>`` runs one scripts/merge_screen.yaml check
+leg the gate would execute for those paths; ``reader:<id>`` runs the tests one
+scripts/hook_file_readers.yaml entry names when a staged path matches its
+patterns, that map being the one home of which tests read a tracked file;
+``screen:<id>`` runs one scripts/merge_screen.yaml check
 when a staged path is one the whole-tree screen reads. ``root:type`` is the
 hook's own unit, pyright over every staged repo-root ``.py`` file: no registered
 module can own a repo-root path, so the gate's registry never lists it. Lint is
@@ -19,6 +22,7 @@ import os
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
 import _checkout as _checkout
@@ -52,6 +56,9 @@ SCREEN_TREES = ('plans/', 'docs/', 'review/')
 SCREEN_SUFFIXES = frozenset({'.yaml', '.json', '.md'})
 SCREEN_TOP_KEYS = frozenset({'checks'})
 SCREEN_ENTRY_KEYS = frozenset({'id', 'module', 'node_ids'})
+READER_MAP = Path('scripts/hook_file_readers.yaml')
+READER_TOP_KEYS = frozenset({'readers'})
+READER_ENTRY_KEYS = frozenset({'id', 'module', 'paths', 'node_ids'})
 Unit = tuple[str, str]
 
 
@@ -138,6 +145,29 @@ class ScreenCheck:
     command: VerifyCmd
 
 
+@dataclass(frozen=True)
+class ReaderCheck:
+    id: str
+    paths: tuple[str, ...]
+    command: VerifyCmd
+
+    def reads(self, path: str) -> bool:
+        return any(fnmatchcase(path, pattern) for pattern in self.paths)
+
+
+@dataclass(frozen=True)
+class _EntrySchema:
+    """One manifest of id'd entries: where it lives, what an entry is called, and its exact keys."""
+
+    manifest: Path
+    noun: str
+    keys: frozenset[str]
+
+
+SCREEN_SCHEMA = _EntrySchema(SCREEN_MANIFEST, 'check', SCREEN_ENTRY_KEYS)
+READER_SCHEMA = _EntrySchema(READER_MAP, 'reader', READER_ENTRY_KEYS)
+
+
 def member_package_dirs() -> frozenset[str]:
     return frozenset(src.parent.relative_to(_checkout.ROOT).as_posix() for src in _checkout.MEMBER_SRC)
 
@@ -179,13 +209,13 @@ def _read_manifest(path: Path) -> list[object]:
     return checks
 
 
-def _entry_fields(entry: object) -> tuple[str, Mapping[object, object]]:
+def _entry_fields(entry: object, schema: _EntrySchema) -> tuple[str, Mapping[object, object]]:
     if not isinstance(entry, dict):
-        raise HookChecksError(f'{SCREEN_MANIFEST}: a check must be a mapping, found {entry!r}')
-    label = f'{SCREEN_MANIFEST}: check {entry.get("id")!r}'
-    if set(entry) != SCREEN_ENTRY_KEYS:
+        raise HookChecksError(f'{schema.manifest}: a {schema.noun} must be a mapping, found {entry!r}')
+    label = f'{schema.manifest}: {schema.noun} {entry.get("id")!r}'
+    if set(entry) != schema.keys:
         raise HookChecksError(
-            f'{label}: keys must be exactly {sorted(SCREEN_ENTRY_KEYS)}, found {sorted(map(str, entry))}'
+            f'{label}: keys must be exactly {sorted(schema.keys)}, found {sorted(map(str, entry))}'
         )
     check_id = entry['id']
     if not isinstance(check_id, str) or not check_id or any(char.isspace() for char in check_id):
@@ -204,24 +234,33 @@ def _entry_node_ids(label: str, entry: Mapping[object, object], base: VerifyCmd)
     return node_ids
 
 
-def _screen_check(entry: object, by_prefix: Mapping[str, ModuleConfig]) -> ScreenCheck:
-    label, fields = _entry_fields(entry)
+def _scoped_test_command(
+    label: str, fields: Mapping[object, object], by_prefix: Mapping[str, ModuleConfig],
+) -> VerifyCmd:
+    """The entry's module test_command scoped to its node ids, serial: how a screen or reader unit runs."""
     module = fields['module']
     mc = by_prefix.get(module) if isinstance(module, str) else None
     if mc is None:
         raise HookChecksError(f'{label}: module {module!r} is not a registered module')
     base = _screen_base(label, mc)
-    scoped = apply_pytest_numprocesses(scope_to(base, _entry_node_ids(label, fields, base)), '0')
-    return ScreenCheck(str(fields['id']), scoped)
+    return apply_pytest_numprocesses(scope_to(base, _entry_node_ids(label, fields, base)), '0')
+
+
+def _require_unique_ids(schema: _EntrySchema, ids: Sequence[str]) -> None:
+    duplicates = sorted({entry_id for entry_id in ids if ids.count(entry_id) > 1})
+    if duplicates:
+        raise HookChecksError(f'{schema.manifest}: duplicate {schema.noun} id(s) {duplicates}')
+
+
+def _screen_check(entry: object, by_prefix: Mapping[str, ModuleConfig]) -> ScreenCheck:
+    label, fields = _entry_fields(entry, SCREEN_SCHEMA)
+    return ScreenCheck(str(fields['id']), _scoped_test_command(label, fields, by_prefix))
 
 
 def load_screen_checks(path: Path, registry: list[ModuleConfig]) -> tuple[ScreenCheck, ...]:
     by_prefix = {mc.prefix: mc for mc in registry}
     checks = [_screen_check(entry, by_prefix) for entry in _read_manifest(path)]
-    ids = [check.id for check in checks]
-    duplicates = sorted({check_id for check_id in ids if ids.count(check_id) > 1})
-    if duplicates:
-        raise HookChecksError(f'{SCREEN_MANIFEST}: duplicate check id(s) {duplicates}')
+    _require_unique_ids(SCREEN_SCHEMA, [check.id for check in checks])
     return tuple(checks)
 
 
@@ -229,9 +268,49 @@ def screen_units(checks: Sequence[ScreenCheck]) -> list[Unit]:
     return [(f'screen:{check.id}', render(check.command)) for check in checks]
 
 
+def _read_reader_map(path: Path) -> list[object]:
+    try:
+        doc: object = yaml.safe_load(path.read_text(encoding='utf-8'))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise HookChecksError(f'{READER_MAP}: unreadable reader map: {exc}') from exc
+    if not isinstance(doc, dict) or set(doc) != READER_TOP_KEYS:
+        found = sorted(map(str, doc)) if isinstance(doc, dict) else type(doc).__name__
+        raise HookChecksError(
+            f'{READER_MAP}: top-level keys must be exactly {sorted(READER_TOP_KEYS)}, found {found}'
+        )
+    readers = doc['readers']
+    if not isinstance(readers, list):
+        raise HookChecksError(f'{READER_MAP}: readers must be a list, found {readers!r}')
+    return readers
+
+
+def _reader_check(entry: object, by_prefix: Mapping[str, ModuleConfig]) -> ReaderCheck:
+    label, fields = _entry_fields(entry, READER_SCHEMA)
+    paths = fields['paths']
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+        raise HookChecksError(f'{label}: paths must be a non-empty list of patterns, found {paths!r}')
+    return ReaderCheck(str(fields['id']), tuple(paths), _scoped_test_command(label, fields, by_prefix))
+
+
+def load_reader_checks(path: Path, registry: list[ModuleConfig]) -> tuple[ReaderCheck, ...]:
+    by_prefix = {mc.prefix: mc for mc in registry}
+    checks = [_reader_check(entry, by_prefix) for entry in _read_reader_map(path)]
+    _require_unique_ids(READER_SCHEMA, [check.id for check in checks])
+    return tuple(checks)
+
+
+def reader_units(staged: list[str], checks: Sequence[ReaderCheck]) -> list[Unit]:
+    return [
+        (f'reader:{check.id}', render(check.command))
+        for check in checks
+        if any(check.reads(path) for path in staged)
+    ]
+
+
 def listed_units(staged: list[str]) -> list[Unit]:
     config, registry = load_registry()
-    units = [*module_units(staged, registry, config), *root_units(staged)]
+    readers = load_reader_checks(_checkout.ROOT / READER_MAP, registry)
+    units = [*module_units(staged, registry, config), *root_units(staged), *reader_units(staged, readers)]
     if not screen_triggered(staged, member_package_dirs()):
         return units
     checks = load_screen_checks(_checkout.ROOT / SCREEN_MANIFEST, registry)

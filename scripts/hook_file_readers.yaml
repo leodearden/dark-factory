@@ -1,0 +1,20 @@
+# The one map from a tracked non-Python file to the tests that read it.
+#
+# scripts/hook_module_checks.py::reader_units reads this file on every
+# main-branch commit and lists a `reader:<id>` unit for each entry with a
+# staged path (added, copied, modified, renamed or deleted) matching any of
+# its `paths`; hooks/project-checks runs that unit, refusing the commit when a
+# test fails. A file no entry names keeps whatever else the hook runs for it.
+#
+# Each entry has exactly these keys:
+#   id        unique, no whitespace; the unit is `reader:<id>`.
+#   module    a registered module prefix; its test_command runs the tests,
+#             scoped to `node_ids` and serial (-n 0), as a screen check is.
+#   paths     fnmatch patterns over the repo-relative staged path; `*`
+#             crosses `/`, as in a git pathspec glob.
+#   node_ids  test files or node ids relative to that test_command's working
+#             directory, as in scripts/merge_screen.yaml.
+#
+# A missing or malformed map refuses every main-branch commit (exit 2 from
+# the helper), so an empty map is written `readers: []`, never omitted.
+readers: []
