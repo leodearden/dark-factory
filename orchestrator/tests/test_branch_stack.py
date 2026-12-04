@@ -16,6 +16,7 @@ Fixture shape (``stacked`` fixture):
 
 from __future__ import annotations
 
+import time
 from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from _git_fault_shim import fail_git
 from _stacked_repo import D_FILE, P_FILE, RestackScene, build_restack_scene, make_repo
 
 from orchestrator.branch_stack import (
+    ORPHANED_EDGES_GRACE_SECS,
     BaseEdge,
     BaseEdgesRead,
     EdgeKind,
@@ -579,6 +581,99 @@ class TestBaseEdges:
 
         assert repr(base) in str(by_record.value)
         assert repr(base) in str(by_read.value)
+
+
+def _beyond_the_grace() -> float:
+    return time.time() + ORPHANED_EDGES_GRACE_SECS + 60
+
+
+async def _edge_refs(s: Stacked, base: str) -> list[str]:
+    prefix = StackBaseLedger(s.repo, _run).edges_ref_prefix(base)
+    return (await _git(s.repo, 'for-each-ref', '--format=%(refname)', prefix)).split()
+
+
+@pytest.mark.asyncio
+class TestBaseEdgesPrune:
+    async def test_edges_of_a_recorded_base_are_kept(self, stacked: Stacked) -> None:
+        ledger = StackBaseLedger(stacked.repo, _run)
+        await ledger.record_edges(stacked.m_tip, _edges(stacked))
+        await ledger.record('task/M', stacked.m_tip)
+
+        assert await ledger.prune_orphans(now=_beyond_the_grace()) == ()
+
+        assert (await ledger.edges_of(stacked.m_tip)).names(_edges(stacked))
+
+    async def test_edges_of_a_base_no_branch_records_are_pruned(self, stacked: Stacked) -> None:
+        ledger = StackBaseLedger(stacked.repo, _run)
+        await ledger.record_edges(stacked.m_tip, _edges(stacked))
+        await ledger.record('task/M', stacked.m_tip)
+        await _git(stacked.repo, 'worktree', 'remove', '--force', str(stacked.m_wt))
+        await _git(stacked.repo, 'branch', '-D', 'task/M')
+
+        assert await ledger.prune_orphans(now=_beyond_the_grace()) == ('task/M',)
+
+        assert (await ledger.edges_of(stacked.m_tip)).state is StackRecordState.ABSENT
+        assert await _edge_refs(stacked, stacked.m_tip) == []
+
+    async def test_a_fresh_unrecorded_base_survives_until_the_grace_ends(
+        self, stacked: Stacked,
+    ) -> None:
+        ledger = StackBaseLedger(stacked.repo, _run)
+        await ledger.record_edges(stacked.m_tip, _edges(stacked))
+
+        assert await ledger.prune_orphans() == ()
+        assert (await ledger.edges_of(stacked.m_tip)).names(_edges(stacked))
+
+        assert await ledger.prune_orphans(now=_beyond_the_grace()) == ()
+        assert (await ledger.edges_of(stacked.m_tip)).state is StackRecordState.ABSENT
+
+    async def test_edges_that_lost_their_base_ref_are_pruned_at_any_age(
+        self, stacked: Stacked,
+    ) -> None:
+        ledger = StackBaseLedger(stacked.repo, _run)
+        await ledger.record_edges(stacked.m_tip, _edges(stacked))
+        await _git(
+            stacked.repo, 'update-ref', '-d', f'{ledger.edges_ref_prefix(stacked.m_tip)}base',
+        )
+
+        await ledger.prune_orphans()
+
+        assert await _edge_refs(stacked, stacked.m_tip) == []
+        assert (await ledger.edges_of(stacked.m_tip)).state is StackRecordState.ABSENT
+
+    async def test_a_renamed_branch_keeps_its_base_edges(self, stacked: Stacked) -> None:
+        renamed = 'task/M-20261204T000000Z'
+        ledger = StackBaseLedger(stacked.repo, _run)
+        await ledger.record('task/M', stacked.m_tip)
+        await ledger.record_edges(stacked.m_tip, _edges(stacked))
+
+        await ledger.move_branch('task/M', renamed)
+        await _git(stacked.m_wt, 'branch', '-m', renamed)
+
+        assert await ledger.prune_orphans(now=_beyond_the_grace()) == ()
+        assert await ledger.base_of(renamed) == stacked.m_tip
+        assert (await ledger.edges_of(stacked.m_tip)).names(_edges(stacked))
+
+    async def test_the_edge_namespace_is_not_read_as_branch_records(
+        self, stacked: Stacked,
+    ) -> None:
+        ledger = StackBaseLedger(stacked.repo, _run)
+        await ledger.record('task/P', stacked.p_first)
+        await ledger.record_edges(stacked.m_tip, _edges(stacked))
+
+        assert await ledger.prune_orphans() == ()
+
+        assert await ledger.base_of('task/P') == stacked.p_first
+        assert (await ledger.edges_of(stacked.m_tip)).names(_edges(stacked))
+
+    async def test_a_failing_listing_prunes_nothing(self, stacked: Stacked) -> None:
+        ledger = StackBaseLedger(stacked.repo, _run)
+        await ledger.record_edges(stacked.m_tip, _edges(stacked))
+        failing = StackBaseLedger(stacked.repo, _runner_failing('for-each-ref'))
+
+        assert await failing.prune_orphans(now=_beyond_the_grace()) == ()
+
+        assert (await ledger.edges_of(stacked.m_tip)).names(_edges(stacked))
 
 
 class TestBaseEdgeInvariants:
