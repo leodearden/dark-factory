@@ -808,6 +808,7 @@ async def _cell_metrics(
             'dispatched_models': _dispatched_models_or_none(workflow),
             **_bridge_stamps_or_unrecorded(workflow),
             **_taint_stamps_or_unrecorded(workflow),
+            **_review_rounds_or_unrecorded(workflow),
         }
     return metrics.to_dict()
 
@@ -836,6 +837,18 @@ def _taint_stamps_or_unrecorded(workflow: TaskWorkflow) -> TaintStamps | dict[st
         return workflow_taint_stamps(workflow.metrics.failed_invocations)
     except Exception as e:
         logger.warning(f'Failed-invocation record unreadable: {e}')
+        return {}
+
+
+def _review_rounds_or_unrecorded(workflow: TaskWorkflow) -> dict[str, Any]:
+    """The workflow's review rounds and amendment count, or neither (not recorded) when reading them raised."""
+    try:
+        return {
+            'review_rounds': review_round_records(workflow.metrics.review_rounds),
+            'amendment_rounds': workflow.metrics.amendment_rounds,
+        }
+    except Exception as e:
+        logger.warning(f'Review-round record unreadable: {e}')
         return {}
 
 

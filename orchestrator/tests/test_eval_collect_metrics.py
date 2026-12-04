@@ -446,6 +446,37 @@ def test_unrecorded_review_rounds_and_amendments_read_none() -> None:
 
 
 @pytest.mark.asyncio
+class TestFailedCollectionKeepsItsReviewRounds:
+    """A cell whose metric collection raised still persists its review rounds (task 9921)."""
+
+    async def test_a_cell_whose_collection_raised_still_records_its_review_rounds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch,
+            review_rounds=(ReviewRoundCounts(1, 2), ReviewRoundCounts(0, 2)),
+            amendment_rounds=1,
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.review_rounds == [
+            {'blocking': 1, 'suggestions': 2}, {'blocking': 0, 'suggestions': 2},
+        ]
+        assert m.amendment_rounds == 1
+
+    async def test_an_unreadable_review_round_record_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, review_rounds=object(), amendment_rounds=1,
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.review_rounds is None
+        assert m.amendment_rounds is None
+
+
+@pytest.mark.asyncio
 class TestBridgeConfoundIsRecorded:
     """What shared.vllm_bridge did to a cell's claude calls reaches its EvalResult (task 9969)."""
 
@@ -513,6 +544,7 @@ async def _raising_collect(
 async def _failed_collection_cell(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     *, bridge_settings: object = None, failed_invocations: object = (),
+    review_rounds: object = (), amendment_rounds: object = 0,
 ) -> EvalResult:
     """The persisted cell of a run whose workflow holds these records and whose metric collection raised."""
     workflow = MagicMock()
@@ -524,6 +556,8 @@ async def _failed_collection_cell(
     workflow.metrics.dispatched_routes = []
     workflow.metrics.bridge_settings = bridge_settings
     workflow.metrics.failed_invocations = failed_invocations
+    workflow.metrics.review_rounds = review_rounds
+    workflow.metrics.amendment_rounds = amendment_rounds
     stub_workflow_cell(monkeypatch, executor_task(tmp_path), workflow, collect=_raising_collect)
     store = ResultStore(tmp_path / 'results')
 
