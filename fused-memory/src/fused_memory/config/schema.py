@@ -2121,6 +2121,18 @@ class ReconciliationConfig(BaseModel):
         ),
     )
 
+    file_host_half_successors: bool = Field(
+        default=True,
+        description=(
+            "A found_on_main close of a non-deterministic task whose "
+            "metadata.files names host-install artifacts files a "
+            "deterministic pure-gate successor carrying that host half, "
+            "unless a deterministic task already depends on the closed task "
+            "or names it in spawned_from (task 4615). False disables the "
+            "filing. Rule home: shared/src/shared/host_half.py."
+        ),
+    )
+
     # Judge-halt trend detector. A halt fires when the most recent
     # `halt_trend_consecutive_required` verdicts are all non-ok AND at least
     # `halt_trend_moderate_count` non-ok verdicts sit within the last
