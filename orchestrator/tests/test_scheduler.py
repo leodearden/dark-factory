@@ -8421,11 +8421,12 @@ class TestSchedulerPause:
         scheduler.resume()
         assert scheduler.get_state_snapshot().pause_class is None
 
-    def test_a_class_the_policy_refuses_is_never_held(self):
+    @pytest.mark.parametrize('refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP])
+    def test_a_class_the_policy_refuses_is_never_held(self, refused: PauseClass):
         scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
 
-        with pytest.raises(HaltNotPermittedError, match='ewa_rate'):
-            scheduler.pause('digest halt', PauseClass.EWA_RATE)
+        with pytest.raises(HaltNotPermittedError, match=refused.value):
+            scheduler.pause('automatic halt', refused)
 
         assert scheduler.is_paused is False
         assert scheduler.pause_reason is None

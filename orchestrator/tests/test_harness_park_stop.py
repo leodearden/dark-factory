@@ -168,15 +168,16 @@ class TestHarnessPauseScheduler:
         assert len(rows) == 1, f'Expected 1 scheduler_resumed event; got {len(rows)}'
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP])
     async def test_a_refused_halt_is_not_held_persisted_announced_or_escalated(
-        self, tmp_path: Path,
+        self, tmp_path: Path, refused: PauseClass,
     ) -> None:
         harness, mock_run_store, event_store = _make_harness_with_mocks(tmp_path)
         queue = EscalationQueue(tmp_path / 'esc')
         harness._escalation_queue = queue
 
         with pytest.raises(HaltNotPermittedError):
-            await harness.pause_scheduler('digest halt', PauseClass.EWA_RATE)
+            await harness.pause_scheduler('automatic halt', refused)
 
         assert harness.scheduler.is_paused is False
         mock_run_store.save_scheduler_pause.assert_not_called()
@@ -269,36 +270,30 @@ class TestHarnessRestartPersistence:
         return cls._harness_over(tmp_path, seeder, threshold), seeder
 
     @pytest.mark.asyncio
-    async def test_park_stop_pause_is_reasserted_whatever_the_stored_ewa(
+    async def test_a_legacy_park_stop_hold_is_declined_and_cleared_on_restart(
         self, tmp_path: Path,
     ) -> None:
-        """A park-stop pause is restored blind even with a low stored EWA.
+        """A park_stop row written before the halt was retired is retired on restart.
 
-        Honours task 3328's 'Non-5xx park-stop pauses NEVER auto-resume': the
-        stored EWA is evidence, and no restart re-tests it (task 4687).
+        The real policy refuses a park-stop halt (task 4688), so the restore
+        declines the row and clears it instead of re-asserting it forever.
         """
         harness, seeder, _ = self._seed_and_load(
             tmp_path, reason='park-stop: 5 blocked', ewa_value=9.0,
-            pause_class=PauseClass.PARK_STOP, threshold=24.6,
+            pause_class=PauseClass.PARK_STOP,
         )
 
         await harness._load_persisted_scheduler_pause()
 
-        assert harness.scheduler.is_paused is True, (
-            'A park-stop halt must be restored blind regardless of the stored EWA'
-        )
-        assert harness.event_store is not None
+        assert harness.scheduler.is_paused is False
+        assert seeder.load_scheduler_pause('dark_factory') is None
+        assert harness._restored_pause_reason is None
+        assert harness.event_store is not None, 'The helper wires a real EventStore'
         [restored] = _query_events(harness.event_store, 'scheduler_pause_restored')
         payload = json.loads(restored['data'])
-        assert payload['reasserted'] is True
-        assert payload['disposition'] == 'class may halt — re-asserted'
-        assert seeder.load_scheduler_pause('dark_factory') is not None
-        assert harness._restored_pause_reason == 'park-stop: 5 blocked'
-        assert harness.scheduler.pause_class is PauseClass.PARK_STOP
-        assert harness._ewa_value == pytest.approx(0.0), (
-            'A non-ewa_rate row carries the EWA as forensic evidence only; it '
-            f'must never be seeded into live state. got {harness._ewa_value}'
-        )
+        assert payload['reasserted'] is False
+        assert payload['pause_class'] == 'park_stop'
+        assert 'may not halt' in payload['disposition']
 
     @pytest.mark.asyncio
     async def test_non_ewa_pause_does_not_seed_live_ewa_value(self, tmp_path: Path) -> None:
