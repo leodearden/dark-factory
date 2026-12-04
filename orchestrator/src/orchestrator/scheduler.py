@@ -85,6 +85,7 @@ from orchestrator.already_landed_tick_view import (
     PendingEscalationsByTask,
 )
 from orchestrator.anchor_coverage_gate import AnchorCoverageGate
+from orchestrator.attempt_register import AttemptRegister
 from orchestrator.blocker_liveness import LockWorld
 from orchestrator.config import (
     DEFAULT_TIER,
@@ -101,6 +102,7 @@ from orchestrator.delivered_checks import DeliveredCheckResult, run_delivered_ch
 from orchestrator.dependency_verdict import (
     DepKind,
     DepState,
+    UnfinishedDependencyGraph,
     deps_verdict,
     task_external_deps,
 )
@@ -1655,7 +1657,16 @@ class Scheduler:
         # timestamps and with the ISO strings in the event log.  Without it,
         # park_age_secs() would be measuring
         # `Scheduler._wall_now() - <some other clock>`.
-        self.lock_table = ModuleLockTable(config, wall_time_source=self._wall_now)
+        # The attempt register and the last pass's unfinished-dependency graph
+        # answer the lock table's count (plans/start-on-queued-work-prd.md 5.1).
+        self._attempts = AttemptRegister()
+        self._unfinished_deps = UnfinishedDependencyGraph.empty()
+        self.lock_table = ModuleLockTable(
+            config,
+            wall_time_source=self._wall_now,
+            attempts=self._attempts,
+            depends_on=self._depends_on,
+        )
         self.event_store = event_store
         # Module hold-duration predictor (task 3822 / PRD task ζ).  Built
         # unconditionally, BEFORE any event store exists: the Harness
@@ -2203,6 +2214,15 @@ class Scheduler:
     def last_tick_reserve_hold(self) -> ReserveHoldTick | None:
         """The tasks the allowance reserve held back in the last :meth:`acquire_next` tick, or None."""
         return self._last_tick_reserve_hold
+
+    @property
+    def attempts(self) -> AttemptRegister:
+        """The register of task attempts the lock table's count reads (plans/start-on-queued-work-prd.md 5.2)."""
+        return self._attempts
+
+    def _depends_on(self, dependent: str, dependency: str) -> bool:
+        """Whether *dependent* depends on *dependency* through unfinished dependencies, as of the last pass's task records."""
+        return self._unfinished_deps.depends_on(dependent, dependency)
 
     # --- Pause API (task 1322) ---
 
@@ -8176,6 +8196,7 @@ class Scheduler:
             scope=scope,
             tasks_read_at=tasks_read_at,
         )
+        self._unfinished_deps = UnfinishedDependencyGraph.of(ctx.tasks_by_id, ctx.status_map)
 
         # Ordering-as-data (task 2236, W10-β): drive the whole tick from
         # Scheduler._TICK_PHASE_ORDER — the single source of dispatch
@@ -9600,7 +9621,10 @@ class Scheduler:
 
         *extra* is merged into the event payload verbatim (``priority`` for an
         acquire, ``reason`` for a partial release), so each site's payload is
-        preserved byte-for-byte.
+        preserved byte-for-byte.  The one addition is derived here, from the
+        lock table: a ``lock_acquired`` of a task built on other attempts
+        carries ``built_on``, one ``{task_id, kind}`` per edge, whichever path
+        acquired the locks.
 
         Each branch names its ``EventType`` constant LITERALLY rather than
         forwarding the ``event_type`` parameter into ``emit``.  That is not
@@ -9613,6 +9637,12 @@ class Scheduler:
         at = self._wall_now().timestamp()
         data = {'modules': modules, **extra}
         if event_type == EventType.lock_acquired:
+            built_on = self.lock_table.built_on_of(task_id)
+            if built_on:
+                data['built_on'] = [
+                    {'task_id': edge.built_on.task_id, 'kind': edge.kind.value}
+                    for edge in built_on
+                ]
             self._hold_history.observe_acquired(task_id, modules, at=at)
             if self.event_store:
                 self.event_store.emit(

@@ -162,8 +162,9 @@ class TestRow5AWorkingTaskBuiltOnASealedOne:
 
         rig.seal('N')
         assert rig.built_on('M', 'a.py', on=('N', 'S'))
-        attempts = rig.scheduler.attempts
-        assert attempts.current('M') > attempts.current('N')
+        m_attempt, n_attempt = rig.scheduler.attempts.current('M'), rig.scheduler.attempts.current('N')
+        assert m_attempt is not None and n_attempt is not None
+        assert m_attempt > n_attempt
 
 
 class TestRow8EveryUnfinishedDependencyMustBeSealed:
