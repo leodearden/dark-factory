@@ -3003,8 +3003,8 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
 
 def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
     tmp_path, *, spawn_latency_secs=None,
-) -> tuple[float, list]:
-    """Returns how long the sweep itself ran, in seconds, and its poll ledger."""
+) -> tuple[float, int]:
+    """Returns how long the sweep itself ran, in seconds, and how many interpreter starts it made."""
     ceiling_secs = 2
     busy_grace_secs = ceiling_secs + 2
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
@@ -3051,13 +3051,14 @@ def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
     ), context
     assert f"force-restarting {UNIT_S}: sweep-wide drain verify-wait ceiling spent" in out, context
     assert f"awaiting in-flight merge verify on {UNIT_S}" not in out, context
+    state = _load_state(state_path)
     held_at_each_restart = [
-        (unit, sorted(held)) for unit, held in _drain_observations(_load_state(state_path))
+        (unit, sorted(held)) for unit, held in _drain_observations(state)
     ]
     assert held_at_each_restart == [
         (unit, [f"{unit}.drain.json"]) for unit in (UNIT_R, UNIT_S, UNIT_SELF)
     ], context
-    return sweep_secs, polls
+    return sweep_secs, len(state["calls"]) + len(polls)
 
 
 def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path):
@@ -3084,13 +3085,13 @@ def test_a_ceiling_spent_between_units_is_announced_when_every_interpreter_start
 ):
     """The offline-lane red of task 12611 (pass 20261203T122250-d41eba) made
     deterministic: the ledger must not depend on how long interpreter starts take."""
-    sweep_secs, polls = _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
+    sweep_secs, starts = _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
         tmp_path, spawn_latency_secs=_STARVED_SPAWN_LATENCY_SECS,
     )
-    assert sweep_secs >= len(polls) * _STARVED_SPAWN_LATENCY_SECS, (
-        f"the sweep made {len(polls)} drain_check.py starts in {sweep_secs:.2f}s, under "
-        f"{_STARVED_SPAWN_LATENCY_SECS}s each: the latency shim did not delay the polls, "
-        "so this guard proves nothing"
+    assert sweep_secs >= starts * _STARVED_SPAWN_LATENCY_SECS, (
+        f"the sweep made {starts} interpreter starts (fake systemctl calls plus drain_check.py "
+        f"polls) in {sweep_secs:.2f}s, under {_STARVED_SPAWN_LATENCY_SECS}s each: the latency "
+        "shim did not delay them, so this test is not starved and proves nothing"
     )
 
 
