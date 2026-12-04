@@ -11,6 +11,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
 
 from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
+from fused_memory.utils.validation import PathShapedProjectIdError, canonicalize_project_id
 
 if TYPE_CHECKING:
     from shared.mcp_markup_middleware import MarkupGuardMiddleware
@@ -100,6 +101,16 @@ def _first_dict(*candidates: object) -> dict[str, Any] | None:
     return next((value for value in candidates if isinstance(value, dict)), None)
 
 
+def _canonical_project_id(project_id: str | None) -> str | None:
+    """*project_id* as the tool-body gates record it, so one project groups under one key; a path-shaped one as sent."""
+    if project_id is None:
+        return None
+    try:
+        return canonicalize_project_id(project_id)
+    except PathShapedProjectIdError:
+        return project_id
+
+
 def _submitted_write(arguments: Mapping[str, Any], repaired_call: object) -> SubmittedWrite:
     repaired: Mapping[str, Any] = repaired_call if isinstance(repaired_call, Mapping) else {}
 
@@ -111,7 +122,7 @@ def _submitted_write(arguments: Mapping[str, Any], repaired_call: object) -> Sub
         content=content if isinstance(content, str) else json.dumps(content, default=repr),
         category=attribution('category'),
         metadata=_first_dict(arguments.get('metadata'), repaired.get('metadata')),
-        project_id=attribution('project_id'),
+        project_id=_canonical_project_id(attribution('project_id')),
         agent_id=attribution('agent_id'),
         session_id=attribution('session_id'),
     )

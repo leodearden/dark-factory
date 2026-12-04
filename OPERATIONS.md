@@ -5460,7 +5460,9 @@ refused it, and what the caller was told.
   add_memory body runs. Their `category`, `project_id`, `agent_id`,
   `session_id` and `metadata` are what the caller sent or, for a parameter the
   leak swallowed into the content, the value the guard recovered into
-  `refusal`'s `repaired_call`. `content` is always the raw submission. Unlike
+  `refusal`'s `repaired_call`. `project_id` is canonicalized as the tool-body
+  gates record it, except a path-shaped one, which is kept as sent. `content`
+  is always the raw submission. Unlike
   the eight tool-body gates they get no fallback from the MCP session: no
   client-name `agent_id` and no `mcp-session-id` `session_id`
   (`fused-memory/src/fused_memory/server/tools.py::_resolve_identity`), so a

@@ -127,6 +127,26 @@ async def test_attribution_the_leak_swallowed_is_taken_from_the_repaired_call(jo
 
 
 @pytest.mark.asyncio
+async def test_the_project_id_is_recorded_canonical_like_the_tool_body_gates(journal):
+    server, _ = _build_guarded_server('add_memory', known_projects={}, rejected_write_journal=journal)
+
+    await _refusal(server, 'add_memory', _add_memory_arguments(_REPAIRABLE_CONTENT, project_id='Dark-Factory'))
+
+    [row] = await journal.get_rejected_writes(since=_PAST)
+    assert row['project_id'] == _PROJECT_ID
+
+
+@pytest.mark.asyncio
+async def test_a_path_shaped_project_id_is_recorded_as_sent(journal):
+    server, _ = _build_guarded_server('add_memory', known_projects={}, rejected_write_journal=journal)
+
+    await _refusal(server, 'add_memory', _add_memory_arguments(_REPAIRABLE_CONTENT, project_id='-home-leo-src-x'))
+
+    [row] = await journal.get_rejected_writes(since=_PAST)
+    assert row['project_id'] == '-home-leo-src-x'
+
+
+@pytest.mark.asyncio
 async def test_an_unrepairable_leak_is_recorded(journal):
     server, _ = _build_guarded_server('add_memory', known_projects={}, rejected_write_journal=journal)
 
