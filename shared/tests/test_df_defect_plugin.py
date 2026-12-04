@@ -7,7 +7,10 @@ contract is the files it writes and the markers it registers. Each child
 inherits no ``PYTEST_*`` setting but the private temp root verify gives each leg
 (orchestrator/src/orchestrator/pytest_temp_root.py), runs with plugin autoload
 off and loads only the plugin and xdist, so no other plugin in this venv runs in
-it; TestNoInstalledPluginButXdistLoads holds that.
+it; TestNoInstalledPluginButXdistLoads holds that. The module fixtures run each
+fixture-project child only when a test first asks for it, so a test's timeout
+window pays only for the children it reads;
+TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor holds that.
 
 Decision 19 also requires the plugin to load in a target that has no ``shared``
 installed. The interpreter running these cases DOES have it, so every run puts a
@@ -18,6 +21,7 @@ installed. The interpreter running these cases DOES have it, so every run puts a
 
 from __future__ import annotations
 
+import functools
 import itertools
 import json
 import os
@@ -25,7 +29,7 @@ import re
 import subprocess
 import sys
 import textwrap
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import pytest
@@ -37,6 +41,10 @@ from shared.testing_own_time import run_on_own_time
 pytestmark = pytest.mark.timeout(300)
 
 _PYTEST_RUN_BUDGET_S = 240.0
+
+_XDIST_ARGS: dict[str, tuple[str, ...]] = {'serial': (), 'xdist': ('-n', '2')}
+
+_Run = tuple[subprocess.CompletedProcess[str], Path]
 
 _DEFECT_REF = 'human:20261119T000000Z:abcdef12'
 _SECOND_REF = 'human:20261119T000000Z:12345678'
@@ -158,32 +166,39 @@ def project_a(tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
 
 
-@pytest.fixture(scope='module')
-def project_a_runs(
-    project_a: Path, tmp_path_factory: pytest.TempPathFactory
-) -> dict[str, tuple[subprocess.CompletedProcess[str], Path]]:
-    runs = {}
-    for label, extra in (('serial', ()), ('xdist', ('-n', '2'))):
+def _project_a_runs(
+    project: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    *,
+    spawn: Callable[..., subprocess.CompletedProcess[str]] = _run_pytest,
+) -> Callable[[str], _Run]:
+    @functools.cache
+    def run(label: str) -> _Run:
         out = tmp_path_factory.mktemp(f'out_{label}')
-        result = _run_pytest(project_a, '--strict-markers', f'--junitxml={out}/r.xml', *extra)
-        runs[label] = (result, out)
-    return runs
+        return spawn(project, '--strict-markers', f'--junitxml={out}/r.xml', *_XDIST_ARGS[label]), out
+
+    return run
+
+
+@pytest.fixture(scope='module')
+def project_a_runs(project_a: Path, tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], _Run]:
+    return _project_a_runs(project_a, tmp_path_factory)
 
 
 class TestMarkersAndCollectionMap:
     @pytest.mark.parametrize('label', ['serial', 'xdist'])
     def test_target_run_stays_green(self, project_a_runs, label):
-        result, _ = project_a_runs[label]
+        result, _ = project_a_runs(label)
         assert result.returncode == 0, result.stdout + result.stderr
 
     @pytest.mark.parametrize('label', ['serial', 'xdist'])
     def test_map_lists_exactly_the_well_formed_marked_items(self, project_a_runs, label):
-        _, out = project_a_runs[label]
+        _, out = project_a_runs(label)
         assert _read_map(out / 'r.xml.tests.json') == _EXPECTED_MAP_A
 
     def test_serial_and_xdist_maps_agree(self, project_a_runs):
-        serial = _read_map(project_a_runs['serial'][1] / 'r.xml.tests.json')
-        xdist = _read_map(project_a_runs['xdist'][1] / 'r.xml.tests.json')
+        serial = _read_map(project_a_runs('serial')[1] / 'r.xml.tests.json')
+        xdist = _read_map(project_a_runs('xdist')[1] / 'r.xml.tests.json')
         assert serial == xdist
 
     def test_no_junitxml_writes_no_map(self, project_a):
@@ -416,38 +431,42 @@ _EXPECTED_OUTCOMES_C = {
 }
 
 
-@pytest.fixture(scope='module')
-def outcome_runs(
+_OUTCOME_PROJECTS: dict[str, tuple[dict[str, str], tuple[str, ...]]] = {
+    'B': ({'pytest.ini': '[pytest]\n', 'tests/test_b.py': _PROJECT_B_TESTS}, ()),
+    'C': (
+        {
+            'pytest.ini': '[pytest]\n',
+            'tests/test_new_symbol.py': 'from json import definitely_absent_fn\n',
+            'tests/test_new_module.py': 'import definitely_absent_module_7045\n',
+            'tests/test_ok.py': 'def test_ok():\n    pass\n',
+        },
+        ('--continue-on-collection-errors',),
+    ),
+}
+
+
+def _outcome_runs(
+    projects: Mapping[str, tuple[Path, tuple[str, ...]]],
     tmp_path_factory: pytest.TempPathFactory,
-) -> dict[tuple[str, str], tuple[subprocess.CompletedProcess[str], Path]]:
+    *,
+    spawn: Callable[..., subprocess.CompletedProcess[str]] = _run_pytest,
+) -> Callable[[str, str], _Run]:
+    @functools.cache
+    def run(name: str, label: str) -> _Run:
+        project, extra = projects[name]
+        out = tmp_path_factory.mktemp(f'outcomes_{name}_{label}')
+        return spawn(project, f'--df-defect-outcomes={out}/o.json', *extra, *_XDIST_ARGS[label]), out / 'o.json'
+
+    return run
+
+
+@pytest.fixture(scope='module')
+def outcome_runs(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str, str], _Run]:
     projects = {
-        'B': (
-            _write_project(
-                tmp_path_factory.mktemp('project_b'),
-                {'pytest.ini': '[pytest]\n', 'tests/test_b.py': _PROJECT_B_TESTS},
-            ),
-            (),
-        ),
-        'C': (
-            _write_project(
-                tmp_path_factory.mktemp('project_c'),
-                {
-                    'pytest.ini': '[pytest]\n',
-                    'tests/test_new_symbol.py': 'from json import definitely_absent_fn\n',
-                    'tests/test_new_module.py': 'import definitely_absent_module_7045\n',
-                    'tests/test_ok.py': 'def test_ok():\n    pass\n',
-                },
-            ),
-            ('--continue-on-collection-errors',),
-        ),
+        name: (_write_project(tmp_path_factory.mktemp(f'project_{name.lower()}'), files), extra)
+        for name, (files, extra) in _OUTCOME_PROJECTS.items()
     }
-    runs = {}
-    for name, (project, extra) in projects.items():
-        for label, xdist in (('serial', ()), ('xdist', ('-n', '2'))):
-            out = tmp_path_factory.mktemp(f'outcomes_{name}_{label}')
-            result = _run_pytest(project, f'--df-defect-outcomes={out}/o.json', *extra, *xdist)
-            runs[(name, label)] = (result, out / 'o.json')
-    return runs
+    return _outcome_runs(projects, tmp_path_factory)
 
 
 def _read_outcomes(path: Path) -> dict[str, dict]:
@@ -457,20 +476,20 @@ def _read_outcomes(path: Path) -> dict[str, dict]:
 class TestOutcomeRecorder:
     @pytest.mark.parametrize('label', ['serial', 'xdist'])
     def test_test_phase_outcomes(self, outcome_runs, label):
-        result, path = outcome_runs[('B', label)]
+        result, path = outcome_runs('B', label)
         assert path.is_file(), result.stdout + result.stderr
         assert _read_outcomes(path) == _EXPECTED_OUTCOMES_B
 
     @pytest.mark.parametrize('label', ['serial', 'xdist'])
     def test_collection_errors_record_the_structural_cause(self, outcome_runs, label):
-        result, path = outcome_runs[('C', label)]
+        result, path = outcome_runs('C', label)
         assert path.is_file(), result.stdout + result.stderr
         assert _read_outcomes(path) == _EXPECTED_OUTCOMES_C
 
     @pytest.mark.parametrize('name', ['B', 'C'])
     def test_serial_and_xdist_files_agree(self, outcome_runs, name):
-        serial = _read_outcomes(outcome_runs[(name, 'serial')][1])
-        xdist = _read_outcomes(outcome_runs[(name, 'xdist')][1])
+        serial = _read_outcomes(outcome_runs(name, 'serial')[1])
+        xdist = _read_outcomes(outcome_runs(name, 'xdist')[1])
         assert serial == xdist
 
     def test_no_option_writes_no_outcome_file(self, tmp_path):
@@ -485,8 +504,8 @@ class TestOutcomeRecorder:
     def test_records_span_the_side_outcome_vocabulary(self, outcome_runs):
         recorded = {
             record['side_outcome']
-            for _, path in outcome_runs.values()
-            for record in _read_outcomes(path).values()
+            for name, label in itertools.product(_OUTCOME_PROJECTS, _XDIST_ARGS)
+            for record in _read_outcomes(outcome_runs(name, label)[1]).values()
         }
         assert recorded <= {outcome.value for outcome in SideOutcome}
         assert recorded == {outcome.value for outcome in SideOutcome} - {SideOutcome.NOT_COLLECTED.value}
