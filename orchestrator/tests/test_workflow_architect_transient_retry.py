@@ -687,7 +687,7 @@ class TestPlanningWedgeLeavesEvidence:
         f.mark_blocked.assert_awaited_once()
         assert 'ep_poll' in f.mark_blocked.await_args.kwargs['detail']
 
-    async def test_planning_never_writes_execute_named_evidence(self, tmp_path: Path):
+    async def test_planning_writes_plan_named_evidence_never_execute_named(self, tmp_path: Path):
         f = _make(
             worktree=tmp_path / 'wt',
             project_root=tmp_path / 'proj',
@@ -696,6 +696,7 @@ class TestPlanningWedgeLeavesEvidence:
 
         await f.wf._plan()
 
+        assert f.artifacts.zero_output_evidence_path(1, phase=ZeroOutputEvidencePhase.PLAN).exists()
         assert not glob(str(f.artifacts.task_root / 'zero_output_evidence-iter*.json'))
 
     async def test_flushed_server_error_kill_requeues_and_leaves_evidence(self, tmp_path: Path):
