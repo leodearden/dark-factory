@@ -10,8 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -76,11 +75,12 @@ def _assignment() -> TaskAssignment:
 
 def _workflow(
     tmp_path: Path, *, router_enabled: bool, queue: EscalationQueue | None = None,
+    steward_factory: type | None = None,
 ) -> tuple[TaskWorkflow, EscalationQueue]:
     config = _config(tmp_path, router_enabled=router_enabled)
     workflow, _scheduler, queue = _build_workflow_with_escalation(
         config, _make_git_ops(config.project_root), _assignment(), AgentStub(), tmp_path,
-        spawn_merge_worker=False, queue=queue,
+        spawn_merge_worker=False, steward_factory=steward_factory, queue=queue,
     )
     return workflow, queue
 
@@ -386,18 +386,51 @@ def _deadline_straddling_steward(
     return _Steward
 
 
-StallHookFactory = Callable[[asyncio.AbstractEventLoop, asyncio.Event, float], Callable[[], None]]
+@contextlib.contextmanager
+def _jumpable_loop_clock() -> Iterator[Callable[[float], None]]:
+    """Let the running loop's ``time()`` jump ahead for the block; yields ``jump(seconds)``.
+
+    A jump makes every timer it passes due on the loop's next turn, as a real
+    stall that long would, without spending the wall-clock time.
+    """
+    loop = asyncio.get_running_loop()
+    if 'time' in vars(loop):
+        raise RuntimeError(f'{loop!r} already carries an instance-level time() override')
+    own_time = loop.time
+    jumped = 0.0
+
+    def jumped_time() -> float:
+        return own_time() + jumped
+
+    def jump(seconds: float) -> None:
+        nonlocal jumped
+        jumped += seconds
+
+    loop.time = jumped_time
+    try:
+        yield jump
+    finally:
+        del loop.time
 
 
-@pytest.mark.timing(reason='a loop stall past the wait deadline is the behaviour under test')
-def _stall_in_the_turn_after_the_scan(
-    loop: asyncio.AbstractEventLoop, settle_now: asyncio.Event, stall: float,
-) -> Callable[[], None]:
-    """Release the steward and stall the loop one turn later, once the wait has suspended."""
+StallHookFactory = Callable[
+    [asyncio.AbstractEventLoop, asyncio.Event, Callable[[], None]], Callable[[], None],
+]
 
+
+def _release_then_stall(settle_now: asyncio.Event, stall: Callable[[], None]) -> Callable[[], None]:
     def release_then_stall() -> None:
         settle_now.set()
-        time.sleep(stall)
+        stall()
+
+    return release_then_stall
+
+
+def _stall_in_the_turn_after_the_scan(
+    loop: asyncio.AbstractEventLoop, settle_now: asyncio.Event, stall: Callable[[], None],
+) -> Callable[[], None]:
+    """Release the steward and stall the loop one turn later, once the wait has suspended."""
+    release_then_stall = _release_then_stall(settle_now, stall)
 
     def hook() -> None:
         loop.call_soon(release_then_stall)
@@ -405,47 +438,47 @@ def _stall_in_the_turn_after_the_scan(
     return hook
 
 
-@pytest.mark.timing(reason='a loop stall past the wait deadline is the behaviour under test')
 def _stall_inside_the_scan(
-    loop: asyncio.AbstractEventLoop, settle_now: asyncio.Event, stall: float,
+    loop: asyncio.AbstractEventLoop, settle_now: asyncio.Event, stall: Callable[[], None],
 ) -> Callable[[], None]:
     """Release the steward, then stall the loop inside the scan itself, before the wait has yielded."""
-
-    def release_then_stall() -> None:
-        settle_now.set()
-        time.sleep(stall)
-
-    return release_then_stall
+    return _release_then_stall(settle_now, stall)
 
 
-@pytest.mark.timing(reason='a loop stall past the wait deadline is the behaviour under test')
 async def _wait_through_a_loop_stall(
     tmp_path: Path, *, hook_for: StallHookFactory,
 ) -> tuple[TaskWorkflow, EscalationQueue, Escalation, Escalation, list[str]]:
-    """run()'s ESCALATED sequence, with *hook_for*'s stall injected into the wait's next L0 scan."""
+    """run()'s ESCALATED sequence, with *hook_for*'s stall injected into the wait's next L0 scan.
+
+    The stall jumps the loop's clock past the wait's whole window.
+    """
+    config = _config(tmp_path, router_enabled=True)
+    past_the_window = config.timeouts.steward + config.steward_completion_timeout + 0.1
     queue = _StallingQueue(tmp_path / 'escalation_queue')
-    workflow, _ = _workflow(tmp_path, router_enabled=True, queue=queue)
-    _wire_resolve_callback(queue, workflow)
-    blocking = _submit(queue, severity='blocking')
-    info = _submit(queue, severity='info')
-    worktree = tmp_path / 'wt'
-    worktree.mkdir()
-    workflow.worktree = worktree
-    stall = workflow.config.timeouts.steward + workflow.config.steward_completion_timeout + 0.1
     settle_now = asyncio.Event()
-    hook = hook_for(asyncio.get_running_loop(), settle_now, stall)
     stops: list[str] = []
-    workflow._steward_factory = _deadline_straddling_steward(
-        queue, settle_now=settle_now, hook=hook, stops=stops,
-    )
-    await workflow._ensure_steward_started()
-    try:
-        await asyncio.wait_for(workflow._wait_for_resolution(), 10)
-    finally:
-        steward_still_live = workflow._steward
-        observed_stops = list(stops)
-        if steward_still_live is not None:
-            await steward_still_live.stop()
+    with _jumpable_loop_clock() as jump_clock:
+        hook = hook_for(asyncio.get_running_loop(), settle_now, lambda: jump_clock(past_the_window))
+        workflow, _ = _workflow(
+            tmp_path, router_enabled=True, queue=queue,
+            steward_factory=_deadline_straddling_steward(
+                queue, settle_now=settle_now, hook=hook, stops=stops,
+            ),
+        )
+        _wire_resolve_callback(queue, workflow)
+        blocking = _submit(queue, severity='blocking')
+        info = _submit(queue, severity='info')
+        worktree = tmp_path / 'wt'
+        worktree.mkdir()
+        workflow.worktree = worktree
+        await workflow._ensure_steward_started()
+        try:
+            await workflow._wait_for_resolution()
+        finally:
+            steward_still_live = workflow._steward
+            observed_stops = list(stops)
+            if steward_still_live is not None:
+                await steward_still_live.stop()
     return workflow, queue, blocking, info, observed_stops
 
 
