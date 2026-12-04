@@ -7654,6 +7654,10 @@ def create_mcp_server(
         When both are supplied, entity_uuid takes precedence. At least one must
         be provided, and new_name must be provided (non-empty).
 
+        Waits at most ``identity_lock.acquire_timeout_seconds`` for the
+        project's identity lock and otherwise returns an ``IdentityLockBusy``
+        refusal; it is safe to retry.
+
         Args:
             project_id: Project scope (required)
             new_name: Exact new name to write, verbatim (required, non-empty)
@@ -7720,6 +7724,10 @@ def create_mcp_server(
         rebuild above cannot reconstruct, since it reads edges only.
 
         This operation is irreversible. Always verify both UUIDs before calling.
+
+        Waits at most ``identity_lock.acquire_timeout_seconds`` for the
+        project's identity lock and otherwise returns an ``IdentityLockBusy``
+        refusal; it is safe to retry.
 
         Args:
             deprecated_uuid: UUID of the entity node to delete (will be removed)
@@ -7789,6 +7797,10 @@ def create_mcp_server(
         endpoint. Re-running against an already-reassigned edge is a no-op
         (returns ``moved=False``).
 
+        Waits at most ``identity_lock.acquire_timeout_seconds`` for the
+        project's identity lock and otherwise returns an ``IdentityLockBusy``
+        refusal; it is safe to retry.
+
         Args:
             edge_uuid: UUID of the RELATES_TO edge to reassign (from search results)
             new_endpoint_uuid: UUID of the Entity node the endpoint moves onto
@@ -7856,6 +7868,10 @@ def create_mcp_server(
 
         The operation is scoped to the given project_id. The node must exist —
         a NodeNotFoundError is returned if it does not.
+
+        Waits at most ``identity_lock.acquire_timeout_seconds`` for the
+        project's identity lock and otherwise returns an ``IdentityLockBusy``
+        refusal; it is safe to retry.
 
         Args:
             entity_uuid: UUID of the entity node to delete (required, non-empty)
@@ -7945,13 +7961,16 @@ def create_mcp_server(
             'error_type'}`` — the tool-layer ones raised here
             (``EntityMintToolDisabled`` / ``EntityMintNotAuthorized``,
             ``EntityMintNonCanonicalName`` / ``EntityMintNonTaskName``,
-            ``EntityMintUnknownTask``) and the service-layer ones raised by
+            ``EntityMintUnknownTask``), the service-layer one returned by
             ``services/memory_service.py::MemoryService.ensure_entity_node``
-            (``EntityMintLockBusy``, ``EntityMintAmbiguousName``) alike, so
+            (``EntityMintAmbiguousName``) and ``IdentityLockBusy`` (the
+            project's identity lock stayed held past
+            ``identity_lock.acquire_timeout_seconds``; rendered by
+            ``server/tool_errors.py::mcp_tool_errors``, safe to retry) alike, so
             ``result.get('status') == 'refused'`` is ONE discriminator that
-            works across both layers rather than KeyError-ing on half of them.
+            works across every layer rather than KeyError-ing on half of them.
             Individual refusals add their own detail keys (``agent_id``,
-            ``name``, ``ref``, ``uuids``).
+            ``name``, ``ref``, ``uuids``, ``group_id``, ``waited_s``).
 
             The exception is the SHARED project-id validation envelope
             (``error_type='ValidationError'``, from

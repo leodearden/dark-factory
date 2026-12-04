@@ -3508,7 +3508,7 @@ class GraphitiBackend:
 
         Concurrency note: repair writes are NOT serialized against another
         process's concurrent initialize() (no cross-process lock is taken).
-        `_identity_lock_for` is an in-process asyncio.Lock keyed on this
+        `identity_lock` is an in-process asyncio.Lock keyed on this
         instance's own `_identity_locks` dict — a second orchestrator process
         has an entirely separate registry, so acquiring it here would not
         actually prevent two processes from racing on the same dup-uuid
@@ -4270,9 +4270,9 @@ class GraphitiBackend:
     async def _resolve_or_create_entity(self, name: str, *, group_id: str) -> str | None:
         """Exact-name write-time-identity chokepoint: resolve, or collapse duplicates.
 
-        MUST be called only while the caller holds ``_identity_lock_for(group_id)``
-        — this method performs no locking of its own. Idempotent: calling it
-        repeatedly for the same (name, group_id) converges and stays converged.
+        Runs under the caller's ``identity_lock(group_id)`` and does no locking
+        of its own. Idempotent: calling it repeatedly for the same
+        (name, group_id) converges and stays converged.
 
         Behaviour by match count (via get_nodes_by_exact_name, group_id-scoped):
         - 0 matches: returns None. Documented no-op — node minting stays
@@ -4320,8 +4320,8 @@ class GraphitiBackend:
         The orthogonal sibling of :meth:`_resolve_or_create_entity`, carrying
         that method's exact contracts so ``ensure_entity_node`` can fork the
         resolve half alone:
-        - Same lock contract: callers MUST hold ``_identity_lock_for(group_id)``;
-          this method performs no locking of its own.
+        - Runs under the caller's ``identity_lock(group_id)`` and does no
+          locking of its own.
         - Same ``str | None`` return: 0 matches -> None (the caller mints),
           1 match -> that node's uuid.
         - >=2 matches -> raise ``AmbiguousEntityError`` with the structured
@@ -4389,11 +4389,8 @@ class GraphitiBackend:
         so waiting for extraction to produce the qualified node is waiting for
         the bug not to happen.
 
-        LOCK CONTRACT (inherited from ``_resolve_or_create_entity``): callers
-        MUST hold ``_identity_lock_for(group_id)``. This method performs no
-        locking of its own, and a concurrent same-group writer between the
-        resolve and the mint would produce exactly the duplicate-name pair the
-        identity gate exists to prevent.
+        Runs under the caller's ``identity_lock(group_id)`` and does no locking
+        of its own.
 
         Idempotent: once the node exists, every later call for the same
         (name, group_id) takes the resolve path and mints nothing.
@@ -4456,12 +4453,14 @@ class GraphitiBackend:
     async def _mint_entity_node(self, name: str, *, group_id: str, summary: str = '') -> str:
         """CREATE one :Entity node unconditionally, then best-effort embed its name.
 
-        LOCK CONTRACT AND PRECONDITION: the caller MUST hold
-        ``_identity_lock_for(group_id)`` AND must have seen zero exact-name
-        matches for (name, group_id) under that same hold. This method does no
-        locking and no read of its own, so calling it without that observation
-        creates exactly the duplicate-name pair the identity gate exists to
-        prevent. Its two callers establish it differently:
+        Runs under the caller's ``identity_lock(group_id)`` and does no locking
+        of its own.
+
+        PRECONDITION: the caller must have seen zero exact-name matches for
+        (name, group_id) under that same hold. This method does no read of its
+        own, so calling it without that observation creates exactly the
+        duplicate-name pair the identity gate exists to prevent. Its two
+        callers establish it differently:
         ``GraphitiBackend.ensure_entity_node`` after its resolver returns None,
         and ``services/memory_service.py::MemoryService.ensure_entity_node``
         after its guard-2 pre-read returns ``[]``.

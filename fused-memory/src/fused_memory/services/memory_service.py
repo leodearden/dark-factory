@@ -2975,9 +2975,8 @@ class MemoryService:
         names simply survive to be healed the next time an episode touches
         that name.
 
-        Callers (``_reconcile_episode_identity``) MUST run this under α's
-        ``_identity_lock_for(group_id)`` — ``_resolve_or_create_entity``
-        performs no locking of its own.
+        Runs under ``_execute_graphiti_write``'s ``identity_lock(group_id)``
+        hold (via ``_reconcile_episode_identity``) and does no locking of its own.
 
         Args:
             result: The value returned by ``add_episode`` (typically an
@@ -3751,7 +3750,7 @@ class MemoryService:
         on the clean path, rather than one ``get_node_text`` per endpoint
         serialized inside the per-group identity lock.
 
-        Runs INSIDE ``_identity_lock_for`` (see ``_execute_graphiti_write``), so
+        Runs INSIDE ``identity_lock`` (see ``_execute_graphiti_write``), so
         no wrongly-attached state is ever externally visible between the write
         and its verification.
 
@@ -3986,7 +3985,7 @@ class MemoryService:
                 # nothing reads. This is the ~99% shape, and skipping it here is
                 # the whole point of computing the scan AFTER the ends rather
                 # than before them: the pass runs SERIALIZED inside the
-                # per-group `_identity_lock_for` critical section that every
+                # per-group `identity_lock` critical section that every
                 # other same-group write queues behind, so a regex pass per edge
                 # is charged to that queue. `endpoints_unresolved` has already
                 # been counted above; the loop below would `continue` on every
@@ -4044,7 +4043,7 @@ class MemoryService:
             # `ReferentFinding(...)` site below — the ~0.2% path — so paying a
             # sort plus a rendering on every task-labelled edge that produces no
             # finding is the identical waste deferring the scan just removed,
-            # charged to the same serialized per-group `_identity_lock_for`
+            # charged to the same serialized per-group `identity_lock`
             # queue. `None` is the sentinel rather than a falsy default because
             # `()` is a LEGITIMATE computed value (a fact citing nothing), and
             # per-edge rather than per-endpoint so both ends of one edge still
@@ -4514,17 +4513,8 @@ class MemoryService:
         3. ``refresh_entity_summary`` as a BACKSTOP over step 2's own internal
            refresh (see the loop body).
 
-        ALPHA LOCK CONTRACT. ``ensure_entity_node``'s docstring states that
-        callers MUST hold ``_identity_lock_for(group_id)`` — it performs no
-        locking of its own, and a concurrent same-group writer between its
-        resolve and its mint produces exactly the duplicate-name pair the
-        identity gate exists to prevent. This pass satisfies that by PLACEMENT:
-        it runs inside ``_reconcile_episode_identity``, whose whole chain
-        ``_execute_graphiti_write`` wraps in ``async with
-        self.graphiti._identity_lock_for(payload['group_id'])``. That placement
-        is load-bearing, not incidental — moving this pass out of the chain, or
-        calling it from anywhere that does not already hold the lock, would
-        reintroduce the race alpha's contract forbids.
+        It runs inside ``_reconcile_episode_identity``, under
+        ``_execute_graphiti_write``'s ``identity_lock`` hold.
 
         ``ensure_entity_node`` IS CALLED for every resolvable finding THAT
         SURVIVES THE REPAIR PATH'S PRE-WRITE GUARDS (see
@@ -5249,7 +5239,7 @@ class MemoryService:
                 #
                 # `target_node_exists` READS `finding.new_endpoint_uuid` rather
                 # than issuing a fresh `get_nodes_by_exact_name`. zeta's lookup
-                # was made under the SAME `_identity_lock_for(group_id)`
+                # was made under the SAME `identity_lock(group_id)`
                 # critical section a few statements earlier with no intervening
                 # writer, and this method ALREADY reads that same field at this
                 # same site for `minted=` — so this is a second read of an
@@ -5624,11 +5614,8 @@ class MemoryService:
         duplicate-name pair that pass exists to collapse — the repair would
         introduce the disease it was called to cure.
 
-        Running inside this chain is also what satisfies alpha's
-        ``ensure_entity_node`` LOCK CONTRACT: ``_execute_graphiti_write`` wraps
-        this whole call in ``async with _identity_lock_for(group_id)``, and eta
-        performs no locking of its own. That placement is load-bearing, not
-        incidental.
+        It runs under ``_execute_graphiti_write``'s ``identity_lock(group_id)``
+        hold, and eta performs no locking of its own.
 
         One repair shape is deliberately NOT automated: a stale sentence still
         carried by a genuinely VALID edge. ``refresh_entity_summary`` regenerates
