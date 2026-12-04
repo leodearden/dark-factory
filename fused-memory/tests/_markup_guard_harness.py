@@ -9,11 +9,14 @@ reason ``tests/_ast_guard.py`` gives, so neither file reaches into the other.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 from fused_memory.server.boundary_guards import install_boundary_guards
 from fused_memory.server.tools import create_mcp_server
+
+if TYPE_CHECKING:
+    from fused_memory.services.write_journal import WriteJournal
 
 _PROJECT_ID = 'dark_factory'
 _PROJECT_ROOT = '/project'
@@ -48,6 +51,7 @@ def _build_guarded_server(
     *methods: str,
     known_projects: dict[str, str] | None = None,
     residue_floor: Any = None,
+    rejected_write_journal: WriteJournal | None = None,
 ) -> tuple[Any, AsyncMock]:
     """A real bundled-FastMCP server with the boundary guard installed.
 
@@ -65,6 +69,7 @@ def _build_guarded_server(
         known_projects=_KNOWN_PROJECTS if known_projects is None else known_projects,
         prefix_resolver=None,
         residue_floor=residue_floor,
+        rejected_write_journal=rejected_write_journal,
     )
     return server, mock_service
 

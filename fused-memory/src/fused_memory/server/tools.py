@@ -207,6 +207,7 @@ from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorizat
 from fused_memory.server.near_duplicate_guard import (
     build_near_duplicate_block,
     build_topic_cluster_block,
+    cosine_of,
     find_matching_topic_cluster,
     find_near_duplicate_memory,
     resolve_near_dup_guard_enabled,
@@ -215,6 +216,7 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_topic_cluster_autoseed_enabled,
     resolve_topic_guard_clusters,
 )
+from fused_memory.server.rejected_write_recording import record_rejected_write
 from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
     resolver_unavailable_body,
@@ -281,6 +283,7 @@ from fused_memory.services.read_telemetry import (
     summarize_search_query,
     summarize_search_results,
 )
+from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
 from fused_memory.services.supersession_mark import mark_superseded
 from fused_memory.utils.clip_disclosure import truncation_fields
 from fused_memory.utils.mem0_content_keys import payload_without_text
@@ -3844,6 +3847,14 @@ def create_mcp_server(
             declaration_recorded=declaration_recorded,
         ):
             return err
+        submitted = SubmittedWrite(
+            content=content,
+            category=category,
+            metadata=metadata,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+        )
         # MCP-markup rejection no longer happens here: task 4458 retired this
         # tool body's in-line gate in favour of the ONE boundary guard
         # (fused_memory.server.markup_guard), which runs before this function is
@@ -3864,24 +3875,34 @@ def create_mcp_server(
             and agent_id.startswith('recon-stage-')
             and is_count_snapshot(content)
         ):
-            return {
-                'error': 'count_snapshot_write_blocked',
-                'error_type': 'ReconSnapshotWriteRejected',
-                'agent_id': agent_id,
-                **excerpt_fields(content_excerpt=content),
-            }
+            return await record_rejected_write(
+                write_journal,
+                submitted,
+                RejectingGate.RECON_COUNT_SNAPSHOT,
+                {
+                    'error': 'count_snapshot_write_blocked',
+                    'error_type': 'ReconSnapshotWriteRejected',
+                    'agent_id': agent_id,
+                    **excerpt_fields(content_excerpt=content),
+                },
+            )
         if (
             category == 'temporal_facts'
             and isinstance(agent_id, str)
             and agent_id.startswith('recon-stage-')
             and is_mixed_temporal_framing(content)
         ):
-            return {
-                'error': 'mixed_temporal_framing_write_blocked',
-                'error_type': 'ReconMixedFramingWriteRejected',
-                'agent_id': agent_id,
-                **excerpt_fields(content_excerpt=content),
-            }
+            return await record_rejected_write(
+                write_journal,
+                submitted,
+                RejectingGate.RECON_MIXED_TEMPORAL_FRAMING,
+                {
+                    'error': 'mixed_temporal_framing_write_blocked',
+                    'error_type': 'ReconMixedFramingWriteRejected',
+                    'agent_id': agent_id,
+                    **excerpt_fields(content_excerpt=content),
+                },
+            )
         if (
             category == 'temporal_facts'
             and isinstance(agent_id, str)
@@ -3889,29 +3910,41 @@ def create_mcp_server(
         ):
             conflicting_task_ids = find_conflicting_task_status_ids(content)
             if conflicting_task_ids:
-                return {
-                    'error': 'conflicting_task_status_framing_write_blocked',
-                    'error_type': 'ReconConflictingTaskStatusWriteRejected',
-                    'agent_id': agent_id,
-                    **excerpt_fields(content_excerpt=content),
-                    'conflicting_task_ids': sorted(conflicting_task_ids),
-                    'hint': _CONFLICTING_TASK_STATUS_HINT,
-                }
+                return await record_rejected_write(
+                    write_journal,
+                    submitted,
+                    RejectingGate.RECON_CONFLICTING_TASK_STATUS,
+                    {
+                        'error': 'conflicting_task_status_framing_write_blocked',
+                        'error_type': 'ReconConflictingTaskStatusWriteRejected',
+                        'agent_id': agent_id,
+                        **excerpt_fields(content_excerpt=content),
+                        'conflicting_task_ids': sorted(conflicting_task_ids),
+                        'hint': _CONFLICTING_TASK_STATUS_HINT,
+                    },
+                )
         if (block := _flag_kind_refusal_block(agent_id, content, metadata)) is not None:
-            return block
+            return await record_rejected_write(
+                write_journal, submitted, RejectingGate.FLAG_MARKER, block
+            )
         if (
             category in _LIVE_STATUS_GATED_CATEGORIES
             and isinstance(agent_id, str)
             and agent_id.startswith('recon-stage-')
             and frames_live_task_status_as_current_fact(content)
         ):
-            return {
-                'error': 'live_task_status_current_fact_write_blocked',
-                'error_type': 'ReconLiveTaskStatusWriteRejected',
-                'agent_id': agent_id,
-                **excerpt_fields(content_excerpt=content),
-                'hint': _LIVE_TASK_STATUS_HINT,
-            }
+            return await record_rejected_write(
+                write_journal,
+                submitted,
+                RejectingGate.RECON_LIVE_TASK_STATUS,
+                {
+                    'error': 'live_task_status_current_fact_write_blocked',
+                    'error_type': 'ReconLiveTaskStatusWriteRejected',
+                    'agent_id': agent_id,
+                    **excerpt_fields(content_excerpt=content),
+                    'hint': _LIVE_TASK_STATUS_HINT,
+                },
+            )
         # task 2824: reject a recon-stage present-tense completion claim ("task N
         # has landed / is done / now enforces X") naming a task whose LIVE status
         # is still non-terminal. Ordered after the 2628 live-status gate; fails
@@ -3923,7 +3956,12 @@ def create_mcp_server(
         ):
             premature_block = await _premature_completion_block(content, agent_id, project_id)
             if premature_block is not None:
-                return premature_block
+                return await record_rejected_write(
+                    write_journal,
+                    submitted,
+                    RejectingGate.RECON_PREMATURE_COMPLETION,
+                    premature_block,
+                )
         allow_near_duplicate = (
             isinstance(metadata, dict) and metadata.get('allow_near_duplicate') is True
         )
@@ -4051,12 +4089,17 @@ def create_mcp_server(
                 topic_match = find_matching_topic_cluster(content, topic_clusters)
                 if topic_match is not None:
                     matched_cluster, matched_phrases = topic_match
-                    return {
-                        **build_topic_cluster_block(
-                            agent_id, content, matched_cluster, matched_phrases
-                        ),
-                        'category': category,
-                    }
+                    return await record_rejected_write(
+                        write_journal,
+                        submitted,
+                        RejectingGate.TOPIC_CLUSTER,
+                        {
+                            **build_topic_cluster_block(
+                                agent_id, content, matched_cluster, matched_phrases
+                            ),
+                            'category': category,
+                        },
+                    )
         # Cosine near-duplicate search — kept procedural_knowledge-only. Unlike
         # the topic pre-check above (task 3430 widened that one to also cover
         # preferences_and_norms), this path stays scoped to procedural_knowledge:
@@ -4120,8 +4163,15 @@ def create_mcp_server(
                 near_dup_results = []
             near_dup_match = find_near_duplicate_memory(near_dup_results, near_dup_threshold)
             if near_dup_match is not None:
-                return build_near_duplicate_block(
-                    agent_id, content, near_dup_match, near_dup_threshold
+                return await record_rejected_write(
+                    write_journal,
+                    submitted,
+                    RejectingGate.NEAR_DUPLICATE,
+                    build_near_duplicate_block(
+                        agent_id, content, near_dup_match, near_dup_threshold
+                    ),
+                    matched_memory_id=near_dup_match.id,
+                    similarity=cosine_of(near_dup_match),
                 )
         # task 4715: checked after every tool-level reject guard above, so a
         # write they reject pays no authority I/O; for every writer, like

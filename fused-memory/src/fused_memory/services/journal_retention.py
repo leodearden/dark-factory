@@ -10,6 +10,7 @@ from fused_memory.services.write_ops_retention import prune_write_ops_pass
 #: rollup (task 5405) has no horizon decided yet.
 TABLES_WITHOUT_RETENTION: frozenset[str] = frozenset({
     'read_op_counts',  # debt: task 7968
+    'rejected_writes',  # the gates' false-positive baseline: kept whole, like a dead intent
 })
 
 

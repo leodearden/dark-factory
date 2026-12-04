@@ -40,6 +40,17 @@ class ClassificationFallback(StrEnum):
     no_confident_match = 'no_confident_match'  # heuristic-only mode matched nothing
 
 
+class CategorySource(StrEnum):
+    """Whether a stored memory's category was the caller's or the write classifier's."""
+
+    explicit = 'explicit'
+    auto = 'auto'
+
+
+#: The Mem0 metadata key a stored memory's :class:`CategorySource` is stamped under.
+CATEGORY_SOURCE_METADATA_KEY = 'category_source'
+
+
 # The classifier's LLM tier failed, as opposed to the configured heuristic-only
 # default; the storm alarm counts only these.
 LLM_CLASSIFIER_FAILURES: frozenset[ClassificationFallback] = frozenset({
