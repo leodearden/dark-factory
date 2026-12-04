@@ -8124,8 +8124,10 @@ class GitOps:
             WorktreeInfo  — success; lane is ASSIGNED and seeded.
             WarmLaneUnavailable.EXHAUSTED — all pool lanes are ASSIGNED
                 (backpressure; caller should requeue).
-            WarmLaneUnavailable.FAULT — seed/worktree-add failure or absent
-                seed script (infra fault; caller should escalate blocked+L1).
+            WarmLaneUnavailable.FAULT — seed/worktree-add failure, absent
+                seed script, or a ``<lane>.lock`` that cannot be opened, in
+                which case no route ran (infra fault; caller should escalate
+                blocked+L1).
             WarmLaneUnavailable.DISK_PRESSURE — pre-acquire ε disk-guard
                 detected persistent pressure (rc=75 after reclaim), OR seed
                 exited 75 (EX_TEMPFAIL); transient disk pressure (caller should
@@ -8151,8 +8153,10 @@ class GitOps:
                 cold path or raise immediately.
 
             Never raises internally; the lane is always released before
-            returning any WarmLaneUnavailable value, except that a contended
-            REUSE hit keeps its assignment.
+            returning any WarmLaneUnavailable value, except that a REUSE hit
+            refused before any route ran keeps its assignment: its lane lock
+            was contended (``LANE_LOCK_CONTENDED``) or could not be opened
+            (``FAULT``).
         """
         if self.warm_lane_pool is None:
             # Programming error: callers must guard with
@@ -8370,6 +8374,7 @@ class GitOps:
         except OSError:
             # The lock file could not even be opened (acquire_merge_verify_flock
             # raises rather than report contention), so nothing touched the lane.
+            # A REUSE hit keeps its assignment, as on contention below.
             logger.warning(
                 'acquire_warm_lane: cannot open lane lock %s for %r; returning '
                 'lane %s untouched', lock_path, branch_name, lane, exc_info=True,
