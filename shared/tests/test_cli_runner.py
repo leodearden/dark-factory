@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -183,11 +184,15 @@ class TestFlatArm:
 
             assert result == SubprocessResult(
                 stdout='',
-                stderr='Process killed after 2.0s timeout (SIGTERM+SIGKILL)',
+                stderr=result.stderr,
                 returncode=1,
                 duration_ms=result.duration_ms,
                 timed_out=True,
             )
+            assert re.fullmatch(
+                r'Process killed after \d+\.\ds: role_ceiling timeout \(bound=2\.0s\) \(SIGTERM\+SIGKILL\)',
+                result.stderr,
+            ), result.stderr
             assert await _group_terminated_within(state['pid'])
             assert not pid_running(state['grandchild'])
         finally:

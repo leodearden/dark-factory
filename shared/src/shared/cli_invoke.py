@@ -37,6 +37,7 @@ from shared.secret_env import (
 )
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
 from shared.vllm_bridge_route import BridgeSettings, bridge_upstream
+from shared.watchdog_bounds import KillRegime, WatchdogKill, render_kill_stderr
 
 # VllmBridge depends on aiohttp, which is not installed in every consumer
 # environment (e.g. dashboard's venv).  Tolerate ImportError so that callers
@@ -4389,16 +4390,30 @@ def _warn_if_transcript_read_slow(read_secs: float, site: str, model: str) -> No
         )
 
 
+class _WatchdogKilled(TimeoutError):
+    """Carries the kill decision from the poll loop's raise site to the ``except TimeoutError`` handler."""
+
+    def __init__(self, kill: WatchdogKill) -> None:
+        super().__init__(kill.regime.value)
+        self.kill = kill
+
+
+async def _cancel_and_reap(task: asyncio.Task[Any]) -> None:
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await task
+
+
 async def _kill_group_on_flat_timeout(
     proc: asyncio.subprocess.Process,
     pgid: int,
-    timeout_seconds: float | None,
+    kill: WatchdogKill,
     start_ms: int,
 ) -> SubprocessResult:
     await terminate_process_group(proc, pgid)
     return SubprocessResult(
         stdout='',
-        stderr=f'Process killed after {timeout_seconds}s timeout (SIGTERM+SIGKILL)',
+        stderr=render_kill_stderr(kill, sigkilled=True),
         returncode=1,
         duration_ms=int(time.monotonic() * 1000) - start_ms,
         timed_out=True,
@@ -4780,10 +4795,10 @@ async def run_cli_subprocess(
                         f'(grace={startup_grace_secs}s, turns=0): '
                         f'model={model} — cancelling comm_task and killing'
                     )
-                    comm_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await comm_task
-                    raise TimeoutError
+                    await _cancel_and_reap(comm_task)
+                    raise _WatchdogKilled(
+                        WatchdogKill(KillRegime.STARTUP_GRACE, startup_grace_secs, elapsed)
+                    )
 
                 if extension_engaged:
                     # extension_engaged ⟹ seen_turn ⟹ last_progress_turns/
@@ -4809,20 +4824,20 @@ async def run_cli_subprocess(
                             f'last progress at {last_progress_turns} turns): '
                             f'model={model} — cancelling comm_task and killing'
                         )
-                        comm_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await comm_task
-                        raise TimeoutError
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(KillRegime.WORKING_IDLE, idle_bound, elapsed)
+                        )
 
                     if elapsed >= absolute_cap_secs:
                         logger.warning(
                             f'Working-regime absolute cap reached after {elapsed:.1f}s '
                             f'(cap={absolute_cap_secs}s): model={model} — killing'
                         )
-                        comm_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await comm_task
-                        raise TimeoutError
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(KillRegime.ABSOLUTE_CAP, absolute_cap_secs, elapsed)
+                        )
                 else:
                     # Absolute-ceiling kill — today's exact behavior.  Fires
                     # only when the extension is not engaged: either param is
@@ -4833,14 +4848,21 @@ async def run_cli_subprocess(
                             f'Absolute ceiling reached after {elapsed:.1f}s '
                             f'(ceiling={timeout_seconds}s): model={model} — killing'
                         )
-                        comm_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            await comm_task
-                        raise TimeoutError
+                        await _cancel_and_reap(comm_task)
+                        raise _WatchdogKilled(
+                            WatchdogKill(KillRegime.ROLE_CEILING, timeout_seconds, elapsed)
+                        )
 
-        except TimeoutError:
+        except TimeoutError as exc:
+            if isinstance(exc, _WatchdogKilled):
+                kill = exc.kill
+            else:
+                # Only a mocked communicate() raises bare: keep its meaning (the role ceiling).
+                kill = WatchdogKill(
+                    KillRegime.ROLE_CEILING, timeout_seconds, time.monotonic() - start_ms / 1000
+                )
             if transcript is None:
-                return await _kill_group_on_flat_timeout(proc, pgid, timeout_seconds, start_ms)
+                return await _kill_group_on_flat_timeout(proc, pgid, kill, start_ms)
             # Snapshot the process group FIRST — before terminate() — while the
             # wedged children are still alive and their /proc entries readable.
             # This is the sole place where pgid is in scope and the group is
@@ -4864,9 +4886,10 @@ async def run_cli_subprocess(
                 # (bash → cargo → rustc grandchildren included).
                 await terminate_process_group(proc, pgid, grace_secs=_SIGTERM_GRACE_SECS)
                 stdout_text = ''
-                stderr_text = f'Process killed after {timeout_seconds}s timeout (SIGTERM+SIGKILL)'
+                stderr_text = render_kill_stderr(kill, sigkilled=True)
                 logger.warning(
-                    f'Subprocess SIGKILLed after {timeout_seconds}s timeout: '
+                    f'Subprocess SIGKILLed after {kill.elapsed_secs:.1f}s '
+                    f'({kill.regime.value} timeout, bound={kill.bound_secs}s): '
                     f'model={model} pgid={pgid} — no stdout produced before kill'
                 )
             else:
@@ -4877,9 +4900,7 @@ async def run_cli_subprocess(
                         f'Agent produced {len(stdout_text)} bytes after SIGTERM '
                         f'(first 500): {stdout_text[:500]}'
                     )
-                stderr_text = (
-                    f'Process terminated after {timeout_seconds}s timeout (SIGTERM); ' + stderr_text
-                )
+                stderr_text = render_kill_stderr(kill, sigkilled=False, cli_stderr=stderr_text)
             duration_ms = int(time.monotonic() * 1000) - start_ms
             # OFF-LOOP — see the task-3925 INVARIANT block above the poll loop.
             # Site-specific cancellation note: a CancelledError from this
