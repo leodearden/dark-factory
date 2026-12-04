@@ -1293,8 +1293,9 @@ class DeterministicRunner:
 
         ``category`` (task 4678 / r3, PRD ``docs/prds/
         recurring-deterministic-tasks.md`` decision R-D6) overrides the filed
-        category.  The ONLY non-default caller is ``_run_predicate``'s three
-        no-verdict arms when the task is a RECURRENCE CARRIER, which file
+        category.  The ONLY non-default callers are ``_run_predicate``'s three
+        no-verdict arms and its refused rc==0 close (through ``_set_done``)
+        when the task is a RECURRENCE CARRIER, which file
         ``MILESTONE_CHECK_FAILED_CATEGORY`` instead so every failure leg of a
         recurring chain sits in one deny-listed, discriminable category
         (contract C-5).  Nothing else changes: the dedup guard, the deploy-only
@@ -1410,9 +1411,14 @@ class DeterministicRunner:
         return WorkflowOutcome.BLOCKED
 
     async def _set_done(
-        self, task_id: str, done_provenance: dict, *, description: str,
+        self,
+        task_id: str,
+        done_provenance: dict,
+        *,
+        description: str,
+        category: str = 'infra_issue',
     ) -> WorkflowOutcome:
-        """Write done; a refused write blocks the task behind one escalation naming the refusal.
+        """Write done; a refused write blocks the task behind one *category* escalation naming the refusal.
 
         A refusal reporting the row already terminal lost a race, so it is DONE
         with nothing filed. ``metadata=None`` skips the deploy-phase advance:
@@ -1437,7 +1443,8 @@ class DeterministicRunner:
             )
             refused = describe_refused_done(exc, description=description)
             return await self._file_infra_issue_and_block(
-                task_id, summary=refused.summary, detail=refused.detail, metadata=None,
+                task_id, summary=refused.summary, detail=refused.detail,
+                metadata=None, category=category,
             )
         return WorkflowOutcome.DONE
 
@@ -2293,6 +2300,8 @@ class DeterministicRunner:
           a Mem0 completion-summary write, so raw subprocess output landing
           there is ingested into memory.  The full raw output is logged at
           INFO immediately before summarizing, so nothing is silently lost.
+          A refused done write blocks behind ``no_verdict_category`` (CARRIER
+          SPLIT below), the category every other failure leg files.
         - ``rc == 75`` (``os.EX_TEMPFAIL``) on a gate declaring
           ``before_done.recheck_secs`` with a dated milestone -> "not yet"
           (PRD ``plans/completion-driven-triggers-prd.md`` C1): ONE merge
@@ -2597,6 +2606,7 @@ class DeterministicRunner:
                 note=summarize_predicate_output(out, rc=rc),
             ),
             description=description,
+            category=no_verdict_category,
         )
 
     async def _rearm_or_stall(

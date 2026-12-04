@@ -1,8 +1,8 @@
 """What a human reads when fused-memory refuses a deterministic task's done write.
 
-The summary is the escalation's dedup and reblock-guard signature, so it names
-only the refusal's error code; everything an operator needs to clear the
-refusal goes in the detail.
+The summary is the reblock-guard signature, so it names only the refusal's
+error code; everything an operator needs to clear the refusal goes in the
+detail.
 """
 
 from __future__ import annotations
