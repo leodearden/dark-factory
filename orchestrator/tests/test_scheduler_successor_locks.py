@@ -1,11 +1,12 @@
-"""The successor relation at the Scheduler boundary (early start, PRD section 5.2).
+"""The Scheduler's answers for a successor relation declared in its lock table.
 
-``plans/early-start-on-predecessor-branch-prd.md`` boundary rows 2, 7 (the
-acquire half) and 12: a dependent D taken as the successor of its predecessor P
-shares P's single-holder keys, a third task X waits for both, a two-holder key
-never gets a third holder, and P's plan-time widening onto a key D holds is not
-refused.  Every lock_acquired row of a successor names its predecessor, and the
-state snapshot publishes the relation.
+``plans/early-start-on-predecessor-branch-prd.md`` boundary rows 2, 7 and 12:
+once ``ModuleLockTable.try_acquire_as_successor`` relates a dependent D to its
+predecessor P, D shares P's single-holder keys, a third task X waits for both
+(the scheduler's blockers), a two-holder key never gets a third holder, and P's
+plan-time widening onto a key D holds is not refused.  A release ends the
+relation, a plan-refinement lock_acquired row of D names its predecessor in
+``successor_of``, and the state snapshot publishes the relation.
 
 The Scheduler runs on the code defaults: pydantic-settings would otherwise merge
 the operational yaml's own ``module_overrides`` into the test's holder limits.
@@ -81,13 +82,13 @@ def _held(module: str, *owners: str) -> list[Blocker]:
     return [Blocker(module, owner, BlockerKind.HELD) for owner in owners]
 
 
-async def _dispatch_p_then_take_d(rig: _Rig) -> None:
-    """P is dispatched by the ordinary pass on P_FILES; D is then taken as its successor on D_FILES."""
+async def _dispatch_p_then_relate_d(rig: _Rig) -> None:
+    """P is dispatched by the ordinary pass on P_FILES; the lock table then relates D to it on D_FILES."""
     _offer(rig.scheduler, make_task('P', 'medium', P_FILES))
     assignment = await rig.scheduler.acquire_next()
     assert assignment is not None and assignment.task_id == 'P'
 
-    assert rig.scheduler.acquire_as_successor('D', D_FILES, predecessor='P', priority='medium')
+    assert rig.scheduler.lock_table.try_acquire_as_successor('D', D_FILES, predecessor='P')
 
 
 def _offer_x_beside_the_pair(scheduler: Scheduler, x_files: list[str]) -> None:
@@ -103,7 +104,7 @@ class TestRow2AThirdTaskWaitsForBoth:
     async def test_x_waits_until_both_partners_have_released(self, tmp_path, monkeypatch):
         rig = _rig(tmp_path, monkeypatch)
         scheduler = rig.scheduler
-        await _dispatch_p_then_take_d(rig)
+        await _dispatch_p_then_relate_d(rig)
         _offer_x_beside_the_pair(scheduler, ['a.py'])
 
         assert await scheduler.acquire_next() is None
@@ -119,18 +120,10 @@ class TestRow2AThirdTaskWaitsForBoth:
 
 
 class TestSuccessorOfOnTheLockEvent:
-    async def test_the_successors_acquire_names_its_predecessor(self, tmp_path, monkeypatch):
-        rig = _rig(tmp_path, monkeypatch)
-        await _dispatch_p_then_take_d(rig)
-
-        assert _acquired_rows(rig.store, 'D') == [
-            {'modules': D_FILES, 'priority': 'medium', 'successor_of': 'P'},
-        ]
-
     async def test_ordinary_acquires_carry_no_successor_of(self, tmp_path, monkeypatch):
         rig = _rig(tmp_path, monkeypatch)
         scheduler = rig.scheduler
-        await _dispatch_p_then_take_d(rig)
+        await _dispatch_p_then_relate_d(rig)
         scheduler.release('P')
         scheduler.release('D')
         _offer(scheduler, make_task('X', 'high', ['a.py']))
@@ -144,7 +137,7 @@ class TestSuccessorOfOnTheLockEvent:
         self, tmp_path, monkeypatch
     ):
         rig = _rig(tmp_path, monkeypatch)
-        await _dispatch_p_then_take_d(rig)
+        await _dispatch_p_then_relate_d(rig)
 
         result = await rig.scheduler.handle_blast_radius_expansion(
             'D', D_FILES, [*D_FILES, 'e.py'], persist_files=[*D_FILES, 'e.py'],
@@ -163,9 +156,8 @@ class TestRow7TwoHolderKey:
         assert scheduler.lock_table.try_acquire('P', ['two.py'])
         assert scheduler.lock_table.try_acquire('U', ['two.py'])
 
-        assert not scheduler.acquire_as_successor('D', ['two.py'], predecessor='P', priority='medium')
+        assert not scheduler.lock_table.try_acquire_as_successor('D', ['two.py'], predecessor='P')
 
-        assert _acquired_rows(rig.store, 'D') == []
         assert scheduler.get_state_snapshot().successor_of == {}
 
     async def test_a_third_task_is_refused_once_the_pair_fills_the_key(self, tmp_path, monkeypatch):
@@ -174,7 +166,7 @@ class TestRow7TwoHolderKey:
         _offer(scheduler, make_task('P', 'medium', ['two.py']))
         assert await scheduler.acquire_next() is not None
 
-        assert scheduler.acquire_as_successor('D', ['two.py'], predecessor='P', priority='medium')
+        assert scheduler.lock_table.try_acquire_as_successor('D', ['two.py'], predecessor='P')
         _offer(
             scheduler,
             make_task('P', 'medium', ['two.py'], status='in-progress'),
@@ -191,7 +183,7 @@ class TestRow12ThePredecessorWidensOntoItsSuccessorsKey:
         """P holds a.py; D, its successor, co-holds a.py and alone holds c.py."""
         rig = _rig(tmp_path, monkeypatch)
         assert rig.scheduler.lock_table.try_acquire('P', ['a.py'])
-        assert rig.scheduler.acquire_as_successor('D', D_FILES, predecessor='P', priority='medium')
+        assert rig.scheduler.lock_table.try_acquire_as_successor('D', D_FILES, predecessor='P')
         return rig
 
     async def test_the_plan_time_widen_is_applied(self, tmp_path, monkeypatch):
@@ -241,7 +233,7 @@ class TestStateSnapshot:
     ):
         rig = _rig(tmp_path, monkeypatch)
         scheduler = rig.scheduler
-        await _dispatch_p_then_take_d(rig)
+        await _dispatch_p_then_relate_d(rig)
 
         snapshot = scheduler.get_state_snapshot()
         assert snapshot.successor_of == {'D': 'P'}
