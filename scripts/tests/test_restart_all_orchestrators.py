@@ -2705,10 +2705,8 @@ def test_a_repolling_sweep_is_reported_as_stalled_however_long_its_first_poll_ta
     )
 
 
-def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
-    """Two units whose verifies never end: each is force-restarted by the cap,
-    and the second gets the cap's full wait from ITS request rather than
-    whatever is left of a sweep-wide clock the first unit already used up."""
+def _assert_each_units_cap_counts_from_its_own_request(tmp_path, *, spawn_latency_secs=None) -> int:
+    """Returns how many interpreter starts the sweep made."""
     cap_secs = 3
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
         tmp_path,
@@ -2718,6 +2716,8 @@ def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
             UNIT_SELF: _hb_drain([]),
         },
     )
+    if spawn_latency_secs is not None:
+        _install_spawn_latency(bin_dir, spawn_latency_secs)
     env["ORCH_DRAIN_VERIFY_MAX_WAIT_SECS"] = str(cap_secs)
 
     result = _run_script(bin_dir, state_path, fleet_dir, "--drain", env=env, timeout=30)
@@ -2736,6 +2736,40 @@ def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
             f"already spent when the sweep reached it. {context}"
         )
     assert polls[-1] == ("idle", UNIT_SELF), context
+    return len(_load_state(state_path)["calls"]) + len(polls)
+
+
+def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
+    """Two units whose verifies never end: each is force-restarted by the cap,
+    and the second gets the cap's full wait from ITS request rather than
+    whatever is left of a sweep-wide clock the first unit already used up."""
+    _assert_each_units_cap_counts_from_its_own_request(tmp_path)
+
+
+# Delays every interpreter start so their sleeps alone outlast a whole-run bound the size of
+# _SWEEP_STALL_TIMEOUT_SECS, while one unit's cap+1 polls, the longest stretch without progress, stay inside it.
+_STARVED_CAP_SPAWN_LATENCY_SECS = 2
+
+
+@pytest.mark.timing(
+    reason=(
+        "interpreter-start latency is under test: a starved but progressing sweep must "
+        "reach the same ledger and must not trip the stall bound"
+    ),
+)
+def test_the_per_unit_verify_wait_cap_holds_when_every_interpreter_start_is_starved(tmp_path):
+    """The offline-lane red of task 12613 (pass 20261203T122250-d41eba) made
+    deterministic: each unit's cap must not depend on how long interpreter starts take."""
+    starts = _assert_each_units_cap_counts_from_its_own_request(
+        tmp_path, spawn_latency_secs=_STARVED_CAP_SPAWN_LATENCY_SECS,
+    )
+    assert starts * _STARVED_CAP_SPAWN_LATENCY_SECS > _SWEEP_STALL_TIMEOUT_SECS, (
+        f"{starts} starved interpreter starts sleep only "
+        f"{starts * _STARVED_CAP_SPAWN_LATENCY_SECS}s in all, inside the "
+        f"{_SWEEP_STALL_TIMEOUT_SECS}s stall bound, so a whole-run bound of that size "
+        "would not have killed this sweep either and this guard proves nothing; raise "
+        "_STARVED_CAP_SPAWN_LATENCY_SECS"
+    )
 
 
 def test_the_orchestrator_honours_the_request_this_script_writes(tmp_path):
