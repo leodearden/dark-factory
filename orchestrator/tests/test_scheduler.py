@@ -27,6 +27,7 @@ from orchestrator.config import (
     FairnessConfig,
     ModuleConfig,
     OrchestratorConfig,
+    apply_reload,
 )
 from orchestrator.evals.runner import _StubMcpSession
 from orchestrator.event_store import EventType
@@ -8689,6 +8690,17 @@ class TestSetTaskStatusBlockedRecording:
         )
 
 
+def _park_stop_config(
+    *, enabled: bool = True, threshold: int = 3, window_hours: float = 1.0,
+) -> OrchestratorConfig:
+    return OrchestratorConfig(
+        park_stop_enabled=enabled,  # pin: the yaml must not disarm the control
+        max_per_module=1,
+        park_stop_parked_threshold=threshold,
+        park_stop_parked_window_hours=window_hours,
+    )
+
+
 def _park_stop_scheduler(
     *,
     enabled: bool = True,
@@ -8696,15 +8708,9 @@ def _park_stop_scheduler(
     clock: Callable[[], float] | None = None,
     on_trip: Callable[[ParkStopTripFacts], None] | None = None,
 ) -> tuple[Scheduler, list[ParkStopTripFacts]]:
-    config = OrchestratorConfig(
-        park_stop_enabled=enabled,  # pin: the yaml must not disarm the control
-        max_per_module=1,
-        park_stop_parked_threshold=threshold,
-        park_stop_parked_window_hours=1.0,
-    )
     trips: list[ParkStopTripFacts] = []
     scheduler = Scheduler(
-        config,
+        _park_stop_config(enabled=enabled, threshold=threshold),
         callbacks=SchedulerCallbacks(on_park_stop_trip=on_trip or trips.append),
         monotonic_clock_source=clock,
     )
@@ -8827,6 +8833,29 @@ class TestParkStopTrip:
         scheduler.resume()
 
         assert scheduler.parked_window_churn_count == 3
+
+    @pytest.mark.asyncio
+    async def test_a_reloaded_threshold_applies_to_the_next_blocked_write(self):
+        scheduler, trips = _park_stop_scheduler(threshold=4)
+        await _block(scheduler, '1', '2')
+
+        apply_reload(scheduler.config, _park_stop_config(threshold=3))
+        await _block(scheduler, '3')
+
+        assert trips == [{'blocked_in_window': 3, 'window_secs': 3600.0, 'threshold': 3}]
+
+    @pytest.mark.asyncio
+    async def test_a_reloaded_window_applies_to_the_next_eviction(self):
+        clock = [1_000_000.0]
+        scheduler, trips = _park_stop_scheduler(clock=lambda: clock[0])
+        await _block(scheduler, '1', '2')
+
+        apply_reload(scheduler.config, _park_stop_config(window_hours=0.5))
+        clock[0] += 1801.0
+        await _block(scheduler, '3')
+        await _block(scheduler, '4', '5')
+
+        assert trips == [{'blocked_in_window': 3, 'window_secs': 1800.0, 'threshold': 3}]
 
 
 class TestParkStopDisabled:

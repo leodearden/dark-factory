@@ -3110,6 +3110,25 @@ class TestConfigReload:
             f'hot-reloadable, but is missing from RELOADABLE_FIELDS'
         )
 
+    @pytest.mark.parametrize('path', [
+        'park_stop_enabled',
+        'park_stop_parked_threshold',
+        'park_stop_parked_window_hours',
+        'park_stop_streak_threshold',
+        'park_stop_streak_window_secs',
+    ])
+    def test_park_stop_knobs_are_reloadable(self, path):
+        """Task 12749: the park-stop trip knobs share the tier of their digest_ewa_* siblings.
+
+        `scheduler.py::Scheduler._maybe_fire_park_stop_trip`, `_record_blocked_transition`
+        and `harness.py::Harness._escalate_park_stop_trip` read them fresh off the shared
+        config object.
+        """
+        assert path in RELOADABLE_FIELDS, (
+            f'{path!r} is read fresh at each blocked write or park-stop trip and is '
+            f'expected to be hot-reloadable, but is missing from RELOADABLE_FIELDS'
+        )
+
 
 class TestSimpleTaskRoleConfigAddressability:
     """Routing alpha (plans/adaptive-model-routing-prd.md): simple_task is a

@@ -412,6 +412,29 @@ class TestHarnessReloadConfigHybridRollback:
         assert harness_warnings, 'Expected a WARNING when apply_reload reports reloaded=False'
 
 
+class TestHarnessReloadReachesScheduler:
+    """Task 12749: a reloaded park-stop knob lands on the config the Scheduler reads."""
+
+    @pytest.mark.asyncio
+    async def test_a_reloaded_park_stop_knob_lands_on_the_schedulers_config(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        harness, _, _ = _make_harness_with_mocks(tmp_path)
+        live = harness.config.park_stop_parked_threshold
+
+        fresh = OrchestratorConfig(project_root=tmp_path, park_stop_parked_threshold=live + 1)
+        monkeypatch.setenv('ORCH_CONFIG_PATH', str(tmp_path / 'orchestrator.yaml'))
+
+        with patch('orchestrator.harness.load_config', return_value=fresh):
+            report = await harness.reload_config()
+
+        assert report['applied'] == {
+            'park_stop_parked_threshold': {'old': live, 'new': live + 1}
+        }
+        assert harness.scheduler.config.park_stop_parked_threshold == live + 1
+        assert harness.scheduler.config is harness.config
+
+
 class TestHarnessReloadConfigNoOp:
     """No-op reload: fresh == live (task 2006 amendment)."""
 
