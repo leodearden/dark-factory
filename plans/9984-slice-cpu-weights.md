@@ -135,6 +135,12 @@ Daemon restarts and deploys; `verify_*` yaml edits; reify infra-suite
 membership changes; host PSI cpu, io and memory means and swap-in from
 `data/load-samples.db`.
 
+Whether reify's governed sub-slices are active (reify task 5908). The topmost,
+`df-reify-governed.slice`, is a sibling of `orchestrator-reify.service` at a
+weight reify sets (`scripts/lib_cgroup.sh::cgroup_set_slice_weight`), so
+activating it between A and B moves the service's share for a reason other
+than this change. The reify readout logs it per arm.
+
 ## 3. Not in scope
 
 - `df.slice` against `app.slice`: `docs/cgroup-slice-topology.md`

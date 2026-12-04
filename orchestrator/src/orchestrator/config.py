@@ -4944,8 +4944,8 @@ class OrchestratorConfig(BaseSettings):
     # tiers are inert across sibling scopes. The weights split the project's
     # df-<project_id>.slice among its verify scopes; project_slice
     # .service_cpu_weight is the fourth sibling, the daemon and its agents
-    # (contract: docs/cgroup-slice-topology.md). 100/33/10 keep merge:task 3:1
-    # and merge:background 10:1.
+    # (contract: docs/cgroup-slice-topology.md). The defaults keep merge:task
+    # 3:1 and merge:background 10:1.
     verify_cgroup_cpu_weight_merge: CgroupCpuWeight = 100
     verify_cgroup_cpu_weight_task: CgroupCpuWeight = 33
     verify_cgroup_cpu_weight_background: CgroupCpuWeight = 10
