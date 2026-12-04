@@ -539,6 +539,20 @@ class TestYamlLoading:
         with pytest.raises(ConfigRequiredError, match='Config file not found'):
             load_config(nonexistent)
 
+    def test_load_config_accepts_str_path(self, tmp_path: Path):
+        """A str path is accepted as readily as a Path."""
+        cfg = tmp_path / 'config.yaml'
+        cfg.write_text(yaml.dump({'max_concurrent_tasks': 7}))
+        config = load_config(str(cfg))
+        assert config.max_concurrent_tasks == 7
+
+    def test_load_config_str_path_nonexistent_raises_config_required(
+        self, tmp_path: Path,
+    ):
+        """A str path to a missing file raises the typed ConfigRequiredError."""
+        with pytest.raises(ConfigRequiredError, match='Config file not found'):
+            load_config(str(tmp_path / 'nonexistent.yaml'))
+
     def test_load_config_uses_orch_config_path_env_var(self, tmp_path: Path, monkeypatch):
         """ORCH_CONFIG_PATH alone (no --config flag) loads the right config."""
         cfg = tmp_path / 'config.yaml'
