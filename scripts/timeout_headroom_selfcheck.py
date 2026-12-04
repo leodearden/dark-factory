@@ -46,7 +46,12 @@ from shared.mcp_post import mcp_server_base
 from shared.mcp_session import SyncMcpSession
 from shared.project_layout import default_project_root
 from shared.safe_io import atomic_write_text
-from shared.testing_ceiling_anchors import CeilingAnchor, registered_anchors, required_ceiling_secs
+from shared.testing_ceiling_anchors import (
+    CeilingAnchor,
+    evidence_floor_secs,
+    registered_anchors,
+    required_ceiling_secs,
+)
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import TimeoutSite
 from shared.whole_tree_guard_family import (
@@ -668,7 +673,7 @@ def measure(config: RunConfig, legs: LegFacts) -> Report:
     if not config.archive_root.is_dir():
         raise SelfcheckFailure(FailureStage.ARCHIVE, f'{config.archive_root} is not a directory')
     anchors = registered_anchors()
-    floor = min(min(anchor.measured_worst_secs, anchor.admissible_worst_secs) for anchor in anchors)
+    floor = evidence_floor_secs(anchors)
     head = _head_sha(config.project_root)
     prefixes = {sanitise_prefix(prefix): prefix for prefix in legs.budgets}
     try:
