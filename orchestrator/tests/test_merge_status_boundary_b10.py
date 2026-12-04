@@ -87,6 +87,12 @@ def _header_versions(db: Path) -> tuple[int, int]:
     return (write, read)
 
 
+def _wal_file_inodes(db: Path) -> dict[str, int]:
+    """The inode of each of *db*'s -wal and -shm files that exists, keyed by file name."""
+    paths = (db.with_name(db.name + '-wal'), db.with_name(db.name + '-shm'))
+    return {path.name: path.stat().st_ino for path in paths if path.exists()}
+
+
 def _task_id(n: int) -> str:
     return str(1000 + n % _TASKS)
 
@@ -397,6 +403,23 @@ async def test_b10_cross_run_lookup_median_is_under_50_ms(
         f'{shape}: median {median_ms:.2f} ms (max {max(durations_ms):.2f} ms) of {_SAMPLES} '
         f'wall-clock replays of {len(reads)} read(s) on a store of {seeded.events} events / '
         f'{seeded.merge_finalized} merge_finalized rows; load average {os.getloadavg()}'
+    )
+
+
+@pytest.mark.asyncio
+async def test_b10_a_replayed_read_neither_creates_nor_unlinks_the_wal_files(
+    production_sized_store: _SeededStore, tmp_path: Path,
+) -> None:
+    store = production_sized_store.store
+    reads = await _recorded_reads(store, 'request_id_miss', tmp_path / 'escalations')
+    before = _wal_file_inodes(store.db_path)
+    _replay(store, reads)
+    after = _wal_file_inodes(store.db_path)
+    assert sorted(before) == ['runs.db-shm', 'runs.db-wal'] and after == before, (
+        f'-wal/-shm inodes before a replay {before}, after it {after}. '
+        "Production's orchestrator holds runs.db open, so a cross-run read's close "
+        'neither checkpoints nor unlinks those files; B10 must time the read in that '
+        'state, not per-read file creation'
     )
 
 
