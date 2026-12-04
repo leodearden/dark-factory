@@ -38,7 +38,6 @@ class MainProbeHarness:
     :meth:`patched`.
 
     ``leg_categories[prefix]`` is that module's recorded failing-leg categories on main.
-    ``whole_tree_leg_categories`` is the whole-tree probe's; ``None`` means not recorded.
     """
 
     def __init__(self, config: OrchestratorConfig, main_sha: str, probe_dir: Path) -> None:
@@ -47,7 +46,6 @@ class MainProbeHarness:
         self.main_ids: dict[str, list[str] | None | Exception] = {}
         self.whole_tree_ids: list[str] | None = None
         self.leg_categories: dict[str, list[str]] = {}
-        self.whole_tree_leg_categories: list[str] | None = None
         self.worktrees: list[tuple[WorktreeKind, str, bool]] = []
         self.module_runs: list[tuple[ModuleConfig, dict]] = []
         self.whole_tree_runs: list[dict] = []
@@ -108,7 +106,6 @@ class MainProbeHarness:
         return VerifyResult(
             passed=False, test_output='', lint_output='', type_output='',
             summary='main side', failing_test_ids=self.whole_tree_ids,
-            failing_leg_categories=self.whole_tree_leg_categories,
         )
 
     async def probe(self, *red_module_prefixes: str) -> frozenset[str] | None:
