@@ -18,12 +18,14 @@ installed. The interpreter running these cases DOES have it, so every run puts a
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
 import subprocess
 import sys
 import textwrap
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -488,3 +490,80 @@ class TestOutcomeRecorder:
         }
         assert recorded <= {outcome.value for outcome in SideOutcome}
         assert recorded == {outcome.value for outcome in SideOutcome} - {SideOutcome.NOT_COLLECTED.value}
+
+
+def _recording_spawn(spawned: list[tuple[str, ...]]) -> Callable[..., subprocess.CompletedProcess[str]]:
+    def spawn(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        spawned.append(args)
+        return subprocess.CompletedProcess(list(args), 0, '', '')
+
+    return spawn
+
+
+class TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor:
+    def test_project_a_spawns_only_the_child_of_the_label_asked_for(self, tmp_path, tmp_path_factory):
+        spawned: list[tuple[str, ...]] = []
+        runs = _project_a_runs(tmp_path, tmp_path_factory, spawn=_recording_spawn(spawned))
+        assert spawned == []
+
+        serial = runs('serial')
+        assert runs('serial') is serial
+        (serial_args,) = spawned
+        assert '--strict-markers' in serial_args
+        assert len([arg for arg in serial_args if arg.startswith('--junitxml=')]) == 1
+        assert '-n' not in serial_args
+
+        runs('xdist')
+        assert len(spawned) == 2
+        assert spawned[1][-2:] == ('-n', '2')
+
+        runs('serial')
+        runs('xdist')
+        assert len(spawned) == 2
+
+    def test_outcome_runs_spawn_only_the_child_of_the_project_and_label_asked_for(self, tmp_path, tmp_path_factory):
+        spawned: list[tuple[str, ...]] = []
+        projects = {'B': (tmp_path, ()), 'C': (tmp_path, ('--continue-on-collection-errors',))}
+        runs = _outcome_runs(projects, tmp_path_factory, spawn=_recording_spawn(spawned))
+        assert spawned == []
+
+        _, path = runs('C', 'serial')
+        (c_serial_args,) = spawned
+        assert len([arg for arg in c_serial_args if arg.startswith('--df-defect-outcomes=')]) == 1
+        assert '--continue-on-collection-errors' in c_serial_args
+        assert '-n' not in c_serial_args
+        assert path.name == 'o.json'
+
+        pairs = list(itertools.product(('B', 'C'), ('serial', 'xdist')))
+        for name, label in pairs * 2:
+            runs(name, label)
+        assert len(spawned) == 4
+        spawned_pairs = {
+            (
+                'C' if '--continue-on-collection-errors' in args else 'B',
+                'xdist' if args[-2:] == ('-n', '2') else 'serial',
+            )
+            for args in spawned
+        }
+        assert spawned_pairs == set(pairs)
+        assert sum('-n' in args for args in spawned) == 2
+
+    def test_a_run_that_raised_is_spawned_again_by_the_next_ask(self, tmp_path, tmp_path_factory):
+        """A failure belongs to the test window it happened in, so it is never re-raised into a later test."""
+        spawned: list[tuple[str, ...]] = []
+        record = _recording_spawn(spawned)
+        pending_failures = [TimeoutError('the first window ran out')]
+
+        def spawn(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
+            if pending_failures:
+                raise pending_failures.pop()
+            return record(project, *args)
+
+        runs = _project_a_runs(tmp_path, tmp_path_factory, spawn=spawn)
+        with pytest.raises(TimeoutError):
+            runs('serial')
+        assert spawned == []
+
+        result, _ = runs('serial')
+        assert len(spawned) == 1
+        assert result.returncode == 0
