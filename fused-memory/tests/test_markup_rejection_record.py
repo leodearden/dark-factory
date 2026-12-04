@@ -10,7 +10,7 @@ import pytest_asyncio
 from _markup_guard_harness import _build_guarded_server, _payload
 from fastmcp.exceptions import ToolError
 from shared.mcp_markup_middleware import MarkupGuardMiddleware, RepairPolicy
-from shared.toolcall_markup import INVOKE_CLOSER, closer_for
+from shared.toolcall_markup import CANONICAL_OPENER_PREFIX, INVOKE_CLOSER, closer_for
 
 from fused_memory.server.boundary_guards import boundary_guard_chain
 from fused_memory.server.main import _install_tool_dispatch_guards
@@ -28,6 +28,21 @@ _PAST = datetime.now(UTC) - timedelta(days=1)
 _REPAIRABLE_CONTENT = 'a real memory sentence\n' + closer_for('content') + '\n' + INVOKE_CLOSER
 _UNREPAIRABLE_CONTENT = 'a real memory sentence ' + INVOKE_CLOSER
 _CLEAN_CONTENT = 'a perfectly ordinary memory about the merge lane'
+
+
+def _parameter_opener(name: str) -> str:
+    return CANONICAL_OPENER_PREFIX + '"' + name + '">'
+
+
+_SWALLOWED_METADATA = '{"topic": "merge-lane"}'
+_SWALLOWING_CONTENT = (
+    'a real memory sentence\n'
+    + closer_for('content') + '\n'
+    + _parameter_opener('project_id') + _PROJECT_ID + closer_for('parameter') + '\n'
+    + _parameter_opener('agent_id') + _AGENT_ID + closer_for('parameter') + '\n'
+    + _parameter_opener('metadata') + _SWALLOWED_METADATA + closer_for('parameter') + '\n'
+    + INVOKE_CLOSER
+)
 
 
 @pytest_asyncio.fixture
@@ -72,6 +87,28 @@ async def test_a_repairable_leak_is_recorded_with_the_raw_content(journal):
     assert row['content'] == _REPAIRABLE_CONTENT
     assert row['category'] == 'observations_and_summaries'
     assert (row['project_id'], row['agent_id']) == (_PROJECT_ID, _AGENT_ID)
+    assert row['refusal'] == payload
+    mock_service.add_memory.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_attribution_the_leak_swallowed_is_taken_from_the_repaired_call(journal):
+    server, mock_service = _build_guarded_server(
+        'add_memory', known_projects={}, rejected_write_journal=journal,
+    )
+
+    payload = await _refusal(server, 'add_memory', {
+        'content': _SWALLOWING_CONTENT, 'category': 'observations_and_summaries',
+    })
+
+    assert payload['error_type'] == 'mcp_markup_detected'
+    assert payload['recovered_params'] == ['agent_id', 'metadata', 'project_id']
+    [row] = await journal.get_rejected_writes(since=_PAST)
+    assert (row['project_id'], row['agent_id']) == (_PROJECT_ID, _AGENT_ID)
+    assert row['metadata'] == {'topic': 'merge-lane'}
+    assert row['category'] == 'observations_and_summaries'
+    assert row['session_id'] is None
+    assert row['content'] == _SWALLOWING_CONTENT
     assert row['refusal'] == payload
     mock_service.add_memory.assert_not_awaited()
 
