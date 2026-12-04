@@ -4497,14 +4497,17 @@ class TestRunSubprocessWatchdog:
         terminate_pg_mock.assert_called_once()
 
 
-_KILL_STDERR_RE = re.compile(r'after (\d+\.\d)s: (\w+) timeout \(bound=([^)]+)\)')
+_KILL_STDERR_RE = re.compile(
+    r'after (\d+\.\d)s: (\w+) timeout \(bound=([^),]+)(?:, idle=(\d+\.\d)s)?\)'
+)
 _ELAPSED_ROUNDING_SECS = 0.05
 
 
-def _parse_kill_stderr(stderr: str) -> tuple[float, str, str]:
+def _parse_kill_stderr(stderr: str) -> tuple[float, str, str, float | None]:
     match = _KILL_STDERR_RE.search(stderr)
     assert match is not None, f'stderr names no attributed watchdog kill: {stderr!r}'
-    return float(match.group(1)), match.group(2), match.group(3)
+    idle = None if match.group(4) is None else float(match.group(4))
+    return float(match.group(1)), match.group(2), match.group(3), idle
 
 
 @pytest.mark.asyncio
@@ -4562,15 +4565,22 @@ class TestWatchdogKillAttribution:
     @staticmethod
     def _assert_attributed(result, *, regime, bound, timeout_seconds):
         assert result.timed_out is True
-        elapsed, named_regime, named_bound = _parse_kill_stderr(result.stderr)
+        elapsed, named_regime, named_bound, idle = _parse_kill_stderr(result.stderr)
         assert named_regime == regime.value
         assert named_bound == bound
         if regime is not KillRegime.ROLE_CEILING:
             assert f'bound={timeout_seconds}s' not in result.stderr
         bound_secs = float(bound.removesuffix('s'))
-        assert elapsed + _ELAPSED_ROUNDING_SECS >= bound_secs, (
-            f'kill reported at {elapsed}s, before its own {bound} bound'
+        governed = idle if regime is KillRegime.WORKING_IDLE else elapsed
+        assert governed is not None, f'a {regime.value} kill names no idle time: {result.stderr!r}'
+        assert governed + _ELAPSED_ROUNDING_SECS >= bound_secs, (
+            f'kill reported at {governed}s, before its own {bound} bound'
         )
+        if idle is not None:
+            assert regime is KillRegime.WORKING_IDLE, result.stderr
+            assert idle - _ELAPSED_ROUNDING_SECS <= elapsed, (
+                f'idle {idle}s exceeds the total elapsed {elapsed}s'
+            )
         assert elapsed - _ELAPSED_ROUNDING_SECS <= result.duration_ms / 1000, (
             f'kill reported at {elapsed}s, after the run ended ({result.duration_ms}ms)'
         )

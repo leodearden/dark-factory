@@ -4854,7 +4854,9 @@ async def run_cli_subprocess(
                         )
                         await _cancel_and_reap(comm_task)
                         raise _WatchdogKilled(
-                            WatchdogKill(KillRegime.WORKING_IDLE, idle_bound, elapsed)
+                            WatchdogKill(
+                                KillRegime.WORKING_IDLE, idle_bound, elapsed, idle_secs=idle_elapsed
+                            )
                         )
 
                     if elapsed >= absolute_cap_secs:

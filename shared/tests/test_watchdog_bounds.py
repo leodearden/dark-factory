@@ -33,10 +33,49 @@ def test_sigterm_line_names_elapsed_regime_bound_and_keeps_cli_stderr():
     )
 
 
-def test_sigkill_line_names_elapsed_regime_and_bound():
+def test_sigkill_line_names_elapsed_regime_bound_and_keeps_cli_stderr():
     assert render_kill_stderr(_STARTUP_KILL, sigkilled=True, cli_stderr='tail') == (
-        'Process killed after 120.6s: startup_grace timeout (bound=120.0s) (SIGTERM+SIGKILL)'
+        'Process killed after 120.6s: startup_grace timeout (bound=120.0s) (SIGTERM+SIGKILL); tail'
     )
+
+
+@pytest.mark.parametrize('sigkilled', [False, True])
+def test_an_empty_cli_stderr_appends_nothing_whichever_signal_ended_the_run(sigkilled):
+    line = render_kill_stderr(_STARTUP_KILL, sigkilled=sigkilled)
+
+    assert line.endswith('(SIGTERM+SIGKILL)' if sigkilled else '(SIGTERM)')
+
+
+def test_working_idle_line_names_the_idle_time_its_bound_governs_beside_total_elapsed():
+    kill = WatchdogKill(
+        KillRegime.WORKING_IDLE, bound_secs=1800.0, elapsed_secs=3605.21, idle_secs=1800.43
+    )
+
+    assert render_kill_stderr(kill, sigkilled=True) == (
+        'Process killed after 3605.2s: working_idle timeout (bound=1800.0s, idle=1800.4s) '
+        '(SIGTERM+SIGKILL)'
+    )
+
+
+def test_a_working_idle_kill_requires_its_idle_time():
+    with pytest.raises(ValueError, match=r"'working_idle'.*idle_secs"):
+        WatchdogKill(KillRegime.WORKING_IDLE, bound_secs=1800.0, elapsed_secs=3605.0)
+
+
+@pytest.mark.parametrize('regime', [r for r in KillRegime if r is not KillRegime.WORKING_IDLE])
+def test_only_a_working_idle_kill_carries_an_idle_time(regime):
+    with pytest.raises(ValueError, match=re.escape(repr(regime.value))):
+        WatchdogKill(regime, bound_secs=60.0, elapsed_secs=60.0, idle_secs=60.0)
+
+
+def test_negative_idle_is_rejected_naming_the_value():
+    with pytest.raises(ValueError, match=r"'working_idle'.*-1\.5"):
+        WatchdogKill(KillRegime.WORKING_IDLE, bound_secs=60.0, elapsed_secs=60.0, idle_secs=-1.5)
+
+
+def _kill_at_1800s_bound(regime: KillRegime) -> WatchdogKill:
+    idle_secs = 1800.4 if regime is KillRegime.WORKING_IDLE else None
+    return WatchdogKill(regime, bound_secs=1800.0, elapsed_secs=1803.271, idle_secs=idle_secs)
 
 
 @pytest.mark.parametrize('sigkilled', [False, True])
@@ -48,7 +87,7 @@ def test_every_rendered_kill_keeps_the_steward_timeout_markers(regime, sigkilled
     ``'Process terminated after'`` or ``'Process killed after'`` plus the
     token ``'timeout'``; every regime and both signal outcomes must keep them.
     """
-    kill = WatchdogKill(regime, bound_secs=1800.0, elapsed_secs=1803.271)
+    kill = _kill_at_1800s_bound(regime)
 
     line = render_kill_stderr(kill, sigkilled=sigkilled)
 
