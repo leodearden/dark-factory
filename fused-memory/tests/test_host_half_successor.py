@@ -19,7 +19,7 @@ from _fm_git_repos import _init_git_repo
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_types import AddTaskResult
-from fused_memory.config.schema import TaskmasterConfig
+from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
@@ -303,3 +303,27 @@ async def test_filed_successor_is_journaled_as_task_created(
     assert created[0].payload['source'] == SUCCESSOR_SOURCE
     assert created[0].payload['spawned_from'] == pid
     assert created[0].payload['operation'] == 'add_task'
+
+
+def test_kill_switch_defaults_to_filing():
+    assert ReconciliationConfig().file_host_half_successors is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('reconciliation', 'expected_successors'),
+    [({'file_host_half_successors': False}, 0), ({}, 1)],
+    ids=['switched-off', 'default'],
+)
+async def test_kill_switch_governs_the_filing(
+    reconciliation, expected_successors, backend, event_buffer, root, commit,
+):
+    config = FusedMemoryConfig(reconciliation=ReconciliationConfig.model_validate(reconciliation))
+    interceptor = TaskInterceptor(backend, None, event_buffer, config=config)
+    pid = await _seed_in_progress_parent(interceptor, backend, root)
+
+    result = await _close_found_on_main(interceptor, root, pid, commit)
+
+    assert 'error' not in result, result
+    assert await _status_of(backend, root, pid) == 'done'
+    assert len(await _successors(backend, root)) == expected_successors
