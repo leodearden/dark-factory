@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Callable
+from operator import attrgetter
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -32,6 +34,8 @@ import pytest
 from _git_fixtures import seed_repo
 from _landing_evidence_helpers import differential_confirms
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
+from _rewritten_landing_scene import CAPABILITY_FILE, RewrittenLandingScene
+from _rewritten_landing_scene import scene as scene
 
 from orchestrator.config import GitConfig
 from orchestrator.delivered_checks import DeliveredCheckResult
@@ -3263,8 +3267,7 @@ def real_git_repo(tmp_path: Path) -> Path:
     return seed_repo(tmp_path / 'repo')
 
 
-@pytest.fixture
-def real_git_ops(real_git_repo: Path) -> GitOps:
+def _real_git_ops_over(root: Path) -> GitOps:
     config = GitConfig(
         main_branch='main',
         branch_prefix='task/',
@@ -3272,7 +3275,12 @@ def real_git_ops(real_git_repo: Path) -> GitOps:
         worktree_dir='.worktrees',
         push_after_advance=False,
     )
-    return GitOps(config, real_git_repo)
+    return GitOps(config, root)
+
+
+@pytest.fixture
+def real_git_ops(real_git_repo: Path) -> GitOps:
+    return _real_git_ops_over(real_git_repo)
 
 
 _UNCITED_TIP_SUBJECT = 'test(dashboard/tests): RED — pin the client seam'
@@ -3768,3 +3776,64 @@ class TestDeliveredChecksDifferentialRealGitDiscovery:
         assert verdict.probe['delivered_checks_parent_ref'] == f'{tip}^1'
         assert verdict.probe['delivered_checks_baseline'] == 'first_parent'
         assert verdict.probe['delivered_checks_outcome'] == 'no_signal'
+
+
+async def _report_the_capability(git_ops: GitOps, reported_sha: str) -> LandingVerdict:
+    return await validate_reported_landing(
+        git_ops, '42', 'task/42',
+        reported_sha=reported_sha,
+        declared_files=[CAPABILITY_FILE],
+        delivered_checks=[],
+        delivered_checks_enabled=True,
+        review_parent_branch=None,
+    )
+
+
+@pytest.mark.asyncio
+class TestReportedLandingPatchIdRealGit:
+    """A reported commit already on main is judged by the patch-id contract (task 11477).
+
+    Its own change is non-empty and it is in main's history, so it landed,
+    however much of it later main commits rewrote or reverted.
+    """
+
+    @pytest.mark.parametrize(
+        'reported_of',
+        [attrgetter('work'), attrgetter('landing')],
+        ids=['work_commit', 'landing_merge'],
+    )
+    async def test_a_reported_landing_whose_lines_were_rewritten_is_accepted(
+        self, scene: RewrittenLandingScene, reported_of: Callable[[RewrittenLandingScene], str],
+    ) -> None:
+        git_ops = _real_git_ops_over(scene.root)
+        reported = reported_of(scene)
+        survival = await git_ops.describe_commit_effect_in_main(reported)
+        assert survival.present is False
+        assert survival.aggregate_survival is not None
+        assert survival.aggregate_survival < 0.98
+
+        verdict = await _report_the_capability(git_ops, reported)
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.method is LandingMethod.reported_claim
+        assert verdict.evidence_sha == reported
+        assert verdict.probe['net_diff_is_empty'] is False
+        assert verdict.probe['containment_by_ancestry'] is True
+        assert verdict.probe['attribution_basis'] == 'declared_files'
+
+    async def test_a_reverted_reported_commit_is_still_accepted(
+        self, scene: RewrittenLandingScene,
+    ) -> None:
+        """Revert-blind by the non-decay invariant: a revert adds an inverse
+        commit, and the original patch stays in main's history."""
+        repo = _Repo(scene.root)
+        repo.git('revert', '--no-edit', scene.rewrite)
+        repo.git('revert', '--no-edit', scene.work)
+        assert not (scene.root / CAPABILITY_FILE).exists()
+
+        verdict = await _report_the_capability(_real_git_ops_over(scene.root), scene.work)
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.evidence_sha == scene.work
