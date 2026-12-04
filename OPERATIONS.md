@@ -5720,7 +5720,8 @@ cases, the same backing stores. **Check this table before adding a job** —
 committed to main installs nothing; only running it does. So a timer job is
 done when its timer is armed, not when its installer lands.
 `scripts/user_timers.py check` reads every timer declared in
-`scripts/expected_user_timers.py` (each row here, plus the load sampler) and
+`scripts/expected_user_timers.py` (each row here, plus the load sampler and
+the ten-minute [declared-files remap](#declared-files-remap-every-10-minutes-outside-the-ladder)) and
 exits non-zero naming each one that is not loaded, enabled and active, with
 the installer that arms it. `scripts/user_timers.py arm` runs the installer of
 each unarmed one and leaves a masked one alone; `scripts/setup-host.sh` §7b
@@ -5758,7 +5759,7 @@ declared registry and its `LoadState`-aware detector).
 | 06:00 | INV-12 owner sweep | `exception-owner-sweep.timer` |
 | Sun 06:30 (weekly) | Duplicate-cluster report (detector per category, report + regrowth diff; files nothing) | `fused-memory-duplicate-audit.timer` |
 
-All timers carry `Persistent=true` (a night missed to a sleeping laptop is
+All ladder timers carry `Persistent=true` (a night missed to a sleeping laptop is
 caught up on next boot/login rather than silently skipped) and
 `RandomizedDelaySec=300`.
 
@@ -7694,6 +7695,72 @@ The ladder row above is a host claim. An agent cannot run the installer (see
 "The nightly ladder"), so the job is installed only once
 `systemctl --user list-timers --all` lists
 `fused-memory-duplicate-audit.timer`.
+
+### Declared-files remap (every 10 minutes, outside the ladder)
+
+This job has no ladder slot. It runs every ten minutes (`OnCalendar=*:0/10`,
+`Persistent=true`, `RandomizedDelaySec=60`), so that a task whose declared
+file just lost code to another file has its `metadata.files` follow before it
+is dispatched (task 12717). The script is
+`scripts/remap_declared_files_after_move.py`, which decides with
+`scripts/declared_files_remap.py` on what `scripts/moved_symbols.py` reports a
+landing moved. Its four files are
+`scripts/declared-files-remap.{sh,service,timer}` and
+`scripts/install-declared-files-remap-timer.sh`, which kicks no immediate run.
+Which citations decide replace, add or unchanged is the authoring contract in
+`docs/task-authoring.md` §9, "Declared files follow moved code".
+
+- **What it writes.** It reads main's first-parent landings, oldest first, so
+  every route to main is covered: merges, trains and direct commits. For each
+  landing that moved top-level definitions out of a `.py` file, or deleted or
+  renamed one, it reads the open tasks (every status but `done` and
+  `cancelled`) declaring that file. A task whose files would change gets
+  `update_task(metadata={'files': [...]}, metadata_mode='merge')` under agent
+  id `declared-files-remap`, through the reconciling write path. No text field
+  is supplied, so no `amendment_advisory` fires. A running task (`in-progress`,
+  or a live claimant) and a lock holder named in
+  `data/orchestrator/scheduler_state.json` are skipped, not written.
+- **The ledger.** Every outcome is appended to
+  `data/orchestrator/declared_files_remap.jsonl` in the main checkout: one
+  `remapped` record per changed task (old and new files, and the moves that
+  justified them), one `skipped` record per skipped task with its `reason`
+  (`running`, `holds_locks`, `write_refused` or `lock_state_unknown`), and one
+  `landing_processed` record per landing with its moves. A task whose files
+  would not change gets no record.
+- **The cursor.** A follow run starts after the newest follow-mode
+  `landing_processed` or `cursor_initialized` record in the ledger. With no
+  ledger it starts after the first-parent commit that added the script to
+  main, so its first run covers every landing since. A `--range` run never
+  moves the cursor.
+- **Exit status.** The script exits 0 when every landing was processed. It
+  exits 2 when an MCP tool call or a git call failed, or when a task needed a
+  write while `scheduler_state.json` was unreadable. That landing then stays
+  unprocessed and the next tick retries it. The wrapper always exits 0, for the
+  reason every §12 job shares, and narrates
+  `declared-files-remap: done (remap=<rc>)` in the journal.
+- **Lock keys can lag.** Once a running orchestrator has scored a task, it
+  serves that task's lock keys from memory
+  (`orchestrator/src/orchestrator/scheduler.py::Scheduler._get_modules`). A
+  remapped task that was already scored keeps its old lock keys until the
+  orchestrator restarts. A task not yet scored sees the new files at once. The
+  metadata is correct either way.
+
+To look now, writing nothing, run this from the main checkout. It prints each
+record a run would write:
+
+```bash
+uv run --no-sync --project shared python scripts/remap_declared_files_after_move.py --follow --dry-run
+```
+
+`--range BASE..HEAD` in place of `--follow` covers an explicit range, such as
+landings from before the timer was armed. For a real run now,
+`systemctl --user start declared-files-remap.service`, and read it with
+`journalctl --user -u declared-files-remap.service`.
+
+**Installing** needs no human: `scripts/user_timers.py arm` runs the installer
+of every unarmed timer in `scripts/expected_user_timers.py`, this one
+included, and a deterministic deploy task filed by task 12717 runs it after
+this lands. This section does not claim the timer is armed.
 
 ### Plan-decision cross-pairing scan (on demand, no timer)
 

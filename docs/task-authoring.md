@@ -3045,6 +3045,31 @@ event carrying the advisory plus `writer_source` (`update_task` or
 rewriting a planned task's text, which no caller is told about. Contract:
 `plans/task-amendment-delivery-prd.md` §9 C7.
 
+### Declared files follow moved code
+
+When a landing on main moves top-level definitions out of a `.py` file, or
+deletes or renames it, every open task declaring that file has its
+`metadata.files` re-mapped with no human step, on the next tick of the
+ten-minute timer (`OPERATIONS.md` §12, "Declared-files remap"). The task's own
+title, description and details decide it: its `path::symbol` citations of the
+old file, plus bare names that only that file defines among the task's
+declared `.py` files (a plain lowercase word such as `run` never counts, so
+cite `path::symbol` when it matters). If every cited symbol moved, the old
+file is replaced by their new homes; if some stayed, the new homes are added
+after it; if none moved, or none is cited, the files are left unchanged. A
+deleted or renamed file is always replaced, by the cited symbols' new homes,
+or by every file its code went to when none is cited. Only the `files` key is
+written (`update_task` with `metadata_mode='merge'`), so the task's text and
+fingerprint are untouched and no `amendment_advisory` fires. A running or
+lock-holding task is skipped, and every re-map and skip is recorded in
+`data/orchestrator/declared_files_remap.jsonl` in the main checkout. For a
+commit range by hand, such as landings from before the timer was armed, run
+this from the main checkout, adding `--dry-run` to preview:
+
+```bash
+uv run --no-sync --project shared python scripts/remap_declared_files_after_move.py --range BASE..HEAD
+```
+
 ### Superseding another task's plan
 
 A frozen `plan.json` is not inert:
