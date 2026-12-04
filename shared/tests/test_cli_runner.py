@@ -164,8 +164,9 @@ class TestNegativeBounds:
         'bound', ['startup_grace_secs', 'working_idle_secs', 'absolute_cap_secs'],
     )
     def test_transcript_watch_rejects_a_negative_bound(self, bound: str) -> None:
+        negative_bound: dict[str, Any] = {bound: -450.0}
         with pytest.raises(ValueError, match=rf'{bound}.*-450\.0'):
-            TranscriptWatch(**{bound: -450.0})
+            TranscriptWatch(**negative_bound)
 
     async def test_a_negative_timeout_raises_and_spawns_nothing(self, tmp_path: Path) -> None:
         fake = install_fake_claude_cli(tmp_path, ['out'])
