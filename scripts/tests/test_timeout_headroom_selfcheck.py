@@ -188,6 +188,7 @@ def test_each_runner_reports_its_own_worst_and_the_finding_judges_the_overall_wo
     )
 
     assert report.worst == selfcheck.WorstRow.of(laptop)
+    assert report.worst is not None
     assert report.worst.runner == 'laptop'
     assert report.finding is not None
     assert report.finding.record()['evidence']['observed_worst_secs'] == 300.0
@@ -583,7 +584,7 @@ def test_the_corpus_tally_counts_remote_runs_and_runs_cut_coarser_than_the_read_
     tmp_path: Path, remote_floor_secs: float | None, coarse_runs: int
 ) -> None:
     root = _project(tmp_path, scan_seconds=200.0, remote=True, remote_floor_secs=remote_floor_secs)
-    _write_scan_junit(root / 'data' / 'verify-logs' / '7011', 20.0)
+    _write_scan_junit(root / 'data' / 'verify-logs' / '7011', 60.0)
 
     result = _selfcheck_run(root, _Escalations(), dry_run=True)
 
@@ -594,7 +595,7 @@ def test_the_corpus_tally_counts_remote_runs_and_runs_cut_coarser_than_the_read_
     assert corpus.record()['coarse_runs'] == coarse_runs
     lines = result.lines()
     (anchor_line,) = [line for line in lines if line.startswith('anchor whole_tree_family:')]
-    assert 'per runner: local 20.0s, laptop 200.0s' in anchor_line
+    assert 'per runner: local 60.0s, laptop 200.0s' in anchor_line
     (corpus_line,) = [line for line in lines if line.startswith('read ')]
     assert 'remote runs: laptop 1' in corpus_line
     assert f'{coarse_runs} cut coarser than the read floor' in corpus_line

@@ -8,7 +8,10 @@ Two checks, each judged from the durable verify archive alone:
   tree, admits it) must not exceed the ceiling divided by
   ``UNDER_LOAD_HEADROOM_FACTOR``.  Censored rows (xdist worker crashes) and
   timed-out rows (pytest-timeout kills) carry no duration of their own: they
-  are listed, never judged.
+  are listed, never judged.  The archive's per-test rows include the
+  timings tables remote runners ship back for their legs: those rows are
+  judged with the local ones, and each anchor's worst is also reported per
+  runner.
 * LEG BUDGET.  Every registered verify leg whose tree holds a whole-tree guard
   family member must declare ``verify_command_timeout_secs >=
   min_leg_budget_for_family(W)``, W being the leg's longest green ``test``
@@ -93,6 +96,7 @@ __all__ = [
 
 RECORDED_LEG_WORST_HOME = 'tests/scripts/test_module_verify_budgets.py::MEASURED_MODULE_SUITE_WORST_SECS'
 _SLOT_PREFIX = 'timeout-headroom'
+_LOCAL_RUNNER_LABEL = 'local'
 
 
 class FindingKind(StrEnum):
@@ -122,7 +126,7 @@ class Observation:
 
 @dataclass(frozen=True)
 class WorstRow:
-    """The evidence a junit row contributes: its duration, its outcome and where to find it."""
+    """The evidence a junit row contributes: its duration, its outcome, where to find it and the remote runner that ran it, if any."""
 
     seconds: float
     outcome: CaseOutcome
@@ -133,6 +137,7 @@ class WorstRow:
     junit_path: str
     tree_sha: str
     tree_source: TreeSource
+    runner: str | None
 
     @classmethod
     def of(cls, observation: Observation) -> WorstRow:
@@ -147,6 +152,7 @@ class WorstRow:
             junit_path=str(run.path),
             tree_sha=run.tree.sha,
             tree_source=run.tree.source,
+            runner=run.runner,
         )
 
 
@@ -287,13 +293,19 @@ class Finding:
 
 @dataclass(frozen=True)
 class AnchorReport:
-    """One anchor's night: ``members`` counts its timed rows at or above the read floor."""
+    """One anchor's night: ``members`` counts its timed rows at or above the read floor.
+
+    ``worst_by_runner`` holds each runner's worst timed member, the local
+    host (runner None) first, then by runner name; ``worst`` is the worst of
+    them all, the one the finding judges.
+    """
 
     anchor_id: str
     ceiling_secs: float
     admissible_worst_secs: float
     members: int
     worst: WorstRow | None
+    worst_by_runner: tuple[WorstRow, ...]
     censored: tuple[WorstRow, ...]
     timed_out: tuple[WorstRow, ...]
     finding: Finding | None
@@ -306,6 +318,7 @@ class AnchorReport:
             'admissible_worst_secs': self.admissible_worst_secs,
             'members': self.members,
             'worst': None if self.worst is None else asdict(self.worst, dict_factory=_plain),
+            'worst_by_runner': [asdict(row, dict_factory=_plain) for row in self.worst_by_runner],
             'censored': [asdict(row, dict_factory=_plain) for row in self.censored],
             'timed_out': [asdict(row, dict_factory=_plain) for row in self.timed_out],
             'slot': None if self.finding is None else self.finding.slot(),
@@ -348,7 +361,7 @@ def judge_anchors(
 def _judge_anchor(anchor: CeilingAnchor, observations: tuple[Observation, ...]) -> AnchorReport:
     members = [o for o in observations if anchor.population.admits(o.closest)]
     timed = [o for o in members if o.case.outcome.has_duration]
-    worst = WorstRow.of(max(timed, key=lambda o: o.case.seconds)) if timed else None
+    worst = WorstRow.of(_longest(timed)) if timed else None
     finding = None
     if worst is not None and worst.seconds > anchor.admissible_worst_secs:
         finding = Finding(
@@ -369,10 +382,26 @@ def _judge_anchor(anchor: CeilingAnchor, observations: tuple[Observation, ...]) 
         admissible_worst_secs=anchor.admissible_worst_secs,
         members=len(timed),
         worst=worst,
+        worst_by_runner=_worst_by_runner(timed),
         censored=_rows_of(members, CaseOutcome.CENSORED),
         timed_out=_rows_of(members, CaseOutcome.TIMED_OUT),
         finding=finding,
     )
+
+
+def _longest(timed: Iterable[Observation]) -> Observation:
+    return max(timed, key=lambda o: o.case.seconds)
+
+
+def _worst_by_runner(timed: Iterable[Observation]) -> tuple[WorstRow, ...]:
+    by_runner: dict[str | None, list[Observation]] = {}
+    for observation in timed:
+        by_runner.setdefault(observation.run.runner, []).append(observation)
+    return tuple(WorstRow.of(_longest(by_runner[runner])) for runner in sorted(by_runner, key=_local_first))
+
+
+def _local_first(runner: str | None) -> tuple[bool, str]:
+    return (runner is not None, runner or '')
 
 
 def _rows_of(members: Iterable[Observation], outcome: CaseOutcome) -> tuple[WorstRow, ...]:
@@ -534,9 +563,16 @@ class LegFacts:
 
 @dataclass(frozen=True)
 class CorpusTally:
-    """How much of the archive the run read, and what it could not attribute."""
+    """How much of the archive the run read, and what it could not attribute.
+
+    ``remote_runs`` counts the runs each remote runner shipped back as a
+    timings table; ``coarse_runs`` counts those cut at a floor above the
+    read floor, whose rows between the two were never shipped.
+    """
 
     runs: int
+    remote_runs: Mapping[str, int]
+    coarse_runs: int
     rows_kept: int
     rows_below_floor: int
     read_floor_secs: float
@@ -548,6 +584,7 @@ class CorpusTally:
     def record(self) -> dict[str, Any]:
         record = asdict(self)
         record['tree_sources'] = dict(self.tree_sources)
+        record['remote_runs'] = dict(self.remote_runs)
         record['skipped'] = [{'path': path, 'reason': reason} for path, reason in self.skipped]
         record['unresolved_examples'] = [
             {'test_id': test_id, 'reason': reason} for test_id, reason in self.unresolved_examples
@@ -614,9 +651,11 @@ class RunResult:
         lines = [_anchor_line(report) for report in self.report.anchors]
         lines += [_leg_line(report) for report in self.report.legs]
         corpus = self.report.corpus
+        remote = ', '.join(f'{runner} {count}' for runner, count in corpus.remote_runs.items()) or 'none'
         lines.append(
             f'read {corpus.runs} junit runs ({len(corpus.skipped)} unreadable), kept '
-            f'{corpus.rows_kept} rows at >= {corpus.read_floor_secs}s, {corpus.unresolved} unresolved'
+            f'{corpus.rows_kept} rows at >= {corpus.read_floor_secs}s, {corpus.unresolved} unresolved; '
+            f'remote runs: {remote}, {corpus.coarse_runs} cut coarser than the read floor'
         )
         lines.append(f'filed: {list(self.filed)}; skipped (slot has history): {list(self.skipped)}')
         return lines
@@ -624,10 +663,13 @@ class RunResult:
 
 def _anchor_line(report: AnchorReport) -> str:
     worst = 'no member' if report.worst is None else f'worst {report.worst.seconds}s ({report.worst.test_id})'
+    per_runner = ', '.join(
+        f'{_LOCAL_RUNNER_LABEL if row.runner is None else row.runner} {row.seconds}s' for row in report.worst_by_runner
+    )
     verdict = 'ok' if report.finding is None else f'BREACH {report.finding.slot()}'
     return (
         f'anchor {report.anchor_id}: ceiling {report.ceiling_secs}s admits {report.admissible_worst_secs}s; '
-        f'{report.members} members, {worst}, {len(report.censored)} censored, '
+        f'{report.members} members, {worst} (per runner: {per_runner or "none"}), {len(report.censored)} censored, '
         f'{len(report.timed_out)} timed out: {verdict}'
     )
 
@@ -711,6 +753,8 @@ def _observe(
 def _tally(corpus: JunitCorpus, floor: float, unresolved: tuple[tuple[str, str], ...]) -> CorpusTally:
     return CorpusTally(
         runs=len(corpus.runs),
+        remote_runs=dict(sorted(Counter(run.runner for run in corpus.runs if run.runner is not None).items())),
+        coarse_runs=sum(1 for junit_run in corpus.runs if junit_run.retained_floor_secs > floor),
         rows_kept=sum(len(junit_run.cases) for junit_run in corpus.runs),
         rows_below_floor=sum(junit_run.rows_below_floor for junit_run in corpus.runs),
         read_floor_secs=floor,
@@ -776,6 +820,7 @@ def _body(finding: Finding) -> _Body:
             observation=(
                 f'{row.test_id} took {row.seconds}s ({row.outcome}) in task {row.task_id} attempt {row.attempt} leg '
                 f'{row.leg} at {row.tree_sha} ({row.tree_source})'
+                + ('' if row.runner is None else f' on runner {row.runner}')
             ),
             ref=row.junit_path,
         )
