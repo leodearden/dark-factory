@@ -1,11 +1,12 @@
 """The Scheduler's answers under the one count rule (start on queued work, PRD section 5.1).
 
-``plans/start-on-queued-work-prd.md`` section 8 rows 1-8, 12, 24 and 38 at the
-scheduler boundary: the attempt register the Scheduler owns says who is sealed,
-the lock table counts writers, sealed holders refuse a start that is not built
-on them, a dependent does not count against its dependency (answered from the
-tick's task records), and the lock event and blocker payloads name what a task
-is built on and who is sealed.  Attempts are created and sealed through
+``plans/start-on-queued-work-prd.md`` section 8 rows 1-7, 12, 24 and 38 at the
+scheduler boundary, and row 8 only as a guard until a caller passes the sealed
+set: the attempt register the Scheduler owns says who is sealed, the lock table
+counts writers, sealed holders refuse a start that is not built on them, a
+dependent does not count against its dependency (answered from the tick's task
+records), and the lock event and blocker payloads name what a task is built on
+and who is sealed.  Attempts are created and sealed through
 ``Scheduler.attempts`` and edges are named through the lock table, because the
 claim that computes them is a later task's.
 
@@ -27,7 +28,6 @@ from shared.scheduler_state import BuiltOnRecord, HolderRoles
 
 from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import EarlyStartConfig, OrchestratorConfig
-from orchestrator.dependency_verdict import DepKind, DepsVerdict, deps_verdict
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.lock_table import Edge, EdgeKind
 from orchestrator.pin_reservation import Blocker, BlockerKind, PinOrder
@@ -169,25 +169,24 @@ class TestRow5AWorkingTaskBuiltOnASealedOne:
 
 
 class TestRow8EveryUnfinishedDependencyMustBeSealed:
+    """A guard for now, not row 8 itself: no scheduler caller passes ``sealed_dependencies`` yet.
+
+    D waits on its in-progress dependencies whether or not one is sealed.  Row
+    8's scheduler half arrives with the claim of start-on-queued-work T4, the
+    first caller that passes the sealed set; the verdict half is
+    test_dependency_verdict.py's.
+    """
+
     async def test_one_sealed_dependency_and_one_working_does_not_start(self, tmp_path, monkeypatch):
         rig = _rig(tmp_path, monkeypatch)
         rig.sealed('P1', 'p1.py')
         rig.writer('P2', 'p2.py')
         dependent = _pending('D', 'd.py')
         dependent['dependencies'] = ['P1', 'P2']
-        records = [_running('P1', 'p1.py'), _running('P2', 'p2.py'), dependent]
-        _offer(rig.scheduler, *records)
+        _offer(rig.scheduler, _running('P1', 'p1.py'), _running('P2', 'p2.py'), dependent)
 
         assert await rig.scheduler.acquire_next() is None
         assert not rig.scheduler.lock_table.is_held('D')
-        verdict = deps_verdict(
-            dependent,
-            {str(r['id']): r['status'] for r in records},
-            {str(r['id']): r for r in records},
-            sealed_dependencies={'P1'},
-        )
-        assert verdict == DepsVerdict.unsatisfied(DepKind.LOCAL)
-        assert verdict.sealed_dependencies == frozenset()
 
 
 class TestRow24ADependentDoesNotCountAgainstItsDependency:
