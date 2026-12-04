@@ -17,7 +17,7 @@ from pathlib import Path
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
 from orchestrator.reserve_slot_wait import SlotWait, SlotWaitOutcome, slot_wait_event_data
-from shared.account_reserve import ReserveEvent, WeeklyReset, WorkClass, WorkKind
+from shared.account_reserve import ReserveEvent, WeeklyReset, WorkClass, WorkClassSource, WorkKind
 from shared.cost_store import CostStore
 from shared.project_layout import runs_db
 from shared.testing_reserve import (
@@ -67,6 +67,10 @@ class RecordingCostStore(CostStore):
         async with self._changed:
             self._written[event_type] += 1
             self._changed.notify_all()
+
+    def recorded(self, event_type: str) -> int:
+        """How many rows of *event_type* this store has written so far."""
+        return self._written[event_type]
 
     async def written(self, event_type: str, count: int = 1, timeout: float = WRITE_TIMEOUT_SECS) -> None:
         """Return once *count* rows of *event_type* have been written."""
@@ -163,7 +167,6 @@ HIGH_CALL_USD = 1.25
 STEWARD_CALL_USD = 0.75
 CURATOR_CALL_USD = 0.50
 LOW_WAIT_SECS = 0.5
-UNCLASSIFIED_WAIT_SECS = 0.2
 SLOT_WAIT_SECS = 180
 SLOTS = 2
 
@@ -202,12 +205,25 @@ async def _call(gate: UsageGate, work_class: WorkClass, cost_usd: float) -> None
         slot.confirm(cost_usd)
 
 
-async def _frozen_wait(gate: UsageGate, work_class: WorkClass | None, max_wait_secs: float) -> None:
+async def _frozen_wait(gate: UsageGate, work_class: WorkClassSource | None, max_wait_secs: float) -> None:
     try:
         await gate.before_invoke(work_class=work_class, max_wait_secs=max_wait_secs)
     except PoolFrozen:
         return
     raise AssertionError(f'{work_class!r} was served; the reserve should have refused it')
+
+
+async def record_reserve_waits(
+    gate: UsageGate,
+    store: RecordingCostStore,
+    work_classes: Sequence[WorkClassSource | None],
+    *,
+    held_for: float = LOW_WAIT_SECS,
+) -> None:
+    """Every caller in *work_classes* waits on the reserve together for at least *held_for*; return once each wait is recorded as ended."""
+    ended = store.recorded(ReserveEvent.WAIT_ENDED)
+    await asyncio.gather(*(_frozen_wait(gate, work_class, held_for) for work_class in work_classes))
+    await store.written(ReserveEvent.WAIT_ENDED, ended + len(work_classes))
 
 
 async def _save_reserve_invocation(
@@ -248,15 +264,12 @@ async def _write_alpha(fleet: Fleet, tmp: Path) -> None:
         cap_all_but_reserve(gate)
         await _call(gate, _task('alpha', 'high', 't7', 'implementer'), HIGH_CALL_USD)
         await _call(gate, WorkClass(kind=WorkKind.ESSENTIAL, project_id='alpha', role='steward'), STEWARD_CALL_USD)
-        await asyncio.gather(
-            _frozen_wait(gate, _task('alpha', 'low', 't1', 'implementer'), LOW_WAIT_SECS),
-            _frozen_wait(gate, _task('alpha', 'low', 't2', 'implementer'), LOW_WAIT_SECS),
+        await record_reserve_waits(
+            gate, store, [_task('alpha', 'low', 't1', 'implementer'), _task('alpha', 'low', 't2', 'implementer'), None]
         )
-        await _frozen_wait(gate, None, UNCLASSIFIED_WAIT_SECS)
         cap_account(gate, RESERVE_ACCOUNT, resets_at=fleet.next_reset + timedelta(hours=1))
         await store.written(CAP_HIT, OTHER_ACCOUNTS + 1)
         await store.written(ReserveEvent.SERVED, 3)
-        await store.written(ReserveEvent.WAIT_ENDED, 3)
         await store.written(ReserveEvent.SCHEDULE_DRIFT)
         await _save_reserve_invocation(
             store, model='opus', model_id='claude-opus-5-5', cost_usd=10.0,
@@ -401,11 +414,7 @@ async def project_store_with_waits(
         block=protected_block(now), run_id='run-w1', project_id=root.name, started_ago=started_ago,
     ) as (gate, store):
         cap_all_but_reserve(gate)
-        await asyncio.gather(
-            *(_frozen_wait(gate, _task(root.name, 'low', task_id, 'implementer'), LOW_WAIT_SECS)
-              for task_id in task_ids)
-        )
-        await store.written(ReserveEvent.WAIT_ENDED, len(task_ids))
+        await record_reserve_waits(gate, store, [_task(root.name, 'low', task_id, 'implementer') for task_id in task_ids])
     return runs_db(root)
 
 
