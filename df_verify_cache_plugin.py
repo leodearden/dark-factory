@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import builtins
 import functools
+import glob
 import importlib.util
 import inspect
 import io
@@ -19,6 +20,9 @@ import json
 import linecache
 import os
 import pathlib
+import re
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -27,6 +31,7 @@ import tempfile
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
+from functools import cached_property
 from pathlib import Path
 from types import FrameType, ModuleType
 from typing import TYPE_CHECKING, Any
@@ -55,6 +60,8 @@ _MARKER_LINE = (
     'a subprocess in the repo); the verify-result cache never records or replays it'
 )
 _KERNEL_ROOTS = (Path('/proc'), Path('/sys'), Path('/dev'))
+_PYTHON_LAUNCHER = re.compile(r'(python[0-9.]*|uv|uvx)')
+_GIT_LOCATION_ENV = ('GIT_DIR', 'GIT_WORK_TREE')
 _SWITCH_VALUES = ('0', '1')
 _INFRASTRUCTURE_PACKAGES = (
     '_pytest', 'pytest', 'pluggy', 'xdist', 'execnet', 'coverage', 'pytest_cov', 'pytest_timeout',
@@ -94,6 +101,27 @@ class ObservationScope:
     environment_roots: tuple[Path, ...]
     tracked: frozenset[str]
 
+    @cached_property
+    def tracked_directories(self) -> frozenset[str]:
+        """Every directory holding a tracked path, below the repository root."""
+        return frozenset(
+            parent.as_posix() for path in self.tracked for parent in pathlib.PurePosixPath(path).parents
+            if parent.as_posix() != '.'
+        )
+
+
+@dataclass(frozen=True)
+class Spawn:
+    """What a subprocess was asked to run: its argv strings, the paths its
+    environment points git at, and whether its executable runs Python, which
+    imports repository code through the editable install."""
+
+    argv: tuple[str, ...] = ()
+    git_locations: tuple[str, ...] = ()
+    runs_python: bool = False
+
+
+_NO_SPAWN_DETAIL = Spawn()
 
 @dataclass(frozen=True)
 class Access:
@@ -152,16 +180,47 @@ def classify_read(path: str | os.PathLike[str], scope: ObservationScope, *, exis
     return Access(AccessKind.READ, target, read_class, f'{target} lies in {place.value}')
 
 
+def classify_listing(path: str | os.PathLike[str], scope: ObservationScope, *, existed: bool, cwd: Path) -> Access:
+    """A listing of the directory *path* (relative to *cwd*). A tracked
+    repository directory is keyed by its tree, so a file added there moves the
+    key; a repository directory git tracks nothing in is unkeyable."""
+    target = _absolute(path, cwd)
+    if _place(target, scope) is not _Place.REPO:
+        return classify_read(target, scope, existed=existed, cwd=cwd)
+    repo_path = target[len(os.fspath(scope.repo_root)) + 1:] or '.'
+    if repo_path in scope.tracked_directories:
+        return Access(AccessKind.READ, target, ReadClass.REPO, f'listing of tracked directory {repo_path!r}', repo_path)
+    if not existed:
+        return Access(AccessKind.READ, target, ReadClass.REPO, f'untracked path {repo_path!r} was absent', repo_path)
+    return Access(
+        AccessKind.READ, target, ReadClass.UNKEYABLE,
+        f'listing of repository directory {repo_path!r}, which is not a tracked directory',
+    )
+
+
 def classify_subprocess(
-    cwd: str | os.PathLike[str] | None, scope: ObservationScope, *, process_cwd: Path,
+    cwd: str | os.PathLike[str] | None, scope: ObservationScope, *, process_cwd: Path, spawn: Spawn = _NO_SPAWN_DETAIL,
 ) -> Access:
     """A subprocess started in *cwd*, or in *process_cwd* when it names none. One
-    in the repository can read anything there, so it is unkeyable; elsewhere it
-    is the host's or the test's own."""
+    in the repository can read anything there, as can one running Python (it
+    imports repository code) or one whose argv or git environment names a
+    repository path, wherever it runs: each is unkeyable. Otherwise it is the
+    host's or the test's own."""
     target = _absolute(process_cwd if cwd is None else cwd, process_cwd)
     place = _place(target, scope)
     if place is _Place.REPO:
         return Access(AccessKind.SUBPROCESS, target, ReadClass.UNKEYABLE, f'subprocess runs in the repository at {target}')
+    if spawn.runs_python:
+        return Access(
+            AccessKind.SUBPROCESS, target, ReadClass.UNKEYABLE,
+            f'subprocess at {target} runs Python ({spawn.argv[0] if spawn.argv else "?"}), which imports repository code',
+        )
+    for named in (*_argument_paths(spawn.argv), *spawn.git_locations):
+        if _place(_absolute(named, target), scope) is _Place.REPO:
+            return Access(
+                AccessKind.SUBPROCESS, target, ReadClass.UNKEYABLE,
+                f'subprocess at {target} names the repository path {_absolute(named, target)}',
+            )
     read_class = ReadClass.SCRATCH if place in (_Place.TEST_TMP, _Place.SYSTEM_TMP) else ReadClass.ENVIRONMENT
     return Access(AccessKind.SUBPROCESS, target, read_class, f'subprocess runs in {place.value} at {target}')
 
@@ -335,10 +394,20 @@ class _VerifyCachePlugin:
         target = _absolute(os.fsdecode(path), cwd)
         self._pend(functools.partial(classify_read, target, existed=os.path.exists(target), cwd=Path(cwd)))
 
-    def note_spawn(self, frame: FrameType | None, cwd: Any) -> None:
+    def note_spawn(self, frame: FrameType | None, arguments: Mapping[str, Any]) -> None:
         if self._watching(frame):
+            cwd = arguments.get('cwd')
             explicit = None if cwd is None else os.fsdecode(cwd)
-            self._pend(functools.partial(classify_subprocess, explicit, process_cwd=Path(os.getcwd())))
+            process_cwd = os.getcwd()
+            spawn = _spawn(arguments, _absolute(process_cwd if explicit is None else explicit, process_cwd))
+            self._pend(functools.partial(classify_subprocess, explicit, process_cwd=Path(process_cwd), spawn=spawn))
+
+    def note_listing(self, frame: FrameType | None, path: Any) -> None:
+        if not self._watching(frame):
+            return
+        cwd = os.getcwd()
+        target = _absolute(os.fsdecode(path), cwd)
+        self._pend(functools.partial(classify_listing, target, existed=os.path.isdir(target), cwd=Path(cwd)))
 
     def note_connect(self, frame: FrameType | None, family: int, address: object) -> None:
         if self._watching(frame):
@@ -819,12 +888,37 @@ def _observed_popen_init(original: Callable[..., Any], plugin: _VerifyCachePlugi
     @functools.wraps(original)
     def observed_popen_init(self: subprocess.Popen[Any], *args: Any, **kwargs: Any) -> None:
         try:
-            cwd = signature.bind(self, *args, **kwargs).arguments.get('cwd')
+            arguments = signature.bind(self, *args, **kwargs).arguments
         except TypeError:
             return original(self, *args, **kwargs)
-        plugin.note_spawn(sys._getframe(1), cwd)
+        plugin.note_spawn(sys._getframe(1), arguments)
         return original(self, *args, **kwargs)
     return observed_popen_init
+
+
+def _observed_listing(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    @functools.wraps(original)
+    def observed_listing(path: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if not isinstance(path, int):
+            plugin.note_listing(sys._getframe(1), '.' if path is None else path)
+        return original(*(() if path is None else (path,)), *args, **kwargs)
+    return observed_listing
+
+
+def _observed_bound_listing(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> staticmethod[..., Any]:
+    """Python 3.13's glob._StringGlobber binds os.scandir at class definition,
+    so pathlib's glob and rglob list through that attribute, not os's."""
+    return staticmethod(_observed_listing(original, plugin))
+
+
+def _observed_probe(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    """An existence probe is a read of the path: its oid, or its absence, keys it."""
+    @functools.wraps(original)
+    def observed_probe(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(path, str | bytes | os.PathLike):
+            plugin.note_read(sys._getframe(1), path)
+        return original(path, *args, **kwargs)
+    return observed_probe
 
 
 def _observed_connect(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
@@ -843,6 +937,8 @@ def _observed_bind(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> 
     return observed_bind
 
 
+_GLOBBER: type = getattr(glob, '_StringGlobber', object)
+
 #: Every patch the observer installs for one item: owner, attribute, wrapper factory.
 #: asyncio's Unix subprocess transport spawns through subprocess.Popen, so the
 #: Popen patch covers it; asyncio.create_subprocess_* stay unpatched because
@@ -853,10 +949,22 @@ _PATCHES: tuple[tuple[object, str, Callable[[Any, _VerifyCachePlugin], Callable[
     (pathlib.Path, 'open', _observed_path_open),
     (os, 'open', _observed_os_open),
     (linecache, 'getlines', _observed_getlines),
+    (os, 'scandir', _observed_listing),
+    (os, 'listdir', _observed_listing),
+    (os.path, 'exists', _observed_probe),
+    (os.path, 'isfile', _observed_probe),
+    (os.path, 'isdir', _observed_probe),
+    (pathlib.Path, 'exists', _observed_probe),
+    (pathlib.Path, 'is_file', _observed_probe),
+    (pathlib.Path, 'is_dir', _observed_probe),
     (subprocess.Popen, '__init__', _observed_popen_init),
     (socket.socket, 'connect', _observed_connect),
     (socket.socket, 'connect_ex', _observed_connect),
     (socket.socket, 'bind', _observed_bind),
+    *(
+        ((_GLOBBER, 'scandir', _observed_bound_listing),)
+        if isinstance(vars(_GLOBBER).get('scandir'), staticmethod) else ()
+    ),
 )
 _MISSING = object()
 
@@ -881,6 +989,65 @@ def _hide_session_env() -> dict[str, str]:
     Modes were read at configure and xdist workers spawn before any item runs,
     so nothing of the plugin reads these afterwards."""
     return {name: os.environ.pop(name) for name in _SESSION_ONLY_ENV if name in os.environ}
+
+
+def _spawn(arguments: Mapping[str, Any], child_cwd: str) -> Spawn:
+    """What a Popen with bound *arguments*, run in *child_cwd*, was asked to run."""
+    argv = _argv_strings(arguments.get('args', ()))
+    env = arguments.get('env')
+    environ = os.environ if env is None else env
+    executable = arguments.get('executable')
+    program = os.fsdecode(executable) if isinstance(executable, str | bytes | os.PathLike) else (argv[0] if argv else '')
+    return Spawn(
+        argv=argv,
+        git_locations=tuple(
+            os.fsdecode(value) for name in _GIT_LOCATION_ENV
+            if isinstance(value := environ.get(name), str | bytes) and value
+        ),
+        runs_python=_runs_python(program, child_cwd, environ.get('PATH')),
+    )
+
+
+def _argv_strings(args: object) -> tuple[str, ...]:
+    if isinstance(args, str | bytes | os.PathLike):
+        line = os.fsdecode(args)
+        try:
+            return tuple(shlex.split(line))
+        except ValueError:
+            return tuple(line.split())
+    if isinstance(args, Sequence):
+        return tuple(os.fsdecode(arg) for arg in args if isinstance(arg, str | bytes | os.PathLike))
+    return ()
+
+
+def _argument_paths(argv: Sequence[str]) -> tuple[str, ...]:
+    """Each argument as a path, and the value of each ``--option=value`` one."""
+    return tuple(
+        candidate for arg in argv for candidate in (arg, arg.partition('=')[2]) if candidate
+    )
+
+
+def _runs_python(program: str, child_cwd: str, search_path: object) -> bool:
+    """Whether *program* is a Python interpreter or launcher, or a script whose
+    shebang names one (a console script of an environment)."""
+    if not program:
+        return False
+    if _PYTHON_LAUNCHER.fullmatch(os.path.basename(program)):
+        return True
+    located = (
+        _absolute(program, child_cwd) if '/' in program
+        else shutil.which(program, path=search_path if isinstance(search_path, str) else None)
+    )
+    if located is None:
+        return False
+    if os.path.realpath(located) == os.path.realpath(sys.executable):
+        return True
+    try:
+        with io.open_code(located) as stream:
+            first_line = stream.readline(256)
+    except OSError:
+        return False
+    return first_line.startswith(b'#!') and b'python' in first_line
 
 
 def _mode_reads(mode: object) -> bool:
@@ -957,7 +1124,7 @@ def _place(target: str, scope: ObservationScope) -> _Place:
 
 def _repo_read(target: str, scope: ObservationScope, *, existed: bool) -> Access:
     repo_path = target[len(os.fspath(scope.repo_root)) + 1:] or '.'
-    if repo_path in scope.tracked:
+    if repo_path in scope.tracked or repo_path in scope.tracked_directories:
         return Access(AccessKind.READ, target, ReadClass.REPO, f'tracked path {repo_path!r}', repo_path)
     if not existed:
         return Access(AccessKind.READ, target, ReadClass.REPO, f'untracked path {repo_path!r} was absent', repo_path)

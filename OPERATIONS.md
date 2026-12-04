@@ -5660,7 +5660,12 @@ recording keys its test by:
 - the files it covered, by object id, including the setup of every fixture
   scoped wider than a test that is visible from it (defined in its file, or
   in a conftest whose directory holds it);
-- its repository reads, by object id (a path absent when read keys as absent);
+- its repository reads, by object id (a path absent when read keys as absent),
+  existence probes (`os.path.exists`/`isfile`/`isdir`, `Path.exists`/
+  `is_file`/`is_dir`) among them;
+- each tracked repository directory it listed (`os.scandir`, `os.listdir`,
+  and through them `os.walk`, `glob` and `Path.glob`/`rglob`/`iterdir`), by
+  tree object id, so a file added there moves the key;
 - the session reads, by object id: the root plugins, the ini file, files read
   at collection, and files a function body of which ran at import or
   collection;
@@ -5670,7 +5675,11 @@ recording keys its test by:
   to a function with no decorator therefore reruns only the tests that ran it.
 
 An unkeyable access at collection, or an import of an untracked repository
-file, refuses every test of that shard as unkeyable. The plugin hides
+file, refuses every test of that shard as unkeyable. So does, for its test, a
+listing of a repository directory git tracks nothing in, and a subprocess
+that runs in the repository, runs Python (a child imports repository code
+through the editable install), or names a repository path in its argv or in
+`GIT_DIR`/`GIT_WORK_TREE`, wherever it runs. The plugin hides
 `DF_VERIFY_CACHE_RECORD`, `DF_VERIFY_CACHE_RECORD_DIR`,
 `DF_VERIFY_CACHE_ENFORCE_REPO_STATE` and `COVERAGE_PROCESS_START` from each
 test, so a test's child processes neither record nor enforce.
@@ -5681,6 +5690,13 @@ Known residuals:
   to that test only.
 - A shared fixture's teardown is attributed to the test whose teardown ran it.
 - A test module's import-time side effects on other files' tests are not keyed.
+- A listing of a tracked directory is keyed by its tree, so untracked or
+  ignored entries there (`__pycache__`, a stray untracked file) are not keyed.
+- A non-Python child that reads the repository without naming a repository
+  path (a path it derives itself, or one passed on stdin) is not seen.
+- Accesses made before the plugin is armed (modules imported by initial
+  conftests, data files read in `pytest_configure` hooks) are not observed;
+  startup coverage keys their code, but not a data file they read.
 
 Setting `DF_VERIFY_CACHE_ENFORCE_REPO_STATE: "1"` in
 `verify_env` makes a **task-role** verify fail an unmarked test that reads

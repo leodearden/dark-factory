@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
 import subprocess
@@ -19,7 +20,7 @@ from _verify_cache_plugin_fixture import (
     record_env,
 )
 
-from orchestrator.verify_cache import recording
+from orchestrator.verify_cache import recording, tree_objects
 
 ReadClass = plugin.ReadClass
 
@@ -136,6 +137,75 @@ class TestClassifySubprocess:
         access = plugin.classify_subprocess(cwd, scope, process_cwd=scope.repo_root)
 
         assert access.read_class is not ReadClass.UNKEYABLE
+
+
+
+    def test_a_python_child_outside_the_repo_is_unkeyable_naming_python(self, scope):
+        spawn = plugin.Spawn(argv=('python3', '-c', 'pass'), runs_python=True)
+
+        access = plugin.classify_subprocess(scope.test_tmp, scope, process_cwd=scope.test_tmp, spawn=spawn)
+
+        assert access.read_class is ReadClass.UNKEYABLE
+        assert 'Python' in access.reason
+
+    @pytest.mark.parametrize('argv', [('git', '-C', '{repo}', 'ls-files'), ('tool', '--root={repo}/pkg')])
+    def test_an_argument_naming_a_repo_path_is_unkeyable_wherever_it_runs(self, scope, argv):
+        spawn = plugin.Spawn(argv=tuple(arg.format(repo=scope.repo_root) for arg in argv))
+
+        access = plugin.classify_subprocess(scope.test_tmp, scope, process_cwd=scope.test_tmp, spawn=spawn)
+
+        assert access.read_class is ReadClass.UNKEYABLE
+        assert str(scope.repo_root) in access.reason
+
+    def test_a_git_environment_naming_the_repo_is_unkeyable(self, scope):
+        spawn = plugin.Spawn(argv=('git', 'status'), git_locations=(str(scope.repo_root / '.git'),))
+
+        access = plugin.classify_subprocess(scope.test_tmp, scope, process_cwd=scope.test_tmp, spawn=spawn)
+
+        assert access.read_class is ReadClass.UNKEYABLE
+
+    def test_a_tool_on_scratch_arguments_outside_the_repo_is_scratch(self, scope):
+        spawn = plugin.Spawn(argv=('git', 'init', str(scope.test_tmp / 'r'), '--quiet'))
+
+        access = plugin.classify_subprocess(scope.test_tmp, scope, process_cwd=scope.test_tmp, spawn=spawn)
+
+        assert access.read_class is ReadClass.SCRATCH
+
+
+class TestClassifyListing:
+    def test_a_tracked_directory_is_a_repo_read_of_its_tree_path(self, scope):
+        access = plugin.classify_listing(scope.repo_root / 'pkg', scope, existed=True, cwd=scope.repo_root)
+
+        assert access.read_class is ReadClass.REPO
+        assert access.repo_path == 'pkg'
+
+    def test_an_existing_directory_git_tracks_nothing_in_is_unkeyable(self, scope):
+        access = plugin.classify_listing(scope.repo_root / 'data', scope, existed=True, cwd=scope.repo_root)
+
+        assert access.read_class is ReadClass.UNKEYABLE
+        assert "'data'" in access.reason
+
+    def test_an_absent_untracked_directory_is_keyable_as_absent(self, scope):
+        access = plugin.classify_listing(scope.repo_root / 'new', scope, existed=False, cwd=scope.repo_root)
+
+        assert access.read_class is ReadClass.REPO
+        assert access.repo_path == 'new'
+
+    def test_the_repository_root_is_unkeyable(self, scope):
+        access = plugin.classify_listing(scope.repo_root, scope, existed=True, cwd=scope.repo_root)
+
+        assert access.read_class is ReadClass.UNKEYABLE
+
+    def test_a_directory_outside_the_repo_keeps_its_read_class(self, scope):
+        access = plugin.classify_listing(scope.test_tmp / 'd', scope, existed=True, cwd=scope.repo_root)
+
+        assert access.read_class is ReadClass.SCRATCH
+
+    def test_an_existence_probe_of_a_tracked_directory_is_a_repo_read(self, scope):
+        access = _read(scope.repo_root / 'plans', scope)
+
+        assert access.read_class is ReadClass.REPO
+        assert access.repo_path == 'plans'
 
 
 class TestClassifyConnect:
@@ -581,3 +651,75 @@ class TestSharedFixtures:
 
         for nodeid in (f'{_G}1', f'{_G}2'):
             assert any(str(session_recorded.repo.root) in entry for entry in tests[nodeid]['unkeyable']), tests[nodeid]
+
+
+#: Tests whose inputs reach the repository other than through a file open or a
+#: subprocess cwd in it: a Python child and `git -C` run from tmp, a directory
+#: enumeration, and existence probes; plus a tool run purely on scratch.
+_REACH_FIXTURE_FILES = {
+    'pkg/__init__.py': '',
+    'pkg/a.py': 'X = 1\n',
+    'scripts/tool.py': 'print("tool")\n',
+    'tests/conftest.py': RECORD_FIXTURE_FILES['tests/conftest.py'],
+    'tests/test_reach.py': '''\
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def test_python_child_in_tmp(tmp_path):
+    subprocess.run([sys.executable, str(REPO / 'scripts' / 'tool.py')], cwd=tmp_path, check=True)
+
+
+def test_git_dash_c_in_tmp(tmp_path):
+    subprocess.run(['git', '-C', str(REPO), 'ls-files'], cwd=tmp_path, check=True, capture_output=True)
+
+
+def test_glob_count():
+    assert sorted(path.name for path in (REPO / 'pkg').glob('*.py')) == ['__init__.py', 'a.py']
+
+
+def test_probes():
+    assert (REPO / 'pkg' / 'a.py').exists()
+    assert not (REPO / 'pkg' / 'b.py').is_file()
+
+
+def test_scratch_tool(tmp_path):
+    subprocess.run(['git', 'init', '--quiet', str(tmp_path / 'r')], cwd=tmp_path, check=True)
+''',
+}
+_R = 'tests/test_reach.py::test_'
+
+
+@pytest.fixture(scope='class')
+def reached(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
+    return RecordRepo(tmp_path_factory.mktemp('reach'), _REACH_FIXTURE_FILES)
+
+
+class TestRecordModeReach:
+    @pytest.mark.parametrize('name', ['python_child_in_tmp', 'git_dash_c_in_tmp'])
+    def test_a_child_reaching_the_repo_from_tmp_is_recorded_unkeyable(self, reached, name):
+        record = reached.tests('serial')[f'{_R}{name}']
+
+        assert record['unkeyable'], record
+
+    def test_a_child_on_scratch_alone_is_not_unkeyable(self, reached):
+        assert reached.tests('serial')[f'{_R}scratch_tool']['unkeyable'] == []
+
+    def test_an_enumerated_tracked_directory_is_read_and_a_file_added_there_moves_its_oid(self, reached):
+        record = reached.tests('serial')[f'{_R}glob_count']
+        before = asyncio.run(tree_objects.tree_of(reached.repo.root, 'HEAD'))
+
+        after = reached.repo.commit({'pkg/b.py': 'Y = 2\n'})
+
+        assert 'pkg' in record['reads']
+        assert record['unkeyable'] == []
+        oids = [asyncio.run(tree_objects.object_ids(reached.repo.root, tree, ['pkg']))['pkg'] for tree in (before, after)]
+        assert oids[0] != oids[1]
+
+    def test_existence_probes_record_present_and_absent_paths(self, reached):
+        record = reached.tests('serial')[f'{_R}probes']
+
+        assert {'pkg/a.py', 'pkg/b.py'} <= set(record['reads'])
