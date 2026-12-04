@@ -188,8 +188,8 @@ class TestAdjudicateResettled:
         ``_invoke`` must therefore carry no verdict tooling and pass the
         decisions schema.
         """
+        from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
         from orchestrator.agents.roles import REVIEWER_COMPREHENSIVE
-        from orchestrator.workflow import _RESETTLED_ADJUDICATOR
 
         wf = _make_workflow(tmp_path=tmp_path)
         wf._invoke = AsyncMock(return_value=_result(
@@ -200,7 +200,7 @@ class TestAdjudicateResettled:
         assert wf._invoke.await_args is not None, 'adjudicator never invoked'
         role = wf._invoke.await_args.args[0]
         # Identity + the specific properties that make StructuredOutput reachable.
-        assert role is _RESETTLED_ADJUDICATOR
+        assert role is RESETTLED_ADJUDICATOR
         assert role is not REVIEWER_COMPREHENSIVE
         # No verdict tooling (indeed no MCP family at all), so `_invoke` wires no
         # verdict-tools server, and an empty allowed_tools means the synthetic

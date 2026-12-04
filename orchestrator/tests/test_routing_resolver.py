@@ -1003,6 +1003,6 @@ class TestConfiguredModel:
         assert configured_model('reviewer_comprehensive', ModelsConfig(reviewer='haiku')) == 'haiku'
 
     def test_role_without_a_seat_is_none(self):
-        """workflow.py::_RESETTLED_ADJUDICATOR is dispatched through
+        """agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR is dispatched through
         TaskWorkflow._invoke but ModelsConfig has no field for it."""
         assert configured_model('resettled_adjudicator', ModelsConfig()) is None
