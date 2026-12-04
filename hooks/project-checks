@@ -9,9 +9,10 @@
 #     STAGES, so an ordinary commit costs one `git diff --cached` per check
 #     and spawns nothing.
 #   MAIN ONLY -- ruff, the three staged-file style checks, and the merge
-#     gate's module checks and screen for what this commit stages
-#     (plans/merge-lane-policy-prd.md D8). These cost seconds to minutes,
-#     which is the wrong price to pay on every commit of every task branch.
+#     gate's module checks and screen, plus the tests that read a staged
+#     file, for what this commit stages (plans/merge-lane-policy-prd.md D8).
+#     These cost seconds to minutes, which is the wrong price to pay on every
+#     commit of every task branch.
 #
 # WHY THE RATCHET AUDIT IS UNIVERSAL. A ratchet raise is INTRODUCED by a
 # commit on a task branch and reaches main by MERGE -- exactly like the
@@ -231,8 +232,9 @@ fi
 # stages -- the merge gate's own module:<m>:lint / module:<m>:type with each
 # module's registered command and screen:<id> for scripts/merge_screen.yaml,
 # plus root:type, pyright over staged repo-root .py files, which no module can
-# own and so is the hook's unit rather than a registry one -- and every listed
-# unit runs here, in parallel, verbatim
+# own and so is the hook's unit rather than a registry one, and reader:<id>,
+# the tests scripts/hook_file_readers.yaml maps a staged file to -- and every
+# listed unit runs here, in parallel, verbatim
 # (plans/merge-lane-policy-prd.md D8). NO `|| true` on the staged listing, and
 # a helper failure refuses rather than skips: an empty listing must mean
 # "nothing to check", never "could not answer" (INV-11).
@@ -264,7 +266,7 @@ if [ "$listing_rc" -ne 0 ]; then
     exit 1
 fi
 if [ -z "$listing" ]; then
-    echo "pre-commit: merge-gate checks skipped (no staged file maps to a module or the screen) in $((SECONDS - gate_start))s"
+    echo "pre-commit: merge-gate checks skipped (no staged file maps to a module, a reader or the screen) in $((SECONDS - gate_start))s"
 else
     gate_units=()
     gate_commands=()
@@ -319,7 +321,7 @@ else
     done
     echo "pre-commit: merge-gate checks: ${#gate_units[@]} unit(s) in $((SECONDS - gate_start))s"
     if [ "$gate_failed" = true ]; then
-        echo "pre-commit: commit REFUSED -- fix the unit(s) above (module: and screen: units are the merge gate's commands)"
+        echo "pre-commit: commit REFUSED -- fix the unit(s) above (module: and screen: units are the merge gate's commands; reader: units run a module's test_command scoped to the tests that read a staged file)"
         exit 1
     fi
 fi

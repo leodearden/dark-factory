@@ -504,10 +504,13 @@ module can own, runs the hook's own `root:type` unit, pyright over those files
 `conftest.py` also runs every module's type check, like `shared`/`escalation`. A
 staged file under `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md`
 outside a workspace package, runs the `scripts/merge_screen.yaml` screen. A
-commit that maps to none of these prints `pre-commit: merge-gate checks
-skipped (no staged file maps to a module or the screen) in Ns` and finishes
-in seconds. A commit that runs a module type check can take minutes. Give it
-a timeout of at least `300000`ms, or run it detached via `setsid` and poll,
+staged file that `scripts/hook_file_readers.yaml` maps runs a `reader:<id>`
+unit: the tests that read that file, scoped from the entry module's
+`test_command` (task 12714). A commit that maps to none of these prints
+`pre-commit: merge-gate checks skipped (no staged file maps to a module, a
+reader or the screen) in Ns` and finishes in seconds. A commit that runs a
+module type check or a reader unit can take minutes. Give it a timeout of at
+least `300000`ms, or run it detached via `setsid` and poll,
 rather than letting a default 2-minute timeout kill it mid-hook; the skip
 case needs no bumped timeout.
 Never `--no-verify` this hook to skip pyright/ruff on a code change; the
