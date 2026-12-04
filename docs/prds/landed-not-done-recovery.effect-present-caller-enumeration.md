@@ -357,9 +357,28 @@ reason the Kept rows give no longer applies, because that helper judges the
 marker commit itself rather than a branch tip. Task 11477 does not make the
 move, because it overturns three pinned rows above: the gate's marker arm,
 `git_authority.py::_marker_arm`, and the §4-OUT stranded sweep. Follow-up:
-ticket `tkt_0RXRF6RX0T1EBMV3V6FRDWCWW9`, "Move the merge-marker landing check
-(validate_landing_evidence CANDIDATE mode) onto task 11477's patch-id commit
-check".
+task 12742, "Move the merge-marker landing check (validate_landing_evidence
+CANDIDATE mode) onto task 11477's patch-id commit check".
+
+**Post-merge measure for the reported-landing site (task 11477).** The brief
+asked for `effect_absent` L1s per week from this site. That count is zero by
+construction, because the site no longer emits `effect_absent`. Two other
+measures matter:
+
+- **False rejects.** Count `provenance_unattributed` L1s from
+  `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._handle_already_done_report`
+  per week, broken down by reason (`no_attribution` / `no_op_landing` /
+  `not_landed`). Compare them against gate 4501's baseline: 8 `effect_absent`
+  L1s in 14 days from this site.
+- **False accepts.** This is the risk the change adds. Count `reported_claim`
+  `found_on_main` stamps whose commit was later reverted on main. The site is
+  revert-blind by the non-decay invariant, and nothing else counts these
+  stamps. The only remaining guards are the mark-done delivered-checks gate
+  (`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._delivered_checks_block`)
+  and the architect's commit-search recipe
+  (`orchestrator/src/orchestrator/agents/roles.py::ALREADY_DONE_COMMIT_SEARCH`).
+
+Task 12743, the 14-day post-landing measurement, carries both.
 
 **Why the repoint is worth its divergence.** Cite §5, not the PRD's
 95.5% / 0.04%. Effect-present's precision is ≈0.06–0.12%, but the
