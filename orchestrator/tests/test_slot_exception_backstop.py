@@ -18,6 +18,7 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.slot_exception_backstop import block_repeated_slot_failure
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import WorkflowOutcome
 
@@ -97,9 +98,46 @@ async def test_three_consecutive_slot_exceptions_block_and_escalate_once(harness
     assert 'RuntimeError' in pending[0].detail
     assert 'injected slot fault' in pending[0].detail
 
+
+async def test_the_trip_starts_a_new_streak(harness):
+    for _ in range(3):
+        await _slot(harness, 'g-1')
+
+    await _slot(harness, 'g-1')
     await _slot(harness, 'g-1')
 
-    assert len(_escalations(harness, 'g-1', status='pending')) == 1
+    assert len(_blocked_writes(harness, 'g-1')) == 1
+
+
+async def test_a_second_trip_files_nothing_while_the_first_escalation_is_pending(harness):
+    async def refuse_blocked(task_id: str, status: str, **kwargs) -> None:
+        if status == 'blocked':
+            raise RuntimeError('fused-memory unreachable')
+
+    harness.scheduler.set_task_status = AsyncMock(side_effect=refuse_blocked)
+
+    for _ in range(6):
+        report = await _slot(harness, 'g-3')
+
+    assert report is not None and report.block_reason == 'slot_exception_backstop'
+    assert len(_blocked_writes(harness, 'g-3')) == 2
+    assert len(_escalations(harness, 'g-3', status='pending')) == 1
+
+
+async def test_a_failing_escalation_queue_still_attempts_the_blocked_write(harness):
+    queue = MagicMock()
+    queue.get_by_task = MagicMock(side_effect=OSError('escalation dir unreadable'))
+
+    filed = await block_repeated_slot_failure(
+        'g-4',
+        exc=_FAULT,
+        scheduler=harness.scheduler,
+        escalation_queue=queue,
+        filing_claimant_run_id=None,
+    )
+
+    assert filed is None
+    assert len(_blocked_writes(harness, 'g-4')) == 1
 
 
 async def test_a_clean_slot_resets_the_streak(harness):

@@ -286,7 +286,6 @@ from orchestrator.service_restart import (
     schedule_detached_systemd_restart,
 )
 from orchestrator.slot_exception_backstop import (
-    SLOT_EXCEPTION_CAP,
     SlotExceptionStreaks,
     block_repeated_slot_failure,
 )
@@ -11411,16 +11410,21 @@ class Harness:
         except Exception as e:
             logger.exception(f'Workflow slot error for task {assignment.task_id}: {e}')
             slot_raised = True
-            failures = self._slot_exception_streak_store().record_failure(assignment.task_id)
-            if failures >= SLOT_EXCEPTION_CAP:
-                await self._block_repeated_slot_failure(assignment.task_id, failures, e)
+            arm_requeue_cooldown = True  # any unhandled slot exception → arm cooldown in finally
+            if self._slot_exception_streak_store().record_failure(assignment.task_id):
+                await block_repeated_slot_failure(
+                    assignment.task_id,
+                    exc=e,
+                    scheduler=self.scheduler,
+                    escalation_queue=self._escalation_queue,
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                )
                 return TaskReport(
                     task_id=assignment.task_id,
                     title=assignment.task.get('title', ''),
                     outcome=WorkflowOutcome.BLOCKED,
                     block_reason='slot_exception_backstop',
                 )
-            arm_requeue_cooldown = True  # any unhandled slot exception → arm cooldown in finally
             return TaskReport(
                 task_id=assignment.task_id,
                 title=assignment.task.get('title', ''),
@@ -11492,23 +11496,6 @@ class Harness:
             # the existing requeue_cooldown_secs grace window so a freshly-unblocked
             # task is not immediately re-dispatched and re-blocked in a tight loop.
             lease.release(requeued=requeued or arm_requeue_cooldown)
-
-    async def _block_repeated_slot_failure(
-        self, task_id: str, failures: int, exc: Exception,
-    ) -> None:
-        """Block *task_id* behind one escalation after *failures* slot exceptions in a row; never raises."""
-        self._slot_exception_streak_store().clear(task_id)
-        try:
-            await block_repeated_slot_failure(
-                task_id,
-                failures=failures,
-                exc=exc,
-                scheduler=self.scheduler,
-                escalation_queue=self._escalation_queue,
-                filing_claimant_run_id=self._filing_claimant_run_id,
-            )
-        except Exception:
-            logger.exception('Task %s: slot-exception backstop failed', task_id)
 
     async def _run_deterministic_slot(self, assignment) -> TaskReport:
         """Run a deterministic gate task via DeterministicRunner.
