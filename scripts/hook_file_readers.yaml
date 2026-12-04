@@ -17,4 +17,32 @@
 #
 # A missing or malformed map refuses every main-branch commit (exit 2 from
 # the helper), so an empty map is written `readers: []`, never omitted.
-readers: []
+readers:
+  # 2026-12-02: 4987b6c512 flipped main_tip_sweep_enabled and this file went red on main.
+  - id: top_config_lifecycle_registry
+    module: orchestrator
+    paths: [dark-factory-orchestrator.yaml]
+    node_ids:
+      - tests/test_harness_lifecycle_registry.py
+  # 2026-11-16: 6d1efef4da flipped link_heal.writes, which this file pins off.
+  - id: fused_memory_config_link_heal
+    module: fused-memory
+    paths: [fused-memory/config/config.yaml]
+    node_ids:
+      - tests/test_link_heal_config.py
+  # 2026-11-17: 7b31131e51 added a .jsonl naming the retired wiring; this sweep git-greps
+  # every tracked file. The whole file runs: its allowlist test reads the allowlisted files.
+  - id: retired_wiring_sweep_data
+    module: tests/repo_guards
+    paths: ['*.json', '*.jsonl', '*.csv']
+    node_ids:
+      - tests/repo_guards/test_reify_closure_staleness_sweep_retired.py
+  # This map: an edit to it runs the real-tree tests that validate it.
+  - id: reader_map
+    module: tests/scripts
+    paths: [scripts/hook_file_readers.yaml]
+    node_ids:
+      - tests/scripts/test_hook_module_checks.py::test_the_real_top_config_lists_its_lifecycle_registry_reader
+      - tests/scripts/test_hook_module_checks.py::test_the_real_tree_maps_each_red_main_episode_file
+      - tests/scripts/test_hook_module_checks.py::test_the_real_tree_lists_no_reader_for_docs_or_an_unread_yaml
+      - tests/scripts/test_hook_module_checks.py::test_every_real_reader_entry_matches_a_tracked_file_and_collects
