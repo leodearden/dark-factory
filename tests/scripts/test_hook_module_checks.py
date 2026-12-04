@@ -442,24 +442,66 @@ def test_a_deleted_root_module_still_type_checks_every_module(tmp_path: Path) ->
     _assert_units(run.units, _every_type_leg())
 
 
-def test_the_real_tree_screens_exactly_the_committed_manifest() -> None:
+def _committed_screen_units() -> list[str]:
     committed = yaml.safe_load((REPO_ROOT / SCREEN_MANIFEST_REL).read_text(encoding='utf-8'))
+    return [f'screen:{check["id"]}' for check in committed['checks']]
 
+
+def test_the_real_tree_screens_exactly_the_committed_manifest() -> None:
     run = run_helper(REPO_ROOT, ['plans/_probe.md'])
 
     assert run.rc == 0, run.stderr
-    assert [unit for unit, _ in run.units] == [f'screen:{check["id"]}' for check in committed['checks']]
+    assert [unit for unit, _ in run.units] == _committed_screen_units()
+
+
+def _reader_commands(units: list[tuple[str, str]]) -> dict[str, str]:
+    return {unit: command for unit, command in units if unit.startswith('reader:')}
+
+
+def test_the_real_top_config_lists_its_lifecycle_registry_reader() -> None:
+    run = run_helper(REPO_ROOT, ['dark-factory-orchestrator.yaml'])
+
+    readers = _reader_commands(run.units)
+    assert run.rc == 0, run.stderr
+    assert len(readers) == 1, run.units
+    [(reader, command)] = readers.items()
+    assert command.startswith('cd orchestrator && '), command
+    assert 'tests/test_harness_lifecycle_registry.py' in command.split()
+    assert [unit for unit, _ in run.units] == [reader, *_committed_screen_units()]
+
+
+@pytest.mark.parametrize(
+    ('staged', 'test_file'),
+    [
+        ('fused-memory/config/config.yaml', 'tests/test_link_heal_config.py'),
+        (
+            'fused-memory/calibration/consolidation_adjudicator_eval_set.jsonl',
+            'tests/repo_guards/test_reify_closure_staleness_sweep_retired.py',
+        ),
+    ],
+    ids=['link-heal-config-2026-11-16', 'retired-wiring-sweep-2026-11-17'],
+)
+def test_the_real_tree_maps_each_red_main_episode_file(staged: str, test_file: str) -> None:
+    run = run_helper(REPO_ROOT, [staged])
+
+    assert run.rc == 0, run.stderr
+    assert [cmd for cmd in _reader_commands(run.units).values() if test_file in cmd.split()], run.units
+
+
+@pytest.mark.parametrize('staged', ['plans/_probe.md', 'plans/_probe.yaml'])
+def test_the_real_tree_lists_no_reader_for_docs_or_an_unread_yaml(staged: str) -> None:
+    run = run_helper(REPO_ROOT, [staged])
+
+    assert run.rc == 0, run.stderr
+    assert [unit for unit, _ in run.units] == _committed_screen_units()
 
 
 COLLECT_TIMEOUT_SECS = 300
 
 
-def test_every_real_screen_unit_collects_its_node_ids(tmp_path: Path) -> None:
-    """A renamed screen test fails here, where the rename is made, not on main's next docs commit."""
-    run = run_helper(REPO_ROOT, ['plans/_probe.md'])
-    assert run.rc == 0, run.stderr
+def _failed_collections(units: dict[str, str], tmp_path: Path) -> dict[str, str]:
+    """Run every unit's command with --collect-only in parallel; the tail of each one that failed."""
     env = {**stub_uv_env(tmp_path, tmp_path / 'uv.log'), 'PYTEST_ADDOPTS': '--collect-only'}
-
     procs = {
         unit: subprocess.Popen(
             ['bash', '-c', command],
@@ -469,7 +511,7 @@ def test_every_real_screen_unit_collects_its_node_ids(tmp_path: Path) -> None:
             stderr=subprocess.STDOUT,
             text=True,
         )
-        for unit, command in run.units
+        for unit, command in units.items()
     }
     collected: dict[str, tuple[int, str]] = {}
     try:
@@ -480,9 +522,30 @@ def test_every_real_screen_unit_collects_its_node_ids(tmp_path: Path) -> None:
         for proc in procs.values():
             proc.kill()
             proc.wait()
+    return {unit: out[-2000:] for unit, (rc, out) in collected.items() if rc != 0}
 
-    failed = {unit: out[-2000:] for unit, (rc, out) in collected.items() if rc != 0}
-    assert failed == {}
+
+def test_every_real_screen_unit_collects_its_node_ids(tmp_path: Path) -> None:
+    """A renamed screen test fails here, where the rename is made, not on main's next docs commit."""
+    run = run_helper(REPO_ROOT, ['plans/_probe.md'])
+    assert run.rc == 0, run.stderr
+
+    assert _failed_collections(dict(run.units), tmp_path) == {}
+
+
+def test_every_real_reader_entry_matches_a_tracked_file_and_collects(tmp_path: Path) -> None:
+    """No entry is dead, and a renamed reader test fails here, where the rename is made."""
+    tracked = subprocess.run(
+        ['git', 'ls-files', '-z'], cwd=REPO_ROOT, capture_output=True, text=True, check=True,
+    ).stdout.split('\0')
+    committed = yaml.safe_load((REPO_ROOT / READER_MAP_REL).read_text(encoding='utf-8'))
+
+    run = run_helper(REPO_ROOT, [path for path in tracked if path])
+
+    readers = _reader_commands(run.units)
+    assert run.rc == 0, run.stderr
+    assert set(readers) == {f'reader:{entry["id"]}' for entry in committed['readers']}
+    assert _failed_collections(readers, tmp_path) == {}
 
 
 ROOT_TYPE_TIMEOUT_SECS = 300
