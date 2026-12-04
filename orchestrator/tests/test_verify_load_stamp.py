@@ -29,6 +29,7 @@ from typing import Any
 
 import pytest
 from _serial_recovery_helpers import xdist_offenders
+from _verify_virtual_clock import virtual_clock_leg_io
 from shared.testing_virtual_clock import virtual_clock_test
 
 
@@ -784,9 +785,9 @@ async def _drive_run_verification(
     """Drive the REAL `run_verification` with only `_run_cmd` and the /proc read faked.
 
     Every command returns rc 0 at once, unless *run_cmd* is given to stand in
-    for `_run_cmd` instead. *on_run_cmd* is called with each command's
-    `capture` (None for a spawn that takes none), and *on_load_sample* before
-    each sample is drawn.
+    for `_run_cmd` instead. *on_run_cmd* observes each command's `capture`
+    (None for a spawn that takes none) before the command runs, whichever of
+    the two runs it. *on_load_sample* is called before each sample is drawn.
 
     *reader* is handed to the REAL `_load_sample`, so its never-raise wrapper
     and its read_ok -> None mapping are the ones under test here. Patching
@@ -810,12 +811,13 @@ async def _drive_run_verification(
             on_load_sample()
         return real_load_sample(read=reader)
 
-    async def fake_run_cmd(
-        cmd, cwd, timeout, env=None, log_path=None, capture=None, **_kw,
-    ):
+    async def instant_success(*_args, **_kwargs):
+        return 0, 'ok', False
+
+    async def observed_run_cmd(*args, capture=None, **kwargs):
         if on_run_cmd is not None:
             on_run_cmd(capture)
-        return 0, 'ok', False
+        return await (run_cmd or instant_success)(*args, capture=capture, **kwargs)
 
     (tmp_path / '.task').mkdir(parents=True, exist_ok=True)
     config = OrchestratorConfig(
@@ -823,7 +825,7 @@ async def _drive_run_verification(
     )
     with contextlib.ExitStack() as patches:
         patches.enter_context(
-            patch('orchestrator.verify._run_cmd', side_effect=run_cmd or fake_run_cmd),
+            patch('orchestrator.verify._run_cmd', side_effect=observed_run_cmd),
         )
         patches.enter_context(
             patch('orchestrator.verify._load_sample', side_effect=scripted_load_sample),
@@ -859,34 +861,6 @@ async def _run_and_read_summary(tmp_path, *, segmented, reader, run_cmd=None):
         f'{sorted(p.name for p in (tmp_path / ".task" / "verify").glob("*"))}'
     )
     return result, json.loads(summary_path.read_text(encoding='utf-8'))
-
-
-@contextlib.contextmanager
-def _virtual_clock_leg_io(escape_probe=None):
-    """Stub the leg I/O the virtual-clock loop refuses: both stubs sit outside the timed window.
-
-    The real pytest temp root is allocated and removed on an executor, and the
-    real ruff escape probe runs on a thread.
-    """
-    from unittest.mock import patch
-
-    from orchestrator.pytest_temp_root import PytestTempRoot
-
-    @contextlib.asynccontextmanager
-    async def default_temp_root():
-        yield PytestTempRoot(None)
-
-    async def no_escape_probe(worktree):
-        return None
-
-    with (
-        patch('orchestrator.verify.private_pytest_temp_root', default_temp_root),
-        patch(
-            'orchestrator.verify._report_ruff_config_escape',
-            side_effect=escape_probe or no_escape_probe,
-        ),
-    ):
-        yield
 
 
 def _rising_reader():
@@ -1206,23 +1180,27 @@ class TestTheWindowClosesWhenTheCommandDoes:
 
         Driven through `_report_ruff_config_escape`, the one post-run step that
         genuinely blocks: it is gated to ruff-bearing LINT legs and spawns a
-        subprocess. Stubbed here with a 0.5s sleep against a command that
-        returns instantly, so a clock closed after it reads at least 0.5s. It
-        runs on the virtual clock, so the verdict cannot depend on host load.
+        subprocess. Stubbed here with a sleep against a command that returns
+        instantly. It runs on the virtual clock, so the verdict cannot depend
+        on host load: the instant command reads 0.0, and a clock closed after
+        the probe reads the probe's duration, give or take float rounding of
+        the clock's jumps. The bound sits at half the probe, clear of both.
         """
         import asyncio
 
-        async def slow_escape_probe(worktree):
-            await asyncio.sleep(0.5)
+        probe_secs = 0.5
 
-        with _virtual_clock_leg_io(slow_escape_probe):
+        async def slow_escape_probe(worktree):
+            await asyncio.sleep(probe_secs)
+
+        with virtual_clock_leg_io(slow_escape_probe):
             _result, summary = await _run_and_read_summary(
                 tmp_path, segmented=False, reader=_rising_reader(),
             )
 
         lint = next(c for c in summary['commands'] if c['label'] == 'lint')
-        assert lint['duration_secs'] < 0.5, (
-            'the lint leg spent 0.5s in a post-run DIAGNOSTIC that its '
+        assert lint['duration_secs'] < probe_secs / 2, (
+            f'the lint leg spent {probe_secs}s in a post-run DIAGNOSTIC that its '
             'duration_secs must not describe; the command itself returned '
             f"instantly. Measured {lint['duration_secs']}s"
         )
@@ -1238,7 +1216,7 @@ class TestTheWindowClosesWhenTheCommandDoes:
                 await asyncio.sleep(30.0)
             return 0, 'ok', False
 
-        with _virtual_clock_leg_io():
+        with virtual_clock_leg_io():
             _result, summary = await _run_and_read_summary(
                 tmp_path, segmented=False, reader=_rising_reader(),
                 run_cmd=lint_spends_thirty_seconds,
