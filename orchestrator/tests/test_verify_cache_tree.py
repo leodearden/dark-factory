@@ -153,6 +153,55 @@ class TestTreeObjects:
             'alpha', 'alpha/src', 'alpha/src/alpha', 'beta', 'docs', 'tools',
         }
 
+    @pytest.mark.asyncio
+    async def test_a_plain_files_keyed_id_is_its_blob_oid_and_a_directorys_its_tree_oid(self, repo, tree):
+        ids = await tree_objects.keyed_ids(repo, tree, ['tools/check.py', 'alpha', 'nope/x.py'])
+
+        assert ids == {
+            'tools/check.py': _git(repo, 'rev-parse', f'{tree}:tools/check.py'),
+            'alpha': _git(repo, 'rev-parse', f'{tree}:alpha'),
+            'nope/x.py': None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_mode_only_change_moves_a_keyed_id_and_leaves_the_object_id(self, repo, tree):
+        script = repo / 'tools' / 'check.py'
+        script.chmod(0o755)
+        executable = _write_tree(repo)
+        oid = _git(repo, 'rev-parse', f'{executable}:tools/check.py')
+
+        keyed = await tree_objects.keyed_ids(repo, executable, ['tools/check.py'])
+        plain = await tree_objects.keyed_ids(repo, tree, ['tools/check.py'])
+        objects = await tree_objects.object_ids(repo, executable, ['tools/check.py'])
+
+        assert keyed == {'tools/check.py': f'100755 {oid}'}
+        assert plain == {'tools/check.py': oid}
+        assert objects == {'tools/check.py': oid}
+
+    @pytest.mark.asyncio
+    async def test_a_symlinks_keyed_id_is_led_by_its_mode_and_differs_from_a_file_holding_its_target(self, repo):
+        (repo / 'docs' / 'link.md').symlink_to('notes.md')
+        (repo / 'docs' / 'target.txt').write_text('notes.md')
+        edited = _write_tree(repo)
+        link_oid = _git(repo, 'rev-parse', f'{edited}:docs/link.md')
+
+        ids = await tree_objects.keyed_ids(repo, edited, ['docs/link.md', 'docs/target.txt'])
+
+        assert ids['docs/link.md'] == f'120000 {link_oid}'
+        assert ids['docs/target.txt'] == link_oid
+
+    @pytest.mark.asyncio
+    async def test_listings_and_modes_name_tree_root_paths_whatever_directory_git_runs_in(self, repo):
+        (repo / 'tools' / 'check.py').chmod(0o755)
+        edited = _write_tree(repo)
+        inside = repo / 'tools'
+
+        keyed = await tree_objects.keyed_ids(inside, edited, ['tools/check.py'])
+
+        assert keyed['tools/check.py'].startswith('100755 ')
+        assert await tree_objects.root_blobs(inside, edited) == await tree_objects.root_blobs(repo, edited)
+        assert await tree_objects.directories(inside, edited) == await tree_objects.directories(repo, edited)
+
 
 def _member(name: str, dependencies: tuple[str, ...] = (), groups: str = '') -> str:
     deps = ', '.join(f'"{dep}"' for dep in dependencies)

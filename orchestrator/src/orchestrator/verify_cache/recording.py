@@ -154,7 +154,7 @@ async def record_module(
     *observations*, pinned to tree *tree_oid* and recorded under
     *environment*; every other test is refused with its reason."""
     observed = tuple(observations)
-    oids = await tree_objects.object_ids(
+    oids = await tree_objects.keyed_ids(
         repo, tree_oid, sorted({path for observation in observed for path in _tree_held(observation)}),
     )
     present = {path: oid for path, oid in oids.items() if oid is not None}

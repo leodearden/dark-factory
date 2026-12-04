@@ -775,7 +775,7 @@ class TestRecordModeReach:
 
         assert 'pkg' in record['reads']
         assert record['unkeyable'] == []
-        oids = [asyncio.run(tree_objects.object_ids(reached.repo.root, tree, ['pkg']))['pkg'] for tree in (before, after)]
+        oids = [asyncio.run(tree_objects.keyed_ids(reached.repo.root, tree, ['pkg']))['pkg'] for tree in (before, after)]
         assert oids[0] != oids[1]
 
     def test_existence_probes_record_present_and_absent_paths(self, reached):
@@ -793,17 +793,6 @@ class TestRecordModeReach:
 
         assert record['unkeyable'] == []
         assert 'pkg/__init__.py' not in record['reads']
-
-    def test_a_mode_only_change_of_a_tracked_file_moves_its_id(self, reached):
-        script = reached.repo.root / 'scripts' / 'tool.sh'
-        script.chmod(0o755)
-        executable = reached.repo.commit({})
-        script.chmod(0o644)
-
-        plain = reached.repo.commit({})
-
-        ids = [asyncio.run(tree_objects.object_ids(reached.repo.root, tree, ['scripts/tool.sh'])) for tree in (executable, plain)]
-        assert ids[0] != ids[1]
 
     def test_a_read_on_a_worker_thread_is_the_tests(self, reached):
         assert 'docs/thread.txt' in reached.tests('serial')[f'{_R}thread_read']['reads']

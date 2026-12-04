@@ -85,14 +85,14 @@ class TreeInputs:
 
     tree_oid: str
     root_blobs: tuple[tuple[str, str], ...]
-    object_ids: Mapping[str, str | None]
+    keyed_ids: Mapping[str, str | None]
     workspace: WorkspaceGraph
 
     def oid(self, path: str) -> str | None:
         if path == WHOLE_TREE:
             return self.tree_oid
         try:
-            return self.object_ids[path]
+            return self.keyed_ids[path]
         except KeyError:
             raise KeyError(f'path {path!r} was not read for this plan') from None
 
@@ -137,7 +137,7 @@ def unit_input_paths(run: PlannedRun, inputs: TreeInputs) -> Inputs:
 
 async def read_tree_inputs(repo: Path, tree: str, plan: VerifyPlan) -> TreeInputs:
     """Read every path *plan*'s module keys need from tree oid *tree*: its root
-    files, its workspace manifests, then one batch of object ids."""
+    files, its workspace manifests, then one batch of keyed ids."""
     root_blobs, workspace = await asyncio.gather(
         tree_objects.root_blobs(repo, tree), read_workspace(repo, tree),
     )
@@ -147,8 +147,8 @@ async def read_tree_inputs(repo: Path, tree: str, plan: VerifyPlan) -> TreeInput
             paths |= _anchor_paths(run)
             paths |= {candidate.path for candidate in command_path_candidates(run)}
     paths.discard(WHOLE_TREE)
-    object_ids = await tree_objects.object_ids(repo, tree, sorted(paths))
-    return TreeInputs(tree, root_blobs, MappingProxyType(object_ids), workspace)
+    keyed_ids = await tree_objects.keyed_ids(repo, tree, sorted(paths))
+    return TreeInputs(tree, root_blobs, MappingProxyType(keyed_ids), workspace)
 
 
 def tree_unit_key(tree_oid: str, plan_hash: str, toolchain: ToolchainFingerprint) -> UnitKey:
@@ -221,9 +221,10 @@ def test_unit_key(
     run: PlannedRun,
     toolchain: ToolchainFingerprint,
 ) -> UnitKey | None:
-    """The per-test key in a tree whose oids are *current_oids* and whose import
-    prints are *current_prints*; None when the test file or a conftest moved
-    since the recording (A4: re-record, never key).
+    """The per-test key in a tree whose ids, as tree_objects.py::keyed_ids reads
+    them, are *current_oids* and whose import prints are *current_prints*; None
+    when the test file or a conftest moved since the recording (A4: re-record,
+    never key).
 
     Recordings come from verify_cache/recording.py.
     """

@@ -16,6 +16,7 @@ GIT_READ_TIMEOUT_SECS = 60.0
 
 _STDERR_TAIL_CHARS = 500
 _PLAIN_FILE_MODE = '100644'
+_MODE_LOOKUP_PATHS_PER_CALL = 1000
 _OBJECT_LINE = re.compile(r'([0-9a-f]{40}|[0-9a-f]{64}) (blob|tree|commit)')
 _BLOB_HEADER = re.compile(rb'(?:[0-9a-f]{40}|[0-9a-f]{64}) blob (\d+)')
 
@@ -31,7 +32,7 @@ async def tree_of(repo: Path, rev: str) -> str:
 
 async def root_blobs(repo: Path, tree: str) -> tuple[tuple[str, str], ...]:
     """Every root-level file of *tree* as ``(name, blob oid)``, sorted by name."""
-    listing = await _git(repo, ['ls-tree', '-z', tree])
+    listing = await _git(repo, ['ls-tree', '--full-tree', '-z', tree])
     blobs = []
     for record in filter(None, listing.split('\0')):
         meta, _tab, name = record.partition('\t')
@@ -43,15 +44,32 @@ async def root_blobs(repo: Path, tree: str) -> tuple[tuple[str, str], ...]:
 
 async def directories(repo: Path, tree: str) -> tuple[str, ...]:
     """Every directory of *tree*, recursively, as a tree-root-relative path."""
-    listing = await _git(repo, ['ls-tree', '-r', '-d', '--name-only', '-z', tree])
+    listing = await _git(repo, ['ls-tree', '--full-tree', '-r', '-d', '--name-only', '-z', tree])
     return tuple(filter(None, listing.split('\0')))
 
 
 async def object_ids(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, str | None]:
-    """{path: object id} for each of *paths* in *tree*, None where the path is
-    absent. One ``git cat-file --batch-check`` whatever the path count. The id
-    of a blob whose git mode is not a plain file's (an executable, a symlink)
-    is led by that mode, so a mode-only change moves it."""
+    """{path: git object id} for each of *paths* in *tree*, None where the path
+    is absent. One ``git cat-file --batch-check`` whatever the path count."""
+    return {path: None if entry is None else entry[0] for path, entry in (await _objects(repo, tree, paths)).items()}
+
+
+async def keyed_ids(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, str | None]:
+    """{path: the id a key reads it by} for each of *paths* in *tree*, None where
+    the path is absent: its object id, led by its git mode where it is a blob
+    whose mode is not a plain file's (an executable, a symlink), so a mode-only
+    change moves it. Never an object name to hand back to git."""
+    found = await _objects(repo, tree, paths)
+    blobs = [path for path, entry in found.items() if entry is not None and entry[1] == 'blob']
+    modes = await _special_modes(repo, tree, blobs) if blobs else {}
+    return {
+        path: None if entry is None else _mode_led(entry[0], modes.get(path))
+        for path, entry in found.items()
+    }
+
+
+async def _objects(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, tuple[str, str] | None]:
+    """{path: (object id, object type)} for each of *paths* in *tree*, None where absent."""
     wanted = list(dict.fromkeys(paths))
     for path in wanted:
         if '\n' in path:
@@ -67,23 +85,22 @@ async def object_ids(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, s
         raise TreeReadError(
             f'git cat-file --batch-check answered {len(lines)} lines for {len(wanted)} paths of {tree}',
         )
-    found = {path: _object_id(tree, path, line) for path, line in zip(wanted, lines, strict=True)}
-    has_blob = any(kind == 'blob' for _oid, kind in filter(None, found.values()))
-    modes = await _special_modes(repo, tree) if has_blob else {}
-    return {
-        path: None if entry is None else _mode_led(entry[0], modes.get(path))
-        for path, entry in found.items()
-    }
+    return {path: _object_id(tree, path, line) for path, line in zip(wanted, lines, strict=True)}
 
 
-async def _special_modes(repo: Path, tree: str) -> dict[str, str]:
-    """{path: git mode} for each blob of *tree* whose mode is not a plain file's."""
+async def _special_modes(repo: Path, tree: str, blob_paths: Sequence[str]) -> dict[str, str]:
+    """{path: git mode} for each of *blob_paths* in *tree* whose mode is not a
+    plain file's, listed by literal pathspec from the tree root, whatever the
+    cwd, in argv-sized batches."""
     modes = {}
-    for record in filter(None, (await _git(repo, ['ls-tree', '-r', '-z', tree])).split('\0')):
-        meta, _tab, path = record.partition('\t')
-        mode = meta.split(' ', 1)[0]
-        if mode != _PLAIN_FILE_MODE:
-            modes[path] = mode
+    for start in range(0, len(blob_paths), _MODE_LOOKUP_PATHS_PER_CALL):
+        batch = blob_paths[start:start + _MODE_LOOKUP_PATHS_PER_CALL]
+        listing = await _git(repo, ['--literal-pathspecs', 'ls-tree', '--full-tree', '-z', tree, '--', *batch])
+        for record in filter(None, listing.split('\0')):
+            meta, _tab, path = record.partition('\t')
+            mode = meta.split(' ', 1)[0]
+            if mode != _PLAIN_FILE_MODE:
+                modes[path] = mode
     return modes
 
 

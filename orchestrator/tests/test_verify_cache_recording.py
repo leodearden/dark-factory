@@ -463,7 +463,7 @@ async def _keys_at(round_trip: _RoundTrip, store: registry.Registry, tree_name: 
         live = recording.liveness(stored, _TOOLCHAIN, _NOW + timedelta(days=1))
         assert live.inputs is not None, live.reason
         tree = round_trip.trees[tree_name]
-        oids = await tree_objects.object_ids(round_trip.repo, tree, live.inputs.paths)
+        oids = await tree_objects.keyed_ids(round_trip.repo, tree, live.inputs.paths)
         prints = await keys.read_import_prints(round_trip.repo, tree, live.inputs.import_paths)
         unit = keys.test_unit_key(nodeid, live.inputs, oids, prints, _RUN, _TOOLCHAIN)
         keyed[nodeid] = None if unit is None else unit.key
