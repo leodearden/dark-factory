@@ -403,6 +403,35 @@ class TestCommandPathCandidates:
         assert keys.CommandPath('alpha/tests/a\xa0b.py', True) in keys.command_path_candidates(run)
 
 
+_CORE = 'alpha/src/alpha/core.py'
+_CORE_SOURCE = 'LIMIT = 3\n\n\ndef f():\n    return 1\n'
+
+
+class TestReadImportPrints:
+    @pytest.mark.asyncio
+    async def test_each_present_path_is_its_import_print_and_an_absent_one_none(self, repo, tree):
+        paths = ['alpha/src/alpha/__init__.py', 'tools/check.py', 'nope/x.py']
+
+        prints = await keys.read_import_prints(repo, tree, paths)
+
+        assert prints == {
+            'alpha/src/alpha/__init__.py': keys.import_print((repo / 'alpha/src/alpha/__init__.py').read_bytes()),
+            'tools/check.py': keys.import_print((repo / 'tools/check.py').read_bytes()),
+            'nope/x.py': None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_body_edit_keeps_the_print_and_a_constant_edit_moves_it(self, repo):
+        base = _edit(repo, _CORE, _CORE_SOURCE)
+        body = _edit(repo, _CORE, _CORE_SOURCE.replace('return 1', 'return 0 + 1'))
+        constant = _edit(repo, _CORE, _CORE_SOURCE.replace('LIMIT = 3', 'LIMIT = 4'))
+
+        prints = [(await keys.read_import_prints(repo, tree, [_CORE]))[_CORE] for tree in (base, body, constant)]
+
+        assert prints[0] == prints[1]
+        assert prints[0] != prints[2]
+
+
 class TestUnitKeyInvariants:
     def test_a_key_that_is_not_the_digest_of_its_inputs_is_rejected(self):
         with pytest.raises(ValueError, match='0{64}.*[0-9a-f]{64}'):

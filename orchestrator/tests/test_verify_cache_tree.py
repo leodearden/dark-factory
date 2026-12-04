@@ -109,6 +109,28 @@ class TestTreeObjects:
         assert await tree_objects.blob_text(repo, tree, 'tools/absent.py') is None
 
     @pytest.mark.asyncio
+    async def test_blob_bytes_reads_each_present_path_exactly_and_none_for_an_absent_one(self, repo):
+        raw = b'X = 1   \n\n# \xff is not utf-8\n  \n'
+        (repo / 'alpha' / 'raw.py').write_bytes(raw)
+        (repo / 'alpha' / 'empty.py').write_bytes(b'')
+        edited = _write_tree(repo)
+
+        contents = await tree_objects.blob_bytes(
+            repo, edited, ['alpha/raw.py', 'nope/x.py', 'alpha/empty.py', 'tools/check.py'],
+        )
+
+        assert contents == {
+            'alpha/raw.py': raw,
+            'nope/x.py': None,
+            'alpha/empty.py': b'',
+            'tools/check.py': b'print("check")\n',
+        }
+
+    @pytest.mark.asyncio
+    async def test_blob_bytes_of_no_paths_is_empty(self, repo, tree):
+        assert await tree_objects.blob_bytes(repo, tree, []) == {}
+
+    @pytest.mark.asyncio
     async def test_an_unknown_tree_is_an_error_naming_the_git_command(self, repo):
         with pytest.raises(tree_objects.TreeReadError, match='git'):
             await tree_objects.root_blobs(repo, '0' * 40)
