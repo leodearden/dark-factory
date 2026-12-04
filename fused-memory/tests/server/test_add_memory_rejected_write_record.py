@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -91,7 +92,7 @@ def _guarded_service(*, search_hits: list, topic_clusters: list | None = None) -
 
 
 async def _add_memory(server, content: str, metadata: dict | None = None) -> dict:
-    arguments = {
+    arguments: dict[str, Any] = {
         'content': content,
         'category': 'procedural_knowledge',
         'agent_id': _AGENT_ID,

@@ -8,6 +8,7 @@ DDL, the SQL and the row codec, and imports nothing from ``write_journal``.
 from __future__ import annotations
 
 import json
+import sqlite3
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -138,7 +139,7 @@ def encode_rejected_write(rejected: RejectedWrite, *, recorded_at: datetime) -> 
     )
 
 
-def decode_rejected_write(row: Mapping[str, Any]) -> dict[str, Any]:
+def decode_rejected_write(row: sqlite3.Row) -> dict[str, Any]:
     """One ``rejected_writes`` row as a dict, its JSON columns decoded: the one decoder of that table."""
     decoded = dict(row)
     for column in _JSON_COLUMNS:

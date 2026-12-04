@@ -61,10 +61,10 @@ class RecordingMarkupGuard(Middleware):
         submitted = _submitted_from_arguments(dict(context.message.arguments or {}))
         forwarded = False
 
-        async def forward(forwarded_context):
+        async def forward(context):
             nonlocal forwarded
             forwarded = True
-            return await call_next(forwarded_context)
+            return await call_next(context)
 
         try:
             return await self._guard.on_call_tool(context, forward)
