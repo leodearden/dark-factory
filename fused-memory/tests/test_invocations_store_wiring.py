@@ -52,7 +52,7 @@ def _invocations_store_name(run_server: ast.AsyncFunctionDef) -> str:
     [
         ('ReconciliationHarness', 'cost_store'),
         ('TargetedReconciler', 'cost_store'),
-        ('_collect_checkpoint_targets', 'invocations_store'),
+        ('collect_checkpoint_targets', 'invocations_store'),
     ],
 )
 def test_run_server_hands_each_consumer_its_invocations_store(callee: str, keyword: str):

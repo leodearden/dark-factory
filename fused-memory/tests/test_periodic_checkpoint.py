@@ -1,4 +1,4 @@
-"""Tests for the periodic WAL-checkpoint loop in ``server/main.py``.
+"""Tests for the periodic WAL-checkpoint loop in ``server/background_loops.py``.
 
 The loop's job is to call ``PRAGMA wal_checkpoint(TRUNCATE)`` on every live
 SQLite store on a fixed cadence so the on-disk main DB advances independent
@@ -30,19 +30,20 @@ from _overreach_shadow_fixtures import judged_edge, judged_episode, non_judging_
 from shared.async_sqlite_base import CheckpointResult
 from shared.cost_store import CostStore
 
-from fused_memory.server import main as server_main
+from fused_memory.server import background_loops
 from fused_memory.server.tools import (
     _checkpoint_overrides_db_if_exists,
     _open_overrides_db,
 )
+from fused_memory.server.wal_status import CHECKPOINT_STATUS
 from fused_memory.services.overreach_shadow import SIDECAR_FILENAME, OverreachShadowStore
 
 
 @pytest.fixture(autouse=True)
 def _clear_checkpoint_status():
-    server_main._CHECKPOINT_STATUS.clear()
+    CHECKPOINT_STATUS.clear()
     yield
-    server_main._CHECKPOINT_STATUS.clear()
+    CHECKPOINT_STATUS.clear()
 
 
 @pytest.mark.asyncio
@@ -52,9 +53,9 @@ async def test_cycle_records_tuple_results():
     async def ok_checkpoint():
         return (0, 5, 5)
 
-    await server_main._run_checkpoint_cycle([('store_a', ok_checkpoint)])
+    await background_loops._run_checkpoint_cycle([('store_a', ok_checkpoint)])
 
-    status = server_main._CHECKPOINT_STATUS['store_a']
+    status = CHECKPOINT_STATUS['store_a']
     assert status['busy'] == 0
     assert status['log'] == 5
     assert status['checkpointed'] == 5
@@ -72,9 +73,9 @@ async def test_cycle_aggregates_dict_results():
             '/p/b': {'busy': 0, 'log': 7, 'checkpointed': 7},
         }
 
-    await server_main._run_checkpoint_cycle([('task_backend', task_backend_checkpoint_all)])
+    await background_loops._run_checkpoint_cycle([('task_backend', task_backend_checkpoint_all)])
 
-    status = server_main._CHECKPOINT_STATUS['task_backend']
+    status = CHECKPOINT_STATUS['task_backend']
     assert status['busy'] == 0
     assert status['log'] == 10  # 3 + 7
     assert status['checkpointed'] == 10
@@ -89,13 +90,13 @@ async def test_cycle_warns_on_busy(caplog):
         return (1, 50, 0)
 
     with caplog.at_level(logging.WARNING):
-        await server_main._run_checkpoint_cycle([('busy_store', busy_checkpoint)])
+        await background_loops._run_checkpoint_cycle([('busy_store', busy_checkpoint)])
 
     assert any(
         'checkpoint busy' in rec.getMessage() and 'busy_store' in rec.getMessage()
         for rec in caplog.records
     )
-    assert server_main._CHECKPOINT_STATUS['busy_store']['busy'] == 1
+    assert CHECKPOINT_STATUS['busy_store']['busy'] == 1
 
 
 @pytest.mark.asyncio
@@ -109,18 +110,18 @@ async def test_cycle_continues_past_raising_target(caplog):
         return (0, 2, 2)
 
     with caplog.at_level(logging.ERROR):
-        await server_main._run_checkpoint_cycle(
+        await background_loops._run_checkpoint_cycle(
             [('broken', raising_checkpoint), ('ok', ok_checkpoint)],
         )
 
     # Broken one is recorded with busy=-1 and a detail mentioning the error.
-    broken_status = server_main._CHECKPOINT_STATUS['broken']
+    broken_status = CHECKPOINT_STATUS['broken']
     assert broken_status['busy'] == -1
     detail = broken_status['detail']
     assert isinstance(detail, str) and 'boom' in detail
 
     # The subsequent target still ran and was recorded.
-    assert server_main._CHECKPOINT_STATUS['ok']['busy'] == 0
+    assert CHECKPOINT_STATUS['ok']['busy'] == 0
 
 
 @pytest.mark.asyncio
@@ -138,7 +139,7 @@ async def test_collect_targets_filters_to_those_with_checkpoint(monkeypatch):
         durable_queue = HasCheckpoint()
         planned_episode_registry = NoCheckpoint()
 
-    targets = server_main._collect_checkpoint_targets(
+    targets = background_loops.collect_checkpoint_targets(
         taskmaster=HasCheckpoint(),  # has 'checkpoint' but not 'checkpoint_all' → skipped
         recon_journal=HasCheckpoint(),
         event_buffer=None,
@@ -169,7 +170,7 @@ async def test_collect_targets_includes_recon_ledger_when_present():
     class _NoAttr:
         pass
 
-    targets = server_main._collect_checkpoint_targets(
+    targets = background_loops.collect_checkpoint_targets(
         taskmaster=None,
         recon_journal=None,
         event_buffer=None,
@@ -194,7 +195,7 @@ async def test_collect_targets_omits_recon_ledger_when_none_or_no_checkpoint():
         pass
 
     # Default (recon_ledger not passed at all) — existing call sites unaffected.
-    targets_default = server_main._collect_checkpoint_targets(
+    targets_default = background_loops.collect_checkpoint_targets(
         taskmaster=None,
         recon_journal=None,
         event_buffer=None,
@@ -205,7 +206,7 @@ async def test_collect_targets_omits_recon_ledger_when_none_or_no_checkpoint():
     assert 'recon_ledger' not in {name for name, _ in targets_default}
 
     # Explicit None.
-    targets_none = server_main._collect_checkpoint_targets(
+    targets_none = background_loops.collect_checkpoint_targets(
         taskmaster=None,
         recon_journal=None,
         event_buffer=None,
@@ -217,7 +218,7 @@ async def test_collect_targets_omits_recon_ledger_when_none_or_no_checkpoint():
     assert 'recon_ledger' not in {name for name, _ in targets_none}
 
     # Present but lacking checkpoint().
-    targets_no_checkpoint = server_main._collect_checkpoint_targets(
+    targets_no_checkpoint = background_loops.collect_checkpoint_targets(
         taskmaster=None,
         recon_journal=None,
         event_buffer=None,
@@ -238,7 +239,7 @@ def _collect_targets(**overrides: Any) -> list[tuple[str, object]]:
         'write_journal': None,
         'memory_service': SimpleNamespace(),
     }
-    return server_main._collect_checkpoint_targets(**(stores | overrides))
+    return background_loops.collect_checkpoint_targets(**(stores | overrides))
 
 
 @pytest.mark.asyncio
@@ -250,9 +251,9 @@ async def test_collect_targets_checkpoints_the_overreach_shadow_sidecar(tmp_path
         targets = _collect_targets(memory_service=SimpleNamespace(overreach_shadow=shadow))
         assert 'overreach_shadow' in {name for name, _ in targets}
 
-        await server_main._run_checkpoint_cycle(targets)
+        await background_loops._run_checkpoint_cycle(targets)
 
-        assert server_main._CHECKPOINT_STATUS['overreach_shadow']['busy'] == 0
+        assert CHECKPOINT_STATUS['overreach_shadow']['busy'] == 0
         assert (tmp_path / 'sidecar' / f'{SIDECAR_FILENAME}-wal').stat().st_size == 0
     finally:
         await shadow.close()
@@ -292,9 +293,9 @@ async def test_collect_targets_checkpoints_the_invocations_ledger(tmp_path: Path
         targets = _collect_targets(invocations_store=store)
         assert 'invocations_ledger' in {name for name, _ in targets}
 
-        await server_main._run_checkpoint_cycle(targets)
+        await background_loops._run_checkpoint_cycle(targets)
 
-        assert server_main._CHECKPOINT_STATUS['invocations_ledger']['busy'] == 0
+        assert CHECKPOINT_STATUS['invocations_ledger']['busy'] == 0
         assert wal_path.stat().st_size == 0
     finally:
         await store.close()
@@ -424,7 +425,7 @@ async def test_collect_targets_includes_override_dbs(tmp_path: Path) -> None:
     class _NoAttr:
         """Fake object with no durable_queue / planned_episode_registry."""
 
-    targets = server_main._collect_checkpoint_targets(
+    targets = background_loops.collect_checkpoint_targets(
         taskmaster=None,
         recon_journal=None,
         event_buffer=None,
@@ -453,7 +454,7 @@ async def test_collect_targets_cycle_integration(tmp_path: Path) -> None:
     db = await _open_overrides_db(proj_a_root)
     await db.close()
 
-    targets = server_main._collect_checkpoint_targets(
+    targets = background_loops.collect_checkpoint_targets(
         taskmaster=None,
         recon_journal=None,
         event_buffer=None,
@@ -467,15 +468,15 @@ async def test_collect_targets_cycle_integration(tmp_path: Path) -> None:
     )
 
     # Run the cycle over both targets.
-    await server_main._run_checkpoint_cycle(targets)
+    await background_loops._run_checkpoint_cycle(targets)
 
     # proj_a: DB exists → real checkpoint → busy==0, detail==None (tuple path).
-    a_status = server_main._CHECKPOINT_STATUS['overrides:proj_a']
+    a_status = CHECKPOINT_STATUS['overrides:proj_a']
     assert a_status['busy'] == 0
     assert a_status['detail'] is None
 
     # proj_b: DB absent → CheckpointResult(0,0,0) → busy==0, detail==None.
-    b_status = server_main._CHECKPOINT_STATUS['overrides:proj_b']
+    b_status = CHECKPOINT_STATUS['overrides:proj_b']
     assert b_status['busy'] == 0
     assert b_status['detail'] is None
 
@@ -490,7 +491,7 @@ def test_collect_targets_omits_overrides_when_no_known_projects() -> None:
     class _NoAttr:
         pass
 
-    targets = server_main._collect_checkpoint_targets(
+    targets = background_loops.collect_checkpoint_targets(
         taskmaster=None,
         recon_journal=None,
         event_buffer=None,
@@ -522,16 +523,16 @@ async def test_override_target_error_does_not_abort_cycle() -> None:
         ('other_store', _ok_store),
     ]
 
-    await server_main._run_checkpoint_cycle(targets)
+    await background_loops._run_checkpoint_cycle(targets)
 
     # Broken override target: busy=-1, detail contains the error message.
-    bad_status = server_main._CHECKPOINT_STATUS['overrides:bad_proj']
+    bad_status = CHECKPOINT_STATUS['overrides:bad_proj']
     assert bad_status['busy'] == -1
     assert isinstance(bad_status['detail'], str)
     assert 'simulated' in bad_status['detail']
 
     # Subsequent target still ran and was recorded normally.
-    assert server_main._CHECKPOINT_STATUS['other_store']['busy'] == 0
+    assert CHECKPOINT_STATUS['other_store']['busy'] == 0
 
 
 # --- the loop itself, with the write-journal growth alarm riding its tick ---
@@ -559,7 +560,7 @@ def _recording_target(events: list[str]):
 
 
 async def _run_loop_until(predicate: Callable[[], bool], targets, **kwargs) -> None:
-    task = asyncio.create_task(server_main._periodic_checkpoint_loop(targets, **kwargs))
+    task = asyncio.create_task(background_loops.periodic_checkpoint_loop(targets, **kwargs))
 
     async def _until() -> None:
         while not predicate():
@@ -589,7 +590,7 @@ async def test_loop_runs_the_growth_alarm_once_per_tick_after_the_cycle():
 
 @pytest.mark.asyncio
 async def test_a_failing_growth_alarm_never_breaks_checkpointing(caplog):
-    caplog.set_level(logging.ERROR, logger=server_main.logger.name)
+    caplog.set_level(logging.ERROR, logger=background_loops.logger.name)
     events: list[str] = []
 
     await _run_loop_until(
@@ -601,13 +602,13 @@ async def test_a_failing_growth_alarm_never_breaks_checkpointing(caplog):
 
     alarm_failures = [
         r for r in caplog.records
-        if r.name == server_main.logger.name
+        if r.name == background_loops.logger.name
         and r.levelno == logging.ERROR
         and r.exc_info is not None
         and 'growth alarm' in r.getMessage()
     ]
     assert len(alarm_failures) == events.count('alarm') >= 2
-    assert server_main._CHECKPOINT_STATUS['fake']['busy'] == 0
+    assert CHECKPOINT_STATUS['fake']['busy'] == 0
 
 
 @pytest.mark.asyncio
