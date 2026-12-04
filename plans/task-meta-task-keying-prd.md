@@ -440,6 +440,10 @@ No waivers.
    Decide during β.
 2. **Sweep cadence and host.** Whether ζ piggybacks the existing warm-lane GC
    pass or takes its own timer. Either is coherent; decide during ζ.
+   Resolved (task 3159): own timer, the `task-meta-gc` BackgroundService
+   (`orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc`), because the
+   warm-lane GC tick runs every 10 minutes for pool lanes while this sweep's
+   14-day grace needs hours, and cold projects hold task roots too.
 3. **Whether δ should backfill `_base_commit` onto plans already on disk** at
    first read, or leave pre-deploy plans to fall back to `_old_plan_base`. The
    fallback is already correct, so backfill is an optimization. Decide during δ.

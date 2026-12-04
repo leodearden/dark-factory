@@ -3471,6 +3471,43 @@ class ZeroProgressRequeueConfig(BaseModel):
     )
 
 
+class TaskMetaGcConfig(BaseModel):
+    """The terminal-task ``.task-meta/task-<id>/`` GC sweep (task 3159).
+
+    Knobs for ``orchestrator/src/orchestrator/task_meta_gc.py::TaskMetaGc``,
+    which runs as the ``task-meta-gc`` background service. Not hot-reloadable:
+    the interval is read when the service is registered.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description="Kill switch for the 'task-meta-gc' sweep.",
+    )
+    interval_secs: float = Field(
+        default=21600.0,
+        gt=0,
+        description='Seconds between passes (6h). Read at registration.',
+    )
+    grace_days: float = Field(
+        default=14.0,
+        gt=0,
+        description=(
+            "A terminal task's root is reclaimed only once its newest write is "
+            'this many days old. Deliberately longer than any observed requeue '
+            "gap (reify task 5069's was 2 days); plans/task-meta-task-keying-prd.md M5."
+        ),
+    )
+    failure_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description='Consecutive failed passes before the born-at-L1 escalation is filed.',
+    )
+
+    @property
+    def grace_secs(self) -> float:
+        return self.grace_days * 86400
+
+
 class RecoveryEmissionConfig(BaseModel):
     """Structured recovery-decision emission (task 3535, PRD D5).
 
@@ -6218,6 +6255,9 @@ class OrchestratorConfig(BaseSettings):
     zero_progress_requeue: ZeroProgressRequeueConfig = Field(
         default_factory=ZeroProgressRequeueConfig
     )
+
+    # Terminal-task .task-meta/task-<id>/ GC sweep (task 3159).
+    task_meta_gc: TaskMetaGcConfig = Field(default_factory=TaskMetaGcConfig)
 
     # Structured recovery-decision emission (task 3535, PRD D5). An absent
     # stanza in orchestrator.yaml yields the ENABLED-by-default instance —

@@ -16,7 +16,7 @@ import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from escalation.models import Escalation
+from escalation.models import Escalation, TaskMetaGcFailureFacts
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -33,6 +33,7 @@ class SentinelL1:
     summary: str
     detail: str
     suggested_action: str
+    task_meta_gc_failure: TaskMetaGcFailureFacts | None = None
 
 
 def file_sentinel_l1(queue: EscalationQueue | None, l1: SentinelL1) -> None:
@@ -53,6 +54,7 @@ def file_sentinel_l1(queue: EscalationQueue | None, l1: SentinelL1) -> None:
             detail=l1.detail,
             suggested_action=l1.suggested_action,
             level=1,
+            task_meta_gc_failure=l1.task_meta_gc_failure,
         )
         queue.submit(esc)
         logger.warning('Filed L1 %s escalation %s', l1.sentinel, esc.id)
