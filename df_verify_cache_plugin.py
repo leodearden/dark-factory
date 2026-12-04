@@ -23,7 +23,7 @@ import sys
 import sysconfig
 import tempfile
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from pathlib import Path
 from types import FrameType, ModuleType
@@ -284,6 +284,21 @@ class _VerifyCachePlugin:
                 self._recorder.leave(item, observation)
 
     @pytest.hookimpl(wrapper=True)
+    def pytest_fixture_setup(
+        self, fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest,
+    ) -> Generator[None, object, object]:
+        """In record mode, run each setup of a fixture scoped wider than a test
+        in its shared bucket, which counts for every test that can see it."""
+        recorder = self._recorder
+        if recorder is None or fixturedef.scope == 'function':
+            return (yield)
+        recorder.push_bucket(_repo_node_path(request.config, fixturedef.baseid), fixturedef.argname)
+        try:
+            return (yield)
+        finally:
+            recorder.pop_bucket()
+
+    @pytest.hookimpl(wrapper=True)
     def pytest_runtest_makereport(
         self, item: pytest.Item, call: pytest.CallInfo[None],
     ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
@@ -332,6 +347,8 @@ class _VerifyCachePlugin:
         observation = self._observation
         if observation is not None:
             observation.pending.append(classify)
+            if self._recorder is not None:
+                self._recorder.pend(classify)
 
     def _enforced(self, item: pytest.Item, report: pytest.TestReport) -> bool:
         return self._modes.enforce and report.passed and item.get_closest_marker(REPO_STATE_MARKER) is None
@@ -339,7 +356,9 @@ class _VerifyCachePlugin:
 
 @dataclass(frozen=True)
 class _ItemRecord:
-    """What one item showed the observer: its files, reads, unkeyable accesses and outcome."""
+    """What one item showed the observer: its files, reads, unkeyable accesses
+    and outcome. *covered* is known only once coverage stops, when finish
+    composes it in."""
 
     nodeid: str
     test_file: str
@@ -348,6 +367,52 @@ class _ItemRecord:
     unkeyable: tuple[str, ...]
     repo_state: bool
     outcome: str
+    covered: tuple[str, ...] = ()
+
+    def composed(self, covered: Collection[str], shared: Sequence[_SharedInputs]) -> _ItemRecord:
+        """This record with the files it covered and the inputs of each shared fixture visible from it."""
+        visible = [inputs for inputs in shared if inputs.visible_from(self.nodeid)]
+        return replace(
+            self,
+            covered=tuple(sorted({*covered, *(path for inputs in visible for path in inputs.covered)})),
+            reads=tuple(sorted({*self.reads, *(path for inputs in visible for path in inputs.reads)})),
+            unkeyable=tuple(sorted({*self.unkeyable, *(entry for inputs in visible for entry in inputs.unkeyable)})),
+        )
+
+
+@dataclass(frozen=True)
+class _SharedInputs:
+    """What the setups of one fixture scoped wider than a test covered, read
+    and could not key, for every test under its *base* node path."""
+
+    base: str
+    covered: frozenset[str]
+    reads: frozenset[str]
+    unkeyable: frozenset[str]
+
+    def visible_from(self, nodeid: str) -> bool:
+        base = self.base
+        return not base or nodeid == base or nodeid.startswith((f'{base}/', f'{base}::'))
+
+
+@dataclass
+class _FixtureBucket:
+    """One fixture scoped wider than a test: the coverage context its setups
+    run under, which never contains '::' and so is never a node id, and the
+    accesses they made, held unclassified until the scope is known."""
+
+    base: str
+    context: str
+    pending: list[Classify] = field(default_factory=list)
+
+    def inputs(self, split: _CoverageSplit, scope: ObservationScope) -> _SharedInputs:
+        accesses = {classify(scope) for classify in self.pending}
+        return _SharedInputs(
+            base=self.base,
+            covered=split.by_context.get(self.context, frozenset()),
+            reads=frozenset(access.repo_path for access in accesses if access.repo_path is not None),
+            unkeyable=frozenset(access.describe() for access in accesses if access.read_class is ReadClass.UNKEYABLE),
+        )
 
 
 class _Recorder:
@@ -365,6 +430,9 @@ class _Recorder:
         self._conftests: tuple[tuple[str, str], ...] | None = None
         self._records: list[_ItemRecord] = []
         self._collected: frozenset[str] = frozenset()
+        self._buckets: dict[tuple[str, str], _FixtureBucket] = {}
+        self._active: list[_FixtureBucket] = []
+        self._item_context = ''
 
     def note_collected(self, items: Sequence[pytest.Item]) -> None:
         """Remember the collected test modules, which recordings pin by oid."""
@@ -373,13 +441,33 @@ class _Recorder:
         )
 
     def enter(self, item: pytest.Item) -> None:
-        self._coverage.switch_context(repo_nodeid(item))
+        self._item_context = repo_nodeid(item)
+        self._coverage.switch_context(self._item_context)
 
     def leave(self, item: pytest.Item, observation: _ItemObservation) -> None:
+        self._item_context = ''
         self._coverage.switch_context('')
         test_file = _repo_relative(os.path.realpath(item.path))
         if test_file is not None:
             self._records.append(_item_record(item, test_file, self._conftest_chain(item), observation))
+
+    def push_bucket(self, base: str, argname: str) -> None:
+        """Enter the shared bucket of fixture *argname* defined at node path *base*."""
+        bucket = self._buckets.get((base, argname))
+        if bucket is None:
+            bucket = self._buckets[base, argname] = _FixtureBucket(base, f'fixture {len(self._buckets)}')
+        self._active.append(bucket)
+        self._coverage.switch_context(bucket.context)
+
+    def pop_bucket(self) -> None:
+        """Leave the innermost bucket, back to the enclosing bucket's or item's context."""
+        self._active.pop()
+        self._coverage.switch_context(self._active[-1].context if self._active else self._item_context)
+
+    def pend(self, classify: Classify) -> None:
+        """Count an access for the innermost active bucket too, if any."""
+        if self._active:
+            self._active[-1].pending.append(classify)
 
     def finish(self, config: pytest.Config, scope: ObservationScope | None, collection: _ItemObservation) -> None:
         self._coverage.stop()
@@ -388,9 +476,14 @@ class _Recorder:
         split = _coverage_split(self._coverage, self._environment_roots)
         if scope is None:
             session = _SessionInputs(_root_session_reads(config), (), (_UNSCOPED_SESSION,))
+            shared: tuple[_SharedInputs, ...] = ()
         else:
             session = _session_inputs(config, scope, split, collection.close_phase('collection', scope), self._collected)
-        document = shard_document(self._records, split.by_context, session)
+            shared = tuple(bucket.inputs(split, scope) for bucket in self._buckets.values())
+        records = [
+            record.composed(split.by_context.get(record.nodeid, frozenset()), shared) for record in self._records
+        ]
+        document = shard_document(records, session)
         worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
         _write_atomically(self._record_dir / f'shard-{worker}-{os.getpid()}.json', document)
 
@@ -403,8 +496,16 @@ class _Recorder:
 
 def repo_nodeid(item: pytest.Item) -> str:
     """*item*'s node id as a path from the repository root, whatever pytest's rootdir."""
-    rootpath = _repo_relative(os.path.realpath(item.config.rootpath))
-    return item.nodeid if rootpath in (None, '.') else f'{rootpath}/{item.nodeid}'
+    return _repo_node_path(item.config, item.nodeid)
+
+
+def _repo_node_path(config: pytest.Config, node_path: str) -> str:
+    """*node_path*, a node id or fixture baseid relative to pytest's rootdir,
+    as a path from the repository root; '' stays the root it names."""
+    rootpath = _repo_relative(os.path.realpath(config.rootpath))
+    if rootpath in (None, '.'):
+        return node_path
+    return f'{rootpath}/{node_path}' if node_path else rootpath
 
 
 @dataclass(frozen=True)
@@ -421,9 +522,7 @@ class _SessionInputs:
 _UNSCOPED_SESSION = 'no test of this session reached its fixtures, so its session inputs were never classified'
 
 
-def shard_document(
-    records: Sequence[_ItemRecord], covered: Mapping[str, Collection[str]], session: _SessionInputs,
-) -> dict[str, Any]:
+def shard_document(records: Sequence[_ItemRecord], session: _SessionInputs) -> dict[str, Any]:
     """The one shape of a shard; verify_cache/recording.py::read_shards parses it."""
     return {
         'format': SHARD_FORMAT,
@@ -435,7 +534,7 @@ def shard_document(
                 'nodeid': record.nodeid,
                 'test_file': record.test_file,
                 'conftests': list(record.conftests),
-                'covered': sorted(covered.get(record.nodeid, ())),
+                'covered': list(record.covered),
                 'reads': list(record.reads),
                 'unkeyable': list(record.unkeyable),
                 'repo_state': record.repo_state,
