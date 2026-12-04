@@ -201,13 +201,17 @@ def _strip_decoy_lines(text: str) -> str:
     return '\n'.join(lines)
 
 
-def _line_context(text: str, pos: int) -> str:
-    """Return the newline-delimited line of *text* containing offset *pos*."""
+def _line_context(text: str, pos: int) -> tuple[str, int]:
+    """Return the stripped newline-delimited line of *text* containing offset
+    *pos*, and *pos*'s offset within that stripped line."""
     start = text.rfind('\n', 0, pos) + 1  # rfind returns -1 when absent -> 0
     end = text.find('\n', pos)
     if end == -1:
         end = len(text)
-    return text[start:end].strip()
+    raw = text[start:end]
+    line = raw.strip()
+    leading = len(raw) - len(raw.lstrip())
+    return line, min(max(pos - start - leading, 0), len(line))
 
 
 SELF_CORRECTION_PATTERNS: tuple[str, ...] = (
@@ -527,11 +531,14 @@ def error_hits(record: Mapping[str, Any]) -> tuple[ErrorHit, ...]:
 @dataclass(frozen=True)
 class PatternHit:
     """One text-pattern match: the lowercase *pattern*, the kind of carrier
-    it was found in, and the stripped line holding its first occurrence."""
+    it was found in, the stripped line holding its first occurrence, and
+    *column*, that occurrence's offset within *line*, so a renderer can
+    excerpt around the match without searching for it again."""
 
     pattern: str
     carrier: CarrierKind
     line: str
+    column: int
 
 
 @dataclass(frozen=True)
@@ -567,7 +574,8 @@ def record_hits(record: Mapping[str, Any]) -> RecordHits:
             for pattern in table.patterns:
                 pos = lowered.find(pattern)
                 if pos != -1:
-                    found[signal].append(PatternHit(pattern, carrier, _line_context(stripped, pos)))
+                    line, column = _line_context(stripped, pos)
+                    found[signal].append(PatternHit(pattern, carrier, line, column))
     return RecordHits(
         patterns={signal: tuple(hits) for signal, hits in found.items()},
         errors=error_hits(record),
