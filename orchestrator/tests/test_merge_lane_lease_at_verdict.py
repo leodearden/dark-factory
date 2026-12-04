@@ -141,9 +141,10 @@ class TestLaptopReleasedAtVerdict:
         self, git_ops: GitOps, config: OrchestratorConfig, git_repo: Path,
     ) -> None:
         """B's laptop green contains A, so it cancels A's local verify and A lands
-        on B's verdict (task 10995); C then verifies stacked on the freed local
-        host, which this scene's prefer_local policy picks, and lands third on
-        its own."""
+        on B's verdict (task 10995); C then verifies on the freed local host,
+        which this scene's prefer_local policy picks, and lands third on its
+        own. C's commit is built on B's whether or not B has landed by C's
+        dispatch, so its verify row's base relation is not pinned."""
         a_release = asyncio.Event()
         verifier = FakeVerifier(scripts={
             'lv-a': VerifyScript(result=passes().result, release=a_release),
@@ -179,15 +180,14 @@ class TestLaptopReleasedAtVerdict:
         assert [row['cause'] for row in _rows(store, EventType.merge_verify_cancelled, 'lv-a')] == [
             'tip_adopted',
         ]
+        b_merge = outcomes[1].merge_sha
+        assert b_merge is not None
         assert outcomes[0].vouched_by == VouchingVerdict(
-            request_id=reqs[1].request_id, merge_sha=outcomes[1].merge_sha, host='laptop',
+            request_id=reqs[1].request_id, merge_sha=b_merge, host='laptop',
         )
         assert [o.vouched_by for o in outcomes[1:]] == [None, None]
         assert await _first_parent_chain(git_repo, 3) == [o.merge_sha for o in reversed(outcomes)]
-        assert [
-            (row['runner'], row['base_relation'])
-            for row in _rows(store, EventType.merge_verify, 'lv-c')
-        ] == [('local', 'stacked')]
+        assert [row['runner'] for row in _rows(store, EventType.merge_verify, 'lv-c')] == ['local']
         assert [c.task_id for c in verifier.verify_calls] == ['lv-a', 'lv-c']
         assert laptop.runner.run_merge_verify.await_count == 1
         for tid, outcome in zip(('lv-b', 'lv-c'), outcomes[1:], strict=True):
