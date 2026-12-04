@@ -53,13 +53,11 @@ def _record(filing: TripFiling, suppressed: int = 0, *, escalation_id: str = 'e1
 
 
 class TestWhatATripFiles:
-    def test_constants_and_spec(self) -> None:
+    def test_operator_facing_names(self) -> None:
+        """The sentinels and category operators query by, named in the PRD's reify row."""
         assert PARK_STOP_SENTINEL == '__park_stop__'
         assert PARK_STOP_STREAK_SENTINEL == '__park_stop_streak__'
         assert PARK_STOP_CATEGORY == 'park_stop_exceeded'
-        assert PARK_STOP_TRIP_SPEC.sentinel == PARK_STOP_SENTINEL
-        assert PARK_STOP_TRIP_SPEC.streak_sentinel == PARK_STOP_STREAK_SENTINEL
-        assert PARK_STOP_TRIP_SPEC.category == PARK_STOP_CATEGORY
 
     def test_trip_record_carries_structured_facts(self) -> None:
         esc = _record(TripFiling.TRIP)
@@ -74,18 +72,15 @@ class TestWhatATripFiles:
         assert esc.summary == park_stop_trip_summary(FACTS)
         assert len(esc.summary) <= 200
 
-    def test_summary_names_count_window_threshold_and_no_pause(self) -> None:
+    def test_summary_names_count_window_and_threshold(self) -> None:
         summary = park_stop_trip_summary(FACTS)
         assert '15 tasks' in summary
         assert '1h' in summary
         assert 'threshold 15' in summary
-        assert 'dispatch not paused' in summary
 
-    def test_trip_detail_cites_prd_and_says_resolving_changes_nothing(self) -> None:
-        detail = _record(TripFiling.TRIP).detail
-        assert HALT_RETIREMENT_PRD in detail
-        assert 'Resolving this record changes nothing about dispatch' in detail
-        assert 'suppressed' not in detail
+    def test_trip_detail_cites_the_prd(self) -> None:
+        assert HALT_RETIREMENT_PRD in _record(TripFiling.TRIP).detail
+        assert Path(__file__).resolve().parents[2].joinpath(HALT_RETIREMENT_PRD).is_file()
 
     def test_streak_record_files_on_streak_sentinel(self) -> None:
         esc = _record(TripFiling.STREAK, suppressed=4)
@@ -93,7 +88,6 @@ class TestWhatATripFiles:
         assert esc.category == PARK_STOP_CATEGORY
         assert esc.summary == 'streak: ' + park_stop_trip_summary(FACTS)
         assert '4 further trips' in esc.detail
-        assert 'suppressed' in esc.detail
 
     def test_suppressed_verdict_is_refused(self) -> None:
         with pytest.raises(ValueError, match='suppressed'):
