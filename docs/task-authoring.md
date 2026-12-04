@@ -157,6 +157,10 @@ marked `done` on the strength of an unverified claim.
 | `deterministic-milestone` | A `kind='predicate'` milestone check exited `0` | — |
 | `operational-verified` | A `normal`-task no-code operational ask closed via a resolved escalation, not a merge | `escalation_id` **and** `note` required |
 
+A `found_on_main` close can also file a pure gate for the task's unexecuted
+host half: see §5, "Host-state mutation is deterministic work", "When nobody
+filed it".
+
 The per-kind contract has one home:
 `shared/src/shared/task_metadata.py::DoneProvenance`. It holds the kind
 vocabulary, the fields each kind requires, and the evidence fields a `done`
@@ -1436,6 +1440,26 @@ the deploy in deterministic siblings 4543 and 4544. Earlier precedent: tasks
   at `submit_task` (above). File it with
   `metadata.execution_class='operational'` instead, which §4 converts to a
   deterministic pure gate.
+
+**When nobody filed it.** A `found_on_main` close bypasses the planning that
+asks for this split, so fused-memory files it at close time (task 4615). When
+any writer closes a task that is not `task_kind='deterministic'` with
+`done_provenance.kind='found_on_main'`, and its `metadata.files` names a
+host-install artifact (a systemd unit, a unit drop-in, or an `install-*.sh` /
+`install_*.sh` installer; the rule is
+`shared/src/shared/host_half.py::host_install_paths`), the done-write files a
+deterministic pure gate. The gate has `execution_class='operational'`,
+`spawned_from` and a dependency on the closed task, `files` naming the
+host-install paths, and a description that is its runbook. Nothing is filed
+when a deterministic task already depends on the closed task or names it in
+`spawned_from`, at any status, so filing the host half yourself as above
+suppresses it. A filing failure logs `host_half_successor_failed:` and never
+fails the close
+(`fused-memory/src/fused_memory/middleware/host_half_successor.py::file_host_half_successor`).
+`reconciliation.file_host_half_successors: false` in fused-memory's config
+switches it off. The read-only sweep
+`fused-memory/scripts/audit_found_on_main_host_half.py --project-root <main checkout>`
+lists the closes still missing their host half, and exits 1 when it finds one.
 
 **Enforcement.** plan-tools flags such a step when it is authored. The
 `add_plan_step`, `add_prerequisite`, `replace_plan_step` and `confirm_plan`
