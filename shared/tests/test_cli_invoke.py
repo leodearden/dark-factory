@@ -3000,6 +3000,50 @@ class TestClassifyAgentFailure:
         assert 'wedge' in cls.summary.lower()
         assert 'productive' not in cls.summary.lower()
 
+    def test_timed_out_zero_turns_summary_does_not_claim_the_count_is_unknown(self):
+        result = AgentResult(
+            success=False, output='', duration_ms=300_000, timed_out=True, transcript_turns=0,
+        )
+        summary = classify_agent_failure(result).summary
+        assert 'no transcript turns' in summary
+        assert 'unknown' not in summary
+
+    def test_timed_out_unreadable_transcript_summary_says_the_count_is_unknown(self):
+        result = AgentResult(
+            success=False, output='', duration_ms=300_000, timed_out=True, transcript_turns=None,
+        )
+        summary = classify_agent_failure(result).summary
+        assert 'unreadable' in summary
+        assert 'unknown' in summary
+        assert 'wedge' in summary
+        assert 'productive' not in summary
+
+    def test_killed_run_proc_tree_reaches_the_diagnostic_detail_verbatim(self):
+        proc_tree = 'PID PPID S WCHAN COMM CMDLINE\n123 1 S ep_poll claude claude --print'
+        result = AgentResult(
+            success=False, output='', duration_ms=120_000, timed_out=True,
+            transcript_turns=0, proc_tree=proc_tree,
+        )
+        detail = classify_agent_failure(result).diagnostic_detail
+        assert f'proc_tree:\n{proc_tree}' in detail
+
+    def test_no_proc_tree_line_without_a_snapshot(self):
+        result = AgentResult(success=False, output='', subtype='error_empty_output', proc_tree='')
+        assert 'proc_tree' not in classify_agent_failure(result).diagnostic_detail
+
+    def test_oversized_proc_tree_is_head_capped_with_a_truncation_marker(self):
+        cap = 4000
+        dropped = 1234
+        proc_tree = 'PID PPID S WCHAN COMM CMDLINE\n' + 'x' * (cap + dropped - 30)
+        assert len(proc_tree) == cap + dropped
+        result = AgentResult(
+            success=False, output='', timed_out=True, transcript_turns=0, proc_tree=proc_tree,
+        )
+        detail = classify_agent_failure(result).diagnostic_detail
+        assert f'proc_tree:\n{proc_tree[:cap]}\n' in detail
+        assert proc_tree[: cap + 1] not in detail
+        assert f'[proc_tree truncated: {dropped} more chars]' in detail
+
 
 class TestClassifyAgentFailureOutcomeProjection:
     """Pin the DD-3 projection: classify_agent_failure derives its verdict
