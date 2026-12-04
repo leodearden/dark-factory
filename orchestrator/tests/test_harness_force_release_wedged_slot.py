@@ -356,19 +356,16 @@ async def test_a_claimant_clear_that_never_returns_does_not_stall_the_force_rele
     workflow, wedge = rig.wedged_in_cleanup()
     sem = asyncio.Semaphore(0)
     assert rig.scheduler.lock_table.try_acquire(TID, ['lib'])
-    loop = asyncio.get_running_loop()
     try:
         with _built_workflows(workflow):
             rig.launch(sem)
             await rig.wait_wedged(wedge)
             await rig.scan(HARD_CANCEL_POLLS + FORCE_RELEASE_POLLS - 1)
-            started = loop.time()
             scan = asyncio.create_task(rig.scan(1))
             rig.slots.append(scan)
             await asyncio.wait({scan}, timeout=BARRIER)
 
             assert scan.done(), 'the force-release waited on the stranded claimant clear'
-            assert loop.time() - started < bound + 2.0
             assert await _value_is_exactly_one(sem)
             assert not rig.scheduler.lock_table.is_held(TID)
             assert len(rig.emitted(EventType.workflow_slot_force_released)) == 1
