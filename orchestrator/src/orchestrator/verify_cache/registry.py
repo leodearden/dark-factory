@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import json
 import logging
 import sqlite3
@@ -73,11 +74,16 @@ CREATE TABLE IF NOT EXISTS recordings (
     test_file_oid TEXT NOT NULL,
     conftest_chain TEXT NOT NULL,
     reads TEXT NOT NULL,
+    import_set TEXT NOT NULL,
     interpreter TEXT,
     uv_lock_blob TEXT,
     sha TEXT NOT NULL,
     recorded_at TEXT NOT NULL,
     PRIMARY KEY (module, nodeid)
+);
+CREATE TABLE IF NOT EXISTS path_sets (
+    digest TEXT PRIMARY KEY,
+    paths TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS policy_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -463,33 +469,52 @@ def _consumed_for(conn: sqlite3.Connection, landing_sha: str) -> tuple[Entry, ..
 
 
 _RECORDING_COLUMNS = (
-    'module, nodeid, test_file, test_file_oid, conftest_chain, reads, interpreter, uv_lock_blob, sha, recorded_at'
+    'module', 'nodeid', 'test_file', 'test_file_oid', 'conftest_chain', 'reads', 'import_set', 'interpreter',
+    'uv_lock_blob', 'sha', 'recorded_at',
 )
 
 
 def _replace_module_recordings(
     conn: sqlite3.Connection, module: str, recordings: tuple[TestRecording, ...], now: datetime,
 ) -> int:
+    """Each distinct import_time set is stored once in path_sets, since every
+    test of a module shares one set of hundreds of paths."""
+    import_sets = {recording.nodeid: _path_set(recording.inputs.import_time) for recording in recordings}
+    conn.executemany('INSERT OR IGNORE INTO path_sets (digest, paths) VALUES (?, ?)', set(import_sets.values()))
     conn.execute('DELETE FROM recordings WHERE module = ?', (module,))
     conn.executemany(
-        f'INSERT INTO recordings ({_RECORDING_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        f'INSERT INTO recordings ({", ".join(_RECORDING_COLUMNS)}) '
+        f'VALUES ({", ".join("?" * len(_RECORDING_COLUMNS))})',
         [
             (
                 module, recording.nodeid, *recording.inputs.test_file,
                 json.dumps([list(pair) for pair in recording.inputs.conftest_chain]),
                 json.dumps(list(recording.inputs.reads)),
+                import_sets[recording.nodeid][0],
                 recording.interpreter, recording.uv_lock_blob, recording.sha, now.isoformat(),
             )
             for recording in recordings
         ],
     )
+    conn.execute('DELETE FROM path_sets WHERE digest NOT IN (SELECT import_set FROM recordings)')
     return len(recordings)
+
+
+def _path_set(paths: tuple[str, ...]) -> tuple[str, str]:
+    """*paths* as a path_sets row: (sha256 of its json list, the json list)."""
+    listed = json.dumps(list(paths))
+    return hashlib.sha256(listed.encode()).hexdigest(), listed
 
 
 def _test_recordings(
     conn: sqlite3.Connection, module: str, nodeids: frozenset[str] | None,
 ) -> Mapping[str, TestRecording]:
-    rows = conn.execute(f'SELECT {_RECORDING_COLUMNS} FROM recordings WHERE module = ?', (module,)).fetchall()
+    columns = ', '.join(f'recordings.{column}' for column in _RECORDING_COLUMNS)
+    rows = conn.execute(
+        f'SELECT {columns}, path_sets.paths FROM recordings '
+        'LEFT JOIN path_sets ON path_sets.digest = recordings.import_set WHERE recordings.module = ?',
+        (module,),
+    ).fetchall()
     recordings = (_test_recording(row) for row in rows)
     return MappingProxyType({
         recording.nodeid: recording
@@ -559,7 +584,13 @@ def _entry(row: tuple[Any, ...]) -> Entry:
 
 
 def _test_recording(row: tuple[Any, ...]) -> TestRecording:
-    module, nodeid, test_file, test_file_oid, conftest_chain, reads, interpreter, uv_lock_blob, sha, recorded_at = row
+    """A recordings row joined with its import set's paths, NULL when the set is missing."""
+    (
+        module, nodeid, test_file, test_file_oid, conftest_chain, reads, import_set,
+        interpreter, uv_lock_blob, sha, recorded_at, import_paths,
+    ) = row
+    if import_paths is None:
+        raise ValueError(f'recording {nodeid!r}: import set {import_set!r} is not in path_sets')
     return TestRecording(
         module=module,
         nodeid=nodeid,
@@ -567,7 +598,7 @@ def _test_recording(row: tuple[Any, ...]) -> TestRecording:
             test_file=(str(test_file), str(test_file_oid)),
             conftest_chain=tuple((str(path), str(oid)) for path, oid in json.loads(conftest_chain)),
             reads=tuple(str(path) for path in json.loads(reads)),
-            import_time=(),
+            import_time=tuple(str(path) for path in json.loads(import_paths)),
         ),
         interpreter=interpreter,
         uv_lock_blob=uv_lock_blob,
