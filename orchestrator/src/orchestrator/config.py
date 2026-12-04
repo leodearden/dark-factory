@@ -2041,6 +2041,22 @@ class VerifyCgroupMemoryConfig(BaseModel):
         return tuple(f'{prop}={gib}G' for prop, gib in pairs if gib is not None)
 
 
+CgroupCpuWeight = Annotated[int, Field(ge=1, le=10000)]
+"""The range cgroup v2 ``cpu.weight`` accepts."""
+
+
+class ProjectSliceConfig(BaseModel):
+    """The CPU weights the daemon applies at startup step 1c1i.
+
+    Contract: docs/cgroup-slice-topology.md §Slice weight.
+    """
+
+    cpu_weight: CgroupCpuWeight = 100
+    """This project's slice, against the other project slices under df.slice."""
+    service_cpu_weight: CgroupCpuWeight = 33
+    """The orchestrator service inside its slice, beside the verify scopes."""
+
+
 class JobserverConfig(BaseModel):
     """Task-pool jobserver wiring for agent inner-loop cargo builds.
 
@@ -4926,17 +4942,20 @@ class OrchestratorConfig(BaseSettings):
     # (`systemd-run -p CPUWeight=`), only when verify_use_cgroup_scope is on.
     # nice orders threads only INSIDE one cgroup, so without a weight the role
     # tiers are inert across sibling scopes. The weights split the project's
-    # df-<project_id>.slice among its verify scopes and its daemon (contract:
-    # docs/cgroup-slice-topology.md); 33/10 keep the 3:1 merge:task intent.
-    verify_cgroup_cpu_weight_merge: int = Field(default=100, ge=1, le=10000)
-    verify_cgroup_cpu_weight_task: int = Field(default=33, ge=1, le=10000)
-    verify_cgroup_cpu_weight_background: int = Field(default=10, ge=1, le=10000)
+    # df-<project_id>.slice among its verify scopes; project_slice
+    # .service_cpu_weight is the fourth sibling, the daemon and its agents
+    # (contract: docs/cgroup-slice-topology.md). The defaults keep merge:task
+    # 3:1 and merge:background 10:1.
+    verify_cgroup_cpu_weight_merge: CgroupCpuWeight = 100
+    verify_cgroup_cpu_weight_task: CgroupCpuWeight = 33
+    verify_cgroup_cpu_weight_background: CgroupCpuWeight = 10
     # Memory limits each verify scope is spawned with (`systemd-run -p
     # MemoryHigh=/MemoryMax=/MemorySwapMax=`), only when verify_use_cgroup_scope
     # is on; one value covers every role.
     verify_cgroup_memory: VerifyCgroupMemoryConfig = Field(
         default_factory=VerifyCgroupMemoryConfig,
     )
+    project_slice: ProjectSliceConfig = Field(default_factory=ProjectSliceConfig)
 
     # ── Verify admission control (task 2390 T2; PRD
     # plans/verify-oversubscription-control-prd.md) ────────────────────────
