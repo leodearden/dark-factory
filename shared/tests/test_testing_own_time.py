@@ -112,6 +112,13 @@ _WALL_LIMIT_S = 1.0
 _BUDGET_FAR_PAST_THE_WALL_LIMIT_S = 600.0
 
 
+def _children_of_this_process() -> set[int]:
+    """The pids of this process's children, an exited child unreaped included."""
+    return {
+        int(pid) for children in Path("/proc/self/task").glob("*/children") for pid in children.read_text().split()
+    }
+
+
 @dataclass
 class _ScriptedHost:
     """A scripted host, structurally a ``shared.testing_own_time.WaitHost``.
@@ -572,15 +579,17 @@ def test_a_run_whose_child_outlasts_its_wall_limit_is_killed_and_fails_at_that_l
     """The child sleeps far longer than the run's wall limit. Its own time can
     never exceed the wait's elapsed time, and its budget is far longer than that
     limit, so only the wall limit can end the wait, unless this process stalls
-    for longer than the whole budget."""
+    for longer than the whole budget. A child still running, or exited and
+    unreaped, would still be among this process's children."""
     args = [sys.executable, "-I", "-c", _SLEEPS_FOR_AN_HOUR]
+    children_before = _children_of_this_process()
 
     with pytest.raises(WallLimitExceeded) as raised:
         run_on_own_time(args, budget=_BUDGET_FAR_PAST_THE_WALL_LIMIT_S, wall_limit=_WALL_LIMIT_S)
 
     assert raised.value.wall_limit == _WALL_LIMIT_S
-    assert raised.value.reading.own <= _BUDGET_FAR_PAST_THE_WALL_LIMIT_S
     assert shlex.join(args) in "\n".join(raised.value.__notes__)
+    assert _children_of_this_process() - children_before == set()
 
 
 @pytest.mark.parametrize(
