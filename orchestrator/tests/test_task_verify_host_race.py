@@ -67,6 +67,7 @@ _TEST, _LINT, _TYPE = (f'{kind}-{VERIFY_MODULE}' for kind in ('test', 'lint', 't
 _PROVISION = 'provision'
 _SSH_DOWN = (255, '', 'ssh: connect to host laptop.local port 22: No route to host')
 _STATE_WAIT_SECS = 15.0
+_HANG_GUARD_SECS = 30.0
 _T = TypeVar('_T')
 
 
@@ -100,7 +101,7 @@ def _pending_tasks(*, excluding: Collection[asyncio.Task[Any]] = ()) -> set[asyn
     }
 
 
-async def _bounded(awaitable: Awaitable[_T], timeout: float = 30.0) -> _T:
+async def _bounded(awaitable: Awaitable[_T], timeout: float = _HANG_GUARD_SECS) -> _T:
     async with asyncio.timeout(timeout):
         return await awaitable
 
@@ -288,6 +289,7 @@ class _RealLocal:
         self.on_start: Callable[[], object] | None = None
         self.at_start: list[object] = []
         self.on_return: Callable[[], object] | None = None
+        self.unwind_until: asyncio.Event | None = None
 
     async def __call__(self, *args: Any, **kwargs: Any) -> VerifyResult:
         self.plans.append(kwargs.get('admission_plan'))
@@ -299,6 +301,8 @@ class _RealLocal:
         except asyncio.CancelledError:
             task = asyncio.current_task()
             self.cancels.append(task.cancelling() if task is not None else -1)
+            if self.unwind_until is not None:
+                await self.unwind_until.wait()
             raise
         if self.on_return is not None:
             self.on_return()
@@ -955,6 +959,10 @@ class TestTheRace:
 # ---------------------------------------------------------------------------
 
 
+class _StillUnwinding(AssertionError):
+    """The cancelled call had not raised when ``raised()``'s wait expired, and the wait did not cancel it."""
+
+
 class _Workflow:
     """One dispatcher call as a workflow body under the real ``CancellationScope``,
     cancelled soft (its cancel event) or hard (its task cancelled)."""
@@ -971,9 +979,19 @@ class _Workflow:
         else:
             self.task.cancel()
 
-    async def raised(self) -> None:
+    async def raised(self, *, within: float = _HANG_GUARD_SECS) -> None:
+        """Wait for the call to raise, never cancelling it: a cancel would be a second
+        cancel, on which ``orchestrator/src/orchestrator/task_verify_dispatch.py::TaskVerifyDispatcher._race``
+        abandons its shielded reap and
+        ``orchestrator/src/orchestrator/workflow_types.py::CancellationScope.supervise``
+        still raises an ordinary ``WorkflowCancelled``."""
+        done, _ = await asyncio.wait({self.task}, timeout=within)
+        if not done:
+            raise _StillUnwinding(
+                f'the {self._kind}-cancelled call was still unwinding {within}s after raised() began waiting',
+            )
         with pytest.raises(WorkflowCancelled) as cancelled:
-            await _bounded(self.task)
+            self.task.result()
         assert cancelled.value.kind == self._kind
 
 
@@ -1040,6 +1058,30 @@ class TestCancellation:
         call.cancel()
         await call.raised()
 
+        _assert_unwound(rig, laptop_holders=[], local_holders=['local-holder'])
+        await _assert_cancelled_call_unwound(rig, before)
+        assert rig.remotes['laptop'].log == []
+        await local_holder.leave()
+
+    async def test_row31_a_spent_unwind_deadline_leaves_the_call_unwinding(
+        self, tmp_path: Path, kind: Literal['soft', 'hard'],
+    ) -> None:
+        rig = _rig(tmp_path)
+        laptop_holder, local_holder = await rig.hold_both()
+        before = _pending_tasks()
+        call = _Workflow(rig, kind)
+        await rig.queued_on_both(call.task)
+        rig.local.unwind_until = asyncio.Event()
+        await laptop_holder.leave()
+        await _until(lambda: rig.pool.holders() == {'laptop': 'task:7'}, watching=call.task)
+
+        call.cancel()
+        with pytest.raises(_StillUnwinding):
+            await call.raised(within=0.05)
+        assert not call.task.done()
+
+        rig.local.unwind_until.set()
+        await call.raised()
         _assert_unwound(rig, laptop_holders=[], local_holders=['local-holder'])
         await _assert_cancelled_call_unwound(rig, before)
         assert rig.remotes['laptop'].log == []
