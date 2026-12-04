@@ -1160,6 +1160,17 @@ edge as its host edge (`plans/followup-riders-prd.md` decision 5). It is
 written only at creation: a candidate the curator combines into an existing
 task adds no edge to that task.
 
+**The reverse pointer.** At creation on either path, a follow-up's id is
+appended to its parent's `metadata.x_followups`, a list of task ids in filing
+order. It uses the edge's own predicate: a follow-up whose `spawned_from`
+names a task of the project it goes into. Unlike the edge, it is written for a
+`done` or `cancelled` parent too, so a finished task still leads to the work
+it spawned. It is not written for the follow-up holder, for a filing whose
+`filed_from_project` names another project, or for a candidate the curator
+combines into an existing task. It is best-effort: a failed write is logged
+at WARNING, naming both ids, and never fails the creation
+(`fused-memory/src/fused_memory/middleware/followup_parent.py::record_followup_on_parent`).
+
 ---
 
 ## 4. Fast path (`metadata.complexity`)
@@ -1231,14 +1242,27 @@ The conversion is not silent. On both the ticket and the `planning_mode`
 path the `submit_task` response carries `routing_notice` (`pure_gate_from`,
 `detail`, `hint`), and the stored task carries `metadata.pure_gate_from`
 naming the trigger: `execution_class=operational`, `execution_class=decision`,
-or `operational_ask_registry` (vocabulary:
-`shared/src/shared/pure_gate_provenance.py::PureGateTrigger`). The last is the
-curator's route for an untagged ask matching the operational-ask registry. The
-curator decides that after `submit_task` has returned, so that path gets the
-stamp and `resolve_ticket`'s `route_deterministic` reason, but no response
-notice. Only a submission whose routing the conversion actually rewrites is
+`operational_ask_registry`, `gitignored_deliverable` or `human_curator_gate`
+(vocabulary: `shared/src/shared/pure_gate_provenance.py::PureGateTrigger`).
+`operational_ask_registry` is the curator's route for an untagged ask matching
+the operational-ask registry. The curator decides that after `submit_task` has
+returned, so that path gets the stamp and `resolve_ticket`'s
+`route_deterministic` reason, but no response notice. `gitignored_deliverable`
+and `human_curator_gate` are an agent filer's conversions (§5, "Gitignored-only
+deliverables are flagged at submit"). Only a submission whose routing the conversion actually rewrites is
 marked: one that already declares the pure-gate shape, such as recon's
 consolidation gate, gets neither `routing_notice` nor `pure_gate_from`.
+
+**Human-only work is a `decision`, never a normal task.** A filing whose
+deliverable requires a human, such as an operator ruling or a curator
+adjudication sitting, is filed `execution_class='decision'`, plus
+`metadata.human_curator_gate=true` when a curation is the deliverable. It is
+never filed `task_kind='normal'`: a normal task dispatches an agent, which
+cannot deliver it (the incident: task 5547, esc-4811-3). Every agent filing
+site's prompt carries this rule
+(`orchestrator/src/orchestrator/agents/roles.py::submit_only_instructions`),
+and an agent filing that sends `human_curator_gate` on a normal task is
+converted anyway (§5).
 
 ---
 
@@ -1520,6 +1544,18 @@ it merges a `gitignored_deliverable_warning` key into the result and logs a
 accepted filings only. Setting
 `FUSED_GITIGNORED_DELIVERABLE_ENFORCE=1` makes it a hard reject
 (`ValidationError`) instead.
+
+**Agent filings are converted, not flagged.** A filing from an agent filer is
+converted instead of flagged or rejected, whatever the enforce switch says.
+An agent filer is one whose `metadata.source` is in
+`shared/src/shared/agent_filing_sources.py::AgentFilingSource`: the
+architect/implementer follow-up, steward triage and sweep-up, and deep-review
+and review-checkpoint sites. The filing becomes a pure gate stamped
+`pure_gate_from='gitignored_deliverable'`, and the `submit_task` response
+carries `routing_notice` (§4). An agent filing carrying `human_curator_gate`
+on a normal task is converted the same way, stamped `human_curator_gate`.
+Other callers keep the warn/enforce posture above
+(`fused-memory/src/fused_memory/middleware/agent_filing_routing_guard.py::route_agent_filing`).
 
 **Fix.** Most such tasks should be filed as `task_kind='deterministic'`:
 
