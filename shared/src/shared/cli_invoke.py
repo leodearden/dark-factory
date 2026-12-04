@@ -37,7 +37,12 @@ from shared.secret_env import (
 )
 from shared.spawn_temp_files import MCP_CONFIG_TEMP_NAME, SYSPROMPT_TEMP_NAME
 from shared.vllm_bridge_route import BridgeSettings, bridge_upstream
-from shared.watchdog_bounds import KillRegime, WatchdogKill, render_kill_stderr
+from shared.watchdog_bounds import (
+    KillRegime,
+    WatchdogKill,
+    render_kill_stderr,
+    require_non_negative_bound,
+)
 
 # VllmBridge depends on aiohttp, which is not installed in every consumer
 # environment (e.g. dashboard's venv).  Tolerate ImportError so that callers
@@ -2404,6 +2409,11 @@ class TranscriptWatch:
     working_idle_secs: float | None = None
     absolute_cap_secs: float | None = None
 
+    def __post_init__(self) -> None:
+        require_non_negative_bound('TranscriptWatch.startup_grace_secs', self.startup_grace_secs)
+        require_non_negative_bound('TranscriptWatch.working_idle_secs', self.working_idle_secs)
+        require_non_negative_bound('TranscriptWatch.absolute_cap_secs', self.absolute_cap_secs)
+
 
 class CliRunner(Protocol):
     """The spawn seam: ``run_cli_subprocess``, or a test double with its signature."""
@@ -4456,6 +4466,9 @@ async def run_cli_subprocess(
 ) -> SubprocessResult:
     """Run one agent CLI in its own process group and return what it produced.
 
+    A negative *timeout_seconds* raises ValueError before anything is
+    spawned, as a negative ``TranscriptWatch`` bound does at construction.
+
     *wrap_argv*, when set, is applied to *cmd* once, before anything else
     happens, so a raising wrap spawns nothing.  *env* is copied, never
     mutated.
@@ -4475,6 +4488,7 @@ async def run_cli_subprocess(
     WORKING regime past *timeout_seconds* while the transcript keeps
     advancing.
     """
+    require_non_negative_bound('timeout_seconds', timeout_seconds)
     argv = wrap_argv(cmd) if wrap_argv is not None else cmd
     watch = transcript if transcript is not None else TranscriptWatch()
     session_id = watch.session_id

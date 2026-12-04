@@ -7,7 +7,12 @@ import re
 
 import pytest
 
-from shared.watchdog_bounds import KillRegime, WatchdogKill, render_kill_stderr
+from shared.watchdog_bounds import (
+    KillRegime,
+    WatchdogKill,
+    render_kill_stderr,
+    require_non_negative_bound,
+)
 
 
 def test_kill_regime_members_match_task_3326_vocabulary():
@@ -80,3 +85,13 @@ def test_negative_elapsed_is_rejected_naming_the_value():
 def test_watchdog_kill_is_frozen(field):
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(_STARTUP_KILL, field.name, None)
+
+
+@pytest.mark.parametrize('value', [None, 0.0, 450.0])
+def test_an_unset_zero_or_positive_bound_is_accepted(value):
+    require_non_negative_bound('timeouts.startup_grace_secs', value)
+
+
+def test_a_negative_bound_is_rejected_naming_its_label_and_value():
+    with pytest.raises(ValueError, match=r'timeouts\.startup_grace_secs.*-450\.0'):
+        require_non_negative_bound('timeouts.startup_grace_secs', -450.0)

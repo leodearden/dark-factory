@@ -399,6 +399,7 @@ class TimeoutsConfig(BaseModel):
     resettled_adjudicator: float = Field(default=1200.0)
     startup_grace_secs: float = Field(
         default=120.0,
+        ge=0,
         description=(
             "Pre-turn-1 STARTUP grace window (seconds). "
             "shared.cli_invoke.run_cli_subprocess kills a run whose transcript "
@@ -413,6 +414,7 @@ class TimeoutsConfig(BaseModel):
     )
     working_idle_secs: float = Field(
         default=1800.0,
+        ge=0,
         description=(
             "Post-turn-1 no-progress idle bound (seconds). Once the STARTUP "
             "grace window has passed (≥1 assistant turn observed), the "

@@ -8,7 +8,15 @@ from __future__ import annotations
 import enum
 from dataclasses import dataclass
 
-__all__ = ['KillRegime', 'WatchdogKill', 'render_kill_stderr']
+__all__ = ['KillRegime', 'WatchdogKill', 'render_kill_stderr', 'require_non_negative_bound']
+
+
+def require_non_negative_bound(label: str, value: float | None) -> None:
+    """Raise ValueError unless *value* is unset (None) or a non-negative number of seconds."""
+    if value is not None and value < 0:
+        raise ValueError(
+            f'{label} is {value}; a watchdog bound is a non-negative number of seconds'
+        )
 
 
 class KillRegime(enum.StrEnum):
@@ -40,11 +48,9 @@ class WatchdogKill:
                 f'WatchdogKill regime {self.regime.value!r} requires a bound_secs; '
                 f'only {KillRegime.ROLE_CEILING.value!r} may be unattributed (None)'
             )
-        if self.bound_secs is not None and self.bound_secs < 0:
-            raise ValueError(
-                f'WatchdogKill regime {self.regime.value!r} has negative bound_secs '
-                f'({self.bound_secs}); a kill bound is a non-negative number of seconds'
-            )
+        require_non_negative_bound(
+            f'WatchdogKill regime {self.regime.value!r} bound_secs', self.bound_secs
+        )
         if self.elapsed_secs < 0:
             raise ValueError(
                 f'WatchdogKill regime {self.regime.value!r} has negative elapsed_secs '

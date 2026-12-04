@@ -152,6 +152,34 @@ class TestWrapArgv:
         assert fake.recorded_argv() == []
 
 
+class TestNegativeBounds:
+    """A negative watchdog bound fails before anything is spawned.
+
+    Enforced only at the kill site, it would raise after the watchdog had
+    cancelled its reader but before it terminated the group, leaving an
+    orphaned CLI behind.
+    """
+
+    @pytest.mark.parametrize(
+        'bound', ['startup_grace_secs', 'working_idle_secs', 'absolute_cap_secs'],
+    )
+    def test_transcript_watch_rejects_a_negative_bound(self, bound: str) -> None:
+        with pytest.raises(ValueError, match=rf'{bound}.*-450\.0'):
+            TranscriptWatch(**{bound: -450.0})
+
+    async def test_a_negative_timeout_raises_and_spawns_nothing(self, tmp_path: Path) -> None:
+        fake = install_fake_claude_cli(tmp_path, ['out'])
+
+        with pytest.raises(ValueError, match=r'timeout_seconds.*-1\.0'):
+            await run_cli_subprocess(
+                [str(fake.executable)], tmp_path, _bare_env(),
+                backend='claude', model='m', timeout_seconds=-1.0,
+                transcript=TranscriptWatch(),
+            )
+
+        assert fake.recorded_argv() == []
+
+
 class TestFlatArm:
     @pytest.mark.timeout(30)
     async def test_normal_exit_result_carries_only_the_process_fields(
