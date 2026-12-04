@@ -28,7 +28,7 @@ from shared.testing_reserve import (
     cap_all_but_reserve,
     reserve_gate,
 )
-from shared.usage_gate import PoolFrozen, UsageGate
+from shared.usage_gate import UsageGate
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'allowance_reserve_report.py'
 WRITE_TIMEOUT_SECS = 5.0
@@ -205,14 +205,6 @@ async def _call(gate: UsageGate, work_class: WorkClass, cost_usd: float) -> None
         slot.confirm(cost_usd)
 
 
-async def _frozen_wait(gate: UsageGate, work_class: WorkClassSource | None, max_wait_secs: float) -> None:
-    try:
-        await gate.before_invoke(work_class=work_class, max_wait_secs=max_wait_secs)
-    except PoolFrozen:
-        return
-    raise AssertionError(f'{work_class!r} was served; the reserve should have refused it')
-
-
 async def record_reserve_waits(
     gate: UsageGate,
     store: RecordingCostStore,
@@ -220,10 +212,26 @@ async def record_reserve_waits(
     *,
     held_for: float = LOW_WAIT_SECS,
 ) -> None:
-    """Every caller in *work_classes* waits on the reserve together for at least *held_for*; return once each wait is recorded as ended."""
+    """Every caller in *work_classes* parks on the reserve, is held there with the rest for *held_for*, then is cancelled; return once each wait is recorded as ended."""
+    started = store.recorded(ReserveEvent.WAIT_STARTED)
     ended = store.recorded(ReserveEvent.WAIT_ENDED)
-    await asyncio.gather(*(_frozen_wait(gate, work_class, held_for) for work_class in work_classes))
-    await store.written(ReserveEvent.WAIT_ENDED, ended + len(work_classes))
+    waits = [asyncio.create_task(gate.before_invoke(work_class=work_class)) for work_class in work_classes]
+    try:
+        await store.written(ReserveEvent.WAIT_STARTED, started + len(waits))
+        await asyncio.sleep(held_for)
+        finished = {
+            repr(work_class): wait.exception() or wait.result()
+            for work_class, wait in zip(work_classes, waits, strict=True)
+            if wait.done()
+        }
+        if finished:
+            raise AssertionError(f'the reserve should have refused every caller for {held_for}s; these ended: {finished}')
+    finally:
+        for wait in waits:
+            wait.cancel()
+        outcomes = await asyncio.gather(*waits, return_exceptions=True)
+    assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes), outcomes
+    await store.written(ReserveEvent.WAIT_ENDED, ended + len(waits))
 
 
 async def _save_reserve_invocation(
