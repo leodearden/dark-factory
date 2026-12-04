@@ -437,23 +437,32 @@ type_check_command: "uv run --project shared pyright scripts/"
 # later reader sees the whole measured set, not the convenient half.
 #
 # W is an ARCHIVE figure since task 11825: the worst GREEN test command of
-# this leg in the main checkout's verify archive, read on 2026-11-27 by
+# this leg in the main checkout's verify archive, read on 2026-12-04 by
 # `scripts/timeout_headroom_selfcheck.py --dry-run --project-root <main
-# checkout>` (slot timeout-headroom:leg_budget:scripts:2400). It is a SCOPED
-# task-role leg over scripts/tests/ files, NOT the verbatim union command
-# above. It is the sizing input all the same, because the family floor sizes
-# against the leg's longest green test command of any role and any command
-# (scripts/timeout_headroom_selfcheck.py module docstring, LEG BUDGET).
+# checkout>` (slot timeout-headroom:leg_budget:scripts:2500). W is the leg's
+# longest green test command of ANY role and ANY command, because the family
+# floor sizes against whatever the leg actually runs
+# (scripts/timeout_headroom_selfcheck.py module docstring, LEG BUDGET). The
+# current worst, run 8, IS the verbatim union command above; the previous one,
+# run 7, was a scoped task-role leg over scripts/tests/ files.
 # RE-MEASURE by repeating that dry-run, never by scaling. Archive records age
 # out, so a W that DROPS between two dry-runs means records left the window,
 # not that the suite got faster.
 #
+#   run 8   rc=0   1757.71s   ARCHIVE: task 8398 attempt 1, task role,
+#                             verbatim test_command, xdist -n 8 (16 auto
+#                             workers), loadavg1 140 -> 183, started
+#                             2026-12-03T12:55:14Z; summary, in the main
+#                             checkout:
+#                             data/verify-logs/8398/attempt-1.scripts.summary-20261203T133251_084705Z.json
+#                                                         <- WORST ON RECORD; W
 #   run 7   rc=0   1219.31s   ARCHIVE: task 5296 attempt 1, task role,
-#                             xdist -n 8, loadavg1 154 -> 191, started
+#                             scoped to scripts/tests/ files, xdist -n 8,
+#                             loadavg1 154 -> 191, started
 #                             2026-11-22T17:55:14Z; summary, in the main
 #                             checkout:
 #                             data/verify-logs/5296/attempt-1.scripts.summary-20261122T181534_082242Z.json
-#                                                         <- WORST ON RECORD; W
+#                                                         <- task 11825's W
 #
 # HISTORY: task 3458's measured set, sized against until task 11825. Two
 # fresh, independent, sequential runs of the verbatim command above, at task
@@ -475,11 +484,14 @@ type_check_command: "uv run --project shared pyright scripts/"
 # this command; runs 5-6 are otherwise the same command against the same two
 # target trees as runs 3-4.
 #
-# (2) THE SIZING ARITHMETIC (task 11825). W = 1219.31s, the archive run of
-# (1), the worst GREEN run on record, never the mean. The key declares the
-# larger of the two gated floors (see the RAISE-TOGETHER RULE); at this W that
-# is min_leg_budget_for_family(W), the FAMILY-CEILING FLOOR stated just above
-# the key. The ~2.6x multiple below is this family's sizing habit, not a gate.
+# (2) THE SIZING ARITHMETIC (task 11916). W = 1757.71s, run 8 of (1), the
+# worst GREEN run on record, never the mean. The key declares the larger of
+# the two gated floors (see the RAISE-TOGETHER RULE); at this W that is
+# MIN_MODULE_BUDGET_SECS = min_budget(W) = 3500, not the FAMILY-CEILING FLOOR
+# stated just above the key, min_leg_budget_for_family(W) = 3000. The ~2.6x
+# multiple below is this family's sizing habit, not a gate; 3500 is ~2.0x W.
+# HISTORY (task 11825): W = 1219.31s (run 7) sized the key at 2500 through
+# the family floor, which was the larger one at that W.
 # HISTORY (task 3458): W = 930.59s (run 4), the largest wall-clock of
 # the five runs that recorded one; run 3 recorded only a pytest-internal
 # duration (310.33s pytest, no wall-clock captured), well under W either way,
@@ -544,9 +556,13 @@ type_check_command: "uv run --project shared pyright scripts/"
 # floored to the nearest 100s), so it is not a separate thing to raise. Never
 # quietly widen one without the other; that guard exists specifically to make
 # a silent widening impossible.
-#   IT HAS FIRED ONCE (task 11825): MEASURED_SUITE_WORST_SECS 930.59 ->
-#   1219.31 and the budget below 2400 -> 2500 in the same change; the derived
-#   floor followed 1800 -> 2400 with no hand edit.
+#   IT HAS FIRED TWICE, each time in the same change:
+#   - task 11825: MEASURED_SUITE_WORST_SECS 930.59 -> 1219.31 and the budget
+#     below 2400 -> 2500; the derived floor followed 1800 -> 2400 with no
+#     hand edit.
+#   - task 11916: MEASURED_SUITE_WORST_SECS 1219.31 -> 1757.71 and the budget
+#     below 2500 -> 3500; the derived floor followed 2400 -> 3500 with no
+#     hand edit to MIN_MODULE_BUDGET_SECS.
 #
 # GATED by tests/scripts/test_scripts_module_config.py::
 # test_scripts_module_carries_its_own_measured_verify_budget (this value:
@@ -561,9 +577,10 @@ type_check_command: "uv run --project shared pyright scripts/"
 # shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
 # A budget below W + that ceiling kills the leg before a member's backstop
 # fires, turning an attributable hang into a retried infra_timeout. min_budget(W)
-# is ~2W and this floor ~W + that ceiling; the key below declares the larger of
-# the two, which at today's W is this one. W already sits just above that
-# ceiling, but this floor rounds UP to the next 100s where min_budget rounds
-# DOWN, so this floor still binds. Gated by
+# is ~2W, rounded DOWN to the 100s, and this floor ~W + that ceiling, rounded
+# UP; the key below declares the larger of the two. Which one binds depends on
+# W: this floor binds only while W is below about that ceiling plus 100s, and
+# min_budget binds above it. Paragraph (2) holds the arithmetic at the current
+# W. Gated by
 # tests/scripts/test_module_verify_budgets.py::test_every_leg_running_the_family_outlasts_its_ceiling.
-verify_command_timeout_secs: 2500
+verify_command_timeout_secs: 3500
