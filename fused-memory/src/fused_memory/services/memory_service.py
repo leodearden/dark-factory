@@ -1883,13 +1883,6 @@ class ReconcileStats:
         return len(self.dependency_direction_findings)
 
 
-#: Fallback bound on the ensure_entity_node identity-lock acquire, used only when
-#: the ``entity_mint.lock_timeout_seconds`` config hop is missing, None or the
-#: wrong type. Matches the schema default; the LIVE config value is what
-#: normally applies, read per call so the leaf stays genuinely green-tier.
-_ENTITY_MINT_DEFAULT_LOCK_TIMEOUT_SECONDS: float = 5.0
-
-
 #: THE closed vocabulary of repair dispositions (task 3672, PRD leaf eta).
 #: The single normative site for the "what happened to this finding" field on
 #: every repair record — an outcome must be REGISTERED here, never spelled as a
@@ -10257,16 +10250,7 @@ class MemoryService:
             ``{'status': 'refused', 'error': str, 'error_type': str, ...}`` on a
             refusal.
         """
-        # Read the timeout LIVE off the shared config object on every call.  A
-        # value captured at construction could not observe an in-place
-        # reload_config mutation, which would leave entity_mint.lock_timeout_seconds
-        # restart-only while sitting in RELOADABLE_FIELDS as if it were green-tier.
-        section = getattr(self.config, 'entity_mint', None)
-        timeout = getattr(section, 'lock_timeout_seconds', None)
-        if not isinstance(timeout, int | float) or isinstance(timeout, bool) \
-                or timeout <= 0:
-            timeout = _ENTITY_MINT_DEFAULT_LOCK_TIMEOUT_SECONDS
-
+        timeout = self.config.identity_lock.acquire_timeout_seconds
         lock = self.graphiti._identity_lock_for(project_id)
         async with self._journaled_op(
             'ensure_entity_node', {'name': name, 'summary': summary},
@@ -10287,7 +10271,7 @@ class MemoryService:
                         f'{name!r} was NOT minted. Another write is holding it '
                         '(the episode-ingest path holds it across a full LLM '
                         'extraction). Retry, or raise '
-                        'entity_mint.lock_timeout_seconds.'
+                        'identity_lock.acquire_timeout_seconds.'
                     ),
                     'name': name,
                 }

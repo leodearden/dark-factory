@@ -3682,7 +3682,7 @@ class EntityMintConfig(BaseModel):
             'real bar, and this tool is strictly MORE careful than '
             'merge_entities, delete_entity(force=True), rename_entity, '
             'set_entity_summary and reassign_edge — all already on the MCP '
-            'surface with no locking and no allowlist at all. Green-tier '
+            'surface with no allowlist at all. Green-tier '
             'hot-reloadable via reload_config: it is read live on every tool '
             'call by server/entity_mint_authz.py::resolve_entity_mint_enabled, '
             'so flipping it denies the very NEXT call with no restart.'
@@ -3704,24 +3704,6 @@ class EntityMintConfig(BaseModel):
             'need only claim a different agent_id. Green-tier hot-reloadable via '
             'reload_config; read live per call by '
             'server/entity_mint_authz.py::resolve_entity_mint_allowed_prefixes.'
-        ),
-    )
-    lock_timeout_seconds: float = Field(
-        default=5.0,
-        gt=0,
-        description=(
-            'Bound on the wait for the per-group_id write-time-identity lock '
-            '(backends/graphiti_client.py::GraphitiBackend._identity_lock_for), '
-            'which the mint must hold across its exact-name pre-read and the '
-            'mint itself. Bounded rather than unbounded because the other '
-            'holder — services/memory_service.py::MemoryService._execute_graphiti_write '
-            '— keeps that lock across a full LLM extraction plus the entire '
-            '_reconcile_episode_identity chain, so an unbounded wait would block '
-            'an MCP request for tens of seconds. On expiry the tool returns an '
-            'EntityMintLockBusy refusal VALUE and mints nothing. Green-tier '
-            'hot-reloadable: read live off the shared config object per call and '
-            'passed as the timeout ARGUMENT to asyncio.wait_for, which is what '
-            'makes it genuinely reloadable rather than restart-only in disguise.'
         ),
     )
     storm_threshold: int = Field(
@@ -3747,6 +3729,30 @@ class EntityMintConfig(BaseModel):
             'Rolling window for storm_threshold. Half-open: a mint aged exactly '
             'this long is already out. Green-tier hot-reloadable on the same '
             'read-live-per-record() basis as storm_threshold.'
+        ),
+    )
+
+
+class IdentityLockConfig(BaseModel):
+    """The bound on waits for GraphitiBackend.identity_lock (task 9194).
+
+    Declared on FusedMemoryConfig as a BARE submodel so config/reload.py's
+    ``_iter_leaves`` reaches the leaf and it stays green tier (esc-2718-1).
+    """
+
+    acquire_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0,
+        description=(
+            'Bound on every MCP and reconciliation identity mutator\'s wait for '
+            'backends/graphiti_client.py::GraphitiBackend.identity_lock: '
+            'merge_entities, rename_entity, delete_entity, reassign_edge, '
+            'ensure_entity_node and the maintenance/cross_graph_move.py moves. '
+            'The durable-queue worker is the one unbounded holder, across a full '
+            'LLM extraction, so an unbounded wait here could block an MCP request '
+            'for tens of seconds. On expiry the call refuses with IdentityLockBusy '
+            'naming the group and touches nothing. Green-tier hot-reloadable: '
+            'read live per call and passed as identity_lock\'s timeout argument.'
         ),
     )
 
@@ -4303,6 +4309,8 @@ class FusedMemoryConfig(BaseSettings):
     # Here nullability would additionally cost the KILL SWITCH its green tier,
     # and a restart-only kill switch is no kill switch.
     entity_mint: EntityMintConfig = Field(default_factory=EntityMintConfig)
+    # Bare submodel for the same per-leaf-reload reason as write_triage above.
+    identity_lock: IdentityLockConfig = Field(default_factory=IdentityLockConfig)
     # Bare submodel for the same per-leaf-reload reason as write_triage above,
     # and for the same kill-switch reason as entity_mint: `enabled` and
     # `enabled_projects` are the PRD §11 rollout levers, so both must stay
