@@ -30,6 +30,8 @@ def test_stored_value_vocabulary_is_the_wire_contract():
         'execution_class=operational',
         'execution_class=decision',
         'operational_ask_registry',
+        'gitignored_deliverable',
+        'human_curator_gate',
     }
 
 
