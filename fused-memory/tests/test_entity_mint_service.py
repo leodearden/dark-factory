@@ -3,12 +3,12 @@
 Guards 1, 2 and the journal half of 7. The wrapper composes three backend
 primitives and adds no new Cypher:
 
-  * ``_identity_lock_for`` — the per-group_id write-time-identity lock, acquired
-    with a BOUNDED wait (guard 1). This is the second acquisition site in all of
-    ``fused-memory/src/``; the first is
-    ``MemoryService._execute_graphiti_write``, which holds it across a full LLM
-    extraction plus ``_reconcile_episode_identity``, which is exactly why an
-    unbounded ``async with`` would block an MCP request for tens of seconds.
+  * ``identity_lock`` — the per-group_id write-time-identity lock, held with
+    the BOUNDED wait ``identity_lock.acquire_timeout_seconds`` (guard 1). Its
+    one unbounded holder is ``MemoryService._execute_graphiti_write``, which
+    holds it across a full LLM extraction plus ``_reconcile_episode_identity``;
+    on expiry the mint raises ``IdentityLockBusy`` instead of blocking an MCP
+    request for tens of seconds.
   * ``get_nodes_by_exact_name`` — the exact-name PRE-READ under that lock
     (guard 2), and the mint's ONLY identity read.
   * ``_mint_entity_node`` — on the 0-match branch only. It has no resolve arm,
@@ -26,9 +26,14 @@ import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _fm_helpers import extract_cypher, extract_params, install_identity_mocks
+from _fm_helpers import (
+    extract_cypher,
+    extract_params,
+    identity_lock_held_by_another_task,
+    install_identity_mocks,
+)
 
-from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER
+from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER, IdentityLockBusy
 
 _PROJECT = 'dark_factory'
 _NAME = 'Task 3222'
@@ -46,9 +51,9 @@ def service(build_memory_service, mock_config, known_projects):
     """MemoryService with fully-mocked backends.
 
     Copies ``tests/test_referent_verification.py``'s fixture in shape.
-    ``install_identity_mocks`` is REQUIRED, not decorative: the wrapper acquires
-    ``self.graphiti._identity_lock_for(project_id)``, and a bare MagicMock hands
-    back a child mock with no ``acquire``.
+    ``install_identity_mocks`` is REQUIRED, not decorative: the wrapper holds
+    ``self.graphiti.identity_lock(project_id, ...)``, which on a bare MagicMock
+    serializes nothing.
     """
     svc = build_memory_service(
         mock_config, graphiti=MagicMock(), known_projects=known_projects,
@@ -228,28 +233,23 @@ class TestIdentityLock:
         assert lock.locked() is False
 
     @pytest.mark.asyncio
-    async def test_a_busy_lock_returns_a_refusal_value_rather_than_blocking(
+    async def test_a_busy_lock_raises_identity_lock_busy_rather_than_blocking(
         self, service,
     ):
         """The acquire is BOUNDED by identity_lock.acquire_timeout_seconds.
 
-        A refusal VALUE, not a raise and not an unbounded block: the other
-        holder keeps this lock across a full LLM extraction, so an MCP request
-        would otherwise hang for tens of seconds.
+        Not an unbounded block: the other holder keeps this lock across a full
+        LLM extraction, so an MCP request would otherwise hang for tens of
+        seconds. The MCP layer renders the raise as a refusal.
         """
         service.config.identity_lock.acquire_timeout_seconds = 0.05
-        lock = service.graphiti._identity_lock_for(_PROJECT)
-        await lock.acquire()
-        try:
-            result = await service.ensure_entity_node(
-                name=_NAME, project_id=_PROJECT, agent_id='curator-x',
-            )
-        finally:
-            lock.release()
+        async with identity_lock_held_by_another_task(service.graphiti, _PROJECT):
+            with pytest.raises(IdentityLockBusy) as exc_info:
+                await service.ensure_entity_node(
+                    name=_NAME, project_id=_PROJECT, agent_id='curator-x',
+                )
 
-        assert result['status'] == 'refused'
-        assert result['error_type'] == 'EntityMintLockBusy', result
-        assert isinstance(result.get('error'), str) and result['error']
+        assert exc_info.value.group_id == _PROJECT
         service.graphiti._mint_entity_node.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -257,15 +257,11 @@ class TestIdentityLock:
         """Proving the leaf is green-tier rather than restart-only in disguise:
         a timeout captured at construction could not observe this mutation."""
         service.config.identity_lock.acquire_timeout_seconds = 0.05
-        lock = service.graphiti._identity_lock_for(_PROJECT)
-        await lock.acquire()
-        try:
-            busy = await service.ensure_entity_node(
-                name=_NAME, project_id=_PROJECT, agent_id='curator-x',
-            )
-            assert busy['error_type'] == 'EntityMintLockBusy'
-        finally:
-            lock.release()
+        async with identity_lock_held_by_another_task(service.graphiti, _PROJECT):
+            with pytest.raises(IdentityLockBusy):
+                await service.ensure_entity_node(
+                    name=_NAME, project_id=_PROJECT, agent_id='curator-x',
+                )
 
         # Uncontended again: the SAME service object now mints.
         ok = await service.ensure_entity_node(
@@ -327,22 +323,18 @@ class TestWriteJournal:
         assert kwargs['error'] == 'EntityMintAmbiguousName'
 
     @pytest.mark.asyncio
-    async def test_a_lock_busy_refusal_is_journalled_as_refused(self, service):
+    async def test_identity_lock_busy_is_journalled_as_a_failed_op(self, service):
         service.config.identity_lock.acquire_timeout_seconds = 0.05
         journal = service.write_journal
-        lock = service.graphiti._identity_lock_for(_PROJECT)
-        await lock.acquire()
-        try:
-            await service.ensure_entity_node(
-                name=_NAME, project_id=_PROJECT, agent_id='curator-x',
-            )
-        finally:
-            lock.release()
+        async with identity_lock_held_by_another_task(service.graphiti, _PROJECT):
+            with pytest.raises(IdentityLockBusy):
+                await service.ensure_entity_node(
+                    name=_NAME, project_id=_PROJECT, agent_id='curator-x',
+                )
 
         kwargs = journal.log_write_op.await_args.kwargs
         assert kwargs['success'] is False
-        assert kwargs['result_summary']['error_type'] == 'EntityMintLockBusy'
-        assert kwargs['error'] == 'EntityMintLockBusy'
+        assert kwargs['error'].startswith('IdentityLockBusy')
 
     @pytest.mark.asyncio
     async def test_a_backend_failure_is_journalled_and_re_raised(self, service):
@@ -502,18 +494,14 @@ class TestEntityMintStormAlarm:
         emitter.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_lock_busy_refusals_never_count(self, stormy):
+    async def test_identity_lock_busy_raises_never_count(self, stormy):
         """A refused mint minted nothing, so it is not evidence of a mint storm."""
         service, _clock, emitter = stormy
         service.config.identity_lock.acquire_timeout_seconds = 0.01
-        lock = service.graphiti._identity_lock_for(_PROJECT)
-        await lock.acquire()
-        try:
+        async with identity_lock_held_by_another_task(service.graphiti, _PROJECT):
             for _ in range(service.config.entity_mint.storm_threshold * 2):
-                busy = await self._mint(service)
-                assert busy['error_type'] == 'EntityMintLockBusy'
-        finally:
-            lock.release()
+                with pytest.raises(IdentityLockBusy):
+                    await self._mint(service)
 
         emitter.assert_not_called()
 

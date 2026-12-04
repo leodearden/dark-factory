@@ -37,6 +37,7 @@ from _fm_helpers import (
     assert_ro_query_only,
     extract_cypher,
     extract_params,
+    identity_lock_held_by_another_task,
 )
 from falkordb.asyncio import FalkorDB
 
@@ -89,25 +90,6 @@ class TestIdentityLockFor:
 # ---------------------------------------------------------------------------
 
 _HANG_GUARD_S = 5
-
-
-async def _hold_until(backend, group_id: str, entered: asyncio.Event, release: asyncio.Event):
-    async with backend.identity_lock(group_id, timeout=None):
-        entered.set()
-        await release.wait()
-
-
-@contextlib.asynccontextmanager
-async def _held_by_another_task(backend, group_id: str):
-    """Hold *backend*'s identity lock for *group_id* in a separate task."""
-    entered, release = asyncio.Event(), asyncio.Event()
-    holder = asyncio.create_task(_hold_until(backend, group_id, entered, release))
-    await entered.wait()
-    try:
-        yield
-    finally:
-        release.set()
-        await holder
 
 
 class TestIdentityLock:
@@ -193,7 +175,7 @@ class TestIdentityLock:
         backend = make_backend(mock_config)
 
         async with asyncio.timeout(_HANG_GUARD_S):
-            async with _held_by_another_task(backend, 'g1'):
+            async with identity_lock_held_by_another_task(backend, 'g1'):
                 with pytest.raises(IdentityLockBusy) as exc_info:
                     async with backend.identity_lock('g1', timeout=0.01):
                         pass
@@ -301,7 +283,7 @@ class TestIdentityLocks:
                 inside[label].set()
 
         async with asyncio.timeout(_HANG_GUARD_S):
-            async with _held_by_another_task(backend, 'a'):
+            async with identity_lock_held_by_another_task(backend, 'a'):
                 p = asyncio.create_task(take('P', ['a', 'b']))
                 q = asyncio.create_task(take('Q', ['b', 'a']))
                 for _ in range(5):
