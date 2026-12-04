@@ -4,7 +4,9 @@ recorded into the registry, and when a recording is still live (task 5656)."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -80,13 +82,28 @@ def _shard_test(name: str = 't1', **changed: Any) -> dict[str, Any]:
     }
 
 
+#: A top-level shard field _write_shard leaves out.
+_ABSENT_FIELD = object()
+
+
 def _write_shard(
     record_dir: Path, name: str, tests: list[dict[str, Any]], *,
-    session_reads: tuple[str, ...] = (), shard_format: object = plugin.SHARD_FORMAT,
+    session_reads: tuple[str, ...] = (), import_time: tuple[str, ...] = (), session_unkeyable: tuple[str, ...] = (),
+    shard_format: object = plugin.SHARD_FORMAT, top: Mapping[str, object] | None = None,
 ) -> Path:
+    """A shard in the shape df_verify_cache_plugin.py::shard_document writes; *top*
+    overrides top-level fields, and _ABSENT_FIELD leaves one out."""
+    document = {
+        'format': shard_format,
+        'session_reads': list(session_reads),
+        'import_time': list(import_time),
+        'session_unkeyable': list(session_unkeyable),
+        'tests': tests,
+        **(top or {}),
+    }
     record_dir.mkdir(parents=True, exist_ok=True)
     path = record_dir / f'shard-{name}.json'
-    path.write_text(json.dumps({'format': shard_format, 'session_reads': list(session_reads), 'tests': tests}))
+    path.write_text(json.dumps({key: value for key, value in document.items() if value is not _ABSENT_FIELD}))
     return path
 
 
@@ -107,6 +124,7 @@ class TestReadShards:
                 unkeyable=('subprocess /r: git',),
                 repo_state=True,
                 outcome='passed',
+                import_time=(),
             ),
             recording.TestObservation(
                 nodeid='tests/test_x.py::t2',
@@ -117,6 +135,7 @@ class TestReadShards:
                 unkeyable=(),
                 repo_state=False,
                 outcome='skipped',
+                import_time=(),
             ),
         )
 
@@ -126,6 +145,38 @@ class TestReadShards:
         (observed,) = recording.read_shards(tmp_path)
 
         assert observed.reads == ('df_verify_cache_plugin.py', 'plans/x.yaml', 'pytest.ini')
+
+    def test_a_shards_import_time_lands_sorted_and_unique_on_each_of_its_tests(self, tmp_path):
+        _write_shard(
+            tmp_path, 'main-1', [_shard_test('t1'), _shard_test('t2')],
+            import_time=('pkg/b.py', 'pkg/a.py', 'pkg/b.py'),
+        )
+
+        observed = recording.read_shards(tmp_path)
+
+        assert [observation.import_time for observation in observed] == [('pkg/a.py', 'pkg/b.py')] * 2
+
+    def test_a_shards_session_unkeyable_joins_each_of_its_tests_unkeyable(self, tmp_path):
+        _write_shard(
+            tmp_path, 'main-1', [_shard_test('t1', unkeyable=['subprocess /r: git']), _shard_test('t2')],
+            session_unkeyable=('import of untracked repository file pkg/u.py',),
+        )
+
+        observed = recording.read_shards(tmp_path)
+
+        assert [observation.unkeyable for observation in observed] == [
+            ('import of untracked repository file pkg/u.py', 'subprocess /r: git'),
+            ('import of untracked repository file pkg/u.py',),
+        ]
+
+    def test_a_format_1_shard_is_refused_naming_the_format(self, tmp_path):
+        path = _write_shard(tmp_path, 'main-1', [_shard_test()], shard_format=1)
+
+        with pytest.raises(recording.RecordingError) as raised:
+            recording.read_shards(tmp_path)
+
+        assert path.name in str(raised.value)
+        assert 'format is 1' in str(raised.value)
 
     def test_an_empty_record_dir_has_no_observations(self, tmp_path):
         assert recording.read_shards(tmp_path) == ()
@@ -143,9 +194,13 @@ class TestReadShards:
         ({'tests': [_shard_test(outcome='xpassed')]}, 'outcome'),
         ({'tests': [_shard_test(nodeid='tests/test_x.py')]}, 'nodeid'),
         ({'tests': {'nodeid': 'tests/test_x.py::t1'}}, 'tests'),
+        ({'top': {'import_time': _ABSENT_FIELD}}, 'import_time'),
+        ({'top': {'import_time': 'pkg/a.py'}}, 'import_time'),
+        ({'top': {'session_unkeyable': _ABSENT_FIELD}}, 'session_unkeyable'),
+        ({'top': {'session_unkeyable': [3]}}, 'session_unkeyable'),
     ])
     def test_a_malformed_shard_is_refused_naming_its_file_and_field(self, tmp_path, shard, named):
-        options = {'shard_format': shard.get('shard_format', plugin.SHARD_FORMAT)}
+        options = {'shard_format': shard.get('shard_format', plugin.SHARD_FORMAT), 'top': shard.get('top')}
         path = _write_shard(tmp_path, 'main-1', shard.get('tests', [_shard_test()]), **options)
 
         with pytest.raises(recording.RecordingError) as raised:
@@ -182,6 +237,7 @@ def _observation(name: str = 'test_a', **changed: Any) -> recording.TestObservat
         'unkeyable': (),
         'repo_state': False,
         'outcome': 'passed',
+        'import_time': (),
     }
     return recording.TestObservation(**{**base, **changed})
 
@@ -222,6 +278,26 @@ class TestRecordModule:
 
         recorded = (await store.test_recordings('alpha'))[f'{_TEST_FILE}::test_a']
         assert recorded.inputs.reads == (_CODE, _DATA)
+
+    @pytest.mark.asyncio
+    async def test_its_import_time_is_the_import_set_less_its_covered_read_and_pinned_files(self, store, repo, tree):
+        imported = tuple(sorted({_CODE, 'alpha/src/alpha/b.py', 'conftest.py', _TEST_FILE, _DATA}))
+
+        await _record(store, repo, tree, _observation(import_time=imported))
+
+        recorded = (await store.test_recordings('alpha'))[f'{_TEST_FILE}::test_a']
+        assert recorded.inputs.import_time == ('alpha/src/alpha/b.py',)
+
+    @pytest.mark.asyncio
+    async def test_a_test_of_a_shard_with_a_session_unkeyable_entry_is_refused_unkeyable(self, store, repo, tree, tmp_path):
+        reason = 'import of untracked repository file pkg/u.py'
+        _write_shard(tmp_path / 'record', 'main-1', [_shard_test()], session_unkeyable=(reason,))
+
+        outcome = await _record(store, repo, tree, *recording.read_shards(tmp_path / 'record'))
+
+        (refused,) = outcome.refused
+        assert refused.kind is recording.RefusalKind.UNKEYABLE
+        assert reason in refused.reason
 
     @pytest.mark.asyncio
     async def test_it_carries_the_interpreter_and_uv_lock_it_ran_under(self, store, repo, tree):
@@ -420,7 +496,42 @@ class TestRoundTrip:
         assert after[f'{_T}1'] == before[f'{_T}1']
 
 
+_RC_PROBE = '''\
+import json, runpy, sys
+import coverage
+runpy.run_path(sys.argv[1])
+measured = coverage.Coverage.current()
+print(json.dumps(None if measured is None else {
+    'core': measured.get_option('run:core'), 'include': measured.get_option('run:include'),
+}))
+'''
+
+
+class TestCoverageRc:
+    def test_an_interpreter_started_under_the_rc_measures_the_tree_on_ctrace_into_the_data_dir(self, tmp_path):
+        tree, data_dir, cwd = tmp_path / 'tree', tmp_path / 'data', tmp_path / 'cwd'
+        for directory in (tree, cwd):
+            directory.mkdir()
+        (tree / 'mod.py').write_text('X = 1\n')
+        rc_path = tmp_path / 'coverage.rc'
+        rc_path.write_text(recording.coverage_rc(tree, data_dir))
+        env = {name: value for name, value in os.environ.items() if not name.startswith(('COVERAGE_', 'COV_CORE_'))}
+
+        done = subprocess.run(
+            [sys.executable, '-c', _RC_PROBE, str(tree / 'mod.py')], cwd=cwd,
+            env={**env, recording.COVERAGE_ENV: str(rc_path)}, capture_output=True, text=True, check=False,
+        )
+
+        assert done.returncode == 0, done.stderr
+        measured = json.loads(done.stdout.splitlines()[-1])
+        assert measured is not None, done.stdout + done.stderr
+        assert measured['core'] == 'ctrace'
+        assert any(pattern.startswith(str(tree)) for pattern in measured['include']), measured
+        assert list(data_dir.glob('.coverage*')), sorted(tmp_path.rglob('*'))
+        assert not list(cwd.glob('.coverage*'))
+
+
 class TestContract:
-    @pytest.mark.parametrize('name', ['RECORD_ENV', 'RECORD_DIR_ENV', 'SHARD_FORMAT'])
+    @pytest.mark.parametrize('name', ['RECORD_ENV', 'RECORD_DIR_ENV', 'SHARD_FORMAT', 'COVERAGE_ENV'])
     def test_the_recording_module_and_the_plugin_agree(self, name):
         assert getattr(recording, name) == getattr(plugin, name)

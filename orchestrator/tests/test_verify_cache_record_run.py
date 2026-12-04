@@ -78,7 +78,10 @@ def _shard_test(module: str, name: str = 'test_one', **changed: Any) -> dict[str
 
 
 def _shard(*tests: dict[str, Any]) -> str:
-    return json.dumps({'format': recording.SHARD_FORMAT, 'session_reads': [], 'tests': list(tests)})
+    return json.dumps({
+        'format': recording.SHARD_FORMAT, 'session_reads': [], 'import_time': [], 'session_unkeyable': [],
+        'tests': list(tests),
+    })
 
 
 class _Tree:
@@ -165,6 +168,9 @@ class TestRunRecord:
         for env in (alpha, beta):
             assert env[recording.RECORD_ENV] == '1'
             assert Path(env[recording.RECORD_DIR_ENV]).is_absolute()
+            rc_path = Path(env[recording.COVERAGE_ENV])
+            assert rc_path.is_file()
+            assert rc_path.is_relative_to(env[recording.RECORD_DIR_ENV])
             assert (env['DF_VERIFY_CACHE'], env['DF_VERIFY_ROLE']) == ('off', 'merge')
             assert 'PROJECT_ROOT' not in env
         assert alpha[recording.RECORD_DIR_ENV] != beta[recording.RECORD_DIR_ENV]
