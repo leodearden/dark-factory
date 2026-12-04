@@ -38,6 +38,10 @@ REPO_STATE_MARKER = 'repo_state'
 SHARD_FORMAT = 1
 REPO_ROOT = Path(__file__).resolve().parent
 
+#: The plugin's own environment contract, hidden from every test so its child
+#: processes neither record nor enforce; DF_VERIFY_ROLE is verify's, not ours.
+_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV)
+
 PLUGIN_NAME = 'df-verify-cache'
 _MARKER_LINE = (
     f'{REPO_STATE_MARKER}: the test reads state outside the tracked tree (home, data/, the network, '
@@ -243,11 +247,13 @@ class _VerifyCachePlugin:
         observation = self._observation = _ItemObservation()
         if self._recorder is not None:
             self._recorder.enter(item)
+        hidden = _hide_session_env()
         saved = _install_patches(self)
         try:
             return (yield)
         finally:
             _restore_patches(saved)
+            os.environ.update(hidden)
             self._observation = None
             if self._recorder is not None:
                 self._recorder.leave(item, observation)
@@ -615,6 +621,13 @@ def _restore_patches(saved: tuple[tuple[object, str, object], ...]) -> None:
             delattr(owner, attribute)
         else:
             setattr(owner, attribute, original)
+
+
+def _hide_session_env() -> dict[str, str]:
+    """Pop _SESSION_ONLY_ENV from os.environ, returning exactly what was set.
+    Modes were read at configure and xdist workers spawn before any item runs,
+    so nothing of the plugin reads these afterwards."""
+    return {name: os.environ.pop(name) for name in _SESSION_ONLY_ENV if name in os.environ}
 
 
 def _mode_reads(mode: object) -> bool:
