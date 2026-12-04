@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
 from orchestrator.reserve_slot_wait import SlotWait, SlotWaitOutcome, slot_wait_event_data
@@ -219,6 +220,7 @@ def _assert_none_ended(
         )
 
 
+@pytest.mark.timing(reason='the gate times a reserve wait on the real monotonic clock, so the hold is real seconds')
 async def record_reserve_waits(
     gate: UsageGate,
     store: RecordingCostStore,

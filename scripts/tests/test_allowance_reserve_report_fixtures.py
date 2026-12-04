@@ -21,6 +21,7 @@ from shared.project_layout import runs_db
 from shared.testing_reserve import RESERVE_ACCOUNT, cap_all_but_reserve
 
 
+@pytest.mark.timing(reason='the real stall of the worker it injects before the gate parks is the behaviour under test')
 def _stalls_on_first_resolution(work_class: WorkClass, stall_secs: float) -> Callable[[], WorkClass]:
     stalled = False
 
