@@ -107,6 +107,17 @@ _PRINTS_ITS_PID_AND_A_CHARACTER_CUT_SHORT_THEN_WAITS_ON_ITS_OWN_BEFORE_MAKING_IT
     "pathlib.Path(sys.argv[1]).touch()\n"
 )
 
+_SLEEPS_FOR_AN_HOUR = "import time\ntime.sleep(3600)\n"
+_WALL_LIMIT_S = 1.0
+_BUDGET_FAR_PAST_THE_WALL_LIMIT_S = 600.0
+
+
+def _children_of_this_process() -> set[int]:
+    """The pids of this process's children, an exited child unreaped included."""
+    return {
+        int(pid) for children in Path("/proc/self/task").glob("*/children") for pid in children.read_text().split()
+    }
+
 
 @dataclass
 class _ScriptedHost:
@@ -560,6 +571,25 @@ def test_a_run_whose_child_outspends_its_budget_is_killed_and_reports_what_it_wr
     assert f"pid {pid} on stderr\n{_A_CHARACTER_CUT_SHORT_ESCAPED}" in notes
     assert not outlived_its_wait.exists()
     assert not Path(f"/proc/{pid}").exists()
+
+
+@_on_the_host
+@pytest.mark.timing(reason="a run fails at the wall-clock limit its caller gives it")
+def test_a_run_whose_child_outlasts_its_wall_limit_is_killed_and_fails_at_that_limit() -> None:
+    """The child sleeps far longer than the run's wall limit. Its own time can
+    never exceed the wait's elapsed time, and its budget is far longer than that
+    limit, so only the wall limit can end the wait, unless this process stalls
+    for longer than the whole budget. A child still running, or exited and
+    unreaped, would still be among this process's children."""
+    args = [sys.executable, "-I", "-c", _SLEEPS_FOR_AN_HOUR]
+    children_before = _children_of_this_process()
+
+    with pytest.raises(WallLimitExceeded) as raised:
+        run_on_own_time(args, budget=_BUDGET_FAR_PAST_THE_WALL_LIMIT_S, wall_limit=_WALL_LIMIT_S)
+
+    assert raised.value.wall_limit == _WALL_LIMIT_S
+    assert shlex.join(args) in "\n".join(raised.value.__notes__)
+    assert _children_of_this_process() - children_before == set()
 
 
 @pytest.mark.parametrize(
