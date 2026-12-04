@@ -72,6 +72,7 @@ PURE_STDLIB_LEAVES = (
     'eval_lane',
     'git_async',
     'governed_exceptions',
+    'host_half',
     'locking',
     'mcp_envelope',
     'mcp_idempotency',
