@@ -14,9 +14,10 @@ slot, so it ends RELEASED naming the refused task's branch.  That is accepted:
 gc only reads records, and an ASSIGNED one only makes it preserve the lane.
 
 Driven through the public ``GitOps.acquire_warm_lane`` / ``create_worktree``
-against a real repo (:mod:`_warm_lane_acquire_repo`), whose seed script fails
-any seed that asserts a lane lock nobody holds.  The holder is a separate
-``flock(1)`` process, as gc is.
+against a real repo.  The holder is a separate ``flock(1)`` process, as gc is.
+The repo's seed script is ``CURRENT_LOCKING_SEED_SCRIPT``, which exits 3 when
+an asserted lane lock is not actually held, so every seeding acquire that
+succeeds here also proves its seed ran under a genuinely held lock.
 """
 from __future__ import annotations
 
@@ -28,12 +29,11 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from _seed_script_stubs import warm_pool_git_config
-from _warm_lane_acquire_repo import (
-    build_locking_seed_repo,
-    commit_file,
-    git,
-    orphan_branch_with_a_commit,
+from _seed_script_stubs import (
+    CURRENT_LOCKING_SEED_SCRIPT,
+    commit_seed_script,
+    make_seed_test_repo,
+    warm_pool_git_config,
 )
 from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
@@ -102,10 +102,26 @@ def foreign_lane_lock(lock_path: Path) -> Iterator[None]:
             child.stdout.close()
 
 
+async def _git(args: list[str], cwd: Path) -> str:
+    rc, out, err = await _run(['git', *args], cwd=cwd)
+    assert rc == 0, f'git {args} failed (rc={rc}): {err}'
+    return out.strip()
+
+
+async def _build_repo(tmp_path: Path) -> Path:
+    """A repo whose ``.task/`` and seeded ``target/`` are ignored, as in reify."""
+    repo = make_seed_test_repo(tmp_path)
+    (repo / '.gitignore').write_text('.task/\ntarget/\n')
+    await _git(['add', '.gitignore'], repo)
+    await _git(['commit', '-m', 'ignore .task'], repo)
+    await commit_seed_script(repo, CURRENT_LOCKING_SEED_SCRIPT)
+    return repo
+
+
 async def _scene(tmp_path: Path, *, pool_size: int = 1) -> tuple[GitOps, Path, str]:
-    repo = await build_locking_seed_repo(tmp_path, ignored=('.task/', 'target/'))
+    repo = await _build_repo(tmp_path)
     git_ops = GitOps(warm_pool_git_config(), repo, warm_lane_pool_size=pool_size)
-    return git_ops, repo, await git(['rev-parse', 'HEAD'], repo)
+    return git_ops, repo, await _git(['rev-parse', 'HEAD'], repo)
 
 
 def _pool(git_ops: GitOps) -> WarmLanePool:
@@ -121,7 +137,7 @@ async def _acquired(git_ops: GitOps, branch: str, start_ref: str) -> Path:
 
 async def _lane_snapshot(lane: Path) -> tuple[str, str | None]:
     """The lane's HEAD sha and the branch it is on (None when detached)."""
-    head = await git(['rev-parse', 'HEAD'], lane)
+    head = await _git(['rev-parse', 'HEAD'], lane)
     rc, ref, _ = await _run(['git', 'symbolic-ref', '-q', 'HEAD'], cwd=lane)
     return head, (ref.strip() if rc == 0 else None)
 
@@ -131,6 +147,21 @@ async def _branch_tip(repo: Path, branch: str) -> str | None:
         ['git', 'rev-parse', '--verify', '-q', f'refs/heads/{branch}'], cwd=repo,
     )
     return out.strip() if rc == 0 else None
+
+
+async def _commit_file(lane: Path, name: str, text: str) -> None:
+    (lane / name).write_text(text)
+    await _git(['add', name], lane)
+    await _git(['commit', '-m', f'{name} work'], lane)
+
+
+async def _orphan_branch_with_a_commit(
+    repo: Path, tmp_path: Path, start_ref: str, branch: str,
+) -> None:
+    scratch_worktree = tmp_path / f'scratch-{branch.replace("/", "-")}'
+    await _git(['worktree', 'add', '-b', branch, str(scratch_worktree), start_ref], repo)
+    await _commit_file(scratch_worktree, 'wip.txt', f'{branch} work\n')
+    await _git(['worktree', 'remove', '--force', str(scratch_worktree)], repo)
 
 
 def _record(git_ops: GitOps, lane: Path) -> tuple[RecordState, str | None, str | None]:
@@ -161,7 +192,7 @@ async def _stage_reattach_scene(
     (lane / '.task').mkdir(exist_ok=True)
     (lane / '.task' / 'occupant.txt').write_text('V\n')
     await git_ops.release_warm_lane(lane, 'V')
-    await orphan_branch_with_a_commit(repo, tmp_path, start_ref, 'task/B')
+    await _orphan_branch_with_a_commit(repo, tmp_path, start_ref, 'task/B')
     return lane
 
 
@@ -207,7 +238,7 @@ async def test_disk_backstop_reuse_refuses_a_held_lane_untouched(
     metadata = TaskArtifacts.meta_root_for(git_ops.worktree_base, lane.name) / 'metadata.json'
     metadata.parent.mkdir(parents=True, exist_ok=True)
     metadata.write_text(json.dumps({'task_id': 'D'}))
-    await commit_file(lane, 'd.txt', 'D work\n')
+    await _commit_file(lane, 'd.txt', 'D work\n')
     await git_ops.release_warm_lane(lane, 'D')
     before = await _lane_snapshot(lane)
     d_tip = await _branch_tip(repo, 'task/D')
@@ -234,7 +265,7 @@ async def test_reuse_refuses_a_held_lane_and_keeps_the_assignment(
 ) -> None:
     git_ops, repo, start_ref = await _scene(tmp_path)
     lane = await _acquired(git_ops, 'R', start_ref)
-    await commit_file(lane, 'r.txt', 'one\n')
+    await _commit_file(lane, 'r.txt', 'one\n')
     (lane / 'r.txt').write_text('two\n')
     before = await _lane_snapshot(lane)
 
@@ -244,7 +275,7 @@ async def test_reuse_refuses_a_held_lane_and_keeps_the_assignment(
     assert result is WarmLaneUnavailable.LANE_LOCK_CONTENDED
     assert before[1] == 'refs/heads/task/R'
     assert await _lane_snapshot(lane) == before
-    assert await git(['diff', '--name-only'], lane) == 'r.txt'
+    assert await _git(['diff', '--name-only'], lane) == 'r.txt'
     assert _pool(git_ops).assignment_for('R') == lane
     assert _record(git_ops, lane) == (RecordState.ASSIGNED, 'R', 'task/R')
 
@@ -395,7 +426,7 @@ async def test_an_unopenable_lane_lock_faults_a_reuse_hit_and_keeps_the_assignme
 ) -> None:
     git_ops, repo, start_ref = await _scene(tmp_path)
     lane = await _acquired(git_ops, 'R', start_ref)
-    await commit_file(lane, 'r.txt', 'one\n')
+    await _commit_file(lane, 'r.txt', 'one\n')
     (lane / 'r.txt').write_text('two\n')
     before = await _lane_snapshot(lane)
     _make_lane_lock_unopenable(lane)
@@ -404,5 +435,5 @@ async def test_an_unopenable_lane_lock_faults_a_reuse_hit_and_keeps_the_assignme
 
     assert result is WarmLaneUnavailable.FAULT
     assert await _lane_snapshot(lane) == before
-    assert await git(['diff', '--name-only'], lane) == 'r.txt'
+    assert await _git(['diff', '--name-only'], lane) == 'r.txt'
     assert _pool(git_ops).assignment_for('R') == lane
