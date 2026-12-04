@@ -8,10 +8,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
+from fused_memory.middleware.recurrence_mint import (
+    REMINT_SWEEP_INTERVAL_SECS,
+    run_remint_sweep_loop,
+)
 from fused_memory.server.tools import _checkpoint_overrides_db_if_exists
 from fused_memory.server.wal_status import CHECKPOINT_STATUS
 from fused_memory.services.mem0_write_retry import run_periodic_mem0_retry
@@ -20,6 +25,7 @@ from fused_memory.services.supersession_mark import mark_superseded_after_retry
 if TYPE_CHECKING:
     from shared.cost_store import CostStore
 
+    from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.services.consolidation_ops import MemoryUpdater
     from fused_memory.services.journal_growth_alarm import JournalGrowthAlarm
     from fused_memory.services.mem0_retry_backlog_alarm import Mem0RetryBacklogChecker
@@ -476,3 +482,28 @@ def start_mem0_retry_loop(memory_service: _Mem0WriteDurabilityService) -> asynci
         policy.backlog_check_interval_seconds,
     )
     return task
+
+
+def start_remint_sweep(
+    task_backend: TaskBackendProtocol | None,
+    remint: Callable[[str], Awaitable[object]],
+    project_roots: Iterable[str],
+) -> asyncio.Task[None] | None:
+    """Spawn the recurrence re-mint sweep (task 6572) and RETURN its handle for teardown.
+
+    The sweep repairs chains left done with no successor by a failed mint or a
+    crash between the done write and the mint. Without a task backend there
+    is no chain to repair, so nothing is spawned.
+    """
+    if task_backend is None:
+        logger.info('  Recurrence re-mint sweep: disabled (no task backend)')
+        return None
+    roots = tuple(project_roots)
+    logger.info(
+        '  Recurrence re-mint sweep: enabled (at startup, then every %.0fs, %d project root(s))',
+        REMINT_SWEEP_INTERVAL_SECS,
+        len(roots),
+    )
+    return asyncio.create_task(
+        run_remint_sweep_loop(remint, roots), name='recurrence_remint_sweep',
+    )

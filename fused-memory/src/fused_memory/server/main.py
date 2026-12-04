@@ -55,6 +55,7 @@ from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 1
     recover_mem0_intents_at_startup,
     start_loop_lag_monitor,
     start_mem0_retry_loop,
+    start_remint_sweep,
     thread_monitor_loop,
 )
 from fused_memory.server.boundary_guards import (  # noqa: E402  # debt: task 10130
@@ -74,7 +75,6 @@ if TYPE_CHECKING:
     from shared.usage_gate import UsageGate
     from shared.uuid_prefix_guard import PrefixResolver
 
-    from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.middleware.pack_ledger import PackLedger
     from fused_memory.middleware.pack_sweep import PackSweep, TaskRows
     from fused_memory.middleware.task_interceptor import TaskInterceptor
@@ -1151,7 +1151,7 @@ async def run_server():
         project_root=_primary_root or None,
     )
 
-    remint_sweep_task: asyncio.Task[None] | None = _start_remint_sweep(
+    remint_sweep_task: asyncio.Task[None] | None = start_remint_sweep(
         taskmaster,
         task_interceptor.remint_broken_recurrence_chains,
         _known_projects_map.values(),
@@ -1337,36 +1337,6 @@ async def run_server():
             curator_usage_gate=curator_usage_gate,
             recon_ledger=recon_ledger,
         )
-
-
-def _start_remint_sweep(
-    task_backend: TaskBackendProtocol | None,
-    remint: Callable[[str], Awaitable[object]],
-    project_roots: Iterable[str],
-) -> asyncio.Task[None] | None:
-    """Spawn the recurrence re-mint sweep (task 6572) and RETURN its handle for teardown.
-
-    The sweep repairs chains left done with no successor by a failed mint or a
-    crash between the done write and the mint. Without a task backend there
-    is no chain to repair, so nothing is spawned.
-    """
-    from fused_memory.middleware.recurrence_mint import (
-        REMINT_SWEEP_INTERVAL_SECS,
-        run_remint_sweep_loop,
-    )
-
-    if task_backend is None:
-        logger.info('  Recurrence re-mint sweep: disabled (no task backend)')
-        return None
-    roots = tuple(project_roots)
-    logger.info(
-        '  Recurrence re-mint sweep: enabled (at startup, then every %.0fs, %d project root(s))',
-        REMINT_SWEEP_INTERVAL_SECS,
-        len(roots),
-    )
-    return asyncio.create_task(
-        run_remint_sweep_loop(remint, roots), name='recurrence_remint_sweep',
-    )
 
 
 async def backfill_followup_holds_at_startup(
