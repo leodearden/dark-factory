@@ -1911,6 +1911,14 @@ of `scripts/sitting/preparation.py::to_json_payload`, where `item` is the `key` 
   an empty one.
 - Every option carries its `ramification`. Every item carries a recommendation with its evidence
   chain, or an explicit `no_lean` with its reason.
+- An option that rules a resolve records it as the option's `resolve`, `{"action":
+  <resume|restart|abandon|close_only>, "recut": <bool>}` (shape:
+  `scripts/sitting/preparation.py::to_json_payload`). "Restart and re-plan fresh from current main"
+  is `{"action": "restart", "recut": true}`. `record` refuses `recut` with any other action
+  (`escalation/src/escalation/models.py::recut_action_conflict`), refuses `park` (it leaves the
+  record open), and refuses a `resolve` on any item but an escalation, since a decision item acts
+  on no escalation. Never leave the action or `recut` only in the option's prose: apply reads the
+  field, not the words.
 - Put every escalation and task id you mention in `cites`, so the brief glosses it.
 - The item's briefing disposition decides whether it is recorded now, after investigation, or as a
   direct ask (see "Disposition before briefing (H1–H6)").
@@ -1965,6 +1973,9 @@ enter through `resolve-answers`, with `--source docket` or `--source terminal`.
    printed>`. It carries `resolution_class` and `ruled_by_human=True`
    (`scripts/sitting/payloads.py::resolve_issue_payload`): this is Leo's ruling, and the
    resolution text cites it. See "Classify and attribute every close" under "Resolving Escalations".
+   Its `action` and `recut` are the answered option's `resolve`, and `scripts/sitting/apply.py`
+   takes them from it. `--action N=ACTION` is only for an option that records none; it must match
+   one that does, or the apply is refused with nothing written.
 4. The `update_task` `x_ruling` payload. Say so when it discloses a value it supersedes.
 5. The pre-built close payload (`close-decision`, or `file-and-close-decision` for an L2 with no
    DecisionRecord), quoting the deciding evidence. `close-decision` requires `--project` and

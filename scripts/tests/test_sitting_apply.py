@@ -412,6 +412,85 @@ DECISION_STEPS = [('stamp_triage', 'skipped'), ('resolve_issue', 'skipped'), ('u
                   ('close_decision', 'ok'), ('add_memory', 'ok'), ('add_memory', 'ok')]
 
 
+class TestRuledResolveIntent:
+    """The answered option's recorded resolve intent, not a hand-typed --action, is what reaches the server."""
+
+    def _prepare_option_a(self, s: Sitting, capsys, resolve: dict) -> int:
+        key = s.key(s.alpha.queue_dir, 'esc-100-1')
+        prep = prep_mod.load(s.preparation).entries[key]
+        payload = prep_mod.to_json_payload(prep)
+        payload['options'][0]['resolve'] = resolve
+        payload['prepared_at'] = s.now.isoformat()
+        prep_mod.record(s.preparation, [payload])
+        assert prepare_sitting.main(['brief', *s.stores(), '--ledger', str(s.ledger)]) == 0
+        capsys.readouterr()
+        return s.number(s.alpha.queue_dir, 'esc-100-1')
+
+    @staticmethod
+    def _recording_connect(opened: list[str]):
+        @contextlib.contextmanager
+        def connect(port: QueuePort):
+            opened.append(port.queue_dir)
+            with mod.coordinator_session(port) as session:
+                yield session
+        return connect
+
+    def _assert_restart_recut_applied(self, s: Sitting, report: mod.ApplyReport, fused: RecordingToolCaller) -> None:
+        assert report.exit_code == 0, (report.messages, report.json_rows())
+        record = _record(s.alpha, 'esc-100-1')
+        assert (record.resolution_action, record.recut) == ('restart', True)
+        assert record.resolved_by == COORDINATOR_IDENTITY
+        (update,) = [args for name, args in fused.calls if name == 'update_task']
+        assert update['metadata'][payloads.X_RULING_KEY]['action'] == 'restart'
+
+    def _assert_refused_before_any_call(self, s: Sitting, report: mod.ApplyReport, before: dict,
+                                        fused: RecordingToolCaller, opened: list[str]) -> None:
+        assert report.exit_code == mod.EXIT_CONFIG
+        assert _snapshot(s) == before
+        assert fused.calls == []
+        assert opened == []
+
+    def test_a_prepared_restart_with_recut_option_applies_as_restart_recut(self, sitting, capsys):
+        s = sitting
+        alpha_n = self._prepare_option_a(s, capsys, {'action': 'restart', 'recut': True})
+        fused = _fused()
+
+        report = s.apply([s.answer(alpha_n, 'A')], {}, fused=fused)
+
+        self._assert_restart_recut_applied(s, report, fused)
+
+    def test_a_matching_action_flag_is_accepted_and_the_option_supplies_recut(self, sitting, capsys):
+        s = sitting
+        alpha_n = self._prepare_option_a(s, capsys, {'action': 'restart', 'recut': True})
+        fused = _fused()
+
+        report = s.apply([s.answer(alpha_n, 'A')], {str(alpha_n): 'restart'}, fused=fused)
+
+        self._assert_restart_recut_applied(s, report, fused)
+
+    def test_an_action_flag_contradicting_the_ruled_option_is_refused_before_any_call(self, sitting, capsys):
+        s = sitting
+        alpha_n = self._prepare_option_a(s, capsys, {'action': 'restart', 'recut': True})
+        before, fused, opened = _snapshot(s), _fused(), []
+
+        report = s.apply([s.answer(alpha_n, 'A')], {str(alpha_n): 'resume'}, fused=fused,
+                         connect=self._recording_connect(opened))
+
+        self._assert_refused_before_any_call(s, report, before, fused, opened)
+        assert any(str(alpha_n) in message and 'option A' in message and 'restart' in message
+                   and 'recut' in message for message in report.messages), report.messages
+
+    def test_an_option_without_a_recorded_intent_still_needs_its_action_flag(self, sitting):
+        s = sitting
+        alpha_n = s.number(s.alpha.queue_dir, 'esc-100-1')
+        before, fused, opened = _snapshot(s), _fused(), []
+
+        report = s.apply([s.answer(alpha_n, 'A')], {}, fused=fused, connect=self._recording_connect(opened))
+
+        self._assert_refused_before_any_call(s, report, before, fused, opened)
+        assert any(f'--action {alpha_n}=ACTION' in message for message in report.messages), report.messages
+
+
 class TestDecisionItems:
     """A decision item acts on no escalation, even one its DecisionRecord links to; it closes only its record."""
 
@@ -526,6 +605,22 @@ class TestPreflightRefusals:
         assert refused['number'] == alpha_n
         assert refused['refusal']['code'] == 'not_pending'
         assert refused['refusal']['status'] == 'dismissed'
+        assert _snapshot(s) == before
+        assert fused.calls == []
+
+    def test_a_record_gone_since_the_brief_needs_no_action_to_be_refused_by_its_cause(self, sitting):
+        s = sitting
+        alpha_n = s.number(s.alpha.queue_dir, 'esc-100-1')
+        _rewrite(s.alpha, 'esc-100-1', status='dismissed', resolved_by=EXECUTOR_IDENTITY,
+                 resolved_at=(s.now - timedelta(minutes=1)).isoformat(), resolution='closed by the executor')
+        before = _snapshot(s)
+        fused = _fused()
+
+        report = s.apply([s.answer(alpha_n, 'A')], {}, fused=fused)
+
+        assert report.exit_code == mod.EXIT_REFUSED, report.messages
+        (refused,) = [row for row in report.json_rows() if row.get('refusal')]
+        assert (refused['number'], refused['refusal']['code']) == (alpha_n, 'not_pending')
         assert _snapshot(s) == before
         assert fused.calls == []
 
