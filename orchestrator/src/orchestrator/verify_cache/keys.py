@@ -243,6 +243,12 @@ def test_unit_key(
     )
 
 
+async def read_import_prints(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, str | None]:
+    """{path: import print} for each of *paths* in tree oid *tree*, None where absent."""
+    contents = await tree_objects.blob_bytes(repo, tree, paths)
+    return {path: None if source is None else import_print(source) for path, source in contents.items()}
+
+
 def import_print(source: bytes) -> str:
     """What a module's import executes, so an edit to code that runs only when
     called does not move it: sha256 of the module's AST with every undecorated

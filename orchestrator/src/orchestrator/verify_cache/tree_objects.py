@@ -3,7 +3,10 @@ working copy (INV-3)."""
 
 from __future__ import annotations
 
+import asyncio
+import os
 import re
+import subprocess
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -13,6 +16,7 @@ GIT_READ_TIMEOUT_SECS = 60.0
 
 _STDERR_TAIL_CHARS = 500
 _OBJECT_LINE = re.compile(r'([0-9a-f]{40}|[0-9a-f]{64}) (blob|tree|commit)')
+_BLOB_HEADER = re.compile(rb'(?:[0-9a-f]{40}|[0-9a-f]{64}) blob (\d+)')
 
 
 class TreeReadError(RuntimeError):
@@ -69,6 +73,56 @@ async def blob_text(repo: Path, tree: str, path: str) -> str | None:
     if (await object_ids(repo, tree, [path]))[path] is None:
         return None
     return await _git(repo, ['cat-file', 'blob', f'{tree}:{path}'])
+
+
+async def blob_bytes(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, bytes | None]:
+    """{path: exact bytes} for each of *paths* in *tree*, None where the path
+    is absent: one ``--batch-check`` for presence, then one ``git cat-file
+    --batch`` over the present paths whatever their count."""
+    present = [path for path, oid in (await object_ids(repo, tree, paths)).items() if oid is not None]
+    contents = await asyncio.to_thread(_cat_file_batch, repo, tree, present) if present else {}
+    return {path: contents.get(path) for path in dict.fromkeys(paths)}
+
+
+def _cat_file_batch(repo: Path, tree: str, paths: Sequence[str]) -> dict[str, bytes]:
+    """Each present *paths* blob's raw bytes, never decoded or stripped as
+    ``run_git``'s stdout is; blocking, so callers offload it."""
+    argv = ['git', 'cat-file', '--batch']
+    try:
+        done = subprocess.run(
+            argv, cwd=repo, input=b''.join(f'{tree}:{path}\n'.encode() for path in paths),
+            env={**os.environ, 'LC_ALL': 'C', 'LANG': 'C'}, capture_output=True,
+            timeout=GIT_READ_TIMEOUT_SECS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise TreeReadError(f'{" ".join(argv)} could not run in {repo}: {exc}') from exc
+    if done.returncode != 0:
+        stderr = done.stderr.decode(errors='replace')[-_STDERR_TAIL_CHARS:]
+        raise TreeReadError(f'{" ".join(argv)} failed in {repo} (rc={done.returncode}): {stderr}')
+    return _batch_blobs(tree, paths, done.stdout)
+
+
+def _batch_blobs(tree: str, paths: Sequence[str], answer: bytes) -> dict[str, bytes]:
+    """Split a ``--batch`` answer, one ``<oid> blob <size>\\n<bytes>\\n`` record
+    per path, by each record's byte size."""
+    blobs = {}
+    offset = 0
+    for path in paths:
+        header_end = answer.find(b'\n', offset)
+        header = _BLOB_HEADER.fullmatch(answer, offset, header_end) if header_end >= 0 else None
+        if header is None:
+            raise TreeReadError(
+                f'git cat-file --batch answered {answer[offset:offset + 120]!r} for {path!r} in {tree}, not a blob',
+            )
+        start = header_end + 1
+        end = start + int(header.group(1))
+        if answer[end:end + 1] != b'\n':
+            raise TreeReadError(f'git cat-file --batch answered a short record for {path!r} in {tree}')
+        blobs[path] = answer[start:end]
+        offset = end + 1
+    if offset != len(answer):
+        raise TreeReadError(f'git cat-file --batch answered {len(answer) - offset} bytes past its last path in {tree}')
+    return blobs
 
 
 def _object_id(tree: str, path: str, line: str) -> str | None:
