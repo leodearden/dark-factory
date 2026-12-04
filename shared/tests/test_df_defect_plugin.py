@@ -7,10 +7,12 @@ contract is the files it writes and the markers it registers. Each child
 inherits no ``PYTEST_*`` setting but the private temp root verify gives each leg
 (orchestrator/src/orchestrator/pytest_temp_root.py), runs with plugin autoload
 off and loads only the plugin and xdist, so no other plugin in this venv runs in
-it; TestNoInstalledPluginButXdistLoads holds that. The module fixtures run each
-fixture-project child only when a test first asks for it, so a test's timeout
-window pays only for the children it reads;
-TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor holds that.
+it; TestNoInstalledPluginButXdistLoads holds that. The module fixtures hand out
+runs from _project_a_runs and _outcome_runs, which spawn a fixture-project child
+only when a test first asks for it, so a test's timeout window pays only for the
+children it reads. TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor holds the
+builders to that: building spawns nothing, the first ask spawns only the child
+asked for, and a run that raised is not remembered.
 
 Decision 19 also requires the plugin to load in a target that has no ``shared``
 installed. The interpreter running these cases DOES have it, so every run puts a
@@ -518,9 +520,12 @@ class TestOutcomeRecorder:
         assert recorded == {outcome.value for outcome in SideOutcome} - {SideOutcome.NOT_COLLECTED.value}
 
 
-def _recording_spawn(spawned: list[tuple[str, ...]]) -> _Spawn:
+_SpawnCall = tuple[Path, tuple[str, ...]]
+
+
+def _recording_spawn(spawned: list[_SpawnCall]) -> _Spawn:
     def spawn(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
-        spawned.append(args)
+        spawned.append((project, args))
         return subprocess.CompletedProcess(list(args), 0, '', '')
 
     return spawn
@@ -528,33 +533,40 @@ def _recording_spawn(spawned: list[tuple[str, ...]]) -> _Spawn:
 
 class TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor:
     def test_project_a_spawns_only_the_child_of_the_label_asked_for(self, tmp_path, tmp_path_factory):
-        spawned: list[tuple[str, ...]] = []
+        spawned: list[_SpawnCall] = []
         runs = _project_a_runs(tmp_path, tmp_path_factory, spawn=_recording_spawn(spawned))
         assert spawned == []
 
         serial = runs('serial')
         assert runs('serial') is serial
-        (serial_args,) = spawned
+        ((serial_project, serial_args),) = spawned
+        assert serial_project == tmp_path
         assert '--strict-markers' in serial_args
         assert len([arg for arg in serial_args if arg.startswith('--junitxml=')]) == 1
         assert '-n' not in serial_args
 
         runs('xdist')
         assert len(spawned) == 2
-        assert spawned[1][-2:] == ('-n', '2')
+        xdist_project, xdist_args = spawned[1]
+        assert xdist_project == tmp_path
+        assert xdist_args[-2:] == ('-n', '2')
 
         runs('serial')
         runs('xdist')
         assert len(spawned) == 2
 
     def test_outcome_runs_spawn_only_the_child_of_the_project_and_label_asked_for(self, tmp_path, tmp_path_factory):
-        spawned: list[tuple[str, ...]] = []
-        projects = {'B': (tmp_path, ()), 'C': (tmp_path, ('--continue-on-collection-errors',))}
+        spawned: list[_SpawnCall] = []
+        projects = {
+            'B': (tmp_path / 'b', ()),
+            'C': (tmp_path / 'c', ('--continue-on-collection-errors',)),
+        }
         runs = _outcome_runs(projects, tmp_path_factory, spawn=_recording_spawn(spawned))
         assert spawned == []
 
         _, path = runs('C', 'serial')
-        (c_serial_args,) = spawned
+        ((c_serial_project, c_serial_args),) = spawned
+        assert c_serial_project == tmp_path / 'c'
         assert len([arg for arg in c_serial_args if arg.startswith('--df-defect-outcomes=')]) == 1
         assert '--continue-on-collection-errors' in c_serial_args
         assert '-n' not in c_serial_args
@@ -564,19 +576,18 @@ class TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor:
         for name, label in pairs * 2:
             runs(name, label)
         assert len(spawned) == 4
+        name_of = {project: name for name, (project, _) in projects.items()}
         spawned_pairs = {
-            (
-                'C' if '--continue-on-collection-errors' in args else 'B',
-                'xdist' if args[-2:] == ('-n', '2') else 'serial',
-            )
-            for args in spawned
+            (name_of[project], 'xdist' if args[-2:] == ('-n', '2') else 'serial') for project, args in spawned
         }
         assert spawned_pairs == set(pairs)
-        assert sum('-n' in args for args in spawned) == 2
+        assert sum('-n' in args for _, args in spawned) == 2
+        for project, args in spawned:
+            assert ('--continue-on-collection-errors' in args) == (name_of[project] == 'C')
 
     def test_a_run_that_raised_is_spawned_again_by_the_next_ask(self, tmp_path, tmp_path_factory):
         """A failure belongs to the test window it happened in, so it is never re-raised into a later test."""
-        spawned: list[tuple[str, ...]] = []
+        spawned: list[_SpawnCall] = []
         record = _recording_spawn(spawned)
         pending_failures = [TimeoutError('the first window ran out')]
 
