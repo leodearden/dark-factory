@@ -36,6 +36,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 import df_pytest_isolation
 import pytest
@@ -200,10 +201,18 @@ def _nested_basetemp(root: Path) -> Path:
     return root.with_name(f'{root.name}.basetemp')
 
 
+class _NestedSession(NamedTuple):
+    during: dict[str, str | None]
+    after: dict[str, str | None]
+    basetemp: Path
+
+
 def _nested_session_env(
     tmp_path: Path, name: str, start_env: dict[str, str | None],
-) -> tuple[dict[str, str | None], dict[str, str | None]]:
+) -> _NestedSession:
     """Run a throwaway session under *start_env*; return its during/after env.
+
+    Also returns the private basetemp the session was handed.
 
     The copied ``df_pytest_isolation.py`` sits at the tmp tree's root, so the
     guard's ``Path(__file__).resolve().parent`` resolves THERE and the protected
@@ -230,8 +239,9 @@ def _nested_session_env(
         else:
             env[var] = value
 
+    basetemp = _nested_basetemp(root)
     result = run_on_own_time(
-        [sys.executable, '_driver.py', str(_nested_basetemp(root))],
+        [sys.executable, '_driver.py', str(basetemp)],
         budget=_NESTED_SESSION_BUDGET_S, cwd=root, env=env,
     )
 
@@ -239,9 +249,10 @@ def _nested_session_env(
         'the nested session did not pass, so it proves nothing about the '
         f'restore.\nstdout={result.stdout!r}\nstderr={result.stderr!r}'
     )
-    return (
-        json.loads((root / _DURING_NAME).read_text()),
-        json.loads((root / _AFTER_NAME).read_text()),
+    return _NestedSession(
+        during=json.loads((root / _DURING_NAME).read_text()),
+        after=json.loads((root / _AFTER_NAME).read_text()),
+        basetemp=basetemp,
     )
 
 
@@ -255,7 +266,7 @@ def test_teardown_restores_an_absent_var_to_absent_not_to_empty(tmp_path: Path) 
     process believes it is redirected. That is the silently-green shape the
     whole deploy-clock defence is built to avoid.
     """
-    during, after = _nested_session_env(
+    during, after, _ = _nested_session_env(
         tmp_path, 'absent', dict.fromkeys(_PROTECTED_ENV_VARS, None),
     )
 
@@ -285,7 +296,7 @@ def test_teardown_restores_a_preset_var_to_its_exact_prior_value(tmp_path: Path)
         var: str(tmp_path / f'preset-{var}.json') for var in _PROTECTED_ENV_VARS
     }
 
-    during, after = _nested_session_env(tmp_path, 'preset', dict(presets))
+    during, after, _ = _nested_session_env(tmp_path, 'preset', dict(presets))
 
     for var, preset in presets.items():
         assert during[var] != preset, (
@@ -308,7 +319,7 @@ def test_the_nested_session_leaves_the_temp_root_it_inherits_untouched(
     inherited = tmp_path / 'inherited-temp-root'
     inherited.mkdir()
 
-    during, _ = _nested_session_env(
+    session = _nested_session_env(
         tmp_path, 'private', {'PYTEST_DEBUG_TEMPROOT': str(inherited)},
     )
 
@@ -317,14 +328,12 @@ def test_the_nested_session_leaves_the_temp_root_it_inherits_untouched(
         'inherited. A nested session that resolves its basetemp in that root '
         "registers pytest's exit-time cleanup_numbered_dir over it. In a verify "
         'or offline-lane leg, that root is shared by every nested session of the '
-        'suite, so the driver deletes their dead dirs on its own-time budget '
-        'after its test has passed: offline-lane passes 20261204T015327-e4be30 '
-        "and 20261204T065210-2ebd03 printed '1 passed' and then exceeded 50 s "
-        'of own time.'
+        'suite, so the driver would delete their dead dirs on its own-time '
+        'budget after its test has passed.'
     )
-    basetemp = _nested_basetemp(tmp_path / 'private').resolve()
+    basetemp = session.basetemp.resolve()
     for var in _PROTECTED_ENV_VARS:
-        value = during[var]
+        value = session.during[var]
         assert value is not None and Path(value).resolve().is_relative_to(basetemp), (
             f'{var} was {value!r} inside the nested session, not under its '
             f'private basetemp {basetemp}. This is what keeps the empty-root '
