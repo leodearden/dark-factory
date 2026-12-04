@@ -2428,8 +2428,7 @@ class TaskInterceptor:
 
         Each failed seed, and a pass that could not read *project_root*, is logged and escalated
         in *project_root*'s queue like a failed trigger promotion, naming the seed or the root; the
-        next pass retries. Another known root's unreadable store is escalated by that root's own
-        pass, not this one.
+        next pass retries.
         """
         tm = await self._ensure_taskmaster()
         swept = await self._run_promotion(

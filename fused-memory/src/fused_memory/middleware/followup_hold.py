@@ -1153,12 +1153,14 @@ async def repromote(
         if root == project_root:
             continue
         try:
-            external |= _external_seeds(root, await _active_rows(tm, root), project_id, held)
+            rows = await _active_rows(tm, root)
         except Exception as exc:
             logger.warning(
                 'followup_hold: the repromote pass over %s skipped the external seeds of %s, '
                 'whose store could not be read: %s: %s', project_root, root, type(exc).__name__, exc,
             )
+            continue
+        external |= _external_seeds(root, rows, project_id, held)
     sweep_emit = _without_deferrals(emit)
     seeds: list[tuple[int, Callable[[], Awaitable[tuple[int, ...]]]]] = [
         *(
