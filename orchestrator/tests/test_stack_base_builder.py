@@ -15,6 +15,7 @@ Fixture shape (``queued`` fixture):
 from __future__ import annotations
 
 import math
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,11 +61,11 @@ class Queued:
 
 
 async def _add_task(
-    root: Path, worktrees: Path, task: str, writes: dict[str, str],
+    root: Path, worktrees: Path, task: str, writes: dict[str, str], *, start: str = 'main',
 ) -> tuple[Path, str]:
-    """A worktree on a new branch task/<task> at main, with one commit of *writes*."""
+    """A worktree on a new branch task/<task> at *start*, with one commit of *writes*."""
     wt = worktrees / task
-    await git(root, 'worktree', 'add', '-b', f'task/{task}', str(wt), 'main')
+    await git(root, 'worktree', 'add', '-b', f'task/{task}', str(wt), start)
     return wt, await commit_files(wt, writes, f'task {task}: own work')
 
 
@@ -128,6 +129,25 @@ async def _tree_files(root: Path, commit: str) -> set[str]:
     return set((await git(root, 'ls-tree', '-r', '--name-only', commit)).split())
 
 
+async def _tree(root: Path, commit: str) -> str:
+    return await rev_parse(root, f'{commit}^{{tree}}')
+
+
+def _runner_pausing_after_a_base_ref(then: Callable[[], Awaitable[None]]) -> GitRunner:
+    """:func:`_run`, except that once a ledger ``base`` ref has been created it
+    awaits *then* before answering, so *then* runs between that create and the
+    edge creates that follow it."""
+
+    async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        answer = await _run(cmd, cwd=cwd)
+        ref = ''.join(cmd[2:3])
+        if cmd[1:2] == ['update-ref'] and ref.startswith(EDGES_NAMESPACE) and ref.endswith('/base'):
+            await then()
+        return answer
+
+    return run
+
+
 @pytest.mark.asyncio
 class TestBuildBase:
     async def test_four_tips_are_built_into_a_base_without_touching_a_worktree(
@@ -160,6 +180,78 @@ class TestBuildBase:
         read = await StackBaseLedger(queued.root, _run).edges_of(built.commit)
         assert read.names(built.edges)
 
+    async def test_a_tip_that_is_main_still_gets_its_own_commit(self, tmp_path: Path) -> None:
+        scene = await build_queued(tmp_path, {})
+        main = await rev_parse(scene.root, 'main')
+        tip = BaseTip(BaseEdge('5', main, EdgeKind.LOCK), 1.0)
+
+        built = await build_base(_run, scene.root, main='main', tips=[tip])
+
+        assert isinstance(built, BuiltBase)
+        assert built.commit != main
+        assert await rev_parse(scene.root, f'{built.commit}^1') == main
+        assert await _tree(scene.root, built.commit) == await _tree(scene.root, main)
+
+    async def test_a_tip_already_merged_into_main_still_gets_its_own_commit(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await build_queued(tmp_path, {'6': {'s6.txt': 's6\n'}})
+        await git(scene.root, 'merge', '--no-ff', '-m', 'land task 6', 'task/6')
+        main = await rev_parse(scene.root, 'main')
+
+        built = await build_base(
+            _run, scene.root, main='main', tips=[scene.tip('6', EdgeKind.DEPENDENCY, 1.0)],
+        )
+
+        assert isinstance(built, BuiltBase)
+        assert built.commit != main
+        assert await _merged_tips(built.commit, main, scene.root, steps=1) == [scene.tips['6']]
+        assert await _tree(scene.root, built.commit) == await _tree(scene.root, main)
+
+    @pytest.mark.parametrize('dependent_first', [False, True])
+    async def test_a_tip_whose_history_holds_an_earlier_tip_merges_cleanly(
+        self, tmp_path: Path, dependent_first: bool,
+    ) -> None:
+        scene = await build_queued(tmp_path, {'40': {'a.txt': 'a\n'}})
+        _, dependent_tip = await _add_task(
+            scene.root, tmp_path / 'worktrees', '41', {'b.txt': 'b\n'}, start=scene.tips['40'],
+        )
+        earlier = scene.tip('40', EdgeKind.LOCK, 2.0 if dependent_first else 1.0)
+        dependent = BaseTip(BaseEdge('41', dependent_tip, EdgeKind.DEPENDENCY), 1.5)
+        main = await rev_parse(scene.root, 'main')
+
+        built = await build_base(_run, scene.root, main='main', tips=[earlier, dependent])
+
+        assert isinstance(built, BuiltBase)
+        in_order = [dependent, earlier] if dependent_first else [earlier, dependent]
+        assert list(built.tips) == in_order
+        assert await _merged_tips(built.commit, main, scene.root, steps=2) == [
+            tip.edge.tip for tip in in_order
+        ]
+        assert await _tree_files(scene.root, built.commit) == {'base.txt', 'a.txt', 'b.txt'}
+
+    async def test_two_builds_of_the_same_tips_at_the_same_instant_make_two_bases(
+        self, queued: Queued, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv('GIT_AUTHOR_DATE', '1700000000 +0000')
+        monkeypatch.setenv('GIT_COMMITTER_DATE', '1700000000 +0000')
+        tips = [queued.tip('3', EdgeKind.LOCK, 1.0), queued.tip('10', EdgeKind.DEPENDENCY, 2.0)]
+        concurrent: list[BuiltBase | BaseRefusal] = []
+
+        async def build_the_same_tips() -> None:
+            concurrent.append(await build_base(_run, queued.root, main='main', tips=tips))
+
+        built = await build_base(
+            _runner_pausing_after_a_base_ref(build_the_same_tips),
+            queued.root, main='main', tips=tips,
+        )
+
+        assert isinstance(built, BuiltBase)
+        [other] = concurrent
+        assert isinstance(other, BuiltBase)
+        assert other.commit != built.commit
+        assert await _tree(queued.root, other.commit) == await _tree(queued.root, built.commit)
+
 
 # ---------------------------------------------------------------------------
 # Refusals
@@ -170,11 +262,12 @@ MAIN_WITH_SHARED = {'base.txt': 'base\n', SHARED: 'one line\n'}
 MISSING_SHA = ('0123456789abcdef' * 3)[:40]
 
 
-def _runner_refusing(subcommand: str) -> GitRunner:
-    """:func:`_run`, except that every ``git <subcommand>`` answers rc 128."""
+def _runner_refusing(subcommand: str, *, ref_suffix: str = '') -> GitRunner:
+    """:func:`_run`, except that ``git <subcommand>`` answers rc 128; given
+    *ref_suffix*, only when its first argument ends in it."""
 
     async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-        if cmd[1:2] == [subcommand]:
+        if cmd[1:2] == [subcommand] and ''.join(cmd[2:3]).endswith(ref_suffix):
             return 128, '', 'fatal: injected failure'
         return await _run(cmd, cwd=cwd)
 
@@ -264,6 +357,20 @@ class TestBuildBaseRefuses:
         assert refusal.failed_tip is None
         assert 'absent' in refusal.detail
 
+    async def test_edges_written_only_in_part_refuse_the_base(self, queued: Queued) -> None:
+        tips = [queued.tip('3', EdgeKind.LOCK, 1.0), queued.tip('9', EdgeKind.DEPENDENCY, 2.0)]
+
+        refusal = await build_base(
+            _runner_refusing('update-ref', ref_suffix='/edges/lock/3'),
+            queued.root, main='main', tips=tips,
+        )
+
+        assert isinstance(refusal, BaseRefusal)
+        assert refusal.reason is BaseRefusalReason.EDGES_UNRECORDED
+        assert refusal.tips == tuple(tips)
+        assert 'recorded' in refusal.detail
+        assert 'dependency 9' in refusal.detail
+
     async def test_no_tips_is_a_caller_error(self, queued: Queued) -> None:
         with pytest.raises(ValueError):
             await build_base(_run, queued.root, main='main', tips=[])
@@ -284,6 +391,42 @@ class TestBaseTip:
             BaseTip(BaseEdge('3', 'a' * 40, EdgeKind.LOCK), when)
 
         assert repr(when) in str(raised.value)
+
+
+class TestBuiltBase:
+    TIPS = (BaseTip(BaseEdge('3', 'b' * 40, EdgeKind.LOCK), 1.0),)
+
+    @pytest.mark.parametrize('commit', ['abc123', 'main', 'A' * 40, ''])
+    def test_a_commit_that_is_not_a_full_sha_is_rejected(self, commit: str) -> None:
+        with pytest.raises(ValueError) as raised:
+            BuiltBase(commit, 'c' * 40, self.TIPS)
+
+        assert repr(commit) in str(raised.value)
+
+    @pytest.mark.parametrize('main', ['abc123', 'main', 'A' * 40, ''])
+    def test_a_main_that_is_not_a_full_sha_is_rejected(self, main: str) -> None:
+        with pytest.raises(ValueError) as raised:
+            BuiltBase('a' * 40, main, self.TIPS)
+
+        assert repr(main) in str(raised.value)
+
+    def test_needs_tips(self) -> None:
+        with pytest.raises(ValueError):
+            BuiltBase('a' * 40, 'c' * 40, ())
+
+    def test_holds_one_tip_per_task(self) -> None:
+        again = BaseTip(BaseEdge('3', 'd' * 40, EdgeKind.DEPENDENCY), 2.0)
+
+        with pytest.raises(ValueError) as raised:
+            BuiltBase('a' * 40, 'c' * 40, (*self.TIPS, again))
+
+        assert "'3'" in str(raised.value)
+
+    def test_a_base_that_is_main_is_rejected(self) -> None:
+        with pytest.raises(ValueError) as raised:
+            BuiltBase('c' * 40, 'c' * 40, self.TIPS)
+
+        assert 'c' * 40 in str(raised.value)
 
 
 class TestBaseRefusal:

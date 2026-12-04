@@ -7,8 +7,10 @@ merge order (first-enqueue time, then THE id tie-break): the first parent is
 the base so far, the second the tip.  git computes each merge base from real
 commits, so a tip whose history already holds an earlier tip merges
 correctly.  A tip already contained still gets its commit, so the base is
-never main.  Only objects and the ledger's edge refs are written: the builder
-takes no worktree, so it cannot touch one.
+never main.  Each build stamps its commits with an id of its own, so two
+builds of the same tips in the same second never share a base, nor race to
+write its edges.  Only objects and the ledger's edge refs are written: the
+builder takes no worktree, so it cannot touch one.
 
 A base that cannot be built is a :class:`BaseRefusal` whose reason is
 structured, so a caller can tell content (tips that do not merge) from a git
@@ -24,6 +26,7 @@ imports it.  The git runner is injected, as
 from __future__ import annotations
 
 import math
+import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -36,6 +39,7 @@ from orchestrator.branch_stack import (
     TreeMergeOutcome,
     merge_in_object_store,
     one_edge_per_task,
+    require_full_sha,
 )
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.ref_ledger import GitRunner
@@ -57,11 +61,19 @@ class BaseTip:
 
 @dataclass(frozen=True)
 class BuiltBase:
-    """The base *commit* built on *main* from *tips*, in merge order."""
+    """The base *commit* built on *main* from *tips*, in merge order: never main
+    itself, and one tip per task."""
 
     commit: str
     main: str
     tips: tuple[BaseTip, ...]
+
+    def __post_init__(self) -> None:
+        require_full_sha(self.commit, 'a built base commit')
+        require_full_sha(self.main, 'the main a base was built on')
+        one_edge_per_task(tip.edge for tip in self.tips)
+        if self.commit == self.main:
+            raise ValueError(f'a built base cannot be main itself, got {self.commit} for both')
 
     @property
     def edges(self) -> frozenset[BaseEdge]:
@@ -142,8 +154,9 @@ async def build_base(
             detail=f'main {main!r} does not resolve: {err.strip() or f"exit {rc}"}',
         )
     main_sha = base = out.strip()
+    build_id = uuid.uuid4().hex
     for tip in ordered:
-        merged = await _merge_tip(run, repo_root, base, tip, refusals)
+        merged = await _merge_tip(run, repo_root, base, tip, refusals, build_id=build_id)
         if isinstance(merged, BaseRefusal):
             return merged
         base = merged
@@ -156,9 +169,11 @@ async def build_base(
 
 
 async def _merge_tip(
-    run: GitRunner, repo_root: Path, base: str, tip: BaseTip, refusals: _Refusals,
+    run: GitRunner, repo_root: Path, base: str, tip: BaseTip, refusals: _Refusals, *,
+    build_id: str,
 ) -> str | BaseRefusal:
-    """The merge commit of *tip* onto *base*, or the refusal that stops the build."""
+    """The merge commit of *tip* onto *base*, stamped with *build_id*, or the
+    refusal that stops the build."""
     edge = tip.edge
     merged = await merge_in_object_store(run, repo_root, ours=base, theirs=edge.tip)
     if merged.outcome is TreeMergeOutcome.CONFLICT:
@@ -174,7 +189,10 @@ async def _merge_tip(
         )
     message = f'Early-start base: merge task {edge.task} ({edge.kind}) at {edge.tip[:12]}'
     rc, out, err = await run(
-        ['git', 'commit-tree', merged.tree, '-p', base, '-p', edge.tip, '-m', message],
+        [
+            'git', 'commit-tree', merged.tree, '-p', base, '-p', edge.tip,
+            '-m', message, '-m', f'Base-build: {build_id}',
+        ],
         cwd=repo_root,
     )
     if rc != 0:
