@@ -194,11 +194,12 @@ class TestTreeObjects:
     async def test_listings_and_modes_name_tree_root_paths_whatever_directory_git_runs_in(self, repo):
         (repo / 'tools' / 'check.py').chmod(0o755)
         edited = _write_tree(repo)
+        check_oid = _git(repo, 'rev-parse', f'{edited}:tools/check.py')
         inside = repo / 'tools'
 
         keyed = await tree_objects.keyed_ids(inside, edited, ['tools/check.py'])
 
-        assert keyed['tools/check.py'].startswith('100755 ')
+        assert keyed['tools/check.py'] == f'100755 {check_oid}'
         assert await tree_objects.root_blobs(inside, edited) == await tree_objects.root_blobs(repo, edited)
         assert await tree_objects.directories(inside, edited) == await tree_objects.directories(repo, edited)
 
