@@ -431,7 +431,8 @@ class AgentResult:
       captured by ``snapshot_process_group(pgid)`` at the top of the
       ``TimeoutError`` handler in ``run_cli_subprocess`` — i.e. while the wedged
       children are still alive and their ``/proc`` entries are readable.
-      Empty string when the invocation did not time out.  Persisted by
+      Empty string when the invocation did not time out.  Surfaced, head-capped,
+      in ``classify_agent_failure``'s ``diagnostic_detail``, and persisted by
       ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._capture_zero_output_evidence``
       to the path
       ``orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.zero_output_evidence_path``
@@ -1900,6 +1901,8 @@ class AgentFailureKind(enum.StrEnum):
 
 _REFUSAL_STOP_REASON = 'refusal'
 
+_DIAGNOSTIC_PROC_TREE_CHARS = 4000
+
 
 @dataclass
 class AgentFailureClass:
@@ -2029,7 +2032,8 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
 
     ``diagnostic_detail`` always includes: subtype, turns, cost_usd,
     duration_ms, timed_out, transcript_turns, api_error_status, output
-    length, last 500 chars of stdout output, and last 500 chars of stderr.
+    length, last 500 chars of stdout output, and last 500 chars of stderr;
+    and proc_tree (head-capped) when the run was killed.
     """
     # Lazy (function-local) import — see the identical note in
     # invoke_with_cap_retry: a module-top import here would create a
@@ -2053,6 +2057,11 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
         f'output (last 500 chars):\n{tail_out}\n'
         f'stderr (last 500 chars):\n{tail_err}'
     )
+    if result.proc_tree:
+        diagnostic_detail += f'\nproc_tree:\n{result.proc_tree[:_DIAGNOSTIC_PROC_TREE_CHARS]}'
+        dropped = len(result.proc_tree) - _DIAGNOSTIC_PROC_TREE_CHARS
+        if dropped > 0:
+            diagnostic_detail += f'\n… [proc_tree truncated: {dropped} more chars]'
 
     if isinstance(outcome, OK):
         return AgentFailureClass(
@@ -2122,7 +2131,12 @@ def classify_agent_failure(result: AgentResult) -> AgentFailureClass:
         # the transcript-authoritative signal and a productive/wedge
         # distinction so a killed-but-productive run (reify-4827) is never
         # reported as indistinguishable from a genuine no-progress wedge.
-        if result.transcript_turns:
+        if result.transcript_turns is None:
+            progress_desc = (
+                'an unreadable transcript (turn count unknown — treated as a wedge, '
+                'no progress proven)'
+            )
+        elif result.transcript_turns > 0:
             progress_desc = f'{result.transcript_turns} transcript turns (productive; not a wedge)'
         else:
             progress_desc = 'no transcript turns (wedge — no progress made)'
