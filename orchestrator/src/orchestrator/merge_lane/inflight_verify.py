@@ -8,7 +8,8 @@ the three ways it is abandoned mid-run (a waiter that gave up, an operator
 halt, no verify progress for a full budget). It turns a remote host going
 away, a contended merge-verify lane and any other error into their results,
 reaps the inner verify task on every exit, and settles the verdict: a chain
-tip adopts or requeues, a single verify passes, fails or is skipped.
+tip adopts or requeues, a single verify passes, fails or is skipped, and any
+pass adopts the in-flight entries its tested tree contains (task 10995).
 
 It is the VERIFY half of an in-flight entry; the CAS half is the worker's
 finalize. It resolves ``req.result`` itself only on a terminal error, so the
@@ -61,7 +62,7 @@ from orchestrator.merge_lane.types import (
     remote_dispatch_live,
 )
 from orchestrator.merge_lane.verify_cancellation import VerifyCancel, VerifyCancelCause
-from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
 from orchestrator.merge_pool_facts import with_chain_members
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
 from orchestrator.teardown import complete_despite_cancellation
@@ -341,7 +342,7 @@ class InflightVerifyRun:
         self._close_per_task_streaks()
         if self._chain is not None:
             return await self._settle_chain(verdict.out)
-        return self._settle_single(verdict.out)
+        return await self._settle_single(verdict.out)
 
     # ── the verify ──────────────────────────────────────────────────────
 
@@ -452,6 +453,13 @@ class InflightVerifyRun:
         self._final_result = result
         if warm:
             self._warm_capture.append(result)
+
+    def _vouch(self, *, deep: bool) -> Vouch:
+        """What this green verify hands each entry its tree contains."""
+        verdict = VouchingVerdict(
+            request_id=self._req.request_id, merge_sha=self._merge_commit, host=self._lease.name,
+        )
+        return Vouch(verdict, self._typecheck_coverage(), deep)
 
     def _typecheck_coverage(self) -> TypecheckCoverage | None:
         """The type gate the final result passed, on the commit this run verified."""
@@ -896,8 +904,8 @@ class InflightVerifyRun:
 
         A green tip licenses landing the contiguous prefix in order, which
         finalize's CAS walk does; this exit only says "adopt", tearing the
-        head's now-redundant verify down here rather than waiting out its
-        verdict (task 3186). A red tip names no culprit, so it re-queues and
+        now-redundant verifies of the entries its tree contains down here
+        rather than waiting out their verdicts (tasks 3186, 10995). A red tip names no culprit, so it re-queues and
         every chained item next verifies un-chained; REQUEUED emits no
         merge_attempt, so deep fails cannot feed consecutive_merge_thrash.
         The pass estimate is fed the BUILT depth on both arms.
@@ -913,14 +921,11 @@ class InflightVerifyRun:
                 '_finalize_inflight',
                 req.task_id, self._merge_commit[:8], chain_depth,
             )
-            verdict = VouchingVerdict(
-                request_id=req.request_id, merge_sha=self._merge_commit, host=self._lease.name,
-            )
-            coverage = self._typecheck_coverage()
-            await lane.custody.adopt_head_on_tip_authority(self._item, verdict, coverage)
+            vouch = self._vouch(deep=True)
+            await lane.custody.adopt_contained_entries(self._slot, vouch)
             return InflightVerifyResult(
-                outcome=None, merge_wt=self._item.merge_wt, spec_warm=False, tip_vouch=verdict,
-                typecheck_coverage=coverage,
+                outcome=None, merge_wt=self._item.merge_wt, spec_warm=False,
+                tip_vouch=vouch.verdict, typecheck_coverage=vouch.coverage,
             )
         logger.info(
             'Task %s: deep tip verify end (tip=%s, items=%d, passed=False) '
@@ -934,18 +939,20 @@ class InflightVerifyRun:
         await lane.custody.requeue_from_verify(self._item, self._slot)
         return _requeued()
 
-    def _settle_single(self, out: MergeOutcome | None) -> InflightVerifyResult:
+    async def _settle_single(self, out: MergeOutcome | None) -> InflightVerifyResult:
         """Feed the pass estimate (a round the deep policy sized but did not
-        chain still counts), then pass with the warm shadow baseline, fail,
-        or report a low-disk skip."""
+        chain still counts), then pass with the warm shadow baseline, adopting
+        what the tree contains; fail; or report a low-disk skip."""
         self._lane.chain_planning.note_tip_result(self._dispatch_facts.chain_depth_reason, 1, out)
         task_id, merge = self._req.task_id, self._merge_commit[:8]
         if out is None:
             logger.info(f'Task {task_id}: verify end (merge={merge}, passed=True)')
+            vouch = self._vouch(deep=False)
+            await self._lane.custody.adopt_contained_entries(self._slot, vouch)
             return InflightVerifyResult(
                 outcome=None, merge_wt=self._merge_wt,
                 warm_results=self._warm_shadow_results(), spec_warm=self._spec_warm,
-                typecheck_coverage=self._typecheck_coverage(),
+                typecheck_coverage=vouch.coverage,
             )
         if out.verify_skipped:
             logger.info(f'Task {task_id}: verify skipped: low disk (merge={merge})')

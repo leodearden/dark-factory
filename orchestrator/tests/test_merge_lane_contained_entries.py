@@ -36,7 +36,7 @@ from orchestrator.merge_lane.types import (
     QueuedBranch,
     RealMergeItem,
 )
-from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
+from orchestrator.merge_lane.vouching_verdict import Vouch, VouchingVerdict
 
 _MAIN = 'c-main'
 
@@ -278,7 +278,9 @@ class TestWhichContainedEntriesAreAdopted:
     ) -> None:
         own_pass = _entry(config, 'a', base=_MAIN, verify=await verifies.finished(_green()))
         vouched = _entry(config, 'b', base='c-a')
-        vouched.vouched_by = VouchingVerdict(request_id='r-z', merge_sha='c-z', host='local')
+        vouched.vouch = Vouch(
+            VouchingVerdict(request_id='r-z', merge_sha='c-z', host='local'), None, deep=False,
+        )
         still_verifying = _entry(config, 'c', base='c-b', verify=verifies.pending())
 
         adopted = entries_to_adopt((own_pass, vouched, still_verifying))

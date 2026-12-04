@@ -79,6 +79,11 @@ from orchestrator.merge_lane.chain_policy import (
 )
 from orchestrator.merge_lane.chain_reservation import ChainReservations
 from orchestrator.merge_lane.coalesce_unwind import restore_pre_stack_tips
+from orchestrator.merge_lane.contained_entries import (
+    contained_entries,
+    entries_to_adopt,
+    stack_is_current,
+)
 from orchestrator.merge_lane.dead_base_ledger import (
     DeadBaseKiller,
     DeadBaseLedger,
@@ -268,6 +273,7 @@ from orchestrator.merge_lane.types import (
     VerifyBaseDivergence,
     VerifyInFlight,
     VerifyInFlightKind,
+    VerifyWorktreeHandle,
     fell_to_main,
     item_merge_wt,
     landing_typecheck_coverage,
@@ -295,6 +301,7 @@ from orchestrator.merge_lane.verify_failure_outcome import (
 from orchestrator.merge_lane.vouching_verdict import (
     ORDINARY_LANDING,
     LandingAttribution,
+    Vouch,
     VouchingVerdict,
 )
 from orchestrator.merge_verify_facts import (
@@ -6375,8 +6382,8 @@ class SpeculativeMergeWorker:
                 requeue_from_verify=lambda item, slot: self._requeue_from_verify(item, slot),
                 bench_from_verify=lambda slot, exc: self._bench_from_verify(slot, exc),
                 bench_unavailable_runner=lambda name, exc: self.bench_unavailable_runner(name, exc),
-                adopt_head_on_tip_authority=lambda item, verdict, coverage: (
-                    self._adopt_head_on_tip_authority(item, verdict, coverage)
+                adopt_contained_entries=lambda slot, vouch: self._adopt_contained_entries(
+                    slot, vouch,
                 ),
                 admission_halted=lambda: self.is_admission_halted,
                 requeue_built_item=lambda item: self._requeue_built_item(item),
@@ -13887,205 +13894,78 @@ class SpeculativeMergeWorker:
         self._intake.request_redispatch(_remerged, front=True)
         return False
 
-    def _head_inside_tip(self, tip: RealMergeItem) -> InflightEntry | None:
-        """The entry ahead of *tip* that *tip*'s tree contains, or None.
-
-        A non-speculative tip is built on main, so it is the head itself and
-        contains no entry ahead of it (``plans/merge-lane-policy-prd.md`` D5).
-        """
-        if not tip.speculative:
-            return None
+    def _entries_ahead_of(self, entry: InflightEntry) -> tuple[InflightEntry, ...]:
+        """The entries that land before *entry*, oldest first: the head popped
+        for finalize, then the deque up to *entry*; () when *entry* is not on
+        the deque."""
+        position = next((at for at, e in enumerate(self._inflight) if e is entry), None)
+        if position is None:
+            return ()
         head = self._finalizing_head_entry()
-        if head is None and self._inflight:
-            head = self._inflight[0]
-        if head is None or head.item.request.request_id == tip.request.request_id:
-            return None
-        return head
+        popped = () if head is None or head is entry else (head,)
+        return (*popped, *itertools.islice(self._inflight, position))
 
-    async def _adopt_head_on_tip_authority(
-        self,
-        tip: RealMergeItem,
-        verdict: VouchingVerdict,
-        tip_coverage: TypecheckCoverage | None = None,
-    ) -> InflightEntry | None:
-        """Claim the HEAD I0 for a green chain tip and tear its verify down
-        (task 3186, PRD δ; decision #3).  The head then lands on the tip's
-        *verdict*, which its landing names (task 7810).
+    async def _adopt_contained_entries(
+        self, slot: InflightEntrySlot | None, vouch: Vouch,
+    ) -> tuple[InflightEntry, ...]:
+        """Land every in-flight entry ahead that *slot*'s tested tree contains on
+        *vouch*, cancelling their verifies (PRD decision #3, task 10995).
 
-        WHY THE HEAD IS DELTA'S BUSINESS AT ALL.  A speculative tip was merged
-        onto the head's merge commit (the frozen-prefix tip), and its links
-        onto that, so the tree the verify just passed strictly CONTAINS the
-        head's tree.  A non-speculative tip IS the head (PRD D5): it lands on
-        its own tip authority through the unchanged CAS walk, and there is
-        nothing ahead of it to cancel (:meth:`_head_inside_tip`).  For a
-        speculative tip, two consequences, and both are decision #3:
-
-          * The head's own verdict is about a SUBSET the tip has better
-            evidence for.  Waiting for it buys nothing; OBEYING it when it is
-            red would fail an item the tip just proved good and strand the
-            whole prefix behind it (the "Head-fail + tip-pass" boundary row).
-          * The head must nonetheless land FIRST.  Every downstream
-            ``expected_main`` is chained off it — the speculative item CASes
-            against ``base_sha`` = the head's merge commit — so a walk that ran
-            ahead of the head would CAS-fail on its very first link.  Nothing
-            here arranges that: the ``_inflight`` deque already finalizes in
-            submission order, and the head was appended first.
-
-        WHERE THE HEAD IS.  Two topologies, and the common one is the first:
-
-          1. Still on the deque — ``self._inflight[0]``, while FINALIZE-HEAD
-             waits on its verify (``_await_head_verify_or_refill``).
-          2. ALREADY POPPED for finalize and parked on
-             ``await entry.verify_task`` (the shutdown-sentinel drain) —
-             invisible to the deque and reachable only through
-             :meth:`_finalizing_head_entry` (``snapshot()``'s
-             verify_in_progress comment records that ``_inflight[0]`` is the
-             SECOND entry during that window).  A δ that only read the deque
-             would silently skip the cancel there, leaving the finalize parked
-             on a verdict it no longer needs.
-
-        Either way :meth:`_head_inside_tip` excludes the TIP'S OWN entry: in
-        production it sits on ``_inflight`` behind the head, and reading it as
-        "the head" would have this coroutine cancel itself.
-
-        THE TEARDOWN IS THE SANCTIONED PAIR, in the head-failure cascade's
-        order: :meth:`_teardown_verify_task` (which owns the load-bearing
-        abort-BEFORE-cancel ordering — the verify coroutine's finally clears
-        ``_inflight_request_id`` on cancellation, and a cancel_verify() after
-        that is a silent no-op that orphans a remote verify-merge process),
-        then :meth:`_cancel_and_release_tracked`, then ``lease = None`` so no
-        later path double-releases.  Hand-rolling either step is refused by an
-        AST ratchet (``TestVerifyTeardownChokepoint``,
-        ``TestCancelAndReleaseChokepoint``).
-
-        LEASE CLEANLINESS — the PRD's "Lease released on head-cancel" row, and
-        DF-3071's precondition.  Two INDEPENDENT busy axes must go idle or
-        3071's admission guard reads ``_merge-verify`` BUSY and defers the
-        fleet: the kernel flock on ``<worktree_base>/_merge-verify.lock``, and
-        the fixed-key holder-pgid rendezvous that
-        ``reset_persistent_merge_worktree`` reads FAIL-CLOSED.  A LOCAL head
-        needs nothing extra — cancelling its task unwinds
-        ``GitOps.merge_verify_lease``'s finally (git_ops.py:3549-3554), which
-        clears the rendezvous AND releases the flock.  A REMOTE head goes
-        ssh -> ``orchestrator cancel-verify`` -> ``cancel_request`` -> SIGKILL,
-        which skips cli.py's own finally and would leak the rendezvous; δ
-        closes that at ``cli.py:cancel_verify`` (see verify_cancel.py's
-        stale-file note).  That clear is gated on IDENTITY, not on the cancel's
-        rc: the rendezvous key is FIXED and SHARED, so it routinely names some
-        OTHER live verify, and three of ``cancel_request``'s four return-0
-        paths never killed anything.  Clearing it blind would fail-OPEN the
-        very lease read this paragraph depends on — 3071 would then read
-        ``_merge-verify`` IDLE while a verify is live and redeploy over it,
-        which is worse than the deferral it was meant to avoid.
-
-        Returns the adopted entry, or ``None`` when there is no head to adopt
-        (single-slot round, head already finalized, passthrough head).
+        Only while main is the tree's root or a landed member of it; all or
+        nothing over the contained run (merge_lane/contained_entries.py).
+        Returns the adopted entries, oldest first.
         """
-        head = self._head_inside_tip(tip)
-        if head is None:
-            return None
-        if head.verify_task is None:
-            # A passthrough / pre-established-PASS entry has no verify to
-            # cancel and no verdict to decline — it is already decided, and
-            # decision #3 says nothing about it.
-            return None
+        entry = slot.entry if slot is not None else None
+        tree = entry.tree if entry is not None else None
+        if entry is None or tree is None or tree.members[0].own:
+            return ()
+        main_sha = await self._main_sha_or_empty('contained-entry adoption')
+        if not stack_is_current(tree, main_sha):
+            return ()
+        adopted = entries_to_adopt(contained_entries(tree, self._entries_ahead_of(entry)))
+        running = [ahead for ahead in adopted if self._claim_for_vouch(ahead, vouch)]
+        for ahead in running:
+            await self._cancel_adopted_verify(ahead, vouch)
+        return adopted
 
-        tip_task_id = tip.request.task_id
-        head_task_id = head.item.request.task_id
-        if head.verify_task.done() and head.item.request.result.done():
-            # ── task 3186 (PRD δ), review fix #4: DELIVERED ≠ UNDECIDED ─────
-            # Decision #3 makes the tip authoritative for an UNDECIDED head.
-            # It is NOT a licence to RETRACT an outcome the workflow has
-            # already been handed.  Three terminal paths in
-            # `VerifyDispatcher.run_inflight_verify` resolve `req.result` with a
-            # `MergeOutcome('blocked')` and THEN return a non-sentinel result
-            # — the dead-verify busy-loop cap-out (:18106), the contended-lease
-            # terminal cap-out (:18330) and the generic `Verification error:`
-            # handler (:18528) — so without this guard a green tip adopts a
-            # head whose verdict is already out in the world.
-            #
-            # Both concrete harms, named so a later edit cannot re-widen this:
-            #   (i)  adoption skips `_finalize_inflight`'s fail arm via
-            #        `and not entry.chain_adopted`, so the PASS arm CASes main
-            #        forward from a worktree all three of those paths already
-            #        handed to `_dispose_verify_worktree()`; and
-            #   (ii) `_resolve_or_drop_abandoned` then SILENTLY DROPS the
-            #        resulting `'done'` onto the already-resolved future, so
-            #        the branch lands on main while the workflow is still told
-            #        BLOCKED — and can be escalated, re-dispatched or marked
-            #        failed for work that is already on main.
-            #
-            # The key is DELIVERY, not the verdict: the `else` arm below
-            # (verdict arrived, future NOT resolved) is the genuine
-            # "Head-fail + tip-pass" row and must still adopt-and-decline.
-            # `.result()` is not safe to call unguarded here: an ABANDONED
-            # request's future is CANCELLED, which is `done()` too — and that
-            # is still "decided", so it still declines.
-            _fut = head.item.request.result
-            _delivered = (
-                'cancelled' if _fut.cancelled()
-                else getattr(_fut.result(), 'status', '?')
-            )
-            logger.info(
-                'Task %s: deep tip passed — head task %s had ALREADY delivered '
-                '%s to its workflow; declining to adopt it (δ retracts no '
-                'delivered outcome) and leaving it on its ordinary fail path',
-                tip_task_id, head_task_id, _delivered,
-            )
-            return None
+    def _claim_for_vouch(self, entry: InflightEntry, vouch: Vouch) -> bool:
+        """Mark *entry* to land on *vouch*; True when its verify still runs.
 
-        # Set BEFORE the teardown, and that ordering is load-bearing: in
-        # topology 2, or if the loop pops the head between the cancel and
-        # `verify_task = None` below, the cancel resumes a `_finalize_inflight`
-        # parked at `await entry.verify_task`, and this flag is the only thing
-        # that tells it the CancelledError it receives is δ's doing rather
-        # than a shutdown.  No await intervenes, so the window is not
-        # observable.
-        head.vouched_by = verdict
-        head.tip_typecheck_coverage = tip_coverage
+        Every claim precedes every teardown, with no await between: a finalize
+        parked on a cancelled verify reads the cancellation as adoption only
+        through ``vouch``.  A running verify's worktree moves onto the entry
+        and into a fresh handle, so the cancelled verify cannot release what
+        the entry lands from and a head-failure cascade still can.
+        """
+        entry.vouch = vouch
+        task = entry.verify_task
+        if task is None or task.done():
+            return False
+        held = entry.verify_wt.take() if entry.verify_wt is not None else None
+        if held is not None:
+            entry.merge_wt = held.merge_wt
+            entry.spec_warm = held.spec_warm
+            entry.verify_wt = VerifyWorktreeHandle(merge_wt=held.merge_wt, spec_warm=held.spec_warm)
+        return True
 
-        if not head.verify_task.done():
-            # ── tasks 3186 (PRD δ) and 11485: TAKE THE LIVE WORKTREE ──
-            # The cancel below leaves this entry with no `vr`, so `merge_wt`
-            # is the ONLY worktree `_finalize_inflight` will land from and
-            # release: publish the one the verify really holds, with its
-            # warmth (VerifyWorktreeHandle).  The take is the hand-off that
-            # stops the cancelled head's verify from releasing the lane it
-            # lands from.  Taken BEFORE the teardown, with no await between,
-            # for the same reason `vouched_by` is set first.
-            held = head.verify_wt.take() if head.verify_wt is not None else None
-            if held is not None:
-                head.merge_wt = held.merge_wt
-                head.spec_warm = held.spec_warm
-            logger.info(
-                'Task %s: deep tip passed — cancelling head task %s\'s '
-                'in-flight verify and landing it on the tip\'s authority '
-                '(the tip tree contains its own)',
-                tip_task_id, head_task_id,
-            )
-            await self._teardown_verify_task(
-                head.lease, head.verify_task, head_task_id,
-                cancel=VerifyCancel.of(VerifyCancelCause.TIP_ADOPTED, head),
-            )
-            await self._cancel_and_release_tracked(head.lease)
-            head.lease = None
-            # The compat shim `_finalize_inflight` already documents at its
-            # verify await: `verify_task=None` means PASS was pre-established.
-            # Setting it here is what makes topology 1 take the PASS arm with
-            # no exception at all; topology 2 already entered the await and is
-            # covered by the `chain_adopted` tolerance there instead.
-            head.verify_task = None
-        else:
-            # The verdict already arrived.  Nothing to tear down — but the flag
-            # above still declines it if it was RED, which is the whole of the
-            # "Head-fail + tip-pass" row.  Its lease/worktree stay on
-            # `_finalize_inflight`'s ordinary release path, untouched.
-            logger.info(
-                'Task %s: deep tip passed — head task %s had already returned '
-                'a verdict; adopting the tip\'s instead',
-                tip_task_id, head_task_id,
-            )
-        return head
+    async def _cancel_adopted_verify(self, entry: InflightEntry, vouch: Vouch) -> None:
+        """Tear an adopted entry's verify down through the sanctioned pair; the
+        abort-before-cancel ordering lives in :meth:`_teardown_verify_task`."""
+        task = entry.verify_task
+        if task is None:
+            return
+        logger.info(
+            'Task %s: verify of %s passed and contains it — cancelling its '
+            'in-flight verify; it lands on that verdict',
+            entry.item.request.task_id, vouch.verdict.request_id,
+        )
+        await self._teardown_verify_task(
+            entry.lease, task, entry.item.request.task_id,
+            cancel=VerifyCancel.of(VerifyCancelCause.TIP_ADOPTED, entry),
+        )
+        await self._cancel_and_release_tracked(entry.lease)
+        entry.lease = None
+        entry.verify_task = None
 
     async def _land_chain_prefix(
         self,
@@ -14657,23 +14537,23 @@ class SpeculativeMergeWorker:
                 try:
                     vr = await entry.verify_task
                 except asyncio.CancelledError:
-                    # ── task 3186 (PRD δ): THE ADOPTED HEAD'S TORN-DOWN VERIFY ──
-                    # When the tip goes green `_adopt_head_on_tip_authority`
-                    # cancels this very task; if the loop popped the head after
-                    # that cancel but before adoption nulled verify_task, or
-                    # the head was popped by the shutdown-sentinel drain, the
-                    # cancellation surfaces at this await.  `chain_adopted` is set immediately before that
-                    # cancel, with no await in between, and by nothing else —
-                    # so it is exactly the discriminator between "δ decided to
-                    # land this head on the tip's authority" and a genuine
+                    # ── tasks 3186, 10995: AN ADOPTED ENTRY'S TORN-DOWN VERIFY ──
+                    # When a containing verify goes green
+                    # `_adopt_contained_entries` cancels this very task; if the
+                    # loop popped the entry after that cancel but before
+                    # adoption nulled verify_task, or the shutdown-sentinel
+                    # drain popped it, the cancellation surfaces at this await.
+                    # `vouch` is set before that cancel and by nothing else —
+                    # so it is exactly the discriminator between "a containing
+                    # verify landed this entry on its verdict" and a genuine
                     # external cancellation, which still propagates untouched.
                     #
                     # `vr = None` puts the entry on the same footing as the
                     # verify_task=None compat shim documented above: PASS
                     # pre-established, `merge_wt` taken from the entry.  That
-                    # is the correct reading, not a fallback — the tip verdict
-                    # IS this item's verdict now.
-                    if not entry.chain_adopted:
+                    # is the correct reading, not a fallback — the adopting
+                    # verdict IS this item's verdict now.
+                    if not entry.lands_on_vouch:
                         raise
                     vr = None
 
@@ -14994,10 +14874,10 @@ class SpeculativeMergeWorker:
                 return await self._void_and_remerge(entry, item, _dead_link, vr, _void_main)
 
             # ── (a) FAIL / skip ──────────────────────────────────────────────
-            # `not entry.chain_adopted` is task 3186 (PRD δ), the
-            # "Head-fail + tip-pass" boundary row: this head's verify came back
-            # RED about a tree the green chain tip strictly CONTAINS, so the
-            # tip is the better evidence and this verdict is declined outright
+            # `not entry.lands_on_vouch` is tasks 3186 and 10995, the
+            # "Head-fail + tip-pass" boundary row: this entry's verify came back
+            # RED about a tree a green verify's tree CONTAINS, so that verify
+            # is the better evidence and this verdict is declined outright
             # — no `MergeOutcome('blocked')` is resolved for it and the prefix
             # behind it is not stranded.  Falls through to the PASS arm, which
             # keeps reading `vr` for `merge_wt` / `spec_warm` / `warm_results`
@@ -15005,8 +14885,8 @@ class SpeculativeMergeWorker:
             #
             # DEFENSE IN DEPTH (review fix #4): the decline is additionally
             # gated on the outcome NOT having been delivered yet.
-            # `_adopt_head_on_tip_authority` already refuses to set
-            # `chain_adopted` on a delivered head — this second gate is what
+            # `entries_to_adopt` already refuses to adopt a run holding a
+            # delivered entry — this second gate is what
             # keeps a FUTURE adopter from re-opening the same hole, because
             # declining a delivered verdict does not un-deliver it: it merely
             # sends the entry to the PASS arm, which advances main from an
@@ -15015,7 +14895,7 @@ class SpeculativeMergeWorker:
             _delivered = req.result.done()
             if (
                 vr is not None and vr.outcome is not None
-                and (not entry.chain_adopted or _delivered)
+                and (not entry.lands_on_vouch or _delivered)
             ):
                 fail_merge_wt = vr.merge_wt
                 await self._release_or_cleanup(fail_merge_wt, spec_warm=vr.spec_warm)
@@ -15086,11 +14966,11 @@ class SpeculativeMergeWorker:
 
             # ── PASS: CAS advance_main ───────────────────────────────────────
             # Reached when verify passed (vr.outcome is None) or verify_task=None.
-            # task 3186 (PRD δ): with no `vr` this reads the POST-verify path
-            # `_adopt_head_on_tip_authority` published onto the entry, not the
+            # tasks 3186, 10995: with no `vr` this reads the POST-verify path
+            # `_claim_for_vouch` published onto the entry, not the
             # dead pre-verify ephemeral it was constructed with (review fix #3).
             merge_wt = entry.merge_wt if vr is None else vr.merge_wt
-            if merge_wt is None and entry.chain_adopted:
+            if merge_wt is None and entry.lands_on_vouch:
                 # task 3186 (PRD δ) only: a DECLINED fail verdict (above) is
                 # the one way this arm can be reached with `vr.merge_wt` unset
                 # — the fail path is allowed to hand back None, the pass path
@@ -15142,11 +15022,9 @@ class SpeculativeMergeWorker:
                 item=item, sha=merge_commit, merge_wt=merge_wt,
                 spec_warm=_vr_spec_warm, warm_results=_warm_results,
                 verified_commit=merge_commit,
-                own_verify_passed=own_verify_passed(vr, chain_adopted=entry.chain_adopted),
+                own_verify_passed=own_verify_passed(vr, lands_on_vouch=entry.lands_on_vouch),
                 chain_vouch=tip_vouch_of(vr),
-                typecheck_coverage=landing_typecheck_coverage(
-                    vr, tip_coverage=entry.tip_typecheck_coverage,
-                ),
+                typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
             ))
             return advanced
 

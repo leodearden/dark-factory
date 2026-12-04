@@ -35,6 +35,7 @@ from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
 from orchestrator.merge_lane.vouching_verdict import (
     LandingAttribution,
+    Vouch,
     VouchingVerdict,
     finalized_fields,
 )
@@ -2194,9 +2195,9 @@ class InflightEntry:
     lease          : the HostLease held for this verify (None for passthroughs,
                      and once the verify released it at its verdict)
     verify_task    : the asyncio.Task wrapping VerifyDispatcher.run_inflight_verify (None for passthroughs)
-    merge_wt       : the merge worktree path.  The PRE-verify fact UNTIL δ's
-                     adoption publishes the post-verify one onto it (task
-                     3186): ``VerifyDispatcher.run_inflight_verify`` never writes this field,
+    merge_wt       : the merge worktree path.  The PRE-verify fact UNTIL an
+                     adoption publishes the post-verify one onto it (tasks
+                     3186, 10995): ``VerifyDispatcher.run_inflight_verify`` never writes this field,
                      so for every non-adopted entry it stays the ephemeral
                      ``_merge-<uuid>`` the item was merged in, and the
                      post-verify path is ``vr.merge_wt``.
@@ -2209,7 +2210,7 @@ class InflightEntry:
                      the value ``_finalize_inflight`` hands
                      ``_release_or_cleanup`` when there is no ``vr`` to read it
                      from.  Meaningless (and never read) unless
-                     ``chain_adopted``.
+                     ``lands_on_vouch``.
     was_speculative: True if item.speculative was True at dispatch time (for slot release)
     passthrough_outcome: set for immediate-outcome entries (conflict/already_merged/skip_verify)
                          that are enqueued without a real verify task so finalize can deliver
@@ -2237,31 +2238,17 @@ class InflightEntry:
                      _finalize_inflight sees this entry: VerifyDispatcher.run_inflight_verify
                      returns it to the pool in its own ``finally``, so this
                      field is never a release handle.
-    vouched_by     : the green chain tip's verdict when δ (task 3186) claimed
-                     THIS entry for that tip, else ``None``; it lands on that
-                     verdict (task 7810).  :attr:`chain_adopted` is derived
-                     from it, so adoption and whose verdict can never
-                     disagree.  Set only on the HEAD I0 — the
-                     non-speculative trust anchor whose merge commit the
-                     speculative slot-2 item was stacked on, so the tip's
-                     cumulative tree strictly CONTAINS the head's.  PRD
-                     decision #3 makes that tip authoritative for the whole
-                     prefix, which is why the adopting exit cancels the head's
-                     own in-flight verify rather than waiting for a verdict
-                     about a subset it already has better evidence for.
-                     ``_finalize_inflight`` reads :attr:`chain_adopted` to
-                     tolerate the ``CancelledError`` that teardown produces
-                     at its ``await entry.verify_task``, and to decline a
-                     verdict that already came back RED (the PRD's
-                     "Head-fail + tip-pass" boundary row); the landing
-                     names the verdict on the head's outcome.  Never set on a
-                     chain LINK — links are landed by the walk and never had
-                     an ``InflightEntry`` at all.
-    tip_typecheck_coverage: the green tip's type-gate coverage, written only
-                     together with ``vouched_by`` (task 10998).  Should the two
-                     ever disagree the result is fail-safe: a coverage without
-                     a vouch is still checked by ancestry, and a vouch without
-                     a coverage runs the post-landing type-check.
+    vouch          : the :class:`Vouch` of the green verify whose tested tree
+                     contains this entry, when that verify adopted it (tasks
+                     3186, 10995), else ``None``; the entry lands on that
+                     verdict (task 7810) and :attr:`lands_on_vouch` is derived
+                     from it.  Any entry ahead of a green stacked verify can
+                     carry one, not only the head.  Its own verify was
+                     cancelled, or its verdict already returned, so
+                     ``_finalize_inflight`` tolerates the cancellation and
+                     declines an undelivered red (the PRD's "Head-fail +
+                     tip-pass" row).  Never set on a chain LINK, which has no
+                     ``InflightEntry``.
     verify_base    : the :class:`VerifyBaseFacts` this entry's verify forwarded
                      to classification, published by the verify itself
                      through :class:`InflightEntrySlot` (task 5447).  ``None``
@@ -2296,10 +2283,9 @@ class InflightEntry:
     started_at: float | None = None         # time.time() at dispatch construction (≈ verify start)
     permit: SpecPermit | None = None        # ζ: speculation-slot token owned by PermitLedger; threaded/released by η
     chain: ChainResult | None = None        # γ (task 3185): the deep chain this verify was redirected onto
-    vouched_by: VouchingVerdict | None = None  # δ (task 3186): the green tip's verdict this HEAD lands on
-    tip_typecheck_coverage: TypecheckCoverage | None = None  # task 10998: the green tip's type gate
+    vouch: Vouch | None = None              # tasks 3186, 10995: the green verify this entry lands on
     verify_wt: VerifyWorktreeHandle | None = None  # the worktree the verify holds until taken (3186, 11485)
-    spec_warm: bool = False                 # δ (task 3186): warmth of an ADOPTED head's published merge_wt
+    spec_warm: bool = False                 # tasks 3186, 10995: warmth of an ADOPTED entry's published merge_wt
     verify_base: VerifyBaseFacts | None = None
     gate: PendingGate | None = None
     verify_base_divergence: VerifyBaseDivergence | None = None
@@ -2308,18 +2294,21 @@ class InflightEntry:
     chain_plan: ChainPlan | None = None
 
     @property
-    def chain_adopted(self) -> bool:
-        """True when δ claimed this HEAD for a green chain tip (task 3186)."""
-        return self.vouched_by is not None
+    def lands_on_vouch(self) -> bool:
+        """True when a green verify containing this entry adopted it (tasks 3186, 10995)."""
+        return self.vouch is not None
 
     @property
     def landing_attribution(self) -> LandingAttribution:
         """How this entry's landing counts (task 7810): toward a deep verify's
-        yield when it dispatched a non-empty chain or was adopted on a green
-        tip, and on that tip's verdict when adopted."""
-        via_chain = self.chain_adopted or (self.chain is not None and bool(self.chain.links))
+        yield when it dispatched a non-empty chain or a chain tip adopted it,
+        and on the adopting verdict when adopted."""
+        vouch = self.vouch
+        deep = vouch is not None and vouch.deep
+        via_chain = deep or (self.chain is not None and bool(self.chain.links))
         return LandingAttribution(
-            landed_via_chain=1 if via_chain else None, vouched_by=self.vouched_by,
+            landed_via_chain=1 if via_chain else None,
+            vouched_by=vouch.verdict if vouch is not None else None,
         )
 
     @property
@@ -2409,6 +2398,11 @@ class InflightEntrySlot:
     """
 
     entry: InflightEntry | None = None
+
+    @property
+    def lands_on_vouch(self) -> bool:
+        """True when a containing green verify adopted the entry; False for an empty slot."""
+        return self.entry is not None and self.entry.lands_on_vouch
 
     def publish_verify_base(self, facts: VerifyBaseFacts) -> None:
         """Record *facts* on the entry for ``snapshot()`` (task 5447).
@@ -2712,14 +2706,14 @@ class InflightVerifyResult:
             )
 
 
-def own_verify_passed(vr: InflightVerifyResult | None, *, chain_adopted: bool) -> bool:
+def own_verify_passed(vr: InflightVerifyResult | None, *, lands_on_vouch: bool) -> bool:
     """Did this entry's own verify pass, leaving its lane a finished build?
 
-    An adopted chain head lands on a green tip's authority while its own
+    An adopted entry lands on a containing verify's authority while its own
     verify was cancelled or declined, so its lane may hold a partial build
     (task 6696 ruling 1 condition (1)).
     """
-    return vr is not None and vr.outcome is None and not chain_adopted
+    return vr is not None and vr.outcome is None and not lands_on_vouch
 
 
 def tip_vouch_of(vr: InflightVerifyResult | None) -> VouchingVerdict | None:
@@ -2728,11 +2722,13 @@ def tip_vouch_of(vr: InflightVerifyResult | None) -> VouchingVerdict | None:
 
 
 def landing_typecheck_coverage(
-    vr: InflightVerifyResult | None, *, tip_coverage: TypecheckCoverage | None,
+    vr: InflightVerifyResult | None, vouch: Vouch | None,
 ) -> TypecheckCoverage | None:
-    """The landing's type-gate coverage: its own verify's, else the adopting tip's (task 10998)."""
+    """The landing's type-gate coverage: its own verify's, else the adopting verify's (task 10998)."""
     own = vr.typecheck_coverage if vr is not None else None
-    return own if own is not None else tip_coverage
+    if own is not None or vouch is None:
+        return own
+    return vouch.coverage
 
 
 @dataclasses.dataclass(frozen=True)

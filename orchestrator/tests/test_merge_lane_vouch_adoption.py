@@ -282,6 +282,8 @@ class TestAStackedGreenAdoptsWhatItContains:
     async def test_only_the_contained_run_is_adopted_and_an_older_entry_keeps_its_verify(
         self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
+        """Y's green adopts X, not A.  A then lands on its own verdict, which moves
+        main outside Y's tree, so X's rebased tree is re-verified before it lands."""
         s = await _scene(git_repo, tmp_path, monkeypatch)
         a = await _merged(s, '321')
         x = await _merged(s, '322')
@@ -305,7 +307,11 @@ class TestAStackedGreenAdoptsWhatItContains:
         assert _outcome(a).vouched_by is None
         assert _vouching(await _finalized(s, '321')) == (None, None, None)
         assert _outcome(x).status == 'done'
-        assert _outcome(x).vouched_by == _tip_verdict(y_slot)
+        assert _outcome(x).vouched_by is None, (
+            "A's landing moved main outside Y's tree, so X rebased and landed on "
+            "its own re-verify of the rebased tree, not on Y's verdict"
+        )
+        assert _verified_task_ids(s) == ['323', '322']
 
     async def test_a_failed_older_head_cascades_and_releases_the_adopted_worktree(
         self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

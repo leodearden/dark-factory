@@ -61,7 +61,7 @@ def _claim(entry: InflightEntry) -> _Claim:
     task = entry.verify_task
     if entry.vacated:
         return _Claim.REFUSE
-    if entry.chain_adopted or task is None:
+    if entry.lands_on_vouch or task is None:
         return _Claim.KEEP
     if task.done() and entry.item.request.result.done():
         return _Claim.REFUSE
