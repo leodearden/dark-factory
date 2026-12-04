@@ -12,7 +12,10 @@ runs from _project_a_runs and _outcome_runs, which spawn a fixture-project child
 only when a test first asks for it, so a test's timeout window pays only for the
 children it reads. TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor holds the
 builders to that: building spawns nothing, the first ask spawns only the child
-asked for, and a run that raised is not remembered.
+asked for, and a run that raised is not remembered. Each child's wait is bounded
+by the wall time its pytest item has left, below the module's pytest-timeout, so
+a starved or hung child fails through run_on_own_time with its own-time reading
+and its output; TestEveryRunEndsInsideItsItemsWallBudget holds that.
 
 Decision 19 also requires the plugin to load in a target that has no ``shared``
 installed. The interpreter running these cases DOES have it, so every run puts a
@@ -46,6 +49,9 @@ pytestmark = pytest.mark.timeout(300)
 
 _PYTEST_RUN_BUDGET_S = 240.0
 
+#: The wall time one item's pytest runs share, below the module's pytest-timeout, so a starved or hung run fails through run_on_own_time with its reading and output.
+_ITEM_WALL_BUDGET_S: float = pytestmark.args[0] - 20.0
+
 _XDIST_ARGS: dict[str, tuple[str, ...]] = {'serial': (), 'xdist': ('-n', '2')}
 
 _RunAndOutDir = tuple[subprocess.CompletedProcess[str], Path]
@@ -53,7 +59,17 @@ _RunAndOutcomeFile = tuple[subprocess.CompletedProcess[str], Path]
 
 
 class _Spawn(Protocol):
-    def __call__(self, project: Path, *args: str) -> subprocess.CompletedProcess[str]: ...
+    def __call__(
+        self, project: Path, *args: str, deadline: float | None = None
+    ) -> subprocess.CompletedProcess[str]: ...
+
+
+class _ProjectARuns(Protocol):
+    def __call__(self, label: str, *, deadline: float | None = None) -> _RunAndOutDir: ...
+
+
+class _OutcomeRuns(Protocol):
+    def __call__(self, name: str, label: str, *, deadline: float | None = None) -> _RunAndOutcomeFile: ...
 
 
 _DEFECT_REF = 'human:20261119T000000Z:abcdef12'
@@ -145,13 +161,19 @@ def _child_inherits(key: str) -> bool:
     return key == 'PYTEST_DEBUG_TEMPROOT' or not (key.startswith('PYTEST_') or key == 'PYTHONPATH')
 
 
-def _run_pytest(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _run_pytest(project: Path, *args: str, deadline: float | None = None) -> subprocess.CompletedProcess[str]:
+    """Run pytest in *project* until it exits, by the ``time.monotonic()`` *deadline* its item's runs share.
+
+    No *deadline* means this run is its item's only one, so it may take the whole item budget.
+    """
     env = {k: v for k, v in os.environ.items() if _child_inherits(k)}
     env['PYTHONPATH'] = os.pathsep.join([str(_unimportable_shared_beside(project)), str(DEFECT_PLUGIN_DIR)])
     env['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
+    wall_limit = _ITEM_WALL_BUDGET_S if deadline is None else max(0.0, deadline - time.monotonic())
     return run_on_own_time(
         [sys.executable, '-m', 'pytest', '-p', '_df_defect_plugin', '-p', 'xdist', '-p', 'no:cacheprovider', *args],
         budget=_PYTEST_RUN_BUDGET_S,
+        wall_limit=wall_limit,
         cwd=project,
         env=env,
     )
@@ -181,18 +203,32 @@ def _project_a_runs(
     tmp_path_factory: pytest.TempPathFactory,
     *,
     spawn: _Spawn = _run_pytest,
-) -> Callable[[str], _RunAndOutDir]:
-    @functools.cache
-    def run(label: str) -> _RunAndOutDir:
-        out = tmp_path_factory.mktemp(f'out_{label}')
-        return spawn(project, '--strict-markers', f'--junitxml={out}/r.xml', *_XDIST_ARGS[label]), out
+) -> _ProjectARuns:
+    memo: dict[str, _RunAndOutDir] = {}
+
+    def run(label: str, *, deadline: float | None = None) -> _RunAndOutDir:
+        if label not in memo:
+            out = tmp_path_factory.mktemp(f'out_{label}')
+            args = ('--strict-markers', f'--junitxml={out}/r.xml', *_XDIST_ARGS[label])
+            memo[label] = spawn(project, *args, deadline=deadline), out
+        return memo[label]
 
     return run
 
 
 @pytest.fixture(scope='module')
-def project_a_runs(project_a: Path, tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], _RunAndOutDir]:
+def _project_a_memo(project_a: Path, tmp_path_factory: pytest.TempPathFactory) -> _ProjectARuns:
     return _project_a_runs(project_a, tmp_path_factory)
+
+
+@pytest.fixture
+def item_deadline() -> float:
+    return time.monotonic() + _ITEM_WALL_BUDGET_S
+
+
+@pytest.fixture
+def project_a_runs(_project_a_memo: _ProjectARuns, item_deadline: float) -> Callable[[str], _RunAndOutDir]:
+    return functools.partial(_project_a_memo, deadline=item_deadline)
 
 
 class TestMarkersAndCollectionMap:
@@ -460,23 +496,32 @@ def _outcome_runs(
     tmp_path_factory: pytest.TempPathFactory,
     *,
     spawn: _Spawn = _run_pytest,
-) -> Callable[[str, str], _RunAndOutcomeFile]:
-    @functools.cache
-    def run(name: str, label: str) -> _RunAndOutcomeFile:
-        project, extra = projects[name]
-        out = tmp_path_factory.mktemp(f'outcomes_{name}_{label}')
-        return spawn(project, f'--df-defect-outcomes={out}/o.json', *extra, *_XDIST_ARGS[label]), out / 'o.json'
+) -> _OutcomeRuns:
+    memo: dict[tuple[str, str], _RunAndOutcomeFile] = {}
+
+    def run(name: str, label: str, *, deadline: float | None = None) -> _RunAndOutcomeFile:
+        if (name, label) not in memo:
+            project, extra = projects[name]
+            out = tmp_path_factory.mktemp(f'outcomes_{name}_{label}')
+            args = (f'--df-defect-outcomes={out}/o.json', *extra, *_XDIST_ARGS[label])
+            memo[name, label] = spawn(project, *args, deadline=deadline), out / 'o.json'
+        return memo[name, label]
 
     return run
 
 
 @pytest.fixture(scope='module')
-def outcome_runs(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str, str], _RunAndOutcomeFile]:
+def _outcome_memo(tmp_path_factory: pytest.TempPathFactory) -> _OutcomeRuns:
     projects = {
         name: (_write_project(tmp_path_factory.mktemp(f'project_{name.lower()}'), files), extra)
         for name, (files, extra) in _OUTCOME_PROJECTS.items()
     }
     return _outcome_runs(projects, tmp_path_factory)
+
+
+@pytest.fixture
+def outcome_runs(_outcome_memo: _OutcomeRuns, item_deadline: float) -> Callable[[str, str], _RunAndOutcomeFile]:
+    return functools.partial(_outcome_memo, deadline=item_deadline)
 
 
 def _read_outcomes(path: Path) -> dict[str, dict]:
@@ -525,7 +570,7 @@ _SpawnCall = tuple[Path, tuple[str, ...]]
 
 
 def _recording_spawn(spawned: list[_SpawnCall]) -> _Spawn:
-    def spawn(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    def spawn(project: Path, *args: str, deadline: float | None = None) -> subprocess.CompletedProcess[str]:
         spawned.append((project, args))
         return subprocess.CompletedProcess(list(args), 0, '', '')
 
@@ -592,10 +637,10 @@ class TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor:
         record = _recording_spawn(spawned)
         pending_failures = [TimeoutError('the first window ran out')]
 
-        def spawn(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        def spawn(project: Path, *args: str, deadline: float | None = None) -> subprocess.CompletedProcess[str]:
             if pending_failures:
                 raise pending_failures.pop()
-            return record(project, *args)
+            return record(project, *args, deadline=deadline)
 
         runs = _project_a_runs(tmp_path, tmp_path_factory, spawn=spawn)
         with pytest.raises(TimeoutError):
