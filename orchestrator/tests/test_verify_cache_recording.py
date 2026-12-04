@@ -17,7 +17,12 @@ import df_verify_cache_plugin as plugin
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import git_env_with_ceiling
-from _verify_cache_plugin_fixture import RECORD_FIXTURE_FILES, RECORD_FIXTURE_TEST_FILE, PluginRepo
+from _verify_cache_plugin_fixture import (
+    RECORD_FIXTURE_FILES,
+    RECORD_FIXTURE_TEST_FILE,
+    PluginRepo,
+    record_env,
+)
 
 from orchestrator.verify_cache import keys, recording, registry, toolchain, tree_objects
 from orchestrator.verify_cmd import parse_config_command
@@ -429,10 +434,7 @@ def round_trip(tmp_path_factory: pytest.TempPathFactory) -> _RoundTrip:
     root = tmp_path_factory.mktemp('round-trip')
     repo = PluginRepo.create(root / 'repo', RECORD_FIXTURE_FILES)
     record_dir = root / 'record'
-    done = repo.run({
-        plugin.RECORD_ENV: '1', plugin.RECORD_DIR_ENV: str(record_dir), plugin.ROLE_ENV: 'merge',
-        'PYTHONDONTWRITEBYTECODE': '1',
-    })
+    done = repo.run({**record_env(repo, record_dir), 'PYTHONDONTWRITEBYTECODE': '1'})
     assert done.returncode == 0, done.stdout + done.stderr
     trees = {'base': _git(repo.root, 'rev-parse', 'HEAD^{tree}')}
     trees['code'] = repo.commit({'pkg/a.py': 'def f():\n    return 1  # edited\n'})

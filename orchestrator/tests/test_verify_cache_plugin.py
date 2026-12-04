@@ -9,7 +9,7 @@ from pathlib import Path
 
 import df_verify_cache_plugin as plugin
 import pytest
-from _verify_cache_plugin_fixture import RECORD_FIXTURE_FILES, PluginRepo, outcomes
+from _verify_cache_plugin_fixture import RECORD_FIXTURE_FILES, PluginRepo, outcomes, record_env
 
 from orchestrator.verify_cache import recording
 
@@ -325,22 +325,27 @@ class TestEnforcement:
 _T = 'tests/test_x.py::test_t'
 
 #: A test that re-runs its own node in a pytest child inheriting os.environ,
-#: as fused-memory/tests/test_worker_id_fixture.py does.
+#: as fused-memory/tests/test_worker_id_fixture.py does; the child prints
+#: which of the plugin's variables it saw, and fails if it saw any.
 _NESTED_TEST = '''\
 import os, subprocess, sys
 from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
+HIDDEN = ('DF_VERIFY_CACHE_RECORD', 'DF_VERIFY_CACHE_RECORD_DIR', 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE',
+          'COVERAGE_PROCESS_START')
 def test_nested():
     if os.environ.get('NESTED') == '1':
+        seen = [name for name in HIDDEN if name in os.environ]
+        print('child saw', seen)
+        assert not seen
         return
-    subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', f'{__file__}::test_nested'],
-                   cwd=REPO, env={**os.environ, 'NESTED': '1'}, check=True)
+    done = subprocess.run(
+        [sys.executable, '-m', 'pytest', '-q', '-s', '-p', 'no:cacheprovider', f'{__file__}::test_nested'],
+        cwd=REPO, env={**os.environ, 'NESTED': '1'}, capture_output=True, text=True,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
 '''
 _NESTED = 'tests/test_nested.py::test_nested'
-
-
-def _record_env(record_dir: Path) -> dict[str, str]:
-    return {plugin.RECORD_ENV: '1', plugin.RECORD_DIR_ENV: str(record_dir), plugin.ROLE_ENV: 'merge'}
 
 
 class RecordRepo:
@@ -352,7 +357,7 @@ class RecordRepo:
     def run(self, name: str, *args: str) -> tuple[subprocess.CompletedProcess[str], Path]:
         if name not in self._runs:
             record_dir = self._scratch / f'record-{name}'
-            self._runs[name] = (self.repo.run(_record_env(record_dir), *args), record_dir)
+            self._runs[name] = (self.repo.run(record_env(self.repo, record_dir), *args), record_dir)
         return self._runs[name]
 
     def shards(self, name: str, *args: str) -> list[tuple[str, dict]]:
@@ -426,6 +431,25 @@ class TestRecordMode:
         assert all(name.startswith(('shard-gw0-', 'shard-gw1-')) for name, _shard in shards), shards
         assert set(recorded.tests('xdist', '-p', 'xdist', '-n', '2')) == {f'{_T}{n}' for n in range(1, 6)}
 
+    def test_recording_without_startup_coverage_is_a_usage_error_naming_its_variable(self, recorded, tmp_path):
+        env = record_env(recorded.repo, tmp_path / 'record')
+        del env[plugin.COVERAGE_ENV]
+
+        done = recorded.repo.run(env)
+
+        assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
+        assert plugin.COVERAGE_ENV in done.stderr
+
+    def test_recording_on_a_core_other_than_ctrace_is_a_usage_error_naming_both(self, recorded, tmp_path):
+        env = record_env(recorded.repo, tmp_path / 'record')
+        rc_path = Path(env[plugin.COVERAGE_ENV])
+        rc_path.write_text(rc_path.read_text().replace('core = ctrace', 'core = sysmon'))
+
+        done = recorded.repo.run(env)
+
+        assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
+        assert 'sysmon' in done.stderr and 'ctrace' in done.stderr
+
     def test_recording_without_a_record_dir_is_a_usage_error_naming_it(self, recorded):
         done = recorded.repo.run({plugin.RECORD_ENV: '1'})
 
@@ -436,7 +460,7 @@ class TestRecordMode:
         repo = PluginRepo.create(tmp_path / 'repo', {**RECORD_FIXTURE_FILES, 'tests/test_nested.py': _NESTED_TEST})
         record_dir = tmp_path / 'record'
 
-        done = repo.run(_record_env(record_dir), 'tests/test_nested.py', '-n', '0')
+        done = repo.run(record_env(repo, record_dir), 'tests/test_nested.py', '-n', '0')
 
         assert done.returncode == 0, done.stdout + done.stderr
         observations = recording.read_shards(record_dir)

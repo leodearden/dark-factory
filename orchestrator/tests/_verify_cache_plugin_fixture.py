@@ -15,6 +15,8 @@ from _orch_helpers import git_env_with_ceiling
 from df_pytest_isolation import git_redirect_env
 from shared.testing_own_time import run_on_own_time
 
+from orchestrator.verify_cache import recording
+
 _ROOT_CONFTEST = '''\
 import sys
 from pathlib import Path
@@ -32,7 +34,7 @@ def pytest_configure(config):
 _PYTEST_SESSION_OWN_TIME_BUDGET_SECS = 120.0
 
 #: Variables of the outer session a fixture session must not inherit.
-_OUTER_SESSION_PREFIXES = ('DF_VERIFY_', 'PYTEST_', 'COV_CORE_')
+_OUTER_SESSION_PREFIXES = ('DF_VERIFY_', 'PYTEST_', 'COV_CORE_', 'COVERAGE_')
 
 
 @dataclass(frozen=True)
@@ -82,6 +84,20 @@ class PluginRepo:
         if done.returncode != 0:
             raise RuntimeError(f'git {" ".join(args)} failed in {self.root}: {done.stderr.strip()}')
         return done.stdout.strip()
+
+
+def record_env(repo: PluginRepo, record_dir: Path) -> dict[str, str]:
+    """The environment record-run gives a module session recording into
+    *record_dir*, with its coverage rc written there."""
+    record_dir.mkdir(parents=True, exist_ok=True)
+    rc_path = record_dir / 'coverage.rc'
+    rc_path.write_text(recording.coverage_rc(repo.root, record_dir / 'coverage'), encoding='utf-8')
+    return {
+        df_verify_cache_plugin.RECORD_ENV: '1',
+        df_verify_cache_plugin.RECORD_DIR_ENV: str(record_dir),
+        df_verify_cache_plugin.ROLE_ENV: 'merge',
+        df_verify_cache_plugin.COVERAGE_ENV: str(rc_path),
+    }
 
 
 def outcomes(output: str) -> dict[str, str]:
