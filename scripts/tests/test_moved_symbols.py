@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -182,7 +183,6 @@ from typing import TYPE_CHECKING
 LIMIT = 3
 TIMEOUT: int = 5
 __all__ = ['f']
-type Alias = int
 
 
 def f():
@@ -217,8 +217,13 @@ if TYPE_CHECKING:
 
 def test_top_level_symbols_are_defs_classes_their_methods_and_constants_only():
     assert top_level_symbols(_TOP_LEVEL_SOURCE) == {
-        'LIMIT', 'TIMEOUT', 'Alias', 'f', 'g', 'C', 'C.m', 'C.am',
+        'LIMIT', 'TIMEOUT', 'f', 'g', 'C', 'C.m', 'C.am',
     }
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason='the type statement is Python 3.12+')
+def test_a_type_alias_statement_is_a_top_level_symbol():
+    assert top_level_symbols('type Alias = int\n') == {'Alias'}
 
 
 @pytest.mark.parametrize('source', ['def broken(:\n', 'x = 1\x00\n'])
