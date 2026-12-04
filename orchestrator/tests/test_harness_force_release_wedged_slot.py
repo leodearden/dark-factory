@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _cancel_immune import ignore_cancels_until
 from _workflow_helpers import _build_harness
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
@@ -40,7 +41,7 @@ HARD_CANCEL_POLLS = 2
 FORCE_RELEASE_POLLS = 3
 CLEANUP_GRACE = 10.0
 BARRIER = 5.0
-THIS_FILE = Path(__file__).name
+CANCEL_IMMUNE_FILE = '_cancel_immune.py'
 
 
 @dataclass(frozen=True)
@@ -52,11 +53,7 @@ class _Wedge:
 
     async def ignore_cancels_until_released(self) -> None:
         self.entered.set()
-        while not self.release.is_set():
-            try:
-                await self.release.wait()
-            except asyncio.CancelledError:
-                continue
+        await ignore_cancels_until(self.release)
 
 
 class _ScopedWorkflow:
@@ -228,8 +225,8 @@ async def test_watcher_force_releases_a_slot_wedged_in_a_terminal_cleanup_entry(
             assert l1s[0].severity == 'blocking'
             culprit_line = l1s[0].detail.splitlines()[0]
             assert culprit_line.startswith(f'Culprit: {SLOT}/stop_claimant_heartbeat at ')
-            assert THIS_FILE in culprit_line
-            assert culprit_line.endswith(' in ignore_cancels_until_released')
+            assert CANCEL_IMMUNE_FILE in culprit_line
+            assert culprit_line.endswith(' in ignore_cancels_until')
             assert f'{SLOT}:\n' in l1s[0].detail, 'the slot task itself is listed too'
 
             await rig.scan(3)
@@ -256,7 +253,7 @@ async def test_watcher_force_releases_a_slot_wedged_draining_its_body(rig: _Rig)
             assert not rig.scheduler.lock_table.is_held(TID)
             culprit_line = rig.wedged_l1s()[0].detail.splitlines()[0]
             assert culprit_line.startswith(f'Culprit: {SLOT}/body at ')
-            assert THIS_FILE in culprit_line
+            assert CANCEL_IMMUNE_FILE in culprit_line
     finally:
         await rig.retire()
     assert slot.done()
