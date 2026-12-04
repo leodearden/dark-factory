@@ -343,29 +343,15 @@ async def thread_monitor_loop(threshold: int, interval: float = _THREAD_MONITOR_
 def _loop_lag_iteration(overshoot_ms: float, threshold_ms: float) -> None:
     """Log one event-loop-lag sample: INFO below *threshold_ms*, WARNING at/above.
 
-    *overshoot_ms* is how much LATER than requested a timer callback actually
-    ran — i.e. how long the loop thread was occupied by something that did not
-    yield. It is the on-loop counterpart to
-    ``server/main.py::_watchdog_thread_loop``, which pings systemd from a dedicated OS thread precisely so a wedged loop
-    cannot suppress the heartbeat. That off-loop design is what let task 3778's
-    defect run for days: the watchdog kept pinging, the process stayed alive,
-    and the only visible symptom was ``/health`` timing out for 15-43s while
-    the reconciliation renderer fanned ~500 synchronous ``git`` probes out on
-    the loop thread. This function is the missing half — it reports that the
-    loop itself stopped being scheduled.
+    *overshoot_ms* is how much later than requested a timer callback ran: how
+    long the loop thread was held by work that did not yield. This is the
+    on-loop complement to ``server/main.py::_watchdog_thread_loop``, which
+    pings systemd from its own OS thread and so keeps reporting healthy while
+    the loop is wedged (task 3778).
 
-    The measured lag is rendered INTO the message rather than only exposed as a
-    queryable field: the failure mode was that nobody was told, so the signal
-    has to be loud at the moment it occurs (INV-4 loud-over-silent).
-
-    At/above (not merely above) the threshold warns, so a lag sitting exactly
-    on an operator's configured bar is not silently rounded into the quiet
-    branch.
-
-    Extracted from the :func:`_loop_lag_monitor` coroutine for the same reason
-    :func:`_thread_monitor_iteration` was extracted from
-    :func:`thread_monitor_loop` — so unit tests can exercise the logging logic without mocking
-    ``asyncio.sleep``.
+    The lag is rendered into the message so a stall is loud when it happens
+    (INV-4 loud-over-silent). At/above, not merely above, warns, so a lag
+    exactly on the configured bar is not rounded into the quiet branch.
     """
     if overshoot_ms >= threshold_ms:
         logger.warning(
@@ -380,26 +366,17 @@ def _loop_lag_iteration(overshoot_ms: float, threshold_ms: float) -> None:
 
 
 async def _loop_lag_monitor(threshold_ms: float, interval: float | None = None) -> None:
-    """Sample event-loop scheduling delay forever, reporting via _loop_lag_iteration.
+    """Sample event-loop scheduling delay forever, reporting via :func:`_loop_lag_iteration`.
 
-    Each pass records ``loop.time()``, sleeps *interval*, and measures how far
-    past the deadline the callback actually ran. A healthy loop overshoots by
-    microseconds-to-milliseconds; a loop occupied by blocking work overshoots
-    by however long that work took.
+    Each pass sleeps *interval* and measures how far past the deadline it
+    woke. *interval* defaults to :data:`_LOOP_LAG_INTERVAL`, read on each pass.
 
-    *interval* defaults to the module-level :data:`_LOOP_LAG_INTERVAL` at CALL
-    time (not as a bound default argument) so a test can move the constant.
+    Every at/above-threshold sample is reported at once; below-threshold
+    samples are throttled to one INFO per :data:`_LOOP_LAG_INFO_EVERY`, about
+    :func:`thread_monitor_loop`'s cadence.
 
-    Reporting policy: every at/above-threshold sample is reported immediately —
-    a crossing is never deferred or aggregated away — while below-threshold
-    samples are throttled to one INFO per :data:`_LOOP_LAG_INFO_EVERY` samples
-    so the routine heartbeat matches :func:`thread_monitor_loop`'s ~60s cadence
-    instead of logging every sample.
-
-    A raising :func:`_loop_lag_iteration` is caught and logged rather than
-    allowed to end the loop, for the same reason
-    ``server/main.py::_watchdog_thread_loop`` guards its ping (task 1731): a dead heartbeat is indistinguishable from a
-    healthy one, which is exactly the failure class this probe exists to close.
+    A raising report is logged and the loop goes on (task 1731): a dead
+    heartbeat is indistinguishable from a healthy one.
     """
     loop = asyncio.get_running_loop()
     quiet_samples = 0
@@ -422,33 +399,14 @@ async def _loop_lag_monitor(threshold_ms: float, interval: float | None = None) 
 
 
 def start_loop_lag_monitor(config) -> asyncio.Task[None]:
-    """Spawn the loop-lag heartbeat and RETURN its handle for teardown.
+    """Spawn the loop-lag heartbeat and RETURN its handle; the caller cancels and awaits it at teardown.
 
-    Returning the task is the load-bearing difference from
-    :func:`thread_monitor_loop`, which ``run_server`` spawns with a bare
-    unreferenced ``asyncio.create_task``: an un-referenced task can be
-    garbage-collected mid-flight and emits a "Task was destroyed but it is
-    pending" line on shutdown. ``run_server``'s ``checkpoint_task`` is the
-    correct precedent — retain the handle, then ``cancel()`` + ``await`` it in
-    ``run_server``'s teardown.
-
-    The threshold is read from :class:`ServerConfig` (``loop_lag_warn_ms``)
-    rather than hardcoded, so an operator can tune it per box — across a
-    RESTART, exactly like ``thread_warn_threshold``, which ``run_server`` hands
-    :func:`thread_monitor_loop` by value the same way ``threshold_ms`` is
-    captured below.
-
-    It is deliberately NOT hot-reloadable, and saying so here is the point:
-    ``server.loop_lag_warn_ms`` is absent from
-    :data:`fused_memory.config.reload.RELOADABLE_FIELDS`, so ``reload_config``
-    reports the leaf ``restart_required`` and leaves the running monitor
-    alone. It could not simply be allowlisted either — the value is captured BY
-    VALUE here and closed over by a task that runs for the process lifetime,
-    which is the "captured at construction" shape ``reload.py``'s docstring
-    names as the disqualifying condition. Promoting it to the green tier means
-    BOTH halves: pass the config object down and re-read the leaf per sample,
-    then add the allowlist entry with the live-consumer test its neighbours
-    carry.
+    The threshold is ``config.server.loop_lag_warn_ms``, captured by value for
+    the life of the task. That is why ``server.loop_lag_warn_ms`` is absent
+    from :data:`fused_memory.config.reload.RELOADABLE_FIELDS` and a change
+    needs a restart. Making it hot-reloadable takes both halves: re-read the
+    leaf on each sample, and add the allowlist entry with the live-consumer
+    test its neighbours carry.
     """
     threshold_ms = float(config.server.loop_lag_warn_ms)
     return asyncio.create_task(
