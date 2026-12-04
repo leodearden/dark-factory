@@ -431,12 +431,89 @@ class TestUnitKeyInvariants:
 
 _TEST_FILE = 'alpha/tests/test_a.py'
 _READ = 'alpha/src/alpha/__init__.py'
+_IMPORTED = 'alpha/src/alpha/core.py'
 _RECORDED = keys.RecordedInputs(
     test_file=(_TEST_FILE, 'f' * 40),
     conftest_chain=(('conftest.py', 'c' * 40),),
     reads=(_READ,),
+    import_time=(_IMPORTED,),
 )
-_CURRENT = {_TEST_FILE: 'f' * 40, 'conftest.py': 'c' * 40, _READ: 'a' * 40}
+_CURRENT = {_TEST_FILE: 'f' * 40, 'conftest.py': 'c' * 40, _READ: 'a' * 40, _IMPORTED: 'i' * 40}
+_PRINTS = {_IMPORTED: 'p' * 64}
+
+
+def _same_print(before: str, after: str) -> bool:
+    return keys.import_print(before.encode()) == keys.import_print(after.encode())
+
+
+class TestImportPrint:
+    @pytest.mark.parametrize(('before', 'after'), [
+        pytest.param('LIMIT = 3\n', '# why\nLIMIT  =  3\n\n\n', id='comment-and-whitespace'),
+        pytest.param('def f():\n    return 1\n', 'def f():\n    x = 2\n    return x\n', id='undecorated-body'),
+        pytest.param('LIMIT = 3\n', 'LIMIT = 3\n\n\ndef helper():\n    return 1\n', id='undecorated-added'),
+        pytest.param(
+            'async def f():\n    return 1\n\n\nLIMIT = 3\n', 'LIMIT = 3\n', id='undecorated-async-removed',
+        ),
+        pytest.param(
+            'class C:\n    def m(self):\n        return 1\n',
+            'class C:\n    def m(self):\n        return 1 + 1\n',
+            id='method-body',
+        ),
+    ])
+    def test_an_edit_to_code_that_runs_only_when_called_keeps_the_print(self, before, after):
+        assert _same_print(before, after)
+
+    @pytest.mark.parametrize(('before', 'after'), [
+        pytest.param('LIMIT = 3\n', 'LIMIT = 4\n', id='module-assignment'),
+        pytest.param('class C:\n    X = 1\n', 'class C:\n    X = 2\n', id='class-attribute'),
+        pytest.param(
+            'from dataclasses import dataclass\n\n\n@dataclass\nclass C:\n    x: int = 1\n',
+            'from dataclasses import dataclass\n\n\n@dataclass\nclass C:\n    x: int = 2\n',
+            id='dataclass-default',
+        ),
+        pytest.param(
+            'from enum import Enum\n\n\nclass E(Enum):\n    A = 1\n',
+            'from enum import Enum\n\n\nclass E(Enum):\n    A = 2\n',
+            id='enum-value',
+        ),
+        pytest.param(
+            'import functools\n\n\n@functools.lru_cache(maxsize=1)\ndef f():\n    return 1\n',
+            'import functools\n\n\n@functools.lru_cache(maxsize=2)\ndef f():\n    return 1\n',
+            id='decorator-expression',
+        ),
+        pytest.param('@d\ndef f(a):\n    return a\n', '@d\ndef f(a, b):\n    return a\n', id='decorated-signature'),
+        pytest.param('@d\ndef f():\n    return 1\n', '@d\ndef g():\n    return 1\n', id='decorated-name'),
+        pytest.param(
+            '@d\ndef f():\n    """One."""\n    return 1\n',
+            '@d\ndef f():\n    """Two."""\n    return 1\n',
+            id='decorated-docstring',
+        ),
+        pytest.param(
+            'class C:\n    def m(self):\n        """One."""\n',
+            'class C:\n    def m(self):\n        """Two."""\n',
+            id='method-docstring',
+        ),
+        pytest.param(
+            'class C:\n    def m(self):\n        return 1\n',
+            'class C:\n    def n(self):\n        return 1\n',
+            id='method-name',
+        ),
+        pytest.param(
+            'class C:\n    def m(self):\n        return 1\n',
+            'class C:\n    def m(self, x=0):\n        return 1\n',
+            id='method-signature',
+        ),
+        pytest.param('import os\n', 'import sys\n', id='import'),
+        pytest.param('print(1)\n', 'print(2)\n', id='module-expression'),
+    ])
+    def test_an_edit_to_what_the_import_executes_moves_the_print(self, before, after):
+        assert not _same_print(before, after)
+
+    def test_source_that_does_not_parse_has_a_print_that_any_byte_edit_moves(self):
+        broken = b'def (:\n'
+
+        assert len(keys.import_print(broken)) == 64
+        assert keys.import_print(broken) != keys.import_print(broken + b' ')
 
 
 class TestRecordedInputs:
@@ -445,39 +522,48 @@ class TestRecordedInputs:
             test_file=(_TEST_FILE, 'f' * 40),
             conftest_chain=(('conftest.py', 'c' * 40), ('alpha/tests/conftest.py', 'd' * 40)),
             reads=('alpha/data.json', _READ),
+            import_time=(_IMPORTED,),
         )
 
         assert recorded.paths == (_TEST_FILE, 'conftest.py', 'alpha/tests/conftest.py', 'alpha/data.json', _READ)
+        assert recorded.import_paths == (_IMPORTED,)
 
-    def test_an_empty_reads_tuple_is_valid(self):
-        recorded = keys.RecordedInputs(test_file=(_TEST_FILE, 'f' * 40), conftest_chain=(), reads=())
+    def test_empty_reads_and_import_time_are_valid(self):
+        recorded = keys.RecordedInputs(test_file=(_TEST_FILE, 'f' * 40), conftest_chain=(), reads=(), import_time=())
 
         assert recorded.paths == (_TEST_FILE,)
+        assert recorded.import_paths == ()
 
     @pytest.mark.parametrize('bad', ['/abs/x.py', 'alpha/../x.py', 'alpha//x.py', 'alpha/x\ny.py'])
-    @pytest.mark.parametrize('where', ['test_file', 'conftest', 'read'])
+    @pytest.mark.parametrize('where', ['test_file', 'conftest', 'read', 'import_time'])
     def test_a_path_that_is_not_a_plain_tree_path_is_refused(self, bad, where):
         fields = {
             'test_file': (_TEST_FILE, 'f' * 40),
             'conftest_chain': (('conftest.py', 'c' * 40),),
             'reads': (_READ,),
+            'import_time': (_IMPORTED,),
         }
         if where == 'test_file':
             fields['test_file'] = (bad, 'f' * 40)
         elif where == 'conftest':
             fields['conftest_chain'] = ((bad, 'c' * 40),)
-        else:
+        elif where == 'read':
             fields['reads'] = (bad,)
+        else:
+            fields['import_time'] = (bad,)
 
         with pytest.raises(ValueError) as raised:
             keys.RecordedInputs(**fields)
 
         assert repr(bad) in str(raised.value)
 
-    @pytest.mark.parametrize('reads', [('b.py', 'a.py'), ('a.py', 'a.py')])
-    def test_reads_that_are_unsorted_or_repeat_are_refused(self, reads):
+    @pytest.mark.parametrize('field', ['reads', 'import_time'])
+    @pytest.mark.parametrize('paths', [('b.py', 'a.py'), ('a.py', 'a.py')])
+    def test_reads_or_import_time_that_are_unsorted_or_repeat_are_refused(self, field, paths):
+        fields = {'reads': (), 'import_time': (), field: paths}
+
         with pytest.raises(ValueError, match="'a.py'"):
-            keys.RecordedInputs(test_file=(_TEST_FILE, 'f' * 40), conftest_chain=(), reads=reads)
+            keys.RecordedInputs(test_file=(_TEST_FILE, 'f' * 40), conftest_chain=(), **fields)
 
     @pytest.mark.parametrize('pinned', [_TEST_FILE, 'conftest.py'])
     def test_a_read_repeating_a_pinned_path_is_refused(self, pinned):
@@ -486,11 +572,24 @@ class TestRecordedInputs:
                 test_file=(_TEST_FILE, 'f' * 40),
                 conftest_chain=(('conftest.py', 'c' * 40),),
                 reads=tuple(sorted({pinned, _READ})),
+                import_time=(),
+            )
+
+    @pytest.mark.parametrize('repeated', [_TEST_FILE, 'conftest.py', _READ])
+    def test_an_import_time_path_repeating_a_pinned_path_or_a_read_is_refused(self, repeated):
+        with pytest.raises(ValueError, match=repr(repeated)):
+            keys.RecordedInputs(
+                test_file=(_TEST_FILE, 'f' * 40),
+                conftest_chain=(('conftest.py', 'c' * 40),),
+                reads=(_READ,),
+                import_time=tuple(sorted({repeated, _IMPORTED})),
             )
 
 
-def _test_key(current: Mapping[str, str | None]) -> keys.UnitKey | None:
-    return keys.test_unit_key(f'{_TEST_FILE}::test_a', _RECORDED, current, _ALPHA_TEST_RUN, _TOOLCHAIN)
+def _test_key(
+    current: Mapping[str, str | None], prints: Mapping[str, str | None] = _PRINTS,
+) -> keys.UnitKey | None:
+    return keys.test_unit_key(f'{_TEST_FILE}::test_a', _RECORDED, current, prints, _ALPHA_TEST_RUN, _TOOLCHAIN)
 
 
 class TestTreeAndTestKeys:
@@ -537,3 +636,23 @@ class TestTreeAndTestKeys:
 
         assert before is not None and after is not None
         assert before.key != after.key
+
+    def test_a_moved_import_print_moves_the_key(self):
+        before = _test_key(_CURRENT)
+        after = _test_key(_CURRENT, {_IMPORTED: 'q' * 64})
+
+        assert before is not None and after is not None
+        assert before.key != after.key
+
+    def test_an_import_time_paths_oid_is_not_an_input(self):
+        before = _test_key(_CURRENT)
+        after = _test_key({**_CURRENT, _IMPORTED: 'j' * 40})
+
+        assert before is not None and after is not None
+        assert before.key == after.key
+
+    def test_an_absent_import_print_keys_as_absent(self):
+        unit = _test_key(_CURRENT, {_IMPORTED: None})
+
+        assert unit is not None
+        assert (f'import:{_IMPORTED}', keys.ABSENT) in unit.inputs
