@@ -15,12 +15,12 @@ without a cycle.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from shared.junit_cases import CaseTimingTable
-from shared.testing_ceiling_anchors import evidence_floor_secs, registered_anchors
+from shared.testing_ceiling_anchors import CeilingAnchor, evidence_floor_secs, registered_anchors
 
 __all__ = ['JunitReportRef', 'LegCaseTimings', 'case_timings_from_wire', 'case_timings_of']
 
@@ -64,15 +64,27 @@ class LegCaseTimings:
         )
 
 
-def case_timings_of(reports: Iterable[JunitReportRef]) -> tuple[LegCaseTimings, ...] | None:
-    """Each of *reports* cut at the evidence floor, in order; None when no report could be read.
+def case_timings_of(
+    reports: Iterable[JunitReportRef],
+    *,
+    read_anchors: Callable[[], Iterable[CeilingAnchor]] = registered_anchors,
+) -> tuple[LegCaseTimings, ...] | None:
+    """Each of *reports* cut at the evidence floor of the anchors *read_anchors* returns, in order.
 
-    A missing report is normal (nothing injected ``--junitxml``, or the leg
-    died before writing it) and is skipped quietly; any other failure is
-    skipped with a warning naming the report, because observability may not
-    fail a verify.
+    None when there is no report, when no report could be read, or when the
+    floor could not be computed. A missing report is normal (nothing injected
+    ``--junitxml``, or the leg died before writing it) and is skipped quietly;
+    any other failure, a report's or the floor's, warns, because
+    observability may not fail a verify.
     """
-    floor = evidence_floor_secs(registered_anchors())
+    reports = tuple(reports)
+    if not reports:
+        return None
+    try:
+        floor = evidence_floor_secs(read_anchors())
+    except Exception:  # observability may not fail a verify
+        logger.warning('case_timings_of: could not compute the evidence floor, so no timings ship', exc_info=True)
+        return None
     timings = [
         LegCaseTimings(report.module_prefix, report.segment_label, table)
         for report in reports

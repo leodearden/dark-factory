@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from xml.sax.saxutils import quoteattr
 
 import pytest
 import pytest_timeout
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
-from shared.testing_ceiling_anchors import evidence_floor_secs, registered_anchors
+from shared.testing_ceiling_anchors import CeilingAnchor, evidence_floor_secs, registered_anchors
 
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings, case_timings_of
 
@@ -83,6 +84,28 @@ def test_a_report_that_is_not_xml_contributes_nothing_and_warns_naming_it(
     (warning,) = caplog.records
     assert warning.levelno == logging.WARNING
     assert str(garbled) in warning.getMessage()
+
+
+def _unreadable_anchors() -> tuple[CeilingAnchor, ...]:
+    raise OSError('shared/pyproject.toml is not where an editable install would put it')
+
+
+@pytest.mark.parametrize(
+    'read_anchors', [_unreadable_anchors, tuple], ids=['anchors-unreadable', 'no-anchors'],
+)
+def test_an_uncomputable_evidence_floor_ships_nothing_and_warns(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    read_anchors: Callable[[], tuple[CeilingAnchor, ...]],
+) -> None:
+    refs = (JunitReportRef(_write_junit(tmp_path / 'a.xml', 'tests.test_a'), 'pkg', None),)
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.leg_timings'):
+        timings = case_timings_of(refs, read_anchors=read_anchors)
+
+    assert timings is None
+    (warning,) = caplog.records
+    assert 'evidence floor' in warning.getMessage()
 
 
 @pytest.mark.parametrize('names', [(), ('never-written.xml',)], ids=['no-reports', 'only-missing-reports'])
