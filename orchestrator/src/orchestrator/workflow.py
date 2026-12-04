@@ -9725,21 +9725,11 @@ class TaskWorkflow:
                     return await self._exit_review_cycles_exhausted(
                         reviews, used_ctx, amendment_round,
                     )
-                scoped, _ = await self._defer_capped_review_suggestions(
+                if (capped := await self._amend_or_block_at_review_cap(
                     reviews, used_ctx, amendment_round,
-                )
-                if amendment_round >= self.config.max_amendment_rounds:
-                    return await self._mark_blocked(
-                        f'Review cycles exhausted with {len(reviews.blocking_issues)} '
-                        'blocking issue(s); the amendment allowance is spent and there '
-                        'is no escalation queue to resolve them',
-                        detail=scoped.format_for_escalation(),
-                    )
+                )) is not None:
+                    return capped
                 amendment_round += 1
-                if not await self._amend_review_blockers(
-                    reviews.blocking_issues, amendment_round,
-                ):
-                    return WorkflowOutcome.ESCALATED
                 continue
 
             # Re-plan based on review feedback
@@ -12747,16 +12737,16 @@ class TaskWorkflow:
         return sha
 
     async def _amend(
-        self, in_scope: list[dict], amendment_round: int,
+        self, issues: list[dict], amendment_round: int,
         *, findings: AmendmentFindings = AmendmentFindings.SUGGESTIONS,
     ) -> bool:
-        """Invoke the implementer to apply in-scope review suggestions, or the
-        review's blocking issues when *findings* says so.
+        """Invoke the implementer to address *issues*, the review findings *findings* names.
 
         Amendment passes skip the architect entirely — the plan is frozen,
         no new steps are added, the implementer patches the existing diff
-        in place. Scope is enforced by the ``_suggestions_in_scope`` filter
-        upstream (module-lock membership) and reinforced in the prompt.
+        in place. Suggestions arrive filtered to module-lock members by
+        ``_suggestions_in_scope``; blocking issues arrive unfiltered, so the
+        prompt's Scope Discipline rules are their only scope guard.
 
         Returns:
             True on success. False if the amendment overwrote plan.json
@@ -12780,7 +12770,7 @@ class TaskWorkflow:
             plan = self._live_plan()
             return await self.briefing.build_amender_prompt(
                 plan=plan,
-                suggestions=in_scope,
+                suggestions=issues,
                 locked_modules=locked_modules,
                 task_id=self.task_id,
                 rulings=await self._escalation_rulings(
@@ -12802,11 +12792,11 @@ class TaskWorkflow:
             'source': 'amendment',
             'amendment_round': amendment_round,
             'findings': findings.value,
-            'suggestions_count': len(in_scope),
+            'suggestions_count': len(issues),
             **await self._iteration_commit_provenance(pre_head),
             'summary': (
                 f'Amendment round {amendment_round} '
-                f'({len(in_scope)} {findings.noun}s)'
+                f'({len(issues)} {findings.noun}s)'
             ),
         })
 
@@ -19726,12 +19716,47 @@ class TaskWorkflow:
             disposition = await self._defer_review_suggestions(scoped)
         except Exception:
             logger.warning(
-                'Task %s: suggestion deferral failed at the review-cap exit; '
-                'escalating with the content inlined',
+                'Task %s: suggestion deferral failed at the review cap; '
+                'the caller carries the undeferred set',
                 self.task_id, exc_info=True,
             )
             disposition = SuggestionDisposition.ERROR
         return scoped, disposition
+
+    async def _amend_or_block_at_review_cap(
+        self,
+        reviews: ReviewAggregation,
+        amendment_ctx: AmendmentReviewContext | None,
+        amendment_round: int,
+    ) -> WorkflowOutcome | None:
+        """The review-cap arm with no escalation queue: defer the suggestions, then amend the blockers.
+
+        Returns None once amendment round ``amendment_round + 1`` has run, and
+        the loop re-reviews in full. Otherwise it returns the outcome that ends
+        the loop: BLOCKED, with the review inlined, when the amendment allowance
+        is spent; ESCALATED when the amendment overwrote the plan.
+        """
+        scoped, disposition = await self._defer_capped_review_suggestions(
+            reviews, amendment_ctx, amendment_round,
+        )
+        if amendment_round >= self.config.max_amendment_rounds:
+            return await self._mark_blocked(
+                f'Review cycles exhausted with {len(reviews.blocking_issues)} '
+                'blocking issue(s); the amendment allowance is spent and there '
+                'is no escalation queue to resolve them',
+                detail=scoped.format_for_escalation(),
+            )
+        if disposition is SuggestionDisposition.ERROR:
+            logger.warning(
+                'Task %s: %d suggestion(s) from this review were neither deferred '
+                'nor handed to the blocker amendment; only the re-review can raise them again',
+                self.task_id, len(scoped.suggestions),
+            )
+        if not await self._amend_review_blockers(
+            reviews.blocking_issues, amendment_round + 1,
+        ):
+            return WorkflowOutcome.ESCALATED
+        return None
 
     async def _amend_review_blockers(
         self, blocking_issues: list[dict], amendment_round: int,

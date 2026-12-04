@@ -1273,12 +1273,14 @@ Before writing any new code, walk the pending steps in plan order:
         scope_drift: ScopeDriftReport | None = None,
         findings: AmendmentFindings = AmendmentFindings.SUGGESTIONS,
     ) -> str:
-        """Build prompt for an amendment pass — implementer applies in-scope
-        review suggestions without re-planning.
+        """Build prompt for an amendment pass — implementer addresses review
+        findings without re-planning.
 
-        ``suggestions`` is the pre-filtered in-scope list (already restricted
-        to files inside ``locked_modules``). ``locked_modules`` is listed in
-        the prompt so the agent can self-check scope before editing.
+        ``suggestions`` holds the findings *findings* names. Suggestions arrive
+        pre-filtered to files inside ``locked_modules``; blocking issues arrive
+        unfiltered, so Scope Discipline rules 1 and 3 are their only scope
+        guard. ``locked_modules`` is listed in the prompt so the agent can
+        self-check scope before editing.
 
         The Scope Discipline block must stay true at EVERY ``lock_depth`` this
         orchestrator dispatches under, because one prompt string serves every
@@ -1297,7 +1299,7 @@ Before writing any new code, walk the pending steps in plan order:
 
         *rulings* are rendered by ``orchestrator/escalation_rulings.py`` for the EXECUTE audience.
 
-        *findings* names what ``suggestions`` holds, and picks the wording that presents them.
+        *findings* also picks the wording that presents them.
 
         Rule 3 tells the agent not to file a scope request in this pass; one
         filed anyway is still applied at the pass boundary
