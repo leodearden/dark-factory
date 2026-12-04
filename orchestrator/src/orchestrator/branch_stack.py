@@ -302,9 +302,14 @@ class StackBaseLedger:
             return
         orphans = _orphaned_edge_sets(out.splitlines(), cutoff=now - ORPHANED_EDGES_GRACE_SECS)
         for base, refnames in orphans.items():
-            for refname in refnames:
-                await delete_ref(self.run, self.repo_root, refname)
-            logger.info('Pruned the edges of base %s: no stack-base record names it', base)
+            deleted = [await delete_ref(self.run, self.repo_root, refname) for refname in refnames]
+            if all(deleted):
+                logger.info('Pruned the edges of base %s: no stack-base record names it', base)
+            else:
+                logger.warning(
+                    'Could not prune the edges of base %s: %d of its %d refs remain',
+                    base, deleted.count(False), len(deleted),
+                )
 
     async def move_branch(self, old_branch: str, new_branch: str) -> None:
         """Re-key *old_branch*'s record to *new_branch*, which it was renamed to.

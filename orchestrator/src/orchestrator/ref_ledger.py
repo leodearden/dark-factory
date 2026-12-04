@@ -12,9 +12,10 @@ alike: a record lives no longer than its branch
 (:func:`prune_orphaned_records`), and a record moves with its branch when the
 branch is renamed (:func:`move_branch_records`).  A failed git command in
 either is logged, not raised.  The stack-base ledger also keeps edges keyed
-by a BASE commit, not a branch; they outlive no branch record naming their
-base, and need no move, because a rename changes no base.  That rule lives
-with the ledger, in
+by a BASE commit, not a branch.  They are written before any branch record
+names their base, are dropped once no branch record names it and the base is
+past its grace, and need no move, because a rename changes no base.  That
+rule lives with the ledger, in
 ``orchestrator/src/orchestrator/branch_stack.py::StackBaseLedger.prune_orphans``.
 
 Layering: this module sits below both ledgers and imports neither.  The git
@@ -135,8 +136,9 @@ async def move_branch_records(
     return tuple(moved)
 
 
-async def delete_ref(run: GitRunner, repo_root: Path, refname: str) -> None:
-    """Delete *refname*, if present; a failure is logged at DEBUG."""
+async def delete_ref(run: GitRunner, repo_root: Path, refname: str) -> bool:
+    """Delete *refname*, if present; False when git failed, which is logged at DEBUG."""
     rc, _, err = await run(['git', 'update-ref', '-d', refname], cwd=repo_root)
     if rc != 0:
         logger.debug('Could not delete ref-ledger record %s: %s', refname, err.strip())
+    return rc == 0

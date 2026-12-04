@@ -16,6 +16,7 @@ Fixture shape (``stacked`` fixture):
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
@@ -648,6 +649,13 @@ async def _grace_ends(s: Stacked, base: str) -> int:
     return await _committed_at(s, base) + ORPHANED_EDGES_GRACE_SECS
 
 
+def _levels_naming(caplog: pytest.LogCaptureFixture, base: str) -> list[int]:
+    return [
+        record.levelno for record in caplog.records
+        if record.name == 'orchestrator.branch_stack' and base in record.getMessage()
+    ]
+
+
 async def _edge_refs(s: Stacked, base: str) -> list[str]:
     prefix = StackBaseLedger(s.repo, _run).edges_ref_prefix(base)
     return (await _git(s.repo, 'for-each-ref', '--format=%(refname)', prefix)).split()
@@ -664,19 +672,35 @@ class TestBaseEdgesPrune:
 
         assert (await ledger.edges_of(stacked.m_tip)).names(_edges(stacked))
 
-    async def test_edges_of_a_base_no_branch_records_are_pruned(self, stacked: Stacked) -> None:
+    async def test_edges_of_a_base_no_branch_records_are_pruned(
+        self, stacked: Stacked, caplog: pytest.LogCaptureFixture,
+    ) -> None:
         ledger = StackBaseLedger(stacked.repo, _run)
         await ledger.record_edges(stacked.m_tip, _edges(stacked))
         await ledger.record('task/M', stacked.m_tip)
         await _git(stacked.repo, 'worktree', 'remove', '--force', str(stacked.m_wt))
         await _git(stacked.repo, 'branch', '-D', 'task/M')
-
         grace_ends = await _grace_ends(stacked, stacked.m_tip)
 
-        assert await ledger.prune_orphans(now=grace_ends) == ('task/M',)
+        with caplog.at_level(logging.INFO, logger='orchestrator.branch_stack'):
+            assert await ledger.prune_orphans(now=grace_ends) == ('task/M',)
 
         assert (await ledger.edges_of(stacked.m_tip)).state is StackRecordState.ABSENT
         assert await _edge_refs(stacked, stacked.m_tip) == []
+        assert _levels_naming(caplog, stacked.m_tip) == [logging.INFO]
+
+    async def test_a_prune_whose_deletes_fail_warns_and_claims_nothing(
+        self, stacked: Stacked, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        ledger = StackBaseLedger(stacked.repo, _run)
+        await ledger.record_edges(stacked.m_tip, _edges(stacked))
+        failing = StackBaseLedger(stacked.repo, _runner_failing('update-ref', '-d'))
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.branch_stack'):
+            await failing.prune_orphans(now=await _grace_ends(stacked, stacked.m_tip))
+
+        assert (await ledger.edges_of(stacked.m_tip)).names(_edges(stacked))
+        assert _levels_naming(caplog, stacked.m_tip) == [logging.WARNING]
 
     async def test_a_fresh_unrecorded_base_survives_until_the_grace_ends(
         self, stacked: Stacked,
