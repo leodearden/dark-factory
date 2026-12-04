@@ -18,6 +18,13 @@ it to `watch`, which runs the initial filesystem scan before polling, so no
 events are missed in the gap between the two.  If a pending match is found during the
 scan, it is emitted immediately and the event loop is never entered.
 
+`--level 1` matches only an L1 that
+escalation/src/escalation/actionable_l1.py::actionable_l1s calls actionable,
+on the initial scan and by a full rescan on every queue event, because whether
+an L1 is actionable depends on other records and on the clock.  A triage stamp
+ageing past its window emits no event, so it is seen at the next arm.
+Invariant (b) still holds: a fire remains a wake signal only.
+
 Load-bearing invariants (callers MUST rely on these):
 
   (a) Atomic writes: all escalation-queue writers use a tmp-file+rename
@@ -64,13 +71,15 @@ import time
 import urllib.request
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 
 from inotify_simple import Event, INotify, flags
 from shared.timestamps import parse_timestamp_or_warn
 
+from escalation.actionable_l1 import actionable_l1s
 from escalation.models import BORN_AT_L2_SEVERITIES, Escalation
 from escalation.queue import read_escalation_for_scan
 
@@ -112,30 +121,47 @@ def _initial_scan(
     ``read_escalation_for_scan`` (WARNING; DEBUG for a record archived mid-scan).
     Mirrors the get_pending + find_pending_l2_by_root_cause idiom in queue.py.
     """
+    records = _read_queue_records(
+        queue_dir, context='watcher._initial_scan', skip_stems=exclude_ids,
+    )
+    return _oldest(
+        (esc for esc in records if _matches(esc, task_id, level, exclude_ids)),
+        context='watcher._initial_scan',
+    )
+
+
+def _read_queue_records(
+    queue_dir: Path,
+    *,
+    context: str,
+    skip_stems: frozenset[str] | set[str] = frozenset(),
+) -> list[Escalation]:
+    """Every readable ``esc-*.json`` record in queue_dir, of any status.
+
+    Unreadable files are skipped with a log line from
+    ``read_escalation_for_scan``; a file whose stem is in skip_stems is not read.
+    """
+    records: list[Escalation] = []
+    for path in queue_dir.glob('esc-*.json'):
+        if path.stem in skip_stems:
+            continue
+        esc, _reason = read_escalation_for_scan(
+            path, context=context, parse_errors=_WATCHER_PARSE_ERRORS,
+        )
+        if esc is not None:
+            records.append(esc)
+    return records
+
+
+def _oldest(escalations: Iterable[Escalation], *, context: str) -> Escalation | None:
+    """The escalation with the earliest timestamp; a malformed one warns and sorts oldest."""
     best: Escalation | None = None
     best_ts: datetime | None = None
-
-    for path in queue_dir.glob('esc-*.json'):
-        if path.stem in exclude_ids:
-            continue
-
-        esc, _reason = read_escalation_for_scan(
-            path, context='watcher._initial_scan', parse_errors=_WATCHER_PARSE_ERRORS,
-        )
-        if esc is None:
-            continue
-
-        if not _matches(esc, task_id, level, exclude_ids):
-            continue
-
-        # Parse timestamp; emits a WARNING (loud-over-silent) when malformed.
-        # Default datetime.min fallback: malformed entry included and sorts oldest.
-        ts, _ = parse_timestamp_or_warn(esc.timestamp, context='watcher._initial_scan')
-
+    for esc in escalations:
+        ts, _ = parse_timestamp_or_warn(esc.timestamp, context=context)
         if best_ts is None or ts < best_ts:
             best = esc
             best_ts = ts
-
     return best
 
 
@@ -276,6 +302,11 @@ def _read_timeout_ms(deadline: float | None, clock: Callable[[], float]) -> int 
     return max(0, int((deadline - clock()) * 1000))
 
 
+def _names_an_escalation(event: Event) -> bool:
+    name = event.name
+    return bool(name) and name.startswith('esc-') and name.endswith('.json')
+
+
 def _first_matching_escalation(
     queue_dir: Path,
     events: Iterable[Event],
@@ -285,19 +316,84 @@ def _first_matching_escalation(
 ) -> Escalation | None:
     """Return the escalation of the first event that names a matching pending record."""
     for event in events:
-        name = event.name
-        if not name or not (name.startswith('esc-') and name.endswith('.json')):
-            continue
-
-        if name[:-5] in excludes:
+        if not _names_an_escalation(event) or event.name[:-5] in excludes:
             continue
 
         esc, _reason = read_escalation_for_scan(
-            queue_dir / name, context='watcher.watch', parse_errors=_WATCHER_PARSE_ERRORS,
+            queue_dir / event.name, context='watcher.watch', parse_errors=_WATCHER_PARSE_ERRORS,
         )
         if esc is not None and _matches(esc, task_id, level, excludes):
             return esc
     return None
+
+
+class _MatchPolicy(Protocol):
+    """What counts as a fire: on the initial scan, and for one batch of events."""
+
+    def scan(self, excludes: frozenset[str]) -> Escalation | None: ...
+
+    def on_events(self, events: Sequence[Event], excludes: frozenset[str]) -> Escalation | None: ...
+
+
+@dataclass(frozen=True)
+class _PendingRecordPolicy:
+    """Fire on any pending record passing the filters, judged record by record."""
+
+    queue_dir: Path
+    task_id: str | None
+    level: int | None
+
+    def scan(self, excludes: frozenset[str]) -> Escalation | None:
+        return _initial_scan(self.queue_dir, self.task_id, self.level, excludes)
+
+    def on_events(self, events: Sequence[Event], excludes: frozenset[str]) -> Escalation | None:
+        return _first_matching_escalation(
+            self.queue_dir, events, self.task_id, self.level, excludes,
+        )
+
+
+@dataclass(frozen=True)
+class _ActionableL1Policy:
+    """Fire on the oldest actionable L1, rescanning the whole queue on any event.
+
+    An event's own record cannot decide: L2 membership is a fact about other
+    records, and triage-ack freshness a fact about the clock.
+    """
+
+    queue_dir: Path
+    task_id: str | None
+    wall_clock: Callable[[], datetime]
+
+    def scan(self, excludes: frozenset[str]) -> Escalation | None:
+        records = _read_queue_records(self.queue_dir, context='watcher.actionable_l1')
+        return _oldest(
+            (
+                esc for esc in actionable_l1s(records, now=self.wall_clock())
+                if _matches(esc, self.task_id, None, excludes)
+            ),
+            context='watcher.actionable_l1',
+        )
+
+    def on_events(self, events: Sequence[Event], excludes: frozenset[str]) -> Escalation | None:
+        if not any(_names_an_escalation(event) for event in events):
+            return None
+        return self.scan(excludes)
+
+
+def _match_policy(
+    queue_dir: Path,
+    *,
+    task_id: str | None,
+    level: int | None,
+    wall_clock: Callable[[], datetime],
+) -> _MatchPolicy:
+    if level == 1:
+        return _ActionableL1Policy(queue_dir, task_id, wall_clock)
+    return _PendingRecordPolicy(queue_dir, task_id, level)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def watch(
@@ -309,15 +405,18 @@ def watch(
     timeout: float | None,
     current_excludes: Callable[[], frozenset[str]],
     clock: Callable[[], float],
+    wall_clock: Callable[[], datetime] = _utc_now,
 ) -> Escalation | None:
-    """Return the first pending escalation matching the filters, or None once `timeout` expires.
+    """Return the first escalation matching the filters, or None once `timeout` expires.
 
     `source` must already be armed on `queue_dir` (see `armed_source`), so
     nothing filed during the initial scan is missed.  `current_excludes` is called before the scan and
     once per poll, and the `timeout` deadline is measured from the end of the
-    scan.
+    scan.  `_match_policy` decides what matches; `wall_clock` is the time the
+    level-1 policy judges triage-ack freshness against.
     """
-    match = _initial_scan(queue_dir, task_id, level, current_excludes())
+    policy = _match_policy(queue_dir, task_id=task_id, level=level, wall_clock=wall_clock)
+    match = policy.scan(current_excludes())
     if match is not None:
         return match
 
@@ -331,7 +430,7 @@ def watch(
         if deadline is not None and not events:
             return None
 
-        match = _first_matching_escalation(queue_dir, events, task_id, level, current_excludes())
+        match = policy.on_events(events, current_excludes())
         if match is not None:
             return match
 
@@ -340,7 +439,13 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description='Watch for escalation events')
     parser.add_argument('--queue-dir', required=True, help='Escalation queue directory')
     parser.add_argument('--task-id', default=None, help='Filter to a specific task ID')
-    parser.add_argument('--level', type=int, default=None, help='Filter to a specific escalation level')
+    parser.add_argument(
+        '--level', type=int, default=None,
+        help=(
+            'filter to a specific escalation level; level 1 matches only an '
+            'actionable L1 (escalation.actionable_l1)'
+        ),
+    )
     parser.add_argument('--ntfy-url', default=None, help='ntfy.sh topic URL for push notifications')
     parser.add_argument(
         '--timeout', type=float, default=None,
