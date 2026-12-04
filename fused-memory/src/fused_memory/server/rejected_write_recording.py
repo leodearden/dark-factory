@@ -44,7 +44,9 @@ class RecordingMarkupGuard(Middleware):
 
     A refusal is the guard raising ``ToolError`` before it forwarded; a
     ``ToolError`` raised further in, after forwarding, is not the guard's and is
-    re-raised unrecorded. Every other tool passes straight to the guard.
+    re-raised unrecorded. Every other tool passes straight to the guard. A field
+    the leak swallowed is filled from the refusal's ``repaired_call``, and
+    ``content`` is always the raw submission.
     """
 
     def __init__(self, guard: MarkupGuardMiddleware, journal: WriteJournal) -> None:
@@ -58,7 +60,7 @@ class RecordingMarkupGuard(Middleware):
     async def on_call_tool(self, context, call_next):
         if context.message.name != _RECORDED_TOOL:
             return await self._guard.on_call_tool(context, call_next)
-        submitted = _submitted_from_arguments(dict(context.message.arguments or {}))
+        raw_arguments = dict(context.message.arguments or {})
         forwarded = False
 
         async def forward(context):
@@ -70,26 +72,34 @@ class RecordingMarkupGuard(Middleware):
             return await self._guard.on_call_tool(context, forward)
         except ToolError as exc:
             if not forwarded:
-                await record_rejected_write(
-                    self._journal, submitted, RejectingGate.MCP_MARKUP, _refusal_payload(exc),
-                )
+                refusal = _refusal_payload(exc)
+                submitted = _submitted_write(raw_arguments, refusal.get('repaired_call'))
+                await record_rejected_write(self._journal, submitted, RejectingGate.MCP_MARKUP, refusal)
             raise
 
 
-def _str_or_none(value: object) -> str | None:
-    return value if isinstance(value, str) else None
+def _first_str(*candidates: object) -> str | None:
+    return next((value for value in candidates if isinstance(value, str)), None)
 
 
-def _submitted_from_arguments(arguments: Mapping[str, Any]) -> SubmittedWrite:
+def _first_dict(*candidates: object) -> dict[str, Any] | None:
+    return next((value for value in candidates if isinstance(value, dict)), None)
+
+
+def _submitted_write(arguments: Mapping[str, Any], repaired_call: object) -> SubmittedWrite:
+    repaired: Mapping[str, Any] = repaired_call if isinstance(repaired_call, Mapping) else {}
+
+    def attribution(name: str) -> str | None:
+        return _first_str(arguments.get(name), repaired.get(name))
+
     content = arguments.get('content')
-    metadata = arguments.get('metadata')
     return SubmittedWrite(
         content=content if isinstance(content, str) else json.dumps(content, default=repr),
-        category=_str_or_none(arguments.get('category')),
-        metadata=metadata if isinstance(metadata, dict) else None,
-        project_id=_str_or_none(arguments.get('project_id')),
-        agent_id=_str_or_none(arguments.get('agent_id')),
-        session_id=_str_or_none(arguments.get('session_id')),
+        category=attribution('category'),
+        metadata=_first_dict(arguments.get('metadata'), repaired.get('metadata')),
+        project_id=attribution('project_id'),
+        agent_id=attribution('agent_id'),
+        session_id=attribution('session_id'),
     )
 
 
