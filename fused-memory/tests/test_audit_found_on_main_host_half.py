@@ -17,12 +17,15 @@ import pytest
 from _fm_git_repos import _init_git_repo
 from _fm_helpers import load_script_module, make_zero_byte_task_store
 from shared.project_layout import tasks_db
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig, TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.utils.target_store_preflight import TargetStoreUnpopulated
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'audit_found_on_main_host_half.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='audit_found_on_main_host_half')
