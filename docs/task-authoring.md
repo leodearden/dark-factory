@@ -1068,12 +1068,14 @@ The closure does not cross projects, so the sweep is also how the external
 dependencies of a task promoted by citation, combine or release get
 promoted. A combine or a release leaves nothing in the store to re-derive,
 so its escalation is its recovery. A project with no held task reads no
-other project's store. Each failure files the escalation above and names
-what failed:
+other project's store. Each failure files the escalation above in the
+queue of the project whose store or task failed, and names what failed:
 
 - if the project's own store cannot be read, its pass promotes nothing;
 - if another known project's store cannot be read, only the promotions its
-  tasks would drive are skipped, and the escalation names that root;
+  tasks would drive are skipped, and a project sweeping past it files
+  nothing. The escalation lands in that project's own queue, filed by its
+  own pass, which reads its store first, even when it holds no follow-up;
 - if one promotion fails, the escalation names its task (the waiting local
   dependent, or the held task), and the pass goes on.
 

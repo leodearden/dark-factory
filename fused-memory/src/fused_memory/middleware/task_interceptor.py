@@ -2426,8 +2426,9 @@ class TaskInterceptor:
     async def repromote_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> tuple[int, ...]:
         """One pass of the repromote sweep over *project_root*; see ``followup_hold.repromote``.
 
-        Each step that failed, and a pass that could not read *project_root*, is logged and
-        escalated like a failed trigger promotion, naming the seed or the root; the next pass retries.
+        Each failed seed, and a pass that could not read *project_root*, is logged and escalated
+        in *project_root*'s queue like a failed trigger promotion, naming the seed or the root; the
+        next pass retries.
         """
         tm = await self._ensure_taskmaster()
         swept = await self._run_promotion(
@@ -2443,7 +2444,7 @@ class TaskInterceptor:
         if swept is None:
             return ()
         for failure in swept.failures:
-            task_id = None if failure.task_id is None else str(failure.task_id)
+            task_id = str(failure.task_id)
             logger.warning(
                 'followup promotion (%s) failed for task %s in %s',
                 PromotionStage.REPROMOTE_SWEEP, task_id, project_root, exc_info=failure.error,

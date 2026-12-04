@@ -67,7 +67,6 @@ __all__ = [
     'PromotionStage',
     'RepromoteFailure',
     'Repromoted',
-    'UnreadableRootError',
     'UpdatePromotion',
     'backfill',
     'carry_hold_record',
@@ -1100,21 +1099,12 @@ async def _cited_by_other_projects(
     return frozenset(cited)
 
 
-class UnreadableRootError(RuntimeError):
-    """A known project's store the repromote sweep could not read; the message names its root."""
-
-    def __init__(self, root: str, error: Exception) -> None:
-        self.root = root
-        super().__init__(f'cannot read {root}: {type(error).__name__}: {error}')
-        self.__cause__ = error
-
-
 @dataclass(frozen=True)
 class RepromoteFailure:
     """One step of a sweep pass that raised and was skipped, so the pass went on without it."""
 
-    task_id: int | None
-    """The seed whose promotion raised: a waiting local dependent, else the held task; None for a read."""
+    task_id: int
+    """The seed whose promotion raised: a waiting local dependent, else the held task."""
     error: Exception
 
 
@@ -1143,9 +1133,10 @@ async def repromote(
 
     *project_root* is read first, and a failed read of it propagates. A project with no held task
     reads nothing else. Every other known root is then read, with no lock, before any write; one
-    that cannot be read is an :class:`UnreadableRootError` failure, and only its external seeds
-    are lost. Each seed then takes *write_lock* on its own and re-checks under it; a seed that
-    raises is a failure naming it, and the pass goes on.
+    that cannot be read is skipped with a WARNING, and only its external seeds are lost. This pass
+    does not escalate it: that root's own pass reads its store first and escalates there. Each
+    seed then takes *write_lock* on its own and re-checks under it; a seed that raises is a
+    failure naming it, and the pass goes on.
 
     A deferral the sweep meets is not journaled: the sweep meets a deferred task again every pass,
     and the trigger that first met it journaled it.
@@ -1162,9 +1153,14 @@ async def repromote(
         if root == project_root:
             continue
         try:
-            external |= _external_seeds(root, await _active_rows(tm, root), project_id, held)
+            rows = await _active_rows(tm, root)
         except Exception as exc:
-            failures.append(RepromoteFailure(task_id=None, error=UnreadableRootError(root, exc)))
+            logger.warning(
+                'followup_hold: the repromote pass over %s skipped the external seeds of %s, '
+                'whose store could not be read: %s: %s', project_root, root, type(exc).__name__, exc,
+            )
+            continue
+        external |= _external_seeds(root, rows, project_id, held)
     sweep_emit = _without_deferrals(emit)
     seeds: list[tuple[int, Callable[[], Awaitable[tuple[int, ...]]]]] = [
         *(
