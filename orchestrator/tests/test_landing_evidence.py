@@ -36,6 +36,7 @@ from _landing_evidence_helpers import differential_confirms
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 from _rewritten_landing_scene import CAPABILITY_FILE, RewrittenLandingScene
 from _rewritten_landing_scene import scene as scene
+from _workflow_helpers import _make_git_ops
 
 from orchestrator.config import GitConfig
 from orchestrator.delivered_checks import DeliveredCheckResult
@@ -3405,7 +3406,8 @@ def real_git_repo(tmp_path: Path) -> Path:
     return seed_repo(tmp_path / 'repo')
 
 
-def _real_git_ops_over(root: Path) -> GitOps:
+@pytest.fixture
+def real_git_ops(real_git_repo: Path) -> GitOps:
     config = GitConfig(
         main_branch='main',
         branch_prefix='task/',
@@ -3413,12 +3415,7 @@ def _real_git_ops_over(root: Path) -> GitOps:
         worktree_dir='.worktrees',
         push_after_advance=False,
     )
-    return GitOps(config, root)
-
-
-@pytest.fixture
-def real_git_ops(real_git_repo: Path) -> GitOps:
-    return _real_git_ops_over(real_git_repo)
+    return GitOps(config, real_git_repo)
 
 
 _UNCITED_TIP_SUBJECT = 'test(dashboard/tests): RED — pin the client seam'
@@ -3943,7 +3940,7 @@ class TestReportedLandingPatchIdRealGit:
     async def test_a_reported_landing_whose_lines_were_rewritten_is_accepted(
         self, scene: RewrittenLandingScene, reported_of: Callable[[RewrittenLandingScene], str],
     ) -> None:
-        git_ops = _real_git_ops_over(scene.root)
+        git_ops = _make_git_ops(scene.root)
         reported = reported_of(scene)
         survival = await git_ops.describe_commit_effect_in_main(reported)
         assert survival.present is False
@@ -3970,7 +3967,7 @@ class TestReportedLandingPatchIdRealGit:
         repo.git('revert', '--no-edit', scene.work)
         assert not (scene.root / CAPABILITY_FILE).exists()
 
-        verdict = await _report_the_capability(_real_git_ops_over(scene.root), scene.work)
+        verdict = await _report_the_capability(_make_git_ops(scene.root), scene.work)
 
         assert verdict.accepted is True
         assert verdict.reason is LandingReason.landed
