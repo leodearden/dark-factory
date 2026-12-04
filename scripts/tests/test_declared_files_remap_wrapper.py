@@ -7,8 +7,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+from shared.testing_own_time import run_on_own_time
+
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 WRAPPER = SCRIPTS_DIR / 'declared-files-remap.sh'
+WRAPPER_BUDGET_S = 60.0
 
 _RECORDER_SRC = f'''#!{sys.executable}
 """Fake command: records its argv and the git redirection it inherited, exits $FAKE_RC."""
@@ -41,7 +44,7 @@ def _run_wrapper(tmp_path: Path, *, as_uv: bool = False, **env: str) -> tuple[su
     else:
         full_env['DECLARED_FILES_REMAP_CMD'] = str(_recorder(tmp_path / 'fake-remap'))
     full_env.update(env)
-    completed = subprocess.run(['bash', str(WRAPPER)], env=full_env, capture_output=True, text=True, timeout=60)
+    completed = run_on_own_time(['bash', str(WRAPPER)], env=full_env, budget=WRAPPER_BUDGET_S)
     return completed, json.loads(record.read_text())
 
 

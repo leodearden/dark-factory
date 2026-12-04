@@ -10,10 +10,10 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
+from shared.testing_own_time import run_on_own_time
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
@@ -29,6 +29,7 @@ PRODUCTION_ROOT = '/home/leo/src/dark-factory'
 SERVICE_NAME = 'declared-files-remap.service'
 TIMER_NAME = 'declared-files-remap.timer'
 PATH_TWIN = 'lock-charter-drift-check.service'
+INSTALLER_BUDGET_S = 60.0
 
 
 def _run_script(fake_timer_systemctl, *, env=None, reset_state=True):
@@ -38,7 +39,7 @@ def _run_script(fake_timer_systemctl, *, env=None, reset_state=True):
     full_env['PATH'] = f'{fake_timer_systemctl.bin_dir}{os.pathsep}{full_env["PATH"]}'
     if env:
         full_env.update(env)
-    return subprocess.run(['bash', str(SCRIPT)], env=full_env, capture_output=True, text=True, timeout=60)
+    return run_on_own_time(['bash', str(SCRIPT)], env=full_env, budget=INSTALLER_BUDGET_S)
 
 
 def _path_env(unit_values, name) -> list[str]:
