@@ -9,6 +9,7 @@ import dataclasses
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -217,11 +218,11 @@ async def test_a_runners_task_verify_over_two_modules_ships_each_modules_timings
     try:
         result = await run_task_verify_on_worktree(wt, config, _real_pytest_spec(head_sha, modules=modules))
 
-        assert sorted(report.module_prefix for report in result.junit_reports) == sorted(modules)
+        assert Counter(report.module_prefix for report in result.junit_reports) == Counter(modules)
         assert result.case_timings is not None, result.test_output
-        assert sorted(
-            (leg.module_prefix, [(case.name, case.outcome) for case in leg.table.cases])
+        assert Counter(
+            (leg.module_prefix, tuple((case.name, case.outcome) for case in leg.table.cases))
             for leg in result.case_timings
-        ) == sorted((module, [('test_timed_out', CaseOutcome.TIMED_OUT)]) for module in modules)
+        ) == Counter((module, (('test_timed_out', CaseOutcome.TIMED_OUT),)) for module in modules)
     finally:
         await git_ops.cleanup_merge_worktree(wt)

@@ -846,6 +846,33 @@ class TestRemoteCaseTimingsArchive:
         assert max(_stamp(path) for path in timings) <= _stamp(pass_summary)
 
 
+    @pytest.mark.parametrize(
+        ('module_prefix', 'segment_label'), [('a.b', None), ('orchestrator', 'seg.1')],
+        ids=['dotted-module', 'dotted-segment'],
+    )
+    @pytest.mark.asyncio
+    async def test_a_leg_whose_name_component_holds_a_dot_is_not_archived_and_warns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, module_prefix: str, segment_label: str | None,
+    ):
+        dotted = LegCaseTimings(module_prefix, segment_label, _CASE_TIMINGS[0].table)
+        result = dataclasses.replace(_green(), case_timings=(*_CASE_TIMINGS, dotted))
+        transport = _FakeTransport(ssh_stdout=result_to_json(result))
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.verify_runner'):
+            await _remote_runner(transport).run_task_verify(
+                _task_spec(), task_id='6667', archive_root=tmp_path,
+            )
+
+        _assert_timings_archived(tmp_path / '6667', attempt_id=4)
+        (warning,) = (record for record in caplog.records if 'timings' in record.getMessage())
+        assert repr(module_prefix if '.' in module_prefix else segment_label) in warning.getMessage()
+
+
+def test_a_runner_name_holding_a_dot_is_refused_at_construction():
+    with pytest.raises(ValueError, match="runner name 'leo-laptop.lan'"):
+        gated_remote_runner(name='leo-laptop.lan', ssh_host='laptop.local', git_remote='origin', cwd='/repo')
+
+
 class TestExclusiveDispatchAcrossPaths:
     @pytest.mark.asyncio
     async def test_task_dispatch_is_refused_while_a_merge_is_in_flight(self):

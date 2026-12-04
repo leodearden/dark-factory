@@ -521,7 +521,9 @@ def result_to_dict(vr: VerifyResult) -> dict:
 def result_from_dict(d: dict) -> VerifyResult:
     """Reconstruct a VerifyResult from a dict (as produced by result_to_dict).
 
-    Generic ``VerifyResult(**d)`` for every field but one.  ``flake_suppression`` (task
+    Generic ``VerifyResult(**d)`` for every field but the nested wire fields
+    ``flake_suppression``, ``cache_report`` and ``case_timings``, each rebuilt typed by
+    its own ``*_from_wire``.  ``flake_suppression`` (task
     3789 ε) is a nested dataclass, so ``asdict``/JSON hands it back as a plain dict with
     ``verdict``/``call_site`` as strings and ``test_ids`` as a list — passing that
     straight through would leave the field's TYPED annotation a lie on exactly the
@@ -531,7 +533,7 @@ def result_from_dict(d: dict) -> VerifyResult:
     its optional nested ``global_verify_command`` — this file's established idiom for a
     newly-added optional field.
 
-    ``flake_suppression_from_wire`` NEVER raises: a malformed sub-payload degrades to
+    None of the three rebuilds raises: a malformed sub-payload degrades to
     ``None`` with a loud warning, because anything raising out of here becomes a
     ``RunnerUnavailable`` in
     ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.run_merge_verify`` and
@@ -1129,16 +1131,30 @@ REMOTE_TOOL_PATH_PRELUDE = 'PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"'
 _ENSURE_STDERR_TAIL_CHARS = 1500
 
 
+def _undotted(value: str, what: str) -> str:
+    """*value*, refused with a ValueError naming it as *what* when it holds a ``.``.
+
+    ``.`` separates the components of an archive file name
+    (``scripts/verify_log_junits.py::ArchiveName``), so a dotted runner name,
+    module prefix or segment label would be read as two components and its
+    rows attributed to the wrong module.
+    """
+    if '.' in value:
+        raise ValueError(f'{what} {value!r} holds a ".", which separates the components of an archive file name')
+    return value
+
+
 def _safe_name_component(name: str) -> str:
-    """*name* (a runner name or a module prefix) made safe as one component of an archive filename.
+    """*name*, a runner name, made safe as one component of an archive filename.
 
     Applies the same ``/`` and `` `` → ``_`` replacement as ``_make_infix``
-    in verify.py (without the leading dot, which is local-log-specific).
-    Runner names and module prefixes originate from trusted operator config,
-    so other path-hostile characters are not expected; this single policy
-    ensures remote and local archive filename conventions stay aligned.
+    in verify.py (without the leading dot, which is local-log-specific), and
+    refuses a ``.`` (:func:`_undotted`).  Runner names originate from trusted
+    operator config, so other path-hostile characters are not expected; this
+    single policy ensures remote and local archive filename conventions stay
+    aligned.
     """
-    return name.replace('/', '_').replace(' ', '_')
+    return _undotted(name, 'runner name').replace('/', '_').replace(' ', '_')
 
 
 async def _default_subprocess_run(
@@ -1583,7 +1599,7 @@ class RemoteRunner:
                 f'RemoteRunner {name!r}: gate_checkouts_path must be absolute, '
                 f'got {gate_checkouts_path!r}'
             )
-        self.name = name
+        self.name = _undotted(name, 'runner name')
         self._ssh_host = ssh_host
         self._git_remote = git_remote
         self._cwd = cwd
@@ -2407,27 +2423,30 @@ class RemoteRunner:
             )
             return None
 
-    def _archive_case_timings(
-        self, archive: _RemoteArchiveTarget, result: VerifyResult,
-    ) -> list[Path]:
+    def _archive_case_timings(self, archive: _RemoteArchiveTarget, result: VerifyResult) -> None:
         """Archive each of *result*'s test legs' timings tables, one file per leg.
 
         Named ``attempt-<attempt_id>.remote-<safe_name><infix>[.<segment>].timings-<stamp>.json``,
-        the infix and raw segment label spelled as ``verify._archive_junit_report``
-        spells a local junit's, so ``scripts/verify_log_junits.py`` reads the
-        two side by side.  A cost record, as a local junit is, never a log path.
+        the infix (``verify._make_infix``) and raw segment label spelled as
+        ``verify._archive_junit_report`` spells a local junit's, so
+        ``scripts/verify_log_junits.py`` reads the two side by side.  A module
+        prefix or segment label holding a ``.`` would be misread there, so its
+        table is not archived and the refusal warns (:func:`_undotted`).  A cost
+        record, as a local junit is, never a log path.
         """
-        archived = (self._archive_leg_timings(archive, timings) for timings in result.case_timings or ())
-        return [path for path in archived if path is not None]
+        for timings in result.case_timings or ():
+            self._archive_leg_timings(archive, timings)
 
-    def _archive_leg_timings(
-        self, archive: _RemoteArchiveTarget, timings: LegCaseTimings,
-    ) -> Path | None:
-        infix = f'.{_safe_name_component(timings.module_prefix)}' if timings.module_prefix is not None else ''
-        segment = f'.{timings.segment_label}' if timings.segment_label is not None else ''
-        return self._archive_file(
-            archive, 'timings', lambda stamp: f'{infix}{segment}.timings-{stamp}.json',
-            lambda: json.dumps(timings.table.to_wire(), sort_keys=True),
+    def _archive_leg_timings(self, archive: _RemoteArchiveTarget, timings: LegCaseTimings) -> None:
+        module, segment = timings.module_prefix, timings.segment_label
+
+        def name_tail(stamp: str) -> str:
+            infix = verify._make_infix(None if module is None else _undotted(module, 'module prefix'))
+            qualifier = '' if segment is None else f'.{_undotted(segment, "segment label")}'
+            return f'{infix}{qualifier}.timings-{stamp}.json'
+
+        self._archive_file(
+            archive, 'timings', name_tail, lambda: json.dumps(timings.table.to_wire(), sort_keys=True),
         )
 
     def _archive_failure_stderr(
