@@ -27,13 +27,13 @@ def test_defaults_on_bare_config():
 @pytest.mark.parametrize('bad_value', [0, -1, 10001])
 def test_out_of_cgroup_cpu_weight_range_rejected(leaf, bad_value):
     with pytest.raises(ValidationError):
-        OrchestratorConfig(project_slice={leaf: bad_value})
+        OrchestratorConfig.model_validate({'project_slice': {leaf: bad_value}})
 
 
 @pytest.mark.parametrize('leaf', LEAVES)
 @pytest.mark.parametrize('good_value', [1, 10000])
 def test_range_endpoints_accepted(leaf, good_value):
-    cfg = OrchestratorConfig(project_slice={leaf: good_value})
+    cfg = OrchestratorConfig.model_validate({'project_slice': {leaf: good_value}})
     assert getattr(cfg.project_slice, leaf) == good_value
 
 
@@ -42,8 +42,8 @@ def test_range_endpoints_accepted(leaf, good_value):
 def test_weight_edit_requires_a_restart(leaf):
     """The daemon applies both weights only at startup."""
     diff = diff_config(
-        OrchestratorConfig(project_slice={leaf: 50}),
-        OrchestratorConfig(project_slice={leaf: 60}),
+        OrchestratorConfig.model_validate({'project_slice': {leaf: 50}}),
+        OrchestratorConfig.model_validate({'project_slice': {leaf: 60}}),
     )
     assert f'project_slice.{leaf}' in diff.restart_required
     assert f'project_slice.{leaf}' not in diff.applied_candidates
