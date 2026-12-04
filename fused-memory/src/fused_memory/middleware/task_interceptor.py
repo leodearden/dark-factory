@@ -2307,7 +2307,8 @@ class TaskInterceptor:
         # 5c. A found_on_main close whose files name host-install artifacts
         # files the host half as a pure gate (task 4615). Like 5b, the filing
         # takes the project write lock itself.
-        if host_paths := unexecuted_host_half(before, resolved_provenance):
+        host_paths = unexecuted_host_half(before, resolved_provenance)
+        if host_paths and self._file_host_half_successors():
             await self._run_shielded_post_write(
                 self._file_host_half_and_journal(
                     task_id=task_id,
@@ -7160,6 +7161,18 @@ class TaskInterceptor:
             return False
         recon = getattr(cfg, 'reconciliation', None)
         return bool(getattr(recon, 'require_done_provenance', False))
+
+    def _file_host_half_successors(self) -> bool:
+        """True unless config switches off the found_on_main host-half filing (step 5c).
+
+        True when config or its ``reconciliation`` section is absent, the
+        field's schema default; mirrors :meth:`_require_done_provenance`.
+        """
+        cfg = self._config
+        if cfg is None:
+            return True
+        recon = getattr(cfg, 'reconciliation', None)
+        return bool(getattr(recon, 'file_host_half_successors', True))
 
     def _enforce_transitions(self) -> bool:
         """True when the transition-legality gate is enforcing (reject illegal).
