@@ -30,9 +30,9 @@ def _verdict(filing: TripFiling, suppressed: int = 0) -> TripVerdict:
     return TripVerdict(filing, suppressed_in_window=suppressed, spec=PARK_STOP_TRIP_SPEC)
 
 
-def _record(filing: TripFiling, suppressed: int = 0):
+def _record(filing: TripFiling, suppressed: int = 0, *, escalation_id: str = 'e1'):
     return park_stop_escalation(
-        escalation_id='e1',
+        escalation_id=escalation_id,
         verdict=_verdict(filing, suppressed),
         facts=FACTS,
         filing_claimant_run_id='run-1',
@@ -88,7 +88,7 @@ class TestWhatATripFiles:
 
     def test_round_trip_through_a_real_queue_keeps_fact_types(self, tmp_path: Path) -> None:
         queue = EscalationQueue(tmp_path / 'esc')
-        queue.submit(_record(TripFiling.TRIP))
+        queue.submit(_record(TripFiling.TRIP, escalation_id=queue.make_id(PARK_STOP_SENTINEL)))
         [stored] = queue.get_by_task(PARK_STOP_SENTINEL, status='pending')
         assert stored.park_stop_trip == FACTS
         assert type(stored.park_stop_trip['blocked_in_window']) is int

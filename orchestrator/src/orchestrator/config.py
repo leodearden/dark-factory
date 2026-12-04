@@ -5705,6 +5705,28 @@ class OrchestratorConfig(BaseSettings):
             'Rolling-window length (hours) for the park-stop parked-count threshold.'
         ),
     )
+    park_stop_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'How many park-stop trips the open-L1 dedup on __park_stop__ may '
+            'suppress inside park_stop_streak_window_secs before one distinct '
+            'park_stop_exceeded streak record files on __park_stop_streak__. '
+            'The cap bounds ALARM VOLUME and gates no halt. The default is '
+            'held, not derived: it mirrors digest_ewa_streak_threshold. '
+            'Task 4688.'
+        ),
+    )
+    park_stop_streak_window_secs: float = Field(
+        default=86400.0,
+        gt=0.0,
+        description=(
+            'The window over which park_stop_streak_threshold counts '
+            'suppressed park-stop trips. The cap bounds ALARM VOLUME and gates '
+            'no halt. The default is held, not derived: it mirrors '
+            'digest_ewa_streak_window_secs. Task 4688.'
+        ),
+    )
 
     # EASY-backfill admission through parks (task 3823 / PRD task η, C7).
     # A candidate blocked ONLY by another task's park may be admitted through
