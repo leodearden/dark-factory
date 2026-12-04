@@ -1,6 +1,9 @@
 """The verify-result cache's per-test observer: what each test read, as keyable
 repository inputs or as an unkeyable access, recorded for the offline lane and
 enforced on the task role (plans/verify-result-cache-prd.md § Per-test tier).
+
+Why recording rides coverage started at interpreter startup, and what a
+recording keys a test by: OPERATIONS.md § "Per-test recordings".
 """
 from __future__ import annotations
 
@@ -41,7 +44,7 @@ REPO_ROOT = Path(__file__).resolve().parent
 
 #: The plugin's own environment contract, hidden from every test so its child
 #: processes neither record nor enforce; DF_VERIFY_ROLE is verify's, not ours.
-_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV)
+_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV)
 
 PLUGIN_NAME = 'df-verify-cache'
 _MARKER_LINE = (
@@ -328,35 +331,32 @@ class _ItemRecord:
 
 class _Recorder:
     """Per-test coverage contexts and item records, written as this process's
-    shard when the session ends. Coverage starts at the first item, so an xdist
-    controller, which runs none, measures nothing and writes nothing."""
+    shard when the session ends. Coverage runs from interpreter startup
+    (COVERAGE_ENV), so it has seen every import before the first item; an xdist
+    controller adopts its own but runs no item, so it writes nothing."""
 
     def __init__(self, record_dir: Path, environment_roots: tuple[Path, ...]) -> None:
-        if importlib.util.find_spec('coverage') is None:
-            raise pytest.UsageError(f'{RECORD_ENV}=1 needs the coverage package, which is not installed')
         self._record_dir = record_dir
         self._environment_roots = environment_roots
-        self._coverage: coverage.Coverage | None = None
+        self._coverage = _startup_coverage()
         self._conftests: tuple[tuple[str, str], ...] | None = None
         self._records: list[_ItemRecord] = []
 
     def enter(self, item: pytest.Item) -> None:
-        if self._coverage is None:
-            self._coverage = _started_coverage(self._environment_roots)
         self._coverage.switch_context(repo_nodeid(item))
 
     def leave(self, item: pytest.Item, observation: _ItemObservation) -> None:
-        if self._coverage is not None:
-            self._coverage.switch_context('')
+        self._coverage.switch_context('')
         test_file = _repo_relative(os.path.realpath(item.path))
         if test_file is not None:
             self._records.append(_item_record(item, test_file, self._conftest_chain(item), observation))
 
     def finish(self, config: pytest.Config) -> None:
-        if self._coverage is None:
-            return
         self._coverage.stop()
-        document = shard_document(self._records, _covered_by_context(self._coverage), _session_reads(config))
+        if not self._records:
+            return
+        covered = _covered_by_context(self._coverage, self._environment_roots)
+        document = shard_document(self._records, covered, _session_reads(config))
         worker = os.environ.get('PYTEST_XDIST_WORKER', 'main')
         _write_atomically(self._record_dir / f'shard-{worker}-{os.getpid()}.json', document)
 
@@ -422,30 +422,35 @@ def _outcome(outcomes: Mapping[str, str]) -> str:
     return 'skipped' if 'skipped' in outcomes.values() else 'passed'
 
 
-def _started_coverage(environment_roots: tuple[Path, ...]) -> coverage.Coverage:
-    """Line coverage of the repository's own code, on the C tracer, which
-    supports per-test dynamic contexts."""
-    import coverage
-
-    root = os.fspath(REPO_ROOT)
-    measured = coverage.Coverage(
-        data_file=None,
-        config_file=False,
-        include=[f'{root}/*'],
-        omit=[f'{os.fspath(env_root)}/*' for env_root in environment_roots if _under(os.fspath(env_root), REPO_ROOT)],
-    )
-    measured.set_option('run:core', 'ctrace')
-    measured.start()
+def _startup_coverage() -> coverage.Coverage:
+    """The coverage COVERAGE_ENV started at interpreter startup, on the C tracer,
+    which supports per-test dynamic contexts; a usage error otherwise."""
+    try:
+        import coverage
+    except ImportError:
+        measured = None
+    else:
+        measured = coverage.Coverage.current()
+    if measured is None:
+        raise pytest.UsageError(
+            f'{RECORD_ENV}=1 needs coverage running from interpreter startup: set {COVERAGE_ENV} to the rc '
+            'orchestrator/src/orchestrator/verify_cache/recording.py::coverage_rc writes',
+        )
+    core = measured.get_option('run:core')
+    if core != 'ctrace':
+        raise pytest.UsageError(f'{COVERAGE_ENV} runs coverage on core {core!r}; per-test contexts need ctrace')
     return measured
 
 
-def _covered_by_context(measured: coverage.Coverage) -> dict[str, set[str]]:
-    """The repository files each context executed a line of."""
+def _covered_by_context(measured: coverage.Coverage, environment_roots: tuple[Path, ...]) -> dict[str, set[str]]:
+    """The repository files each context executed a line of, outside every
+    environment root (redundant with the rc's .venv omit)."""
     data = measured.get_data()
     covered: dict[str, set[str]] = {}
     for filename in data.measured_files():
-        relpath = _repo_relative(os.path.normpath(filename))
-        if relpath is None:
+        path = os.path.normpath(filename)
+        relpath = _repo_relative(path)
+        if relpath is None or any(_under(path, root) for root in environment_roots):
             continue
         for contexts in data.contexts_by_lineno(filename).values():
             for context in contexts:
