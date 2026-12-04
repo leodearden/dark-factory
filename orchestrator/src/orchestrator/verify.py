@@ -9682,6 +9682,34 @@ def _executed_module_configs_from_plan(
     return executed
 
 
+def _only_modules_cut(
+    executed: Sequence[ModuleConfig], only_modules: frozenset[str] | None,
+) -> frozenset[str] | None:
+    """The *executed* modules *only_modules* names; None, which cuts nothing, when it names none of them."""
+    if only_modules is None:
+        return None
+    executed_prefixes = sorted(mc.prefix for mc in executed)
+    cut = only_modules.intersection(executed_prefixes)
+    if not cut:
+        logger.info(
+            'Verification scope: only_modules %s names none of the executed modules %s; running them all',
+            sorted(only_modules), executed_prefixes,
+        )
+        return None
+    logger.info(
+        'Verification scope: running only %s of the executed modules %s', sorted(cut), executed_prefixes,
+    )
+    return frozenset(cut)
+
+
+def _cut_to_only_modules(
+    executed: list[ModuleConfig], only_modules: frozenset[str] | None,
+) -> list[ModuleConfig]:
+    """*executed* cut by :func:`_only_modules_cut`."""
+    cut = _only_modules_cut(executed, only_modules)
+    return executed if cut is None else [mc for mc in executed if mc.prefix in cut]
+
+
 # Maps a fallback PlannedRun's ModuleConfig attribute (as resolved by
 # _mc_attr_for_run, reused here) to the ToolKind its raw-wrapped executed
 # VerifyCmd should carry in _executed_fallback_plan. Fixed rather than
@@ -10150,10 +10178,16 @@ async def run_scoped_verification(
     admission_plan: AdmissionPlan | None = None,
     verify_cache: CacheAccess | None = None,
     narrow_gate: NarrowGateDecision | None = None,
+    only_modules: frozenset[str] | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
 
     A narrow *narrow_gate* at role ``'merge'`` runs exactly its plan instead (docs/narrow-merge-gate.md).
+
+    *only_modules* (role ``'task'`` only) makes the module-config branch run only the
+    executed modules it names, each exactly as the full plan scopes it, and run them
+    all when it names none of them. Narrowing below a module is never offered: each
+    module is its own pytest invocation (task 4585).
 
     *verify_cache* joins the verify-result cache: dispatcher-side callers pass
     the harness's one ``CacheAccess.on_dispatcher``, keyed on its deployed sha;
@@ -10195,6 +10229,15 @@ async def run_scoped_verification(
     :func:`_is_verify_cold`.  Set this to ``True`` from the merge-queue
     call sites so post-merge verifies get the cold timeout.
     """
+    if only_modules is not None and not only_modules:
+        raise ValueError(
+            f'only_modules names the modules to run, so it is None or non-empty: got only_modules={only_modules!r}',
+        )
+    if only_modules is not None and role == 'merge':
+        raise ValueError(
+            f'only_modules is task-role only, since a merge verify runs its gate breadth: got role={role!r} '
+            f'with only_modules={sorted(only_modules)!r}',
+        )
     if admission_plan is None:
         admission_plan = begin_plan(role, task_id=task_id)
     elif (admission_plan.role, admission_plan.task_id) != (role, task_id):
@@ -10216,6 +10259,7 @@ async def run_scoped_verification(
         admission_plan=admission_plan,
         verify_cache=verify_cache,
         narrow_gate=narrow_gate,
+        only_modules=only_modules,
     )
     return await _recorded_admission_plan(config, event_store, admission_plan, scoped_verify)
 
@@ -10237,6 +10281,7 @@ async def _run_scoped_verification_body(
     admission_plan: AdmissionPlan | None,
     verify_cache: CacheAccess | None,
     narrow_gate: NarrowGateDecision | None = None,
+    only_modules: frozenset[str] | None = None,
 ) -> VerifyResult:
     """``run_scoped_verification``'s scoping and execution; every leg joins *admission_plan*,
     and every execution goes through the verify-result cache's funnel."""
@@ -10570,11 +10615,16 @@ async def _run_scoped_verification_body(
                                 return _trivial_pass(
                                     'No source files changed — verify trivially passes',
                                 )
+                    fanned_out = _cut_to_only_modules(module_configs, only_modules)
                     logger.info(
                         'Verification mode: per-subproject fan-out (%d subprojects)',
-                        len(module_configs),
+                        len(fanned_out),
                     )
-                    return await _execute(None, module_configs, _verify_module)
+                    return await _execute(None, fanned_out, _verify_module)
+                cut = _only_modules_cut(scoped, only_modules)
+                if cut is not None:
+                    plan = plan.restricted_to(cut)
+                    scoped = _executed_module_configs_from_plan(module_configs, plan)
                 # Rewrite cargo --workspace → cargo -p <crate> when all task files
                 # are .rs and map to known workspace crates.
                 scoped = [
@@ -10662,10 +10712,10 @@ async def _run_scoped_verification_body(
                     )
                     scoped = scoped + widened
             else:
-                scoped = module_configs
+                scoped = _cut_to_only_modules(module_configs, only_modules)
                 plan = None
                 plan_dict = None
-                logger.info('Verification mode: subproject-scoped (%d subprojects)', len(module_configs))
+                logger.info('Verification mode: subproject-scoped (%d subprojects)', len(scoped))
             aggregated = await _execute(plan, scoped, _verify_planned(plan))
             if plan_dict is not None:
                 aggregated.plan = plan_dict

@@ -30,7 +30,7 @@ class _Recorder:
     def __init__(self) -> None:
         self.runs: list[ModuleConfig] = []
 
-    async def __call__(self, worktree, config, module_config=None, **kwargs) -> VerifyResult:
+    async def run_verification(self, worktree, config, module_config=None, **kwargs) -> VerifyResult:
         assert module_config is not None
         self.runs.append(module_config)
         return VerifyResult(
@@ -68,7 +68,7 @@ def _verify(
     role: Literal['merge', 'task'] = 'task',
 ) -> tuple[_Recorder, VerifyResult]:
     recorder = _Recorder()
-    with patch.object(verify, 'run_verification', side_effect=recorder):
+    with patch.object(verify, 'run_verification', side_effect=recorder.run_verification):
         result = asyncio.run(verify.run_scoped_verification(
             worktree, config, [A, B], task_files=task_files, max_retries=0, role=role,
             only_modules=only_modules,
