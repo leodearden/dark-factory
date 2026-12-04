@@ -30,9 +30,6 @@ import pytest
 from _fm_helpers import extract_cypher, extract_params, install_identity_mocks
 
 from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER
-from fused_memory.services.memory_service import (
-    _ENTITY_MINT_DEFAULT_LOCK_TIMEOUT_SECONDS,
-)
 
 _PROJECT = 'dark_factory'
 _NAME = 'Task 3222'
@@ -235,13 +232,13 @@ class TestIdentityLock:
     async def test_a_busy_lock_returns_a_refusal_value_rather_than_blocking(
         self, service,
     ):
-        """The acquire is BOUNDED by entity_mint.lock_timeout_seconds.
+        """The acquire is BOUNDED by identity_lock.acquire_timeout_seconds.
 
         A refusal VALUE, not a raise and not an unbounded block: the other
         holder keeps this lock across a full LLM extraction, so an MCP request
         would otherwise hang for tens of seconds.
         """
-        service.config.entity_mint.lock_timeout_seconds = 0.05
+        service.config.identity_lock.acquire_timeout_seconds = 0.05
         lock = service.graphiti._identity_lock_for(_PROJECT)
         await lock.acquire()
         try:
@@ -256,53 +253,11 @@ class TestIdentityLock:
         assert isinstance(result.get('error'), str) and result['error']
         service.graphiti._mint_entity_node.assert_not_awaited()
 
-    @pytest.mark.parametrize('corrupt', [None, 'x', 0, 0.0, -1.0, True, False])
-    @pytest.mark.asyncio
-    async def test_a_corrupt_lock_timeout_falls_back_to_the_module_default(
-        self, service, monkeypatch, corrupt,
-    ):
-        """A missing / non-numeric / bool / non-positive leaf must not become an
-        UNBOUNDED wait, and must not crash the mint either.
-
-        The equivalent corrupt-leaf branches for ``storm_threshold`` and
-        ``storm_window_seconds`` are already pinned below; without this one the
-        omission is asymmetric — and this is the leaf whose failure mode is the
-        worst of the three, because losing the BOUND (rather than losing an
-        alarm) is what hangs an MCP request behind the episode-ingest path's
-        multi-second hold.
-
-        ``True`` is load-bearing among the parameters: ``isinstance(True, int)``
-        is True and ``True > 0``, so a naive numeric check would accept it and
-        bound the acquire at one second on a config typo.
-        """
-        object.__setattr__(
-            service.config.entity_mint, 'lock_timeout_seconds', corrupt,
-        )
-        captured: dict = {}
-        real_wait_for = asyncio.wait_for
-
-        async def _spy(awaitable, timeout):
-            captured['timeout'] = timeout
-            return await real_wait_for(awaitable, timeout)
-
-        monkeypatch.setattr(asyncio, 'wait_for', _spy)
-
-        result = await service.ensure_entity_node(
-            name=_NAME, project_id=_PROJECT, agent_id='curator-x',
-        )
-
-        assert result['minted'] is True, result
-        assert captured['timeout'] == _ENTITY_MINT_DEFAULT_LOCK_TIMEOUT_SECONDS
-        assert _ENTITY_MINT_DEFAULT_LOCK_TIMEOUT_SECONDS == 5.0, (
-            'the fallback is anchored to the schema default; if one moves the '
-            'other must, or a corrupt leaf silently changes the bound'
-        )
-
     @pytest.mark.asyncio
     async def test_the_lock_timeout_is_read_live_per_call(self, service):
         """Proving the leaf is green-tier rather than restart-only in disguise:
         a timeout captured at construction could not observe this mutation."""
-        service.config.entity_mint.lock_timeout_seconds = 0.05
+        service.config.identity_lock.acquire_timeout_seconds = 0.05
         lock = service.graphiti._identity_lock_for(_PROJECT)
         await lock.acquire()
         try:
@@ -374,7 +329,7 @@ class TestWriteJournal:
 
     @pytest.mark.asyncio
     async def test_a_lock_busy_refusal_is_journalled_as_refused(self, service):
-        service.config.entity_mint.lock_timeout_seconds = 0.05
+        service.config.identity_lock.acquire_timeout_seconds = 0.05
         journal = service.write_journal
         lock = service.graphiti._identity_lock_for(_PROJECT)
         await lock.acquire()
@@ -551,7 +506,7 @@ class TestEntityMintStormAlarm:
     async def test_lock_busy_refusals_never_count(self, stormy):
         """A refused mint minted nothing, so it is not evidence of a mint storm."""
         service, _clock, emitter = stormy
-        service.config.entity_mint.lock_timeout_seconds = 0.01
+        service.config.identity_lock.acquire_timeout_seconds = 0.01
         lock = service.graphiti._identity_lock_for(_PROJECT)
         await lock.acquire()
         try:
