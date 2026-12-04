@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 from _workflow_helpers import FakeScheduler
+from escalation.models import ParkStopTripFacts
 
 from orchestrator.config import OrchestratorConfig, StarvationWatchdogConfig
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks
@@ -76,7 +77,7 @@ class TestSchedulerConstructorCallbacks:
     """(b) Scheduler(config, callbacks=...) construction with/without callbacks."""
 
     def test_constructs_with_callbacks(self):
-        def on_trip(facts: dict) -> None:
+        def on_trip(facts: ParkStopTripFacts) -> None:
             pass
 
         callbacks = SchedulerCallbacks(on_park_stop_trip=on_trip)

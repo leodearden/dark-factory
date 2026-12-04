@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _harness_mock_rig import make_harness_with_mocks, query_events
-from escalation.models import Escalation
+from escalation.models import Escalation, ParkStopTripFacts
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 
@@ -33,7 +33,7 @@ from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import Scheduler
 from orchestrator.trip_escalation import TripFiling, TripVerdict
 
-FACTS = {'blocked_in_window': 15, 'window_secs': 3600.0, 'threshold': 15}
+FACTS: ParkStopTripFacts = {'blocked_in_window': 15, 'window_secs': 3600.0, 'threshold': 15}
 HALT_RETIREMENT_PRD = 'plans/scheduler-pause-halt-retirement-prd.md'
 SCHEDULER_SENTINEL = '__scheduler__'
 THRESHOLD = 3
@@ -103,9 +103,11 @@ class TestWhatATripFiles:
         queue = EscalationQueue(tmp_path / 'esc')
         queue.submit(_record(TripFiling.TRIP, escalation_id=queue.make_id(PARK_STOP_SENTINEL)))
         [stored] = queue.get_by_task(PARK_STOP_SENTINEL, status='pending')
-        assert stored.park_stop_trip == FACTS
-        assert type(stored.park_stop_trip['blocked_in_window']) is int
-        assert type(stored.park_stop_trip['window_secs']) is float
+        facts = stored.park_stop_trip
+        assert facts == FACTS
+        assert facts is not None
+        assert type(facts['blocked_in_window']) is int
+        assert type(facts['window_secs']) is float
 
 
 class _Rig:
