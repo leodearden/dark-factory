@@ -92,10 +92,12 @@ __all__ = [
 # orchestrator (layering: shared is the base package both depend on), but
 # the fused-memory submit_task/update_task guard must still shape-validate
 # metadata.model_overrides role-name keys — so this frozenset is the single
-# hand-maintained authority both sides read. It is a superset of both
+# hand-maintained authority both sides read. It is a superset of
 # orchestrator.agents.roles.ROLES (full dispatch role_name keys, e.g.
-# 'reviewer_comprehensive') and config.ModelsConfig's collapsed keys (e.g.
-# 'reviewer'), so every actually-dispatchable role is always pinnable.
+# 'reviewer_comprehensive'), of the dispatch identities outside ROLES (today
+# orchestrator/src/orchestrator/agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR)
+# and of config.ModelsConfig's collapsed keys (e.g. 'reviewer'), so every
+# actually-dispatchable role is always pinnable.
 # orchestrator/tests carries a drift-guard test asserting
 # set(ROLES) <= KNOWN_ROLE_NAMES (and set(ModelsConfig.model_fields) <=
 # KNOWN_ROLE_NAMES) so this mirror can't silently diverge from either real
@@ -125,6 +127,7 @@ KNOWN_ROLE_NAMES: frozenset[str] = frozenset(
         'deep_reviewer',
         'judge',
         'simple_task',
+        'resettled_adjudicator',
     }
 )
 
