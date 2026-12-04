@@ -492,7 +492,14 @@ Edge notation throughout this PRD: "X → Y" means X depends on Y (Y lands first
   leaves the rename to a later translate, sweep and refuse cycle. Pending task 6754 renames a `GitConfig`
   field that reify's yaml sets: σ → 6754 puts it inside this cycle, so σ's sweep covers it.
 - **D7 — One role table (R15).** `OrchestratorConfig.roles: dict[RoleName, RoleSettings]` is complete
-  over `ORCHESTRATOR_ROLES`: today's 11 config roles plus `UNBLOCK_AUTO` and `WATCHER`. Its
+  over `ORCHESTRATOR_ROLES`: today's 11 config roles plus `UNBLOCK_AUTO` and `WATCHER`, and
+  `RESETTLED_ADJUDICATOR` (task 9967). `RESETTLED_ADJUDICATOR`'s default row carries today's effective
+  values: model `sonnet`, `budget_usd` 2.0 and `max_turns` 30 (`REVIEWER_COMPREHENSIVE`'s `AgentRole`
+  defaults), effort `high` (`_invoke`'s `RoleDefaults`), backend `claude`, and `timeout_secs` 1200 from
+  `TimeoutsConfig.resettled_adjudicator` (task 7382), which the knob-major `timeouts` pivot carries. If γ2
+  seats that row at the resolver's config layer, the adjudicator's `routing_decision` `source_layer` moves
+  from `role_default` to `config`, and γ2 names that change in its commit:
+  `orchestrator/tests/test_eval_driver.py` and `evals/metrics.py::off_pin_roles` read that field. Its
   `default_factory` is the one home of every role default (D2's survivors included). A project yaml
   entry overrides only the knobs it names, and every unnamed knob keeps that role's default: a
   `mode='before'` validator merges entry-wise and knob-wise through `merge_role_table`, after the legacy
@@ -507,11 +514,13 @@ Edge notation throughout this PRD: "X → Y" means X depends on Y (Y lands first
 - **D8 — `config_role` is the reviewer collapse, declared once.** `shared.roles.config_role(name)` maps
   a dispatch identity to its config role. An exact `RoleName` value maps to itself, a member of
   `REVIEWER_VARIANTS` or the `reviewer_<name>` family maps to `REVIEWER`, and any other name raises
-  `UnknownRole` naming the value. A parity test asserts it is total over `orchestrator.agents.roles.ROLES`.
+  `UnknownRole` naming the value. A parity test asserts it is total over `orchestrator.agents.roles.ROLES`
+  and over the dispatch identities outside it (`TRIAGE`, `RESETTLED_ADJUDICATOR`).
   `shared.task_metadata.KNOWN_ROLE_NAMES` is derived as
-  `{r.value for r in DISPATCHABLE_ROLES} | REVIEWER_VARIANTS`, which keeps today's 12 names (the S10
-  wire contract), and the orchestrator parity test asserts `set(ROLES) ⊆ KNOWN_ROLE_NAMES`. Layer 1 of
-  the resolver (a task's `model_overrides` pin) keeps keying on the full dispatch identity, never on
+  `{r.value for r in DISPATCHABLE_ROLES} | REVIEWER_VARIANTS`, which keeps today's 13 names (the S10
+  wire contract; task 9967 added `resettled_adjudicator`), and the orchestrator parity test asserts
+  `set(ROLES) ⊆ KNOWN_ROLE_NAMES`. Layer 1 of the resolver (a task's `model_overrides` pin) keeps
+  keying on the full dispatch identity, never on
   `config_role(name)`, so the CAVEAT on `KNOWN_ROLE_NAMES` (collapsed keys are accepted but inert) still
   describes the behaviour. `routing.py::_config_key` and the inline `startswith` in `TaskWorkflow._invoke`
   are deleted.
@@ -652,7 +661,8 @@ value and the allowed set. Every pydantic field of backend type is annotated `Ba
 **C2 — `shared/src/shared/roles.py` (lands in γ0; consumed by γ1, γ2, δ, ε1, ε2a/b).**
 ```python
 class RoleName(StrEnum): ...   # config roles: ARCHITECT IMPLEMENTER DEBUGGER REVIEWER MERGER STEWARD TRIAGE
-                               # MODULE_TAGGER DEEP_REVIEWER JUDGE SIMPLE_TASK UNBLOCK_AUTO WATCHER
+                               # MODULE_TAGGER DEEP_REVIEWER JUDGE SIMPLE_TASK RESETTLED_ADJUDICATOR (task 9967)
+                               # UNBLOCK_AUTO WATCHER
                                # + MEMORY_LLM RECON_AGENT RECON_JUDGE RECON_STAGE_STANDARD RECON_STAGE_BACKLOG
                                #   CURATOR PATH_SCOPE_ADJUDICATOR WRITE_TRIAGE_JUDGE LINK_ADJUDICATOR   (OQ-7, lead)
 ORCHESTRATOR_ROLES: Final[frozenset[RoleName]]
@@ -669,13 +679,14 @@ class RoleSettings(BaseModel):   # frozen, extra='forbid'
     timeout_secs: float | None = None # > 0 when set
 def merge_role_table(defaults: Mapping[RoleName, RoleSettings], raw: Mapping[str, Mapping]) -> dict[RoleName, RoleSettings]: ...
 ```
-Invariants: `config_role` is total over the orchestrator's dispatch identities, enforced by a test in
-`orchestrator/tests`; `config_role` consumes `REVIEWER_VARIANTS`, so `shared` never imports
-`orchestrator.agents.roles`. `merge_role_table` is the one entry-wise, knob-wise merge (D7). It raises on
-an unknown role key or knob and never drops one. `RoleSettings` is immutable; a reload replaces the row
-inside its table, and the table object keeps its identity (C4). No effort vocabulary exists in the tree
-today (`EffortConfig` fields are `str`; pi's levels live in `agents/invoke.py::_PI_THINKING_LEVELS`), so γ0
-either defines the union or keeps `str`.
+Invariants: `config_role` is total over the orchestrator's dispatch identities, which include
+`agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR` outside `ROLES`, enforced by
+`orchestrator/tests/test_config_role_parity.py`; `config_role` consumes `REVIEWER_VARIANTS`, so `shared`
+never imports `orchestrator.agents.roles`. `merge_role_table` is the one entry-wise, knob-wise merge
+(D7). It raises on an unknown role key or knob and never drops one. `RoleSettings` is immutable; a reload
+replaces the row inside its table, and the table object keeps its identity (C4). No effort vocabulary
+exists in the tree today (`EffortConfig` fields are `str`; pi's levels live in
+`agents/invoke.py::_PI_THINKING_LEVELS`), so γ0 either defines the union or keeps `str`.
 
 **C3 — `shared/src/shared/config_fields.py` (lands in β0).**
 ```python
