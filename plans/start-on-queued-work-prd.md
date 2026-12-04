@@ -184,8 +184,9 @@ list of blockers shown to the operator, and the estimate of when a blocked task'
 - The columns are chosen by what the requester is, not by the call site: a requester that is itself sealed (a
   recovered request today; a restored task of `plans/resume-interrupted-tasks-prd.md` later) uses the middle
   column.
-- A reservation blocks exactly whom it blocks today. The one change in that gate: where it counts holders against
-  a limit above 1, it counts writers.
+- A reservation keeps its owner one place on its key, as today, and refuses whoever would take that place. The one
+  change in that gate: where it counts holders against a limit above 1, it counts writers, so a sealed holder takes
+  no place from the owner (row 12). On a one-holder key a reservation admits no new occupant, as today.
 - "Depends on" follows unfinished dependencies through any number of steps.
 - The lock table is handed three synchronous answers: the state of an attempt (section 5.2); whether one task
   depends on another, answered from the task records the scheduler holds for the current pass, and at start-up
@@ -578,7 +579,7 @@ Invariants:
 | 9 | Dependency has a `script` delivered check | P queued | D is not started; the reason is recorded |
 | 10 | Rank order | high-priority N and low-priority L both need F, held by sealed S; one slot | N starts built on S; L is refused F by N |
 | 11 | Pin blocked only by sealed holders | pinned task, its files held by queued work | it starts; no reservation is installed |
-| 12 | Reservation and a sealed holder | a two-holder key with one sealed holder and one reservation | a third task without precedence is refused by the reservation; the reservation's owner starts built on the sealed holder |
+| 12 | Reservation and a sealed holder | sealed S holds key K; pinned P has the reservation on K because a writer holds another of its files; T, without precedence, declares K | one-holder K: T is refused by the reservation, as today. Two-holder K: the reservation counts writers, so it does not refuse T; T starts built on S and P keeps its place (an acquire not built on S is refused by S as sealed, not by the reservation). In both, the reservation's owner starts built on S when its other files free |
 | 13 | Tips do not merge together | S1 and S2 queued with edits that conflict with each other | the start is abandoned; N is `pending`, holds nothing, no retry counted; `early_start_base_refused`; no second attempt on the same set |
 | 14 | A sealed holder is answered between claim and base | S's request comes back red before the base is built | abandoned as in 13 |
 | 15 | Storm escape | a task's start is abandoned the alert number of times in a row | it is offered only ordinary starts; one escalation |
