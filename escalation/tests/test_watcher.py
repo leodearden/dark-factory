@@ -894,6 +894,7 @@ class TestWatch:
 
 T = datetime(2026, 12, 2, 10, 4, 40, tzinfo=UTC)
 ONE_HOUR_AFTER_T = T + timedelta(hours=1)
+LEVEL_ONE_WAIT_SECS = 5
 
 
 def _l1(esc_id: str, *, minutes: int = 0, **fields) -> Escalation:
@@ -924,7 +925,9 @@ def _covered_set(queue_dir: Path) -> tuple[Escalation, Escalation, Escalation]:
 
 
 def _watch_l1(queue_dir: Path, source: ScriptedSource, **overrides) -> Escalation | None:
-    kwargs: dict = {'level': 1, 'wall_clock': lambda: ONE_HOUR_AFTER_T}
+    kwargs: dict = {
+        'level': 1, 'timeout': LEVEL_ONE_WAIT_SECS, 'wall_clock': lambda: ONE_HOUR_AFTER_T,
+    }
     kwargs.update(overrides)
     return _watch(queue_dir, source, **kwargs)
 
@@ -936,15 +939,15 @@ class TestWatchLevelOneActionable:
         _covered_set(queue_dir)
         source = ScriptedSource([])
 
-        assert _watch_l1(queue_dir, source, timeout=5) is None
-        assert source.reads == [5000]
+        assert _watch_l1(queue_dir, source) is None
+        assert source.reads == [LEVEL_ONE_WAIT_SECS * 1000]
 
     def test_scan_returns_the_untriaged_l1_beside_covered_ones(self, queue_dir: Path):
         _covered_set(queue_dir)
         live = _l1('esc-93-1')
         _write_esc(queue_dir, live)
 
-        result = _watch_l1(queue_dir, ScriptedSource([]), timeout=5)
+        result = _watch_l1(queue_dir, ScriptedSource([]))
 
         assert result is not None and result.id == live.id
 
@@ -955,7 +958,7 @@ class TestWatchLevelOneActionable:
         for esc in (newer, older):
             _write_esc(queue_dir, esc)
 
-        result = _watch_l1(queue_dir, ScriptedSource([]), timeout=5)
+        result = _watch_l1(queue_dir, ScriptedSource([]))
 
         assert result is not None and result.id == older.id
 
@@ -972,7 +975,7 @@ class TestWatchLevelOneActionable:
         acked = _triaged_l1('esc-95-1')
         _write_esc(queue_dir, acked)
 
-        result = _watch_l1(queue_dir, ScriptedSource([]), timeout=5, wall_clock=lambda: now)
+        result = _watch_l1(queue_dir, ScriptedSource([]), wall_clock=lambda: now)
 
         assert (result is not None and result.id == acked.id) is fires
 
@@ -982,7 +985,7 @@ class TestWatchLevelOneActionable:
         restamped = _triaged_l1('esc-96-1', triaged_at=T + timedelta(minutes=30), updated_at=None)
         source = ScriptedSource([lambda: [_arrive(queue_dir, restamped)]])
 
-        assert _watch_l1(queue_dir, source, timeout=5) is None
+        assert _watch_l1(queue_dir, source) is None
 
     def test_l2_promotion_does_not_fire(self, queue_dir: Path):
         acked = _triaged_l1('esc-97-1')
@@ -992,13 +995,13 @@ class TestWatchLevelOneActionable:
             lambda: [_arrive(queue_dir, cluster), _arrive(queue_dir, acked)],
         ])
 
-        assert _watch_l1(queue_dir, source, timeout=5) is None
+        assert _watch_l1(queue_dir, source) is None
 
     def test_arriving_untriaged_l1_fires(self, queue_dir: Path):
         live = _l1('esc-98-1')
         source = ScriptedSource([lambda: [_arrive(queue_dir, live)]])
 
-        result = _watch_l1(queue_dir, source, timeout=5)
+        result = _watch_l1(queue_dir, source)
 
         assert result is not None and result.id == live.id
 
@@ -1010,7 +1013,7 @@ class TestWatchLevelOneActionable:
         )
         source = ScriptedSource([lambda: [_arrive(queue_dir, reframed)]])
 
-        result = _watch_l1(queue_dir, source, timeout=5)
+        result = _watch_l1(queue_dir, source)
 
         assert result is not None and result.id == acked.id
         assert result.summary == 'reframed'
@@ -1028,7 +1031,7 @@ class TestWatchLevelOneActionable:
 
         source = ScriptedSource([resolve_then_archive])
 
-        result = _watch_l1(queue_dir, source, timeout=5)
+        result = _watch_l1(queue_dir, source)
 
         assert result is not None and result.id == member.id
 
@@ -1037,7 +1040,7 @@ class TestWatchLevelOneActionable:
         _write_esc(queue_dir, live)
 
         result = _watch_l1(
-            queue_dir, ScriptedSource([]), timeout=5,
+            queue_dir, ScriptedSource([]),
             current_excludes=lambda: frozenset({live.id}),
         )
 
@@ -1051,7 +1054,7 @@ class TestWatchLevelOneActionable:
         live = _l1('esc-102-1')
         _write_esc(queue_dir, live)
 
-        result = _watch_l1(queue_dir, ScriptedSource([]), timeout=5, task_id=task_id)
+        result = _watch_l1(queue_dir, ScriptedSource([]), task_id=task_id)
 
         assert (result is not None and result.id == live.id) is fires
 
