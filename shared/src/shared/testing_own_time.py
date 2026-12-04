@@ -318,12 +318,13 @@ def run_on_own_time(
     args: Sequence[str],
     *,
     budget: float,
+    wall_limit: float | None = None,
     cwd: str | os.PathLike[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run the command *args*, in *cwd* and with *env* as ``subprocess.run``
     would, until it exits, waiting on it as :func:`wait_on_own_time` does with
-    *budget*.
+    *budget* and *wall_limit*.
 
     Returns what ``subprocess.run`` returns with ``capture_output=True,
     text=True, errors="backslashreplace"``: the command, its exit status, and
@@ -346,7 +347,12 @@ def run_on_own_time(
         subprocess.Popen(args, cwd=cwd, env=env, stdout=stdout, stderr=stderr) as child,
     ):
         try:
-            wait_on_own_time(child.pid, lambda: exited_unreaped(child.pid), budget=budget)
+            wait_on_own_time(
+                child.pid,
+                lambda: exited_unreaped(child.pid),
+                budget=budget,
+                wall_limit=wall_limit,
+            )
         except (OwnTimeExceeded, WallLimitExceeded) as exceeded:
             child.kill()
             child.wait()
