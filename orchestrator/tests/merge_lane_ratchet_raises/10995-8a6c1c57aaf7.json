@@ -1,0 +1,60 @@
+{
+  "task_id": "10995",
+  "reason": "Net-additive work: any green stacked verify now adopts every in-flight entry its tested tree contains. New module merge_lane/contained_entries.py (the pure containment walk) and its unit tests, plus test_merge_lane_vouch_adoption.py, add to total:cognitive. inflight_verify.py: _settle_single now adopts on a pass, and _release_chain_resources keeps an adopted chain owner's reservation and worktree (defect 2), +2. types.py: InflightEntry.landing_attribution stamps landed_via_chain only for a deep vouch or the entry's own chain, and landing_typecheck_coverage reads the Vouch, +1 each. worker.py: _adopt_contained_entries/_claim_for_vouch/_cancel_adopted_verify replace _head_inside_tip/_adopt_head_on_tip_authority, net +1. _merge_deep_scene.py private_reads +9: the shared StackedFrontier/picked_request builders put entries on the in-flight deque and finalize them in order (_inflight_append, _note_transition, _inflight_popleft, _tear_down_inflight_entry, _drain_queue_into_lanes, _intake), which have no public counterpart; one copy shared by the vouch-adoption and deep-landing scenes.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py",
+      "baseline": 71,
+      "current": 73
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py::InflightVerifyRun::_release_chain_resources",
+      "baseline": 3,
+      "current": 5
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 112,
+      "current": 115
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::InflightEntry::landing_attribution",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::landing_typecheck_coverage",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1518,
+      "current": 1519
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/_merge_deep_scene.py",
+      "baseline": 6,
+      "current": 15
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5702,
+      "current": 5734
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6158,
+      "current": 6167
+    }
+  ]
+}
