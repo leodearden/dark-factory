@@ -10,6 +10,10 @@ correctly.  A tip already contained still gets its commit, so the base is
 never main.  Only objects and the ledger's edge refs are written: the builder
 takes no worktree, so it cannot touch one.
 
+A base that cannot be built is a :class:`BaseRefusal` whose reason is
+structured, so a caller can tell content (tips that do not merge) from a git
+fault and from a ledger fault.  A caller's bad input raises ValueError instead.
+
 Layering: this module imports ``orchestrator/src/orchestrator/branch_stack.py``,
 ``orchestrator/src/orchestrator/ref_ledger.py`` and
 ``orchestrator/src/orchestrator/id_tie_break.py`` downward, and none of them
@@ -22,16 +26,19 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 
 from orchestrator.branch_stack import (
     BaseEdge,
+    BaseEdgesRead,
     StackBaseLedger,
     TreeMergeOutcome,
     merge_in_object_store,
+    one_edge_per_task,
 )
 from orchestrator.id_tie_break import id_tie_break
-from orchestrator.ref_ledger import GitRunner, git_out
+from orchestrator.ref_ledger import GitRunner
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,58 @@ class BuiltBase:
         return frozenset(tip.edge for tip in self.tips)
 
 
+class BaseRefusalReason(StrEnum):
+    #: The tips, or a tip and main, conflict.
+    TIPS_DO_NOT_MERGE = 'tips_do_not_merge'
+    #: Main or a tip did not resolve, a merge had no answer, or a commit failed.
+    GIT_FAILED = 'git_failed'
+    #: The edges did not read back as written.
+    EDGES_UNRECORDED = 'edges_unrecorded'
+
+
+@dataclass(frozen=True)
+class BaseRefusal:
+    """No base was built from *tips*, all of them in merge order.
+
+    ``failed_tip`` is the tip whose merge stopped the build (always set for
+    TIPS_DO_NOT_MERGE), and only TIPS_DO_NOT_MERGE names conflicted paths.
+    """
+
+    reason: BaseRefusalReason
+    tips: tuple[BaseTip, ...]
+    failed_tip: BaseTip | None = None
+    conflicted_paths: tuple[str, ...] = ()
+    detail: str = ''
+
+    def __post_init__(self) -> None:
+        if not self.tips:
+            raise ValueError(f'a {self.reason} refusal needs the tips it refused, got none')
+        content = self.reason is BaseRefusalReason.TIPS_DO_NOT_MERGE
+        if content and self.failed_tip is None:
+            raise ValueError(f'a {self.reason} refusal needs the tip that failed')
+        if self.failed_tip is not None and self.failed_tip not in self.tips:
+            raise ValueError(
+                f'the failed tip of task {self.failed_tip.edge.task!r} is not one of the refused tips',
+            )
+        if self.conflicted_paths and not content:
+            raise ValueError(
+                f'a {self.reason} refusal cannot name conflicted paths {self.conflicted_paths}',
+            )
+
+
+@dataclass(frozen=True)
+class _Refusals:
+    """Builds every refusal of one build, each carrying all *tips* in merge order."""
+
+    tips: tuple[BaseTip, ...]
+
+    def refuse(
+        self, reason: BaseRefusalReason, *, failed_tip: BaseTip | None = None,
+        conflicted_paths: tuple[str, ...] = (), detail: str = '',
+    ) -> BaseRefusal:
+        return BaseRefusal(reason, self.tips, failed_tip, conflicted_paths, detail)
+
+
 def _merge_order(tips: Iterable[BaseTip]) -> tuple[BaseTip, ...]:
     return tuple(
         sorted(tips, key=lambda tip: (tip.first_enqueued_at, id_tie_break(tip.edge.task))),
@@ -69,26 +128,65 @@ def _merge_order(tips: Iterable[BaseTip]) -> tuple[BaseTip, ...]:
 
 async def build_base(
     run: GitRunner, repo_root: Path, *, main: str, tips: Sequence[BaseTip],
-) -> BuiltBase:
+) -> BuiltBase | BaseRefusal:
     """Merge *tips* onto *main* in merge order, in the object store, and record
-    the base's edges."""
+    the base's edges.  Refuses rather than raises on anything git or the
+    ledger answers; raises ValueError for no tips or two tips of one task."""
+    edges = one_edge_per_task(tip.edge for tip in tips)
     ordered = _merge_order(tips)
-    main_sha = (await git_out(run, repo_root, 'rev-parse', '--verify', f'{main}^{{commit}}')).strip()
-    base = main_sha
+    refusals = _Refusals(ordered)
+    rc, out, err = await run(['git', 'rev-parse', '--verify', f'{main}^{{commit}}'], cwd=repo_root)
+    if rc != 0:
+        return refusals.refuse(
+            BaseRefusalReason.GIT_FAILED,
+            detail=f'main {main!r} does not resolve: {err.strip() or f"exit {rc}"}',
+        )
+    main_sha = base = out.strip()
     for tip in ordered:
-        base = await _merge_tip(run, repo_root, base, tip)
-    await StackBaseLedger(repo_root, run).record_edges(base, (tip.edge for tip in ordered))
+        merged = await _merge_tip(run, repo_root, base, tip, refusals)
+        if isinstance(merged, BaseRefusal):
+            return merged
+        base = merged
+    read = await StackBaseLedger(repo_root, run).record_edges(base, edges)
+    if not read.names(edges):
+        return refusals.refuse(
+            BaseRefusalReason.EDGES_UNRECORDED, detail=_read_back_detail(base, read),
+        )
     return BuiltBase(base, main_sha, ordered)
 
 
-async def _merge_tip(run: GitRunner, repo_root: Path, base: str, tip: BaseTip) -> str:
-    """The merge commit of *tip* onto *base*."""
+async def _merge_tip(
+    run: GitRunner, repo_root: Path, base: str, tip: BaseTip, refusals: _Refusals,
+) -> str | BaseRefusal:
+    """The merge commit of *tip* onto *base*, or the refusal that stops the build."""
     edge = tip.edge
     merged = await merge_in_object_store(run, repo_root, ours=base, theirs=edge.tip)
-    if merged.outcome is not TreeMergeOutcome.CLEAN or merged.tree is None:
-        raise RuntimeError(f'task {edge.task} tip {edge.tip} does not merge: {merged}')
+    if merged.outcome is TreeMergeOutcome.CONFLICT:
+        return refusals.refuse(
+            BaseRefusalReason.TIPS_DO_NOT_MERGE, failed_tip=tip,
+            conflicted_paths=merged.conflicted_paths,
+            detail=f'task {edge.task} at {edge.tip[:12]} conflicts with main and the tips before it',
+        )
+    if merged.outcome is TreeMergeOutcome.UNKNOWN or merged.tree is None:
+        return refusals.refuse(
+            BaseRefusalReason.GIT_FAILED, failed_tip=tip,
+            detail=f'merging task {edge.task} at {edge.tip[:12]}: {merged.detail}',
+        )
     message = f'Early-start base: merge task {edge.task} ({edge.kind}) at {edge.tip[:12]}'
-    commit = await git_out(
-        run, repo_root, 'commit-tree', merged.tree, '-p', base, '-p', edge.tip, '-m', message,
+    rc, out, err = await run(
+        ['git', 'commit-tree', merged.tree, '-p', base, '-p', edge.tip, '-m', message],
+        cwd=repo_root,
     )
-    return commit.strip()
+    if rc != 0:
+        return refusals.refuse(
+            BaseRefusalReason.GIT_FAILED, failed_tip=tip,
+            detail=f'committing the merge of task {edge.task}: {err.strip() or f"exit {rc}"}',
+        )
+    return out.strip()
+
+
+def _read_back_detail(base: str, read: BaseEdgesRead) -> str:
+    found = read.detail or ', '.join(
+        sorted(f'{edge.kind} {edge.task} at {edge.tip[:12]}' for edge in read.edges),
+    )
+    return f'the edges of {base} read back {read.state}: {found or "no edges"}'

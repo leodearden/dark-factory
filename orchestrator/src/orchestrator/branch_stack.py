@@ -186,15 +186,17 @@ class BaseEdgesRead:
         return self.state is StackRecordState.RECORDED and self.edges == frozenset(edges)
 
 
-def _one_edge_per_task(edges: Iterable[BaseEdge]) -> frozenset[BaseEdge]:
-    edge_set = frozenset(edges)
-    if not edge_set:
+def one_edge_per_task(edges: Iterable[BaseEdge]) -> frozenset[BaseEdge]:
+    """*edges* as a base's edge set: at least one, and one per task, counting a
+    repeated edge too.  ValueError naming the tasks otherwise."""
+    listed = list(edges)
+    if not listed:
         raise ValueError('a base needs at least one edge, got none')
-    tasks = [edge.task for edge in edge_set]
+    tasks = [edge.task for edge in listed]
     twice = sorted({task for task in tasks if tasks.count(task) > 1})
     if twice:
         raise ValueError(f'a base has one edge per task, got several for {", ".join(map(repr, twice))}')
-    return edge_set
+    return frozenset(listed)
 
 
 @dataclass(frozen=True)
@@ -344,7 +346,7 @@ class StackBaseLedger:
         raised; the caller asks the answer's ``names(edges)``.
         """
         prefix = self.edges_ref_prefix(base)
-        edge_set = _one_edge_per_task(edges)
+        edge_set = one_edge_per_task(edges)
         if await self._create_ref(f'{prefix}{_BASE_REF}', base):
             for edge in sorted(edge_set, key=lambda edge: (edge.kind, edge.task)):
                 await self._create_ref(
