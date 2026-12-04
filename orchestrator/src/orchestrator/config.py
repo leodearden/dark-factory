@@ -5720,7 +5720,10 @@ class OrchestratorConfig(BaseSettings):
         default=1.0,
         gt=0,
         description=(
-            'Rolling-window length (hours) for the park-stop parked-count threshold.'
+            'Rolling-window length (hours) for the park-stop parked-count threshold. '
+            'A hot-reload that widens the window cannot restore transitions already '
+            'evicted under the narrower one, so the count catches up over the new '
+            'window; a narrowed window applies at the next blocked write.'
         ),
     )
     park_stop_streak_threshold: int = Field(
@@ -7600,6 +7603,18 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'digest_ewa_threshold',
         'digest_ewa_streak_threshold',
         'digest_ewa_streak_window_secs',
+        # Park-stop trip knobs (tasks 4688, 12749): siblings of the digest_ewa_*
+        # group above, green for the same reason.  Read fresh off the config
+        # object the Scheduler shares with the Harness — by
+        # Scheduler._maybe_fire_park_stop_trip and _record_blocked_transition at
+        # each blocked write, and by Harness._escalate_park_stop_trip at each
+        # trip.  A widened window cannot restore transitions already evicted
+        # (see park_stop_parked_window_hours).
+        'park_stop_enabled',
+        'park_stop_parked_threshold',
+        'park_stop_parked_window_hours',
+        'park_stop_streak_threshold',
+        'park_stop_streak_window_secs',
         'starvation_watchdog.enabled',
         'starvation_watchdog.skip_threshold',
         'starvation_watchdog.idle_secs',

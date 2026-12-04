@@ -3068,6 +3068,22 @@ write it.
   not an invitation to retune: the threshold's default stays 24.6, which the
   field's own comment in that file calls a held constant, not an empirical
   number (task 4559 deliberately declined a retune).
+- `park_stop_enabled`, `park_stop_parked_threshold`,
+  `park_stop_parked_window_hours`, `park_stop_streak_threshold` and
+  `park_stop_streak_window_secs` (tasks 4688, 12749): the park-stop trip, which
+  files a `park_stop_exceeded` escalation on `__park_stop__` (its streak record
+  on `__park_stop_streak__`) when that many distinct tasks go blocked within the
+  window. It never pauses dispatch. All five are read fresh. Each blocked write
+  reads the window in
+  `orchestrator/src/orchestrator/scheduler.py::Scheduler._record_blocked_transition`
+  and the enable flag and threshold in
+  `orchestrator/src/orchestrator/scheduler.py::Scheduler._maybe_fire_park_stop_trip`.
+  Each trip reads the two streak knobs in
+  `orchestrator/src/orchestrator/harness.py::Harness._escalate_park_stop_trip`.
+  Green-tier for the same reason as the `digest_*` knobs: a detector you can
+  only retune by restarting gets silenced by ignoring it. A widened window does
+  not restore transitions already evicted under the narrower one; the count
+  catches up over the new window.
 - `review.*` checkpoint knobs
 - `unblock_auto.*`
 - `session_resume.*` (whole submodel, including the `restore_from_archive`
