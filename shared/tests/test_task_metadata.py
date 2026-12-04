@@ -976,6 +976,9 @@ class TestModelOverridesShapeAuthority:
         ):
             assert role in KNOWN_ROLE_NAMES
 
+    def test_resettled_adjudicator_model_is_pinnable(self):
+        assert validate_model_overrides({'resettled_adjudicator': 'sonnet'}) is None
+
 
 class TestModelOverridesField:
     """``TaskMetadata.model_overrides`` — the typed round-tripping field

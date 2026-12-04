@@ -67,13 +67,18 @@ class TestConfigRole:
 
     @pytest.mark.parametrize(
         'dispatch_name',
-        ['reviewer_', 'reviewerx', 'Architect', 'resettled_adjudicator', ''],
+        ['reviewer_', 'reviewerx', 'Architect', ''],
     )
     def test_names_outside_the_vocabulary_are_rejected(self, dispatch_name: str) -> None:
         with pytest.raises(UnknownRole) as caught:
             config_role(dispatch_name)
         assert caught.value.value == dispatch_name
         assert repr(dispatch_name) in str(caught.value)
+
+    def test_resettled_adjudicator_is_its_own_dispatchable_config_role(self) -> None:
+        role = config_role('resettled_adjudicator')
+        assert role.value == 'resettled_adjudicator'
+        assert role in DISPATCHABLE_ROLES
 
     def test_unknown_role_is_a_value_error(self) -> None:
         with pytest.raises(ValueError):
