@@ -11411,7 +11411,7 @@ class Harness:
         except Exception as e:
             logger.exception(f'Workflow slot error for task {assignment.task_id}: {e}')
             slot_raised = True
-            failures = self._slot_exception_streaks.record_failure(assignment.task_id)
+            failures = self._slot_exception_streak_store().record_failure(assignment.task_id)
             if failures >= SLOT_EXCEPTION_CAP:
                 await self._block_repeated_slot_failure(assignment.task_id, failures, e)
                 return TaskReport(
@@ -11428,7 +11428,7 @@ class Harness:
             )
         finally:
             if not slot_raised:
-                self._slot_exception_streaks.clear(assignment.task_id)
+                self._slot_exception_streak_store().clear(assignment.task_id)
             # Task 6660: a slot the terminal-status watcher force-released has
             # already lost its registrations, its claimant and its locks, and a
             # fresh dispatch of the same id may own all of them now.  Only the
@@ -11497,7 +11497,7 @@ class Harness:
         self, task_id: str, failures: int, exc: Exception,
     ) -> None:
         """Block *task_id* behind one escalation after *failures* slot exceptions in a row; never raises."""
-        self._slot_exception_streaks.clear(task_id)
+        self._slot_exception_streak_store().clear(task_id)
         try:
             await block_repeated_slot_failure(
                 task_id,
@@ -15607,6 +15607,14 @@ class Harness:
             leases = {}
             self._slot_leases = leases
         return leases
+
+    def _slot_exception_streak_store(self) -> SlotExceptionStreaks:
+        """The slot-exception streaks, lazily created when absent (``_cancel_causes``'s idiom)."""
+        streaks = getattr(self, '_slot_exception_streaks', None)
+        if streaks is None:
+            streaks = SlotExceptionStreaks()
+            self._slot_exception_streaks = streaks
+        return streaks
 
     def _unregister_slot(self, task_id: str) -> None:
         """Drop every per-slot registration of *task_id*.
