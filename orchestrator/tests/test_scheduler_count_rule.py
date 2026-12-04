@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _orch_helpers import HermeticMcpSession
 from _park_test_helpers import event_data_for, make_task, park_world
+from shared.scheduler_state import BuiltOnRecord, HolderRoles
 
 from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import EarlyStartConfig, OrchestratorConfig
@@ -376,3 +377,62 @@ async def test_pin_blocked_names_a_sealed_holder(tmp_path):
     assert [data['blockers'] for data in event_data_for(world.store, 'pin_blocked', 'P1')] == [
         [{'module': 'a.py', 'owner': 'H', 'kind': 'sealed'}],
     ]
+
+
+class TestStateSnapshot:
+    """The snapshot lists each held key's writers and sealed holders, split as the count splits them."""
+
+    def _built(self, tmp_path, monkeypatch) -> _Rig:
+        """S is sealed on a.py, N is built on S and holds a.py, W writes b.py."""
+        rig = _rig(tmp_path, monkeypatch)
+        rig.sealed('S', 'a.py')
+        assert rig.built_on('N', 'a.py', on=('S',))
+        rig.writer('W', 'b.py')
+        return rig
+
+    async def test_writers_sealed_holders_and_edges(self, tmp_path, monkeypatch):
+        snapshot = self._built(tmp_path, monkeypatch).scheduler.get_state_snapshot()
+
+        assert snapshot.holder_roles == {
+            'a.py': HolderRoles(writers=('N',), sealed=('S',)),
+            'b.py': HolderRoles(writers=('W',), sealed=()),
+        }
+        assert snapshot.built_on == {'N': (BuiltOnRecord(task_id='S', kind='lock'),)}
+        assert snapshot.successor_of == {}
+
+    async def test_successor_of_names_a_single_dependency_edge(self, tmp_path, monkeypatch):
+        rig = _rig(tmp_path, monkeypatch)
+        rig.sealed('P', 'p.py')
+        rig.sealed('Q', 'q.py')
+        assert rig.built_on('D', 'd.py', on=('P',), kind=DEPENDENCY)
+        assert rig.built_on('E', 'e.py', on=('P', 'Q'), kind=DEPENDENCY)
+
+        snapshot = rig.scheduler.get_state_snapshot()
+
+        assert snapshot.successor_of == {'D': 'P'}
+        assert snapshot.built_on == {
+            'D': (BuiltOnRecord(task_id='P', kind='dependency'),),
+            'E': (
+                BuiltOnRecord(task_id='P', kind='dependency'),
+                BuiltOnRecord(task_id='Q', kind='dependency'),
+            ),
+        }
+
+    async def test_with_the_switch_off_a_sealed_holder_is_listed_as_a_writer(
+        self, tmp_path, monkeypatch,
+    ):
+        rig = self._built(tmp_path, monkeypatch)
+        rig.scheduler.config.early_start.enabled = False
+
+        assert rig.scheduler.get_state_snapshot().holder_roles['a.py'] == HolderRoles(
+            writers=('N', 'S'), sealed=(),
+        )
+
+    async def test_a_release_drops_the_task_from_both(self, tmp_path, monkeypatch):
+        rig = self._built(tmp_path, monkeypatch)
+
+        rig.scheduler.release('N')
+
+        snapshot = rig.scheduler.get_state_snapshot()
+        assert snapshot.built_on == {}
+        assert snapshot.holder_roles['a.py'] == HolderRoles(writers=(), sealed=('S',))

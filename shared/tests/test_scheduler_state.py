@@ -20,7 +20,9 @@ from pydantic import ValidationError
 
 from shared.project_layout import runs_db, scheduler_state_json
 from shared.scheduler_state import (
+    BuiltOnRecord,
     CheckedSchedulerState,
+    HolderRoles,
     MalformedSnapshotError,
     OverrideRecord,
     ParkRecord,
@@ -43,6 +45,8 @@ _SNAPSHOT_KEYS = {
     'held_by_task',
     'holder_limits',
     'successor_of',
+    'holder_roles',
+    'built_on',
     'lock_depth',
     'is_paused',
     'pause_reason',
@@ -91,6 +95,8 @@ def _populated() -> SchedulerStateSnapshot:
         held_by_task={'T6': ('mod/a',), 'T7': ('mod/a',)},
         holder_limits={'mod/a': sys.maxsize},
         successor_of={'T7': 'T6'},
+        holder_roles={'mod/a': HolderRoles(writers=('T7',), sealed=('T6',))},
+        built_on={'T7': (BuiltOnRecord(task_id='T6', kind='dependency'),)},
         lock_depth=3,
         is_paused=True,
         pause_reason='operator halt',
@@ -129,6 +135,8 @@ class TestEmpty:
             'held_by_task': {},
             'holder_limits': {},
             'successor_of': {},
+            'holder_roles': {},
+            'built_on': {},
             'lock_depth': None,
             'is_paused': False,
             'pause_reason': None,
@@ -210,6 +218,37 @@ class TestWireShape:
         assert wire['is_paused'] is True
         assert wire['pause_reason'] == 'operator halt'
         assert wire['pause_class'] == 'operator'
+
+
+class TestHolderRolesAndBuiltOn:
+    """Each held key's writers and sealed holders, and what each task is built on (plans/start-on-queued-work-prd.md section 7)."""
+
+    def _snapshot(self) -> SchedulerStateSnapshot:
+        return SchedulerStateSnapshot(
+            holder_roles={'a.py': HolderRoles(writers=('N',), sealed=('S',))},
+            built_on={'N': (BuiltOnRecord(task_id='S', kind='lock'),)},
+        )
+
+    def test_wire_form(self) -> None:
+        wire = self._snapshot().to_json()
+        assert wire['holder_roles'] == {'a.py': {'writers': ['N'], 'sealed': ['S']}}
+        assert wire['built_on'] == {'N': [{'task_id': 'S', 'kind': 'lock'}]}
+
+    def test_round_trip(self) -> None:
+        snap = self._snapshot()
+        assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(snap.to_json()))) == snap
+
+    def test_an_older_producer_without_either_key_reads_empty(self) -> None:
+        wire = self._snapshot().to_json()
+        del wire['holder_roles'], wire['built_on']
+        parsed = SchedulerStateSnapshot.from_json(wire)
+        assert parsed.holder_roles == {}
+        assert parsed.built_on == {}
+
+    def test_successor_of_keeps_one_task_per_task(self) -> None:
+        assert SchedulerStateSnapshot.from_json({'successor_of': {'N': 'S'}}).successor_of == {'N': 'S'}
+        with pytest.raises(MalformedSnapshotError):
+            SchedulerStateSnapshot.from_json({'successor_of': {'N': ['S', 'T']}})
 
 
 class TestRollingRestart:
