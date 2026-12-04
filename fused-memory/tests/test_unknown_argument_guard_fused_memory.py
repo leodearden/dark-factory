@@ -27,6 +27,7 @@ from fused_memory.server.main import (
 )
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
 from fused_memory.server.tools import create_mcp_server
+from fused_memory.services.write_journal import WriteJournal
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
@@ -55,6 +56,7 @@ def server(task_interceptor: AsyncMock, tmp_path) -> Any:
         known_projects={'dark_factory': _PROJECT_ROOT},
         prefix_resolver=None,
         residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+        write_journal=AsyncMock(spec=WriteJournal),
     )
     return built
 
@@ -165,6 +167,7 @@ async def test_an_unknown_tool_fails_open_to_the_dispatcher(tmp_path):
         known_projects=None,
         prefix_resolver=None,
         residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+        write_journal=AsyncMock(spec=WriteJournal),
     )
 
     result = await built._tool_manager.call_tool('no_such_tool', {'anything': 1})
@@ -192,6 +195,7 @@ async def test_a_tool_with_no_usable_schema_fails_open(tmp_path):
         known_projects=None,
         prefix_resolver=None,
         residue_spool=MarkupResidueSpool(tmp_path / 'spool'),
+        write_journal=AsyncMock(spec=WriteJournal),
     )
 
     result = await built._tool_manager.call_tool('echo', {'a': 1, 'extra': 2})

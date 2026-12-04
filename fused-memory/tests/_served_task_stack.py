@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, TypeAlias
+from unittest.mock import AsyncMock
 
 import uvicorn
 from _hermetic_task_stack import hermetic_task_stack
@@ -29,6 +30,7 @@ from fused_memory.server.main import (
     _install_tool_dispatch_guards,
 )
 from fused_memory.server.markup_residue_spool import MarkupResidueSpool
+from fused_memory.services.write_journal import WriteJournal
 
 HOST: Final = '127.0.0.1'
 GRACEFUL_SHUTDOWN_SECONDS: Final = 5
@@ -175,7 +177,13 @@ def serving(loop: asyncio.AbstractEventLoop, app: AsgiApp) -> Iterator[str]:
 
 def _guarded_app(server: FastMCP, residue_spool: MarkupResidueSpool) -> AsgiApp:
     """*server*'s HTTP app assembled as ``fused_memory.server.main``'s http transport assembles it."""
-    _install_tool_dispatch_guards(server, known_projects=None, prefix_resolver=None, residue_spool=residue_spool)
+    _install_tool_dispatch_guards(
+        server,
+        known_projects=None,
+        prefix_resolver=None,
+        residue_spool=residue_spool,
+        write_journal=AsyncMock(spec=WriteJournal),
+    )
     production = ServerConfig()
     server.settings.stateless_http = production.stateless_http
     server.settings.json_response = production.json_response

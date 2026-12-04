@@ -1050,6 +1050,7 @@ async def run_server():
         known_projects=_known_projects_map,
         prefix_resolver=per_use_prefix_resolver(memory_service),
         residue_spool=markup_residue_spool,
+        write_journal=write_journal,
     )
 
     mcp.settings.host = config.server.host
@@ -2311,6 +2312,7 @@ def _install_tool_dispatch_guards(
     known_projects: Mapping[str, str] | None,
     prefix_resolver: PrefixResolver | None,
     residue_spool: MarkupResidueSpool,
+    write_journal: WriteJournal,
 ) -> None:
     """Install the three ``ToolManager.call_tool`` wrappers, in the ONE order that works.
 
@@ -2359,6 +2361,9 @@ def _install_tool_dispatch_guards(
     markup guard's residue queue. ``add_memory`` declares ``content`` before
     ``project_id``, so a forward-consuming leak in ``content`` eats the routing
     key, and preservation therefore may not depend on routing (task 4809).
+
+    *write_journal* is REQUIRED too: it records each add_memory call the
+    markup guard refuses (``rejected_writes``).
     """
     from fused_memory.server.str_argument_passthrough import install_str_argument_passthrough
 
@@ -2369,6 +2374,7 @@ def _install_tool_dispatch_guards(
         known_projects=known_projects,
         prefix_resolver=prefix_resolver,
         residue_floor=residue_spool.preserve,
+        rejected_write_journal=write_journal,
     )
 
 
