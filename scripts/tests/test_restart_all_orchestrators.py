@@ -2927,7 +2927,10 @@ def _ceiling_trips(stdout):
     return [m.groupdict() for m in _CEILING_TRIP_LINE.finditer(stdout)]
 
 
-def _put_drain_deadlines_on_virtual_clock(bin_dir, tmp_path, env) -> VirtualClock:
+def _put_sweep_on_virtual_clock(bin_dir, tmp_path, env) -> VirtualClock:
+    """Puts every deadline the script reads through monotonic_secs on a virtual
+    clock, and drain_check.py's wall-clock freshness window an hour out. A caller
+    seeding a verifying entry passes deadline_in=_WALL_CLOCK_HORIZON_SECS."""
     clock = install_virtual_clock(bin_dir, tmp_path / "virtual-clock")
     env.update(clock.env)
     env["ORCH_DRAIN_FRESH_WINDOW_SECS"] = str(_WALL_CLOCK_HORIZON_SECS)
@@ -2958,7 +2961,7 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
             for unit in (UNIT_R, UNIT_S, UNIT_SELF)
         },
     )
-    clock = _put_drain_deadlines_on_virtual_clock(bin_dir, tmp_path, env)
+    clock = _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
     staged_dir = tmp_path / "staged"
     _write_heartbeat(staged_dir, UNIT_R, **_hb_drain([]))
     clock.replace_at(unit_r_polls, staged_dir / f"{UNIT_R}.json", fleet_dir / f"{UNIT_R}.json")
@@ -3004,7 +3007,9 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
 def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
     tmp_path, *, spawn_latency_secs=None,
 ) -> tuple[float, int]:
-    """Returns how long the sweep itself ran, in seconds, and how many interpreter starts it made."""
+    """Returns how long the sweep itself ran, in seconds, and how many PATH-resolved
+    python3 starts it made (fake systemctl calls plus drain_check.py polls), the
+    starts _install_spawn_latency delays."""
     ceiling_secs = 2
     busy_grace_secs = ceiling_secs + 2
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
@@ -3015,7 +3020,7 @@ def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
             UNIT_SELF: _hb_drain([]),
         },
     )
-    _put_drain_deadlines_on_virtual_clock(bin_dir, tmp_path, env)
+    _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
     if spawn_latency_secs is not None:
         _install_spawn_latency(bin_dir, spawn_latency_secs)
     env["ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS"] = str(ceiling_secs)
