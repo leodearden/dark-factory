@@ -52,8 +52,9 @@ class _Rig:
         switch: bool = True,
         depends: Iterable[tuple[str, str]] = (),
         config_type: type[OrchestratorConfig] = OrchestratorConfig,
+        config: OrchestratorConfig | None = None,
     ) -> None:
-        self.config = _config(switch=switch, config_type=config_type)
+        self.config = _config(switch=switch, config_type=config_type) if config is None else config
         self.attempts = AttemptRegister()
         self.depends = set(depends)
         self.table = ModuleLockTable(
@@ -430,14 +431,14 @@ def _answers(table: ModuleLockTable, requester: str, keys: list[str], *, widenin
 TODAY_KEYS: tuple[str, ...] = ('a.py', 'c.py', 'two.py', 'b.py', 'u.py')
 
 
-def _todays_table(*, every_holder_sealed: bool) -> ModuleLockTable:
-    """P holds a.py and two.py, D c.py and two.py, U u.py; switch off."""
+def _todays_table(config: OrchestratorConfig, *, every_holder_sealed: bool) -> ModuleLockTable:
+    """P holds a.py and two.py, D c.py and two.py, U u.py; *config* has the switch off."""
     if not every_holder_sealed:
-        table = ModuleLockTable(_config(switch=False))
+        table = ModuleLockTable(config)
         for task_id, keys in (('P', ['a.py', 'two.py']), ('D', ['c.py', 'two.py']), ('U', ['u.py'])):
             assert table.try_acquire(task_id, keys)
         return table
-    rig = _Rig(switch=False)
+    rig = _Rig(config=config)
     for task_id, keys in (('P', ('a.py', 'two.py')), ('D', ('c.py', 'two.py')), ('U', ('u.py',))):
         rig.sealed(task_id, *keys)
     return rig.table
@@ -446,10 +447,15 @@ def _todays_table(*, every_holder_sealed: bool) -> ModuleLockTable:
 @pytest.mark.parametrize(('requester', 'widening'), [('P', True), ('X', False)])
 def test_with_the_switch_off_sealed_holders_count_as_today(requester, widening):
     """Invariant 12: switch off and no edges is today's count, whatever the register says."""
+    config = _config(switch=False)
     differences = []
     for keys in _grid_key_sets(TODAY_KEYS):
-        sealed = _answers(_todays_table(every_holder_sealed=True), requester, keys, widening=widening)
-        today = _answers(_todays_table(every_holder_sealed=False), requester, keys, widening=widening)
+        sealed = _answers(
+            _todays_table(config, every_holder_sealed=True), requester, keys, widening=widening,
+        )
+        today = _answers(
+            _todays_table(config, every_holder_sealed=False), requester, keys, widening=widening,
+        )
         if sealed != today:
             differences.append((keys, sealed, today))
 
@@ -462,10 +468,14 @@ GRID_KEYS: tuple[str, ...] = ('a.py', 's.py', 'w.py', 'two.py', 'd.py', 'doc.md'
 GRID_REQUESTERS = {'X': False, 'N': True, 'P': False}
 
 
-def _grid_table(*, switch: bool) -> ModuleLockTable:
+def _grid_table(config: OrchestratorConfig, *, switch: bool) -> ModuleLockTable:
     """W writes w.py and two.py; S is sealed on a.py, s.py and doc.md; N is built on S and
-    holds a.py; D, which depends on P, writes d.py and two.py; P and X hold nothing."""
-    rig = _Rig(depends={('D', 'P')})
+    holds a.py; D, which depends on P, writes d.py and two.py; P and X hold nothing.
+
+    Built with the switch on, since only then can N name its edge; then set to *switch*.
+    """
+    config.early_start.enabled = True
+    rig = _Rig(depends={('D', 'P')}, config=config)
     rig.writer('W', 'w.py', 'two.py')
     rig.sealed('S', 'a.py', 's.py', 'doc.md')
     assert rig.built_on('N', 'a.py', on=('S',))
@@ -479,10 +489,11 @@ def _grid_table(*, switch: bool) -> ModuleLockTable:
 @pytest.mark.parametrize('requester', list(GRID_REQUESTERS))
 def test_the_acquires_and_the_blocker_views_agree(requester, switch):
     """INV-5: a request names no blocker exactly when its acquire succeeds."""
+    config = _config(switch=switch)
     disagreements = []
     for keys in _grid_key_sets(GRID_KEYS):
         named, acquired = _answers(
-            _grid_table(switch=switch), requester, keys, widening=GRID_REQUESTERS[requester],
+            _grid_table(config, switch=switch), requester, keys, widening=GRID_REQUESTERS[requester],
         )
         if acquired != (named == []):
             disagreements.append((keys, acquired, named))
@@ -493,9 +504,10 @@ def test_the_acquires_and_the_blocker_views_agree(requester, switch):
 @pytest.mark.parametrize('switch', [True, False], ids=['switch-on', 'switch-off'])
 def test_the_grid_reaches_both_answers_for_every_requester(switch):
     """Guards the agreement test above against a grid that only ever says yes or no."""
+    config = _config(switch=switch)
     for requester in GRID_REQUESTERS:
         answers = {
-            _grid_table(switch=switch).blockers(requester, keys) == []
+            _grid_table(config, switch=switch).blockers(requester, keys) == []
             for keys in _grid_key_sets(GRID_KEYS)
         }
         assert answers == {True, False}, requester

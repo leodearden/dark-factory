@@ -1,20 +1,25 @@
 """Module locks and park reservations: which tasks may hold which modules at once.
 
-The table holds no event store. The Scheduler owns the only instance and emits
-every lock and park event from these methods' return values.
+One count rule decides who counts against a request on a key, reading the
+edges that record what each start is built on
+(plans/start-on-queued-work-prd.md section 5.1).  The table holds no event
+store. The Scheduler owns the only instance and emits every lock and park
+event from these methods' return values.
 """
 
 from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum, StrEnum
 from typing import NamedTuple
 
 from shared.locking import modules_conflict, normalize_lock
 
+from orchestrator.attempt_register import AttemptId, AttemptRegister, AttemptState, AttemptView
 from orchestrator.config import OrchestratorConfig
 from orchestrator.id_tie_break import id_tie_break
 from orchestrator.pin_reservation import (
@@ -62,32 +67,67 @@ class UncontestedAcquisition:
             raise ValueError(f'lock keys {both} cannot be both acquired and contested')
 
 
-@dataclass(frozen=True)
-class SuccessorRelation:
-    """An early-started dependent and the predecessor whose single-holder keys it shares.
+class EdgeKind(StrEnum):
+    """Why a start is built on an attempt: it shares a key with it, or depends on it."""
 
-    ``plans/early-start-on-predecessor-branch-prd.md`` section 5.2: on a key
-    that allows one holder, neither member counts the other; every other
-    requester counts both.
+    LOCK = 'lock'
+    DEPENDENCY = 'dependency'
+
+
+@dataclass(frozen=True)
+class Edge:
+    """*attempt* is built on *built_on*: its base contains that attempt's branch tip.
+
+    Invariant 3: an edge joins two tasks and points from a later-claimed
+    attempt to an earlier-claimed one, so the edges have no cycle.
     """
 
-    successor: str
-    predecessor: str
+    attempt: AttemptId
+    built_on: AttemptId
+    kind: EdgeKind
 
     def __post_init__(self) -> None:
-        if self.successor == self.predecessor:
+        if self.attempt.task_id == self.built_on.task_id:
             raise ValueError(
-                f'task {self.successor!r} cannot be the successor of itself '
-                f'(predecessor {self.predecessor!r})'
+                f'an edge joins two tasks, but {self.attempt!r} and {self.built_on!r} '
+                f'are both attempts of task {self.attempt.task_id!r}'
+            )
+        if not self.built_on < self.attempt:
+            raise ValueError(
+                f'an edge points from a later-claimed attempt to an earlier one, but '
+                f'{self.attempt!r} was claimed before {self.built_on!r}'
             )
 
-    def partner_of(self, task_id: str) -> str | None:
-        """The other member when *task_id* is one, else None."""
-        if task_id == self.successor:
-            return self.predecessor
-        if task_id == self.predecessor:
-            return self.successor
-        return None
+
+class _CountColumn(Enum):
+    """What the requester is, which picks the column of the count table."""
+
+    START = 'start'
+    SEALED_REQUESTER = 'sealed_requester'
+    RESERVATION = 'reservation'
+
+
+@dataclass(frozen=True)
+class _KeyCount:
+    """Who counts against one request on one key: the writers, and the sealed holders that refuse it."""
+
+    limit: int
+    writers: frozenset[str]
+    refusing_sealed: frozenset[str]
+
+    @property
+    def refuses(self) -> bool:
+        return bool(self.refusing_sealed) or len(self.writers) >= self.limit
+
+    def blockers(self, module: str) -> list[Blocker]:
+        found = [Blocker(module, holder, BlockerKind.SEALED) for holder in self.refusing_sealed]
+        if len(self.writers) >= self.limit:
+            found.extend(Blocker(module, holder, BlockerKind.HELD) for holder in self.writers)
+        return sorted(found)
+
+
+def _depends_on_nothing(_dependent: str, _dependency: str) -> bool:
+    return False
 
 
 def one_holder_per_key(held_by_task: Mapping[str, Iterable[str]]) -> dict[str, str]:
@@ -112,11 +152,15 @@ class ModuleLockTable:
         config: OrchestratorConfig,
         *,
         wall_time_source: Callable[[], datetime] | None = None,
+        attempts: AttemptView | None = None,
+        depends_on: Callable[[str, str], bool] | None = None,
     ):
         self._limits: dict[str, int] = {}
         self._held: dict[str, set[str]] = {}  # task_id -> set of held modules
-        # Each member of a live successor relation -> that relation.
-        self._relations: dict[str, SuccessorRelation] = {}
+        # task_id -> the edges of its live attempt, ordered by built-on attempt.
+        self._edges: dict[str, tuple[Edge, ...]] = {}
+        self._attempts: AttemptView = attempts if attempts is not None else AttemptRegister()
+        self._depends_on = depends_on if depends_on is not None else _depends_on_nothing
         # normalized_module -> LIFO stack of (owner_task_id, priority_rank).
         # Top = last element = the ACTIVE reservation.  Preemption by an entry
         # with a smaller _ParkKey PUSHES (shadows) the top entry instead of
@@ -161,40 +205,109 @@ class ModuleLockTable:
             and any(self._conflicts(held, module) for held in task_modules)
         }
 
-    def _holders_counted_against(
-        self, module: str, requester: str, partner: str | None
-    ) -> set[str]:
-        """The holders of ``module`` that count against *requester*'s holder limit.
+    def _count_against(
+        self,
+        module: str,
+        requester: str,
+        *,
+        column: _CountColumn,
+        built_on: frozenset[AttemptId],
+    ) -> _KeyCount:
+        """THE count rule (plans/start-on-queued-work-prd.md section 5.1): who counts against *requester* on *module*.
 
-        The plain :meth:`_conflicting_holders`, less *partner*, *requester*'s
-        successor partner, when ``module`` allows one holder (PRD section
-        5.2).  The one home of that exception: both acquires and
-        :meth:`blocking_holders` count through here, so the gates and the views
-        naming blockers cannot disagree (INV-5).  The reservation paths keep
-        the plain count.
+        *built_on* is every attempt *requester* is built on, transitively.
+        Each holder of a conflicting key is classified by the first rule that
+        applies: one the requester is built on does not count; with the switch
+        on, one that depends on the requester does not count (invariant 8); a
+        sealed one refuses a START on a key that can refuse, and otherwise does
+        not count; one whose edges lead to the requester's task (the requester
+        was reopened beside it) does not count; every other is a writer.
+
+        The only counter: the acquires, the blocker views and the park gate
+        all read it, so they cannot disagree (INV-5).
         """
-        holders = self._conflicting_holders(module, exclude_task=requester)
-        if partner is not None and self._limit_for(module) == 1:
-            holders.discard(partner)
-        return holders
+        limit = self._limit_for(module)
+        writers: set[str] = set()
+        refusing_sealed: set[str] = set()
+        for holder in self._conflicting_holders(module, exclude_task=requester):
+            if self._attempts.current(holder) in built_on:
+                continue
+            if self._config.early_start.enabled and self._depends_on(holder, requester):
+                continue
+            if self._sealed_for_count(holder):
+                if column is _CountColumn.START and limit < self._config.max_concurrent_tasks:
+                    refusing_sealed.add(holder)
+                continue
+            if any(
+                attempt.task_id == requester
+                for attempt in self._built_on_closure(self._edges.get(holder, ()))
+            ):
+                continue
+            writers.add(holder)
+        return _KeyCount(limit, frozenset(writers), frozenset(refusing_sealed))
+
+    def _sealed_for_count(self, task_id: str) -> bool:
+        """Whether the count treats *task_id* as sealed: the switch is on and its live attempt is SEALED."""
+        if not self._config.early_start.enabled:
+            return False
+        attempt = self._attempts.current(task_id)
+        return attempt is not None and self._attempts.state(attempt) is AttemptState.SEALED
+
+    def _acquire_column(self, task_id: str) -> _CountColumn:
+        if self._sealed_for_count(task_id):
+            return _CountColumn.SEALED_REQUESTER
+        return _CountColumn.START
+
+    def _built_on_closure(self, edges: Iterable[Edge]) -> frozenset[AttemptId]:
+        """Every attempt *edges* are built on, followed through the recorded edges of those attempts."""
+        found: set[AttemptId] = set()
+        frontier = [edge.built_on for edge in edges]
+        while frontier:
+            attempt = frontier.pop()
+            if attempt in found:
+                continue
+            found.add(attempt)
+            frontier.extend(edge.built_on for edge in self._edges_of(attempt))
+        return frozenset(found)
+
+    def _edges_of(self, attempt: AttemptId) -> tuple[Edge, ...]:
+        return tuple(
+            edge for edge in self._edges.get(attempt.task_id, ()) if edge.attempt == attempt
+        )
+
+    def _requester_built_on(
+        self, task_id: str, named: Iterable[Edge] = (),
+    ) -> frozenset[AttemptId]:
+        return self._built_on_closure((*self._edges.get(task_id, ()), *named))
+
+    def _refusing_counts(self, task_id: str, modules: Iterable[str]) -> dict[str, _KeyCount]:
+        """``{normalized key: count}`` for each of *modules* on which *task_id*'s acquire would be refused by a holder."""
+        depth = self._config.lock_depth
+        column = self._acquire_column(task_id)
+        built_on = self._requester_built_on(task_id)
+        counts = {
+            module: self._count_against(module, task_id, column=column, built_on=built_on)
+            for module in {normalize_lock(m, depth) for m in modules}
+        }
+        return {module: count for module, count in counts.items() if count.blockers(module)}
 
     def _admits(
         self,
         task_id: str,
         modules: Iterable[str],
         *,
-        partner: str | None,
+        built_on: frozenset[AttemptId],
         admitted_parks: frozenset[str] = frozenset(),
     ) -> bool:
         """Would every one of the normalized *modules* pass the held-lock gate and the park gate now?
 
-        *partner* is *task_id*'s successor partner, the one holder the gate
-        sets aside on a single-holder key (:meth:`_holders_counted_against`).
+        *built_on* is every attempt *task_id*'s request is built on (:meth:`_count_against`).
         """
+        column = self._acquire_column(task_id)
         for module in modules:
             # INV-3: live held-lock state, never bypassed by admitted_parks.
-            counted = self._holders_counted_against(module, task_id, partner)
-            if len(counted) >= self._limit_for(module):
+            count = self._count_against(module, task_id, column=column, built_on=built_on)
+            if count.refuses:
                 return False
             if self._is_parked_blocks(module, task_id, ignore_owners=admitted_parks):
                 return False
@@ -383,36 +496,30 @@ class ModuleLockTable:
         form (not the holders' own keys), because the caller asked about those.
 
         Honours ``_limit_for`` rather than mere presence: a module with
-        headroom (``max_per_module`` > current holders) is free to take, so it
-        contributes no wait.  Built from the acquires' own
-        ``_holders_counted_against`` / ``_limit_for`` pair — no third conflict
-        rule.
+        headroom (``max_per_module`` > current writers) is free to take, so it
+        contributes no wait, unless a sealed holder the requester is not built
+        on refuses it.  Built from the acquires' own :meth:`_count_against` —
+        no third conflict rule.
         """
-        depth = self._config.lock_depth
-        result: dict[str, list[str]] = {}
-        partner = self._partner_of(exclude_task)
-        for module in {normalize_lock(m, depth) for m in modules}:
-            holders = self._holders_counted_against(module, exclude_task, partner)
-            if holders and len(holders) >= self._limit_for(module):
-                result[module] = sorted(holders)
-        return result
+        return {
+            module: sorted({blocker.owner for blocker in count.blockers(module)})
+            for module, count in self._refusing_counts(exclude_task, modules).items()
+        }
 
     def blockers(self, task_id: str, modules: list[str]) -> list[Blocker]:
         """Every holder and active park that would make ``try_acquire`` refuse.
 
-        Composed from :meth:`blocking_holders` and
-        :meth:`_iter_blocking_park_owners` over the same normalized keys the
-        gate tests, so it names exactly what the gate honours (INV-5): never
+        Composed from :meth:`_count_against` (a writer is HELD, a refusing
+        sealed holder SEALED) and :meth:`_iter_blocking_park_owners` over the
+        same normalized keys the gate tests, so it names exactly what the gate honours (INV-5): never
         a buried park, never the requester's own.  Sorted and de-duplicated;
         empty means the acquire would succeed.  A READ.
         """
         depth = self._config.lock_depth
         found: set[Blocker] = {
-            Blocker(module, holder, BlockerKind.HELD)
-            for module, holders in self.blocking_holders(
-                modules, exclude_task=task_id
-            ).items()
-            for holder in holders
+            blocker
+            for module, count in self._refusing_counts(task_id, modules).items()
+            for blocker in count.blockers(module)
         }
         for module in {normalize_lock(m, depth) for m in modules}:
             found.update(
@@ -1017,6 +1124,7 @@ class ModuleLockTable:
         modules: list[str],
         *,
         admitted_parks: frozenset[str] = frozenset(),
+        edges: Collection[Edge] = (),
     ) -> bool:
         """Non-blocking attempt to acquire all module locks.
 
@@ -1046,94 +1154,94 @@ class ModuleLockTable:
         here removes, shadows or re-ranks them.  Backfill borrows a gap the
         owner was going to wait anyway — PRD §7 rejects preemption of a held
         lock, and this is the mirror-image discipline for parks.
+
+        *edges* name what this start is built on (plans/start-on-queued-work-prd.md
+        section 5.3): the request is counted with them, and they are recorded
+        with the keys only when every key is admitted, so a refusal or an error
+        in the count leaves neither.  Naming any raises ValueError unless
+        :meth:`_check_edges` accepts them.
         """
+        named = tuple(sorted(edges, key=lambda edge: edge.built_on))
+        if named:
+            self._check_edges(task_id, named)
         depth = self._config.lock_depth
         normalized = list({normalize_lock(m, depth) for m in modules})
         if not self._admits(
             task_id,
             normalized,
-            partner=self._partner_of(task_id),
+            built_on=self._requester_built_on(task_id, named),
             admitted_parks=admitted_parks,
         ):
             return False
 
         self._held[task_id] = set(normalized)
+        if named:
+            self._edges[task_id] = named
         logger.info(f'Task {task_id} acquired locks: {normalized}')
         return True
 
-    def try_acquire_as_successor(
-        self, successor: str, modules: list[str], *, predecessor: str
-    ) -> bool:
-        """Declare *successor* the successor of *predecessor* and take *modules*, in one step.
+    def _check_edges(self, task_id: str, edges: tuple[Edge, ...]) -> None:
+        """Raise ValueError unless *task_id* may start built on *edges* now.
 
-        The acquire is :meth:`try_acquire`'s, counted with *predecessor* as
-        *successor*'s partner (:meth:`_holders_counted_against`), so
-        *successor* may share a single-holder key *predecessor* holds.  The
-        relation is recorded only once the acquire is admitted, so a refusal
-        (False) or an error in the check leaves none behind.  It lasts until
-        either member's :meth:`release`.
-
-        Invariant 1 (PRD section 5.2) raises ValueError: *predecessor* must
-        hold locks, *successor* must hold none, and neither may already be in
-        a relation.
+        The switch is on (invariant 12); the task holds nothing and has no
+        edges yet; every edge is from its live attempt; every built-on attempt
+        is SEALED now, named once, and not built on *task_id*'s task through
+        its own edges (invariant 14).
         """
-        relation = SuccessorRelation(successor=successor, predecessor=predecessor)
-        self._check_declarable(relation)
-        depth = self._config.lock_depth
-        normalized = list({normalize_lock(m, depth) for m in modules})
-        if not self._admits(successor, normalized, partner=predecessor):
-            return False
-
-        self._relations[successor] = self._relations[predecessor] = relation
-        self._held[successor] = set(normalized)
-        logger.info(
-            f'Task {successor} acquired locks as successor of {predecessor}: {normalized}'
-        )
-        return True
-
-    def _check_declarable(self, relation: SuccessorRelation) -> None:
-        for member in (relation.successor, relation.predecessor):
-            existing = self._relations.get(member)
-            if existing is not None:
+        if not self._config.early_start.enabled:
+            raise ValueError(
+                f'task {task_id!r} cannot name edges {list(edges)!r}: early_start.enabled is off'
+            )
+        if self.is_held(task_id) or task_id in self._edges:
+            raise ValueError(
+                f'task {task_id!r} names its edges at its start only, but it holds '
+                f'{sorted(self._held.get(task_id, ()))} and has edges '
+                f'{list(self._edges.get(task_id, ()))!r}'
+            )
+        current = self._attempts.current(task_id)
+        seen: set[AttemptId] = set()
+        for edge in edges:
+            if edge.attempt != current:
                 raise ValueError(
-                    f'cannot declare {relation}: {member!r} is already in {existing}; '
-                    'a predecessor has one successor and a successor one predecessor'
+                    f'edge {edge!r} is not from the live attempt {current!r} of task {task_id!r}'
                 )
-        if not self.is_held(relation.predecessor):
-            raise ValueError(
-                f'cannot declare {relation}: predecessor {relation.predecessor!r} holds no locks'
-            )
-        if self.is_held(relation.successor):
-            raise ValueError(
-                f'cannot declare {relation}: successor {relation.successor!r} already holds '
-                f'{sorted(self._held[relation.successor])}'
-            )
+            state = self._attempts.state(edge.built_on)
+            if state is not AttemptState.SEALED:
+                raise ValueError(
+                    f'task {task_id!r} cannot be built on {edge.built_on!r}: it is '
+                    f'{state.value}, not {AttemptState.SEALED.value}'
+                )
+            if edge.built_on in seen:
+                raise ValueError(f'task {task_id!r} names {edge.built_on!r} twice')
+            seen.add(edge.built_on)
+            if any(
+                attempt.task_id == task_id
+                for attempt in self._built_on_closure(self._edges_of(edge.built_on))
+            ):
+                raise ValueError(
+                    f'task {task_id!r} cannot be built on {edge.built_on!r}: its edges '
+                    f'lead back to task {task_id!r}'
+                )
 
-    def _partner_of(self, task_id: str) -> str | None:
-        relation = self._relations.get(task_id)
-        return relation.partner_of(task_id) if relation is not None else None
-
-    def _drop_relation(self, task_id: str) -> None:
-        relation = self._relations.get(task_id)
-        if relation is not None:
-            del self._relations[relation.successor], self._relations[relation.predecessor]
-
-    def successor_relation(self, task_id: str) -> SuccessorRelation | None:
-        """The live relation *task_id* is a member of, from either side, or None. A READ."""
-        return self._relations.get(task_id)
+    def built_on_of(self, task_id: str) -> tuple[Edge, ...]:
+        """The edges of *task_id*'s live attempt, ordered by built-on attempt; empty for none. A READ."""
+        return self._edges.get(task_id, ())
 
     def snapshot_successor_of(self) -> dict[str, str]:
-        """``{successor: predecessor}`` for every live relation, as a fresh dict."""
-        return {
-            relation.successor: relation.predecessor for relation in self._relations.values()
-        }
+        """``{task: dependency}`` for each task built on exactly one attempt by a dependency edge, as a fresh dict."""
+        result: dict[str, str] = {}
+        for task_id, edges in self._edges.items():
+            dependencies = [edge for edge in edges if edge.kind is EdgeKind.DEPENDENCY]
+            if len(dependencies) == 1:
+                result[task_id] = dependencies[0].built_on.task_id
+        return result
 
     def release(self, task_id: str) -> list[str]:
-        """Release all module locks held by a task, and end its successor
-        relation if it is in one. Returns the normalized modules released
-        (empty when the task held none), the same shape as ``release_subset``.
+        """Release all module locks held by a task, and drop its edges.
+        Returns the normalized modules released (empty when the task held
+        none), the same shape as ``release_subset``.
         """
-        self._drop_relation(task_id)
+        self._edges.pop(task_id, None)
         released = sorted(self._held.pop(task_id, set()))
         if released:
             logger.info(f'Task {task_id} released locks: {released}')
@@ -1144,7 +1252,7 @@ class ModuleLockTable:
         modules actually released (may be empty). Removes the task's entry
         entirely when no held modules remain so downstream iteration over
         ``_held`` behaves the same as after a full ``release``.  A narrowing,
-        not a release: a successor relation stays in force.
+        not a release: the task's edges stay.
         """
         held = self._held.get(task_id)
         if not held:
@@ -1161,18 +1269,19 @@ class ModuleLockTable:
         return released
 
     def withdraw_acquire(self, task_id: str) -> list[str]:
-        """Undo a ``try_acquire`` whose dispatch never happened: drop the task's entry, keyless or not, so ``is_held`` turns False, and leave any successor relation in force.
+        """Undo a ``try_acquire`` whose dispatch never happened: drop the task's entry, keyless or not, so ``is_held`` turns False, and its edges.
 
         Not a release: it is for a hold no ``lock_acquired`` has announced, and a
         dispatched task's locks go through ``Scheduler.release``
         (orchestrator/tests/test_lock_release_single_writer_guard.py).
         """
         withdrawn = sorted(self._held.pop(task_id, set()))
+        self._edges.pop(task_id, None)
         logger.info(f'Task {task_id} withdrew its acquire: {withdrawn}')
         return withdrawn
 
     def try_acquire_additional(self, task_id: str, additional: list[str]) -> bool:
-        """Non-blocking attempt to expand lock set for a task."""
+        """Non-blocking attempt to expand lock set for a task, counted with its recorded edges; adds none."""
         depth = self._config.lock_depth
         current = self._held.get(task_id, set())
         new_modules = [
@@ -1182,7 +1291,7 @@ class ModuleLockTable:
         ]
         if not new_modules:
             return True
-        if not self._admits(task_id, new_modules, partner=self._partner_of(task_id)):
+        if not self._admits(task_id, new_modules, built_on=self._requester_built_on(task_id)):
             return False
 
         self._held.setdefault(task_id, set()).update(new_modules)

@@ -9600,10 +9600,7 @@ class Scheduler:
 
         *extra* is merged into the event payload verbatim (``priority`` for an
         acquire, ``reason`` for a partial release), so each site's payload is
-        preserved byte-for-byte.  The one addition is derived here, from the
-        lock table: a ``lock_acquired`` of a task that is currently a
-        successor carries ``successor_of``, its predecessor, whichever path
-        acquired the locks.
+        preserved byte-for-byte.
 
         Each branch names its ``EventType`` constant LITERALLY rather than
         forwarding the ``event_type`` parameter into ``emit``.  That is not
@@ -9616,9 +9613,6 @@ class Scheduler:
         at = self._wall_now().timestamp()
         data = {'modules': modules, **extra}
         if event_type == EventType.lock_acquired:
-            relation = self.lock_table.successor_relation(task_id)
-            if relation is not None and relation.successor == task_id:
-                data['successor_of'] = relation.predecessor
             self._hold_history.observe_acquired(task_id, modules, at=at)
             if self.event_store:
                 self.event_store.emit(
