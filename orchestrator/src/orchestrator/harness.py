@@ -2926,7 +2926,8 @@ class Harness:
         one-shot behavior); otherwise run forever, idling and polling for
         newly-scheduled tasks (the default, for long-lived systemd service use).
         If *apply_project_slice_weight* is True, startup step 1c1i sets the
-        project slice's CPUWeight; only ``cli.py::run``, the units' ExecStart,
+        project slice's and its service's CPUWeights (``project_slice``
+        config); only ``cli.py::run``, the units' ExecStart,
         passes it (docs/cgroup-slice-topology.md §Slice weight).
         """
         self._until_idle = until_idle

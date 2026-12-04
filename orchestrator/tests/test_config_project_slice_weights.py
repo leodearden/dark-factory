@@ -1,9 +1,5 @@
 """The project slice's CPU weights: the slice's own (cross-project split) and
 its orchestrator service's (beside the verify scopes), task 9984.
-
-Fixtures are kept MODULE-LOCAL (not conftest.py): a conftest.py edit trips
-verify.py's has_conftest and widens the merge-time verify to the whole
-owning-package suite.
 """
 
 from __future__ import annotations
