@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""List the checks hooks/project-checks runs for a staged file set: the merge gate's units plus the hook's own root:type.
+"""List the checks hooks/project-checks runs for a staged file set: the merge gate's units plus the hook's own root:type and reader:<id> units.
 
 Reads newline-separated staged paths on stdin and prints one ``<unit>\\t<command>``
 line per check: ``module:<prefix>:lint`` and ``module:<prefix>:type`` carry the
@@ -54,10 +54,8 @@ ROOT_TYPE_COMMAND = parse_config_command('uv run --project shared pyright')
 SCREEN_MANIFEST = Path('scripts/merge_screen.yaml')
 SCREEN_TREES = ('plans/', 'docs/', 'review/')
 SCREEN_SUFFIXES = frozenset({'.yaml', '.json', '.md'})
-SCREEN_TOP_KEYS = frozenset({'checks'})
 SCREEN_ENTRY_KEYS = frozenset({'id', 'module', 'node_ids'})
 READER_MAP = Path('scripts/hook_file_readers.yaml')
-READER_TOP_KEYS = frozenset({'readers'})
 READER_ENTRY_KEYS = frozenset({'id', 'module', 'paths', 'node_ids'})
 Unit = tuple[str, str]
 
@@ -157,15 +155,17 @@ class ReaderCheck:
 
 @dataclass(frozen=True)
 class _EntrySchema:
-    """One manifest of id'd entries: where it lives, what an entry is called, and its exact keys."""
+    """One manifest of id'd entries: where it lives, the one top-level key listing them, and each entry's shape."""
 
     manifest: Path
+    top_key: str
+    allow_empty: bool
     noun: str
     keys: frozenset[str]
 
 
-SCREEN_SCHEMA = _EntrySchema(SCREEN_MANIFEST, 'check', SCREEN_ENTRY_KEYS)
-READER_SCHEMA = _EntrySchema(READER_MAP, 'reader', READER_ENTRY_KEYS)
+SCREEN_SCHEMA = _EntrySchema(SCREEN_MANIFEST, 'checks', False, 'check', SCREEN_ENTRY_KEYS)
+READER_SCHEMA = _EntrySchema(READER_MAP, 'readers', True, 'reader', READER_ENTRY_KEYS)
 
 
 def member_package_dirs() -> frozenset[str]:
@@ -183,7 +183,7 @@ def screen_triggered(staged: list[str], package_dirs: frozenset[str]) -> bool:
     return any(_screen_reads(path, package_dirs) for path in staged)
 
 
-def _screen_base(label: str, mc: ModuleConfig) -> VerifyCmd:
+def _scopable_pytest_base(label: str, mc: ModuleConfig) -> VerifyCmd:
     parsed = parse_config_command(mc.test_command) if mc.test_command else None
     if parsed is None or parsed.raw is not None or parsed.tool is not ToolKind.PYTEST:
         raise HookChecksError(
@@ -193,20 +193,19 @@ def _screen_base(label: str, mc: ModuleConfig) -> VerifyCmd:
     return parsed
 
 
-def _read_manifest(path: Path) -> list[object]:
+def _read_entries(schema: _EntrySchema, path: Path) -> list[object]:
     try:
         doc: object = yaml.safe_load(path.read_text(encoding='utf-8'))
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise HookChecksError(f'{SCREEN_MANIFEST}: unreadable screen manifest: {exc}') from exc
-    if not isinstance(doc, dict) or set(doc) != SCREEN_TOP_KEYS:
+        raise HookChecksError(f'{schema.manifest}: unreadable: {exc}') from exc
+    if not isinstance(doc, dict) or set(doc) != {schema.top_key}:
         found = sorted(map(str, doc)) if isinstance(doc, dict) else type(doc).__name__
-        raise HookChecksError(
-            f'{SCREEN_MANIFEST}: top-level keys must be exactly {sorted(SCREEN_TOP_KEYS)}, found {found}'
-        )
-    checks = doc['checks']
-    if not isinstance(checks, list) or not checks:
-        raise HookChecksError(f'{SCREEN_MANIFEST}: checks must be a non-empty list, found {checks!r}')
-    return checks
+        raise HookChecksError(f'{schema.manifest}: top-level keys must be exactly [{schema.top_key!r}], found {found}')
+    entries = doc[schema.top_key]
+    if not isinstance(entries, list) or not (entries or schema.allow_empty):
+        shape = 'a list' if schema.allow_empty else 'a non-empty list'
+        raise HookChecksError(f'{schema.manifest}: {schema.top_key} must be {shape}, found {entries!r}')
+    return entries
 
 
 def _entry_fields(entry: object, schema: _EntrySchema) -> tuple[str, Mapping[object, object]]:
@@ -242,7 +241,7 @@ def _scoped_test_command(
     mc = by_prefix.get(module) if isinstance(module, str) else None
     if mc is None:
         raise HookChecksError(f'{label}: module {module!r} is not a registered module')
-    base = _screen_base(label, mc)
+    base = _scopable_pytest_base(label, mc)
     return apply_pytest_numprocesses(scope_to(base, _entry_node_ids(label, fields, base)), '0')
 
 
@@ -259,29 +258,13 @@ def _screen_check(entry: object, by_prefix: Mapping[str, ModuleConfig]) -> Scree
 
 def load_screen_checks(path: Path, registry: list[ModuleConfig]) -> tuple[ScreenCheck, ...]:
     by_prefix = {mc.prefix: mc for mc in registry}
-    checks = [_screen_check(entry, by_prefix) for entry in _read_manifest(path)]
+    checks = [_screen_check(entry, by_prefix) for entry in _read_entries(SCREEN_SCHEMA, path)]
     _require_unique_ids(SCREEN_SCHEMA, [check.id for check in checks])
     return tuple(checks)
 
 
 def screen_units(checks: Sequence[ScreenCheck]) -> list[Unit]:
     return [(f'screen:{check.id}', render(check.command)) for check in checks]
-
-
-def _read_reader_map(path: Path) -> list[object]:
-    try:
-        doc: object = yaml.safe_load(path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise HookChecksError(f'{READER_MAP}: unreadable reader map: {exc}') from exc
-    if not isinstance(doc, dict) or set(doc) != READER_TOP_KEYS:
-        found = sorted(map(str, doc)) if isinstance(doc, dict) else type(doc).__name__
-        raise HookChecksError(
-            f'{READER_MAP}: top-level keys must be exactly {sorted(READER_TOP_KEYS)}, found {found}'
-        )
-    readers = doc['readers']
-    if not isinstance(readers, list):
-        raise HookChecksError(f'{READER_MAP}: readers must be a list, found {readers!r}')
-    return readers
 
 
 def _reader_check(entry: object, by_prefix: Mapping[str, ModuleConfig]) -> ReaderCheck:
@@ -294,7 +277,7 @@ def _reader_check(entry: object, by_prefix: Mapping[str, ModuleConfig]) -> Reade
 
 def load_reader_checks(path: Path, registry: list[ModuleConfig]) -> tuple[ReaderCheck, ...]:
     by_prefix = {mc.prefix: mc for mc in registry}
-    checks = [_reader_check(entry, by_prefix) for entry in _read_reader_map(path)]
+    checks = [_reader_check(entry, by_prefix) for entry in _read_entries(READER_SCHEMA, path)]
     _require_unique_ids(READER_SCHEMA, [check.id for check in checks])
     return tuple(checks)
 

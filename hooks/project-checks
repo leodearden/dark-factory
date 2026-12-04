@@ -226,7 +226,7 @@ if [ -n "$staged_tc" ]; then
     fi
 fi
 
-# ── merge-gate module checks and screen (main only) ──────────────────
+# ── merge-gate checks, root:type, readers and screen (main only) ─────
 #
 # scripts/hook_module_checks.py lists the units to run for what this commit
 # stages -- the merge gate's own module:<m>:lint / module:<m>:type with each
