@@ -1,0 +1,1666 @@
+{
+  "record_version": 2,
+  "run_id": "census-dark_factory-20261204",
+  "date": "2026-12-04",
+  "project_id": "dark_factory",
+  "project_root": "/home/leo/src/dark-factory",
+  "force": false,
+  "method": {
+    "run_id": "census-dark_factory-20261204",
+    "as_of_sha": "d7fc1fc85d042413a3f7dcc54d37498f5ffb4616",
+    "since": "3200ad0ea5efa1dc2b84c786a4224496971a7001",
+    "evidence": {
+      "window": [
+        "2026-11-04T00:00:00+00:00",
+        "2026-12-04T00:00:00+00:00"
+      ],
+      "sessions_enumerated": 24770,
+      "skipped_coded": 1042,
+      "skipped_zero_signal": 17522,
+      "mined": 80,
+      "ledger_rows": 1143
+    },
+    "verification": {
+      "confirmed": 6,
+      "weakened": 0,
+      "refuted": 9,
+      "unverified": 0
+    },
+    "cost": {
+      "miner_calls": 80,
+      "verify_calls": 18,
+      "synthesis_calls": 1,
+      "probe_calls": 3,
+      "embedding_calls": 1,
+      "wall_clock_secs": 1399.718
+    },
+    "inputs_consumed": [
+      "review-dark_factory-20261009",
+      "hotspot-survey-dark_factory-20261009",
+      "review-all-dark_factory-20261008"
+    ],
+    "extra": {
+      "inputs_consumed_note": null,
+      "screened": {
+        "title": 0,
+        "session": 0,
+        "key": 1,
+        "cross_instrument": 0
+      },
+      "attached": 0,
+      "adjudicated": 10,
+      "ledger_created_this_run": false,
+      "ledger_state": "ok",
+      "ledger_pruned": 169,
+      "ledger_error": null,
+      "verify_normalisations": {
+        "anchor_rewritten": 0,
+        "anchor_from_remediation": 0,
+        "anchor_from_title": 0,
+        "tag_dropped": 0,
+        "severity_missing": 0,
+        "severity_substituted": 0,
+        "severity_reason_missing": 0,
+        "route_defaulted": 0,
+        "remediation_rejected": 0,
+        "reason_missing": 0
+      },
+      "reverify": {
+        "due": 3,
+        "offered": 3,
+        "gone": 1,
+        "present": 2,
+        "inconclusive": 0,
+        "deferred": 0
+      },
+      "slug_rejections": {
+        "count": 0,
+        "values": [],
+        "values_omitted": 0
+      }
+    }
+  },
+  "mining": {
+    "batch_stats": [
+      {
+        "index": 0,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 0.95,
+        "saturated": true,
+        "status": "ok"
+      },
+      {
+        "index": 1,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 0.8,
+        "saturated": false,
+        "status": "ok"
+      },
+      {
+        "index": 2,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 1.0,
+        "saturated": true,
+        "status": "ok"
+      },
+      {
+        "index": 3,
+        "total": 20,
+        "succeeded": 20,
+        "failed": 0,
+        "dup_rate": 1.0,
+        "saturated": true,
+        "status": "ok"
+      }
+    ],
+    "stop_reason": "saturated",
+    "max_batches": 50
+  },
+  "verify_coverage": {
+    "novel": 5,
+    "offered": 5,
+    "cap": 150
+  },
+  "mass_rejection": null,
+  "dropped_verdicts": [],
+  "matrix_md": "| origin \\ manifested | architect | review | merge | recon | ops | unknown |\n| --- | --- | --- | --- | --- | --- | --- |\n| architect | 1 | 0 | 0 | 0 | 0 | 0 |\n| merge | 0 | 0 | 1 | 0 | 0 | 0 |\n| recon | 0 | 0 | 0 | 1 | 0 | 0 |\n| unknown | 0 | 1 | 0 | 0 | 1 | 1 |\n",
+  "synthesis": {
+    "outcome": "ok",
+    "calls": 1,
+    "reason": null,
+    "brief": {
+      "run_id": "census-dark_factory-20261204",
+      "new": [
+        {
+          "key": "fk-d3c1fe2ee2c0",
+          "entry_id": "entry-cand-20261110-3",
+          "title": "Landed-outbox entries carry non-integer task ids such as 'main-sweep-<hash>', but ad-hoc forensic probes cast ids to int",
+          "cause": "data/orchestrator/landed_outbox.json holds ids of mixed shape: integer task ids alongside string keys like 'main-sweep-1b43e9705362'. Nothing in the file or its docs says so. A probe that cross-references the outbox with tasks.db and calls int() on every id crashes with ValueError and has to be rewritten. Task-store value types are already a known trap (CLAUDE.md, 'Forensic reads of tasks.db'). The outbox's id vocabulary is a second undocumented one.",
+          "area": "orchestrator",
+          "anchor": "orchestrator/src/orchestrator/merge_lane/landed_outbox.py::LandedRow",
+          "tags": [
+            "h1",
+            "h12",
+            "h11",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "ops",
+          "sessions": [
+            "a38e7f7c-41b9-4677-a6a0-ac46bca4ed2b/subagents/agent-af71f4bb88c15abb8"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "It only trips ad-hoc forensic probes. The cost is a contained rewrite and no production path casts the keys.",
+            "reason": "The mixed-id fact holds. `LandedRow.task_id` and the outbox keys are typed `str`, and JSON object keys are always strings. `orchestrator/src/orchestrator/harness.py` builds ids of the form `main-sweep-<sha12>` (line 16277) and journals them alongside numeric-looking task ids. The module docstring and `LandedRow` docstring in `orchestrator/src/orchestrator/merge_lane/landed_outbox.py` describe the key only as `task_id`. Neither says it may be a non-numeric `main-sweep-<sha12>` key rather than a tasks.db id, so a probe that casts keys to `int` fails with ValueError. The cluster's claim of true integer ids is slightly off, because the keys are digit strings.",
+            "proposal": "State in the LandedRow docstring that task_id is an opaque string key which may be a tasks.db id or a synthetic 'main-sweep-<sha12>' id, so readers must not int() it.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-8b6a0dabc09c",
+          "entry_id": "entry-cand-20261203-1",
+          "title": "Guard trips surface as bare 'blocked:' lines with no stated reason, so the agent cannot tell why a call was refused",
+          "cause": "The df_guard blocked outcome is recorded without its reason text, leaving the agent to rediscover the refusal by retrying or guessing.",
+          "area": "shared",
+          "anchor": "scripts/legibility/digest.py::_render_scalar_signal",
+          "tags": [
+            "h12",
+            "h10",
+            "kind:confusion"
+          ],
+          "origin_phase": "recon",
+          "manifested_phase": "recon",
+          "sessions": [
+            "b150cda8-ab52-4100-941f-b10c56fe3e70/subagents/agent-a60bd85ee996dd35b",
+            "2ff2ffd1-6ca2-47e5-80fe-ccb6bbedea88/subagents/agent-ac4354cab2aab30ca"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "The cost is contained to the diagnostic digest. It loses the reason for guard trips and makes the 'blocked:' clusters uninformative, but it does not change runtime behaviour.",
+            "reason": "The 'Guard Trips' digest section lists only the matched pattern literal, never the surrounding guard text. DF_GUARD_PATTERNS in scripts/legibility/detectors.py includes the bare 'blocked:'. In scripts/legibility/digest.py, the df_guard section uses _render_scalar_signal, which emits f\"- {_record_label(item['index'])} {item['pattern']}\". So the digest line is '- (record N) blocked:', with no reason text. A reader of the digest, which includes the miner and any agent using it, cannot tell why the call was refused. I did not check whether the guard's real output elsewhere carries a reason, so the cause is in the digest rendering, not the guard messages.",
+            "proposal": "Make _render_scalar_signal (at least for the df_guard section) include a short excerpt of the matched text that follows the pattern, so each Guard Trips line shows the refusal reason instead of only 'blocked:'.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-1e0484acaeaf",
+          "entry_id": "entry-cand-20261202-3",
+          "title": "Orchestrated architect calls fused-memory search without its required project_id, failing schema validation",
+          "cause": "The architect sub-agent invokes mcp__fused-memory__search with query, caller ids and limit, but omits the required project_id argument. The server rejects the call, so the agent loses that memory lookup and has to proceed without the context it wanted.",
+          "area": "orchestrator",
+          "anchor": "orchestrator/src/orchestrator/agents/roles.py",
+          "tags": [
+            "h10",
+            "h11",
+            "kind:confusion"
+          ],
+          "origin_phase": "architect",
+          "manifested_phase": "architect",
+          "sessions": [
+            "bc60c045-8d6b-4e7d-804d-fb69f3d66e7d/subagents/agent-a9c307428edd0055b"
+          ],
+          "verdict": {
+            "severity": "medium",
+            "severity_reason": "The failure is contained: the call is rejected loudly and the agent proceeds without that memory context. It affects every role that uses the shared read instructions.",
+            "reason": "The fused-memory `search` tool requires `project_id` (`fused-memory/src/fused_memory/server/tools.py::search` signature: `query: str, project_id: str`). The shared memory-instructions block in `orchestrator/src/orchestrator/agents/roles.py` documents `project_id` for writes (`add_memory`, line 638). Its 'Reading memories (`search`, `get_entity`)' section (lines 645-658) lists only `caller_agent_id` and `caller_task_id`, and never mentions `project_id`. The prompt also warns against passing `agent_id`. An architect following it sends exactly the arguments in the evidence (query, caller ids, limit) and fails schema validation. I did not check whether the architect prompt is the only consumer of this block.",
+            "proposal": "Add a `project_id` line (use the project_id from your Agent Identity section; required) to the 'Reading memories' Parameters list beside the caller_* ids, mirroring the add_memory list.",
+            "route": "mechanical"
+          }
+        },
+        {
+          "key": "fk-79f43ad7aab2",
+          "entry_id": "entry-cand-20261202-2",
+          "title": "Merge-lane base choice races chain construction: tasks re-anchored onto a predecessor's bare commit before its successor chain is visible",
+          "cause": "The dispatch-time base-choice rule (task 11002) runs before the successor chain is built, so it cannot see reserved successors for about 10 seconds. Its one-re-anchor limit then blocks correction, and the verify-throughput instrument counts the resulting stacked verify as a good verify.",
+          "area": "orchestrator",
+          "anchor": "orchestrator/src/orchestrator/merge_lane/remerge_base.py::dispatch_anchor",
+          "tags": [
+            "h10",
+            "h11",
+            "h7",
+            "kind:confusion"
+          ],
+          "origin_phase": "merge",
+          "manifested_phase": "verify",
+          "sessions": [
+            "8c529b69-c59e-4887-bbb3-519c32da4539"
+          ],
+          "verdict": {
+            "severity": "medium",
+            "severity_reason": "A task can be stacked on a base that its predecessor's chain is about to supersede. The resulting wasted verify is a contained throughput cost, not a correctness breach.",
+            "reason": "The code still has the gap the cluster describes. `remerge_base.py::dispatch_anchor` chooses a base from only the verify frontier, the dead bases and the permit ledger. `worker.py::_dispatch_anchor` passes it `_remerge_inputs`, which is the frontier plus dead bases. Neither module consults `chain_reservation.py::ChainReservations`. `entry_successor_base` returns the chain tip only once `entry.chain` has links. Until the chain is built, a successor is anchored on the entry's bare `merge_commit`. A provisional reservation exists in that window but is invisible to the base choice. I did not check the one-re-anchor limit or the verify-throughput instrument's counting of the stacked verify.",
+            "proposal": "Make the dispatch base choice take the provisional chain reservations as an input, so a reserved chain's tip counts as the entry's successor base before the chain is built.",
+            "route": "structural"
+          }
+        },
+        {
+          "key": "fk-5c8de9e8dd40",
+          "entry_id": "entry-cand-20261130-3",
+          "title": "Test helper docstring asserts a routing rule the upstream library does not follow, and the helper accepts any prompt name without validation",
+          "cause": "The helper call_as_graphiti_does documents that graphiti routes every non-summary prompt to the medium model, but graphiti sends dedupe_edges.resolve_edge and both extract_attributes prompts at small. The helper's prompt_name parameter is untyped to the routed-prompt set, so the wrong docstring is never tested and an incorrect claim persists for the next reader.",
+          "area": "fused-memory",
+          "anchor": "fused-memory/tests/_recording_llm_client.py::call_as_graphiti_does",
+          "tags": [
+            "h11",
+            "h10",
+            "h12",
+            "tests",
+            "kind:confusion"
+          ],
+          "origin_phase": "unknown",
+          "manifested_phase": "review",
+          "sessions": [
+            "f41f6be1-e9ca-4a5b-ab39-cf7781d9b6be"
+          ],
+          "verdict": {
+            "severity": "low",
+            "severity_reason": "This is a test helper. A wrong size only changes what the mock records. But the docstring teaches a false routing rule to the next reader, who may write routing tests on it.",
+            "reason": "fused-memory/tests/_recording_llm_client.py::call_as_graphiti_does says graphiti_core 0.28.2 sends SUMMARIES_PROMPT at small and every other prompt at medium. The code does that with `ModelSize.small if prompt_name == SUMMARIES_PROMPT else ModelSize.medium`. `prompt_name` is a plain `str`, so any name is accepted, even though the module has a `RoutedPromptName` type. The callers in test_plan_route_e2e.py and test_graphiti_llm_client_construction.py pass loop-variable prompt names through it. I could not read graphiti_core's source (no `.venv` copy found, and Bash was denied), so I could not confirm that resolve_edge and extract_attributes go out at small. Only the helper's blanket rule and its unvalidated parameter are confirmed.",
+            "proposal": "Replace the blanket 'every other prompt is medium' rule with an explicit per-prompt model-size table that matches graphiti_core 0.28.2 (small for summaries, resolve_edge and both extract_attributes prompts), and type `prompt_name` as `RoutedPromptName` so an unlisted name is rejected.",
+            "route": "mechanical"
+          }
+        }
+      ],
+      "re_observed": [
+        {
+          "key": "fk-8dabfa972cc0",
+          "entry_id": "entry-cand-20261030-3",
+          "title": "Orchestrated-task sub-agent denied read-only Bash inspection in don't-ask mode, forcing blind guesses while diagnosing a verify failure",
+          "cause": "The orchestrated task runs with Claude Code in don't-ask permission mode, so the agent's Bash calls for read-only inspection (cat/head/grep on the suppression key and baseline files) are denied. The agent cannot read the gate's own baseline and key files while diagnosing a post-merge verify failure, and the one failed lookup is unrecoverable from inside the session.",
+          "gained_sessions": [
+            "0f3848a6-1254-4577-9289-65cc472f3a76",
+            "d9c0ebee-4684-4faa-ba27-63d48bc926b7",
+            "2486791d-081a-4fe0-9202-86aec2fcb974"
+          ],
+          "standing": {
+            "severity": "low",
+            "status": "open",
+            "origin_phase": "architect",
+            "manifested_phase": "verify"
+          },
+          "verdict": null,
+          "adopted_from": null
+        },
+        {
+          "key": "fk-f1449a2f494f",
+          "entry_id": "entry-cand-20261122-2",
+          "title": "Recon agent repeatedly calls count_memories_by_metadata with undeclared 'metadata' argument instead of declared 'filters'",
+          "cause": "The agent passes a filter object under an argument name the fused-memory tool does not declare. The server rejects each call before execution with an error that lists the declared parameters, but the same wrong call shape recurs across three task IDs with no evidence of the correct shape being learned.",
+          "gained_sessions": [
+            "da9e0df3-9537-4140-9e68-f8d0dedafeef"
+          ],
+          "standing": {
+            "severity": "low",
+            "status": "open",
+            "origin_phase": "unknown",
+            "manifested_phase": "recon"
+          },
+          "verdict": null,
+          "adopted_from": null
+        }
+      ],
+      "unkeyed_re_observed": 7,
+      "invariant_counts": {},
+      "counts": {
+        "mined": 80,
+        "confirmed": 6,
+        "refuted": 9,
+        "screened_title": 0,
+        "screened_session": 0,
+        "screened_key": 1,
+        "screened_cross_instrument": 0,
+        "attached": 0,
+        "adjudicated": 10
+      }
+    },
+    "document": {
+      "new": [
+        {
+          "key": "fk-d3c1fe2ee2c0",
+          "observation": "The outbox keys and `LandedRow.task_id` are typed `str`, and `orchestrator/src/orchestrator/harness.py` journals synthetic `main-sweep-<sha12>` ids alongside digit-string task ids. The module and `LandedRow` docstrings in `orchestrator/src/orchestrator/merge_lane/landed_outbox.py` call the key only `task_id`. Under heuristic 1 (informative names), that name reads as a tasks.db id while the field also holds ids that are not one. Under heuristic 12 (structured data instead of meaningful strings), the two kinds of id are told apart only by the string's shape. Under heuristic 11 (SPOT), the id vocabulary has no stated home, so a probe that casts keys with int() fails with ValueError. The title's 'integer task ids' is slightly off: the keys are digit strings. Severity is low because only ad-hoc forensic probes are affected and no production path casts the keys."
+        },
+        {
+          "key": "fk-8b6a0dabc09c",
+          "observation": "`DF_GUARD_PATTERNS` in `scripts/legibility/detectors.py` includes the bare literal 'blocked:'. The digest's Guard Trips section renders through `scripts/legibility/digest.py::_render_scalar_signal`, which emits only the record label and the matched pattern. Each line therefore reads '- (record N) blocked:' with no refusal text. Under heuristic 12 (structured data instead of meaningful strings), the guard trip is reduced to the literal that matched it. Under heuristic 10 (clear invariants, informatively enforced), the digest drops the offending values a reader would need. The confirmed defect is in the digest rendering only. Whether the guard's own output to the agent carries a reason was not checked, so the title's claim that the agent cannot tell why a call was refused is not established."
+        },
+        {
+          "key": "fk-1e0484acaeaf",
+          "observation": "`fused-memory/src/fused_memory/server/tools.py::search` requires `project_id`. The shared memory-instructions block in `orchestrator/src/orchestrator/agents/roles.py` names `project_id` for `add_memory`, but its 'Reading memories' parameter list gives only `caller_agent_id` and `caller_task_id`. An architect following the block sends query, caller ids and limit, and is rejected at schema validation. Under heuristic 11 (SPOT), the prompt's parameter list is a second, divergent copy of the tool's signature. Under heuristic 10 (clear invariants, uniformly enforced), the required argument is stated for writes and not for reads. The rejection is loud and the agent proceeds without that lookup. Whether other roles consume this block was not checked."
+        },
+        {
+          "key": "fk-79f43ad7aab2",
+          "observation": "`orchestrator/src/orchestrator/merge_lane/remerge_base.py::dispatch_anchor` chooses a base from the verify frontier, the dead bases and the permit ledger. `worker.py::_dispatch_anchor` passes it only the frontier and dead bases, and neither consults `chain_reservation.py::ChainReservations`. `entry_successor_base` returns the chain tip only once `entry.chain` has links, so until then a successor is anchored on the entry's bare `merge_commit` while a provisional reservation exists unseen. Under heuristic 7 (prefer stateless interactions between modules), the base choice is correct only after chain construction has run, which is temporal coupling. Under heuristic 11 (SPOT), the entry's successor base is held in two places and the choice reads one. Under heuristic 10 (clear invariants, uniformly enforced), nothing at the dispatch point enforces that a reserved chain's tip is the successor base. The one-re-anchor limit, the roughly 10-second window and the verify-throughput instrument's counting were not checked."
+        },
+        {
+          "key": "fk-5c8de9e8dd40",
+          "observation": "`fused-memory/tests/_recording_llm_client.py::call_as_graphiti_does` states and implements a blanket rule: `SUMMARIES_PROMPT` goes at small and every other prompt at medium. Its `prompt_name` parameter is a plain `str`, although the module defines a `RoutedPromptName` type, and callers in `test_plan_route_e2e.py` and `test_graphiti_llm_client_construction.py` pass loop-variable names through it. Under heuristic 12 (structured data instead of meaningful strings), the prompt name is not parsed into the typed set at the boundary. Under heuristic 10 (clear invariants, uniformly enforced), an unlisted name is accepted silently. Under heuristic 11 (SPOT), the helper restates the upstream library's routing rule as its own copy. Whether graphiti_core 0.28.2 actually sends `resolve_edge` and the `extract_attributes` prompts at small was not confirmed, because the verifier could not read the library source. The claim that the docstring is wrong is therefore unverified."
+        }
+      ],
+      "re_observed": [
+        {
+          "key": "fk-8dabfa972cc0",
+          "sessions": [
+            "0f3848a6-1254-4577-9289-65cc472f3a76",
+            "d9c0ebee-4684-4faa-ba27-63d48bc926b7",
+            "2486791d-081a-4fe0-9202-86aec2fcb974"
+          ],
+          "changed": []
+        },
+        {
+          "key": "fk-f1449a2f494f",
+          "sessions": [
+            "da9e0df3-9537-4140-9e68-f8d0dedafeef"
+          ],
+          "changed": []
+        }
+      ],
+      "phase_refinements": [
+        {
+          "key": "fk-79f43ad7aab2",
+          "origin_phase": "merge",
+          "manifested_phase": "merge",
+          "why": "The verified evidence is the merge-lane dispatch anchoring a successor on the entry's bare merge_commit before the chain is built. The verify-side effects (the stacked verify and the throughput instrument's counting) were explicitly not checked, so the confirmed manifestation sits in the merge lane."
+        }
+      ],
+      "corrections": [],
+      "notes": [
+        {
+          "claim": "The title and cause of fk-d3c1fe2ee2c0 overstate the id shapes: the outbox holds digit-string keys, not integer ids, alongside the synthetic 'main-sweep-<sha12>' keys.",
+          "evidence": "The verdict reason says the cluster's claim of true integer ids is slightly off because JSON object keys are always strings and `LandedRow.task_id` is typed `str`.",
+          "verified": false
+        },
+        {
+          "claim": "The title and cause of fk-8b6a0dabc09c frame the gap as agent-facing guard output, but the confirmed defect is only in the legibility digest's rendering. The entry may need reframing as a digest or miner legibility gap, and its recon phase stamps may not fit.",
+          "evidence": "The verdict reason says the cause is in the digest rendering, not the guard messages, and that the guard's real output was not checked for a reason.",
+          "verified": false
+        },
+        {
+          "claim": "The central factual claim of fk-5c8de9e8dd40, that graphiti routes resolve_edge and both extract_attributes prompts at small, rests on the mining session alone. The proposed per-prompt table should be checked against graphiti_core 0.28.2 before it is applied.",
+          "evidence": "The verdict reason says graphiti_core's source could not be read (no `.venv` copy found, Bash denied), and that only the helper's blanket rule and its unvalidated parameter are confirmed.",
+          "verified": false
+        },
+        {
+          "claim": "The verifier of fk-5c8de9e8dd40 appears to have hit the same condition that the re-observed fk-8dabfa972cc0 describes: read-only Bash inspection denied, leaving a lookup unrecoverable in-session.",
+          "evidence": "The fk-5c8de9e8dd40 verdict reason records 'Bash was denied' while trying to locate library source. fk-8dabfa972cc0 gained three sessions this run. No link between the two was checked.",
+          "verified": false
+        },
+        {
+          "claim": "The missing `project_id` in the shared 'Reading memories' instructions may affect every role that receives the block, not only the architect.",
+          "evidence": "The severity reason for fk-1e0484acaeaf says it affects every role using the shared read instructions, but the verdict reason says it did not check whether the architect prompt is the only consumer. Only one architect session is cited.",
+          "verified": false
+        },
+        {
+          "claim": "Parts of the cause of fk-79f43ad7aab2 remain unverified: the roughly 10-second window, the one-re-anchor limit blocking correction, and the verify-throughput instrument counting the stacked verify as good.",
+          "evidence": "The verdict reason confirms only that the base choice does not consult chain reservations, and says the re-anchor limit and the instrument's counting were not checked. The finding rests on a single session.",
+          "verified": false
+        },
+        {
+          "claim": "The origin of fk-d3c1fe2ee2c0 may be the implement phase rather than unknown, since the gap is an undocumented key vocabulary in the module's own docstrings.",
+          "evidence": "The verdict locates the omission in the module and `LandedRow` docstrings of `landed_outbox.py`. When and by which phase those were written was not examined, so no phase refinement is made.",
+          "verified": false
+        }
+      ]
+    },
+    "applied": {
+      "clusters_refined": 1,
+      "entries_refined": 1,
+      "corrections_applied": 0,
+      "correction_skipped": 0,
+      "skipped_unknown_entry": 0
+    },
+    "standing": 88
+  },
+  "filing": {
+    "decisions": [
+      {
+        "entry_id": "entry-cand-20261110-3",
+        "finding_key": "fk-d3c1fe2ee2c0",
+        "title": "Landed-outbox entries carry non-integer task ids such as 'main-sweep-<hash>', but ad-hoc forensic probes cast ids to int",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXQQS2RVPHZASQ72N1GXB9MQF",
+        "task_id": 12664,
+        "resolution": "created",
+        "note": null,
+        "disposition": "filed:12664"
+      },
+      {
+        "entry_id": "entry-cand-20261203-1",
+        "finding_key": "fk-8b6a0dabc09c",
+        "title": "Guard trips surface as bare 'blocked:' lines with no stated reason, so the agent cannot tell why a call was refused",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXQQS31QA3HT3JTB21HR32P94",
+        "task_id": 12665,
+        "resolution": "created",
+        "note": null,
+        "disposition": "filed:12665"
+      },
+      {
+        "entry_id": "entry-cand-20261202-3",
+        "finding_key": "fk-1e0484acaeaf",
+        "title": "Orchestrated architect calls fused-memory search without its required project_id, failing schema validation",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXQQS39A789Q1H5GQF3WHEJN1",
+        "task_id": 12666,
+        "resolution": "created",
+        "note": null,
+        "disposition": "filed:12666"
+      },
+      {
+        "entry_id": "entry-cand-20261130-3",
+        "finding_key": "fk-5c8de9e8dd40",
+        "title": "Test helper docstring asserts a routing rule the upstream library does not follow, and the helper accepts any prompt name without validation",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "semantic",
+        "standing": "filed",
+        "ticket": null,
+        "task_id": 12257,
+        "resolution": "existing",
+        "note": null,
+        "disposition": "filed:12257"
+      },
+      {
+        "entry_id": "entry-cand-20261203-1",
+        "finding_key": "fk-8b6a0dabc09c",
+        "title": "Guard trips in watcher session carry no block reason, leaving the agent unable to tell why a call was refused",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "key",
+        "standing": "filed",
+        "ticket": "tkt_0RXQQS31QA3HT3JTB21HR32P94",
+        "task_id": 12665,
+        "resolution": "created",
+        "note": "same finding key as \"Guard trips surface as bare 'blocked:' lines with no stated reason, so the agent cannot tell why a call was refused\", routed earlier this run",
+        "disposition": "filed:12665"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "title": "Orchestrated-task sub-agent denied read-only Bash inspection in don't-ask mode, forcing blind guesses while diagnosing a verify failure",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXQQS3PY1VG84J6YZPTYW6KVR",
+        "task_id": 12149,
+        "resolution": "combined",
+        "note": "\u00a78 step 1c: done task 12149 carries the key and the finding is still present",
+        "disposition": "filed:12149"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "title": "MCP tool parameter contamination with XML envelope markup",
+        "project_root": "/home/leo/src/dark-factory",
+        "step": "curator",
+        "standing": "filed",
+        "ticket": "tkt_0RXQQS3RJG6SX389HMCGW2RTQF",
+        "task_id": 12150,
+        "resolution": "combined",
+        "note": "\u00a78 step 1c: done task 12150 carries the key and the finding is still present; \u00a78 step 2 could not run: search_tasks: the call raised McpCallError: MCP tool search_tasks reply refused (IS_ERROR): {'content': [{'type': 'text', 'text': '{\"error\": \"Tool call refused: \\'query\\' carries raw MCP envelope markup whose own boundary cannot be determined, so no repair was attempted.\", \"error_type\": \"mcp",
+        "disposition": "filed:12150"
+      }
+    ],
+    "unfiled": [],
+    "unreachable": null,
+    "carried": [],
+    "pending_tickets": [],
+    "budget_exhausted": false,
+    "errors": [],
+    "backfill": {
+      "linked": [],
+      "unmatched": [],
+      "error": null,
+      "done_in_run": "census-dark_factory-20261024"
+    },
+    "structural": [
+      {
+        "entry_id": "entry-cand-20261202-2",
+        "title": "Merge-lane base choice races chain construction: tasks re-anchored onto a predecessor's bare commit before its successor chain is visible",
+        "finding_key": "fk-79f43ad7aab2",
+        "anchor": "orchestrator/src/orchestrator/merge_lane/remerge_base.py::dispatch_anchor"
+      }
+    ]
+  },
+  "dispositions": {
+    "any_back_links": true,
+    "statuses_error": null,
+    "rows": [
+      {
+        "entry_id": "entry-cand-20260809-16",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 3959,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260815-17",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4273,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260811-6",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4274,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260812-20",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4275,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260817-1",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4578,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260824-28",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4751,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-verified present at cd48063adec0e9f824e16e9577d1609b854a7e18 in run census-dark_factory-20261024, but structural (contract \u00a76: not re-filed); not re-verified while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260827-23",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 4964,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260831-16",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5120,
+        "task_status": "cancelled",
+        "outcome": "abandoned",
+        "detail": "not sighted this run",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260907-21",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5332,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260912-25",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5520,
+        "task_status": "cancelled",
+        "outcome": "abandoned",
+        "detail": "not sighted this run",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260918-19",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5683,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260915-20",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5684,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260915-21",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5685,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260919-1",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5686,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260919-2",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5687,
+        "task_status": "done",
+        "outcome": "corrected",
+        "detail": null,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260919-3",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5688,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260916-17",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5689,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260916-18",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5690,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260921-25",
+        "finding_key": null,
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5876,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:cd48063adec0e9f824e16e9577d1609b854a7e18"
+      },
+      {
+        "entry_id": "entry-cand-20260921-26",
+        "finding_key": "fk-c1df06e83aa5",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7073,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11555,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260921-26",
+        "finding_key": "fk-c1df06e83aa5",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWYBADD907JBVD0V8N0CW",
+        "task_id": 11555,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260929-1",
+        "finding_key": "fk-282c6e761d54",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7074,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20261008-5",
+        "finding_key": "fk-9c36e1e93a30",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRBDGRGS9ZC4KJCHG6JN0B",
+        "task_id": 7438,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260922-3",
+        "finding_key": "fk-69414b6740fe",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRBTQM864TQ7K3NFHM6H5K",
+        "task_id": 7439,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260911-28",
+        "finding_key": "fk-e18c7f482a29",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRC08TTDX8HFPEYMBKZKDV",
+        "task_id": 7440,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11556,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260911-28",
+        "finding_key": "fk-e18c7f482a29",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESX4BCWVYFAAGYHXMZCV7N",
+        "task_id": 11556,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260918-18",
+        "finding_key": "fk-a69ec55ddc08",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRC7ET51RZA763BVXH7ZAA",
+        "task_id": 7441,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 7442,
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260918-18",
+        "finding_key": "fk-a69ec55ddc08",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 7442,
+        "task_status": "done",
+        "outcome": "answered",
+        "detail": "re-verified present at d575b86d667efce5b6fe883f20c6c4810729e9c0 in run census-dark_factory-20261124, but structural (contract \u00a76: not re-filed); not re-verified while this task decides the entry",
+        "disposition": "open"
+      },
+      {
+        "entry_id": "entry-cand-20260916-1",
+        "finding_key": "fk-c2e12c9e2b12",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RW5FRCC10XP47EPHA3X9HRK50",
+        "task_id": 7442,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11557,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260916-1",
+        "finding_key": "fk-c2e12c9e2b12",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXC06EWRRDVJ9WR7FMX81",
+        "task_id": 11557,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 6203,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12149,
+        "disposition": "filed:12149"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGV8JKNXD6N0J024SV0ANK",
+        "task_id": 8704,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12149,
+        "disposition": "filed:12149"
+      },
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "finding_key": "fk-8dabfa972cc0",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5TZ6W52Y1TJSZEYHPZ1Q9",
+        "task_id": 12149,
+        "task_status": "done",
+        "outcome": "present",
+        "detail": 12149,
+        "disposition": "filed:12149"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 3160,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11558,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGVF759WQH288G1WG14GA3",
+        "task_id": 8705,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 11558,
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261002-10",
+        "finding_key": "fk-a6083fb7ed86",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXHE29FQ7N49GP45ZGH8Y",
+        "task_id": 11558,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20260921-15",
+        "finding_key": "fk-3335098ac5e9",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 6123,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:6123"
+      },
+      {
+        "entry_id": "entry-cand-20260912-7",
+        "finding_key": "fk-f9b718ee0766",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTE5V8SDX0JVH1Z4EZ55W",
+        "task_id": 5683,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260828-22",
+        "finding_key": "fk-534838662cfc",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTRS39ZWPVWQQHMDH0MXA",
+        "task_id": 2761,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:d575b86d667efce5b6fe883f20c6c4810729e9c0"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RWPNGTWB2092RMRM1JP3SM9FK",
+        "task_id": 4696,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12150,
+        "disposition": "filed:12150"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESXK1BWDA061S4ZSDC4TQS",
+        "task_id": 5055,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12150,
+        "disposition": "filed:12150"
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "finding_key": "fk-cef39957cd50",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5V0AHY3BEDW0STQAQ1TW7",
+        "task_id": 12150,
+        "task_status": "done",
+        "outcome": "present",
+        "detail": 12150,
+        "disposition": "filed:12150"
+      },
+      {
+        "entry_id": "entry-cand-20261122-3",
+        "finding_key": "fk-bb99b8dda638",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWAC6KZRNAPJM1FQMF63B",
+        "task_id": 11553,
+        "task_status": "done",
+        "outcome": "settled",
+        "detail": "fixed",
+        "disposition": "fixed:3200ad0ea5efa1dc2b84c786a4224496971a7001"
+      },
+      {
+        "entry_id": "entry-cand-20261122-2",
+        "finding_key": "fk-f1449a2f494f",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": null,
+        "task_id": 5968,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:5968"
+      },
+      {
+        "entry_id": "entry-cand-20261118-2",
+        "finding_key": "fk-7c4ee0eb5759",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXBESWRHS50VR4C793YPRE9PY",
+        "task_id": 11554,
+        "task_status": "done",
+        "outcome": "outranked",
+        "detail": 12151,
+        "disposition": "fixed:d7fc1fc85d042413a3f7dcc54d37498f5ffb4616"
+      },
+      {
+        "entry_id": "entry-cand-20261118-2",
+        "finding_key": "fk-7c4ee0eb5759",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5V67R16BH72AWPN4QKSTS",
+        "task_id": 12151,
+        "task_status": "done",
+        "outcome": "gone",
+        "detail": "d7fc1fc85d042413a3f7dcc54d37498f5ffb4616",
+        "disposition": "fixed:d7fc1fc85d042413a3f7dcc54d37498f5ffb4616"
+      },
+      {
+        "entry_id": "entry-cand-20261128-3",
+        "finding_key": "fk-754ea68ea523",
+        "project_root": "/home/leo/src/dark-factory",
+        "ticket": "tkt_0RXHK5TS8H4SR102455RJQD0PC",
+        "task_id": 12148,
+        "task_status": "pending",
+        "outcome": "live",
+        "detail": null,
+        "disposition": "filed:12148"
+      }
+    ],
+    "reverify": {
+      "due": 3,
+      "offered": 3,
+      "gone": 1,
+      "present": 2,
+      "inconclusive": 0,
+      "deferred": 0
+    },
+    "changes": [
+      {
+        "entry_id": "entry-cand-20261118-2",
+        "from_status": "open",
+        "to_status": "fixed",
+        "accepted_by": null,
+        "fixed_at_sha": "d7fc1fc85d042413a3f7dcc54d37498f5ffb4616"
+      }
+    ],
+    "refiled": [
+      {
+        "entry_id": "entry-cand-20261030-3",
+        "supersedes_task": 12149,
+        "verified_present": true
+      },
+      {
+        "entry_id": "entry-cand-20260825-12",
+        "supersedes_task": 12150,
+        "verified_present": true
+      }
+    ]
+  },
+  "screened": {
+    "counts": {
+      "title": 0,
+      "session": 0,
+      "key": 1,
+      "cross_instrument": 0
+    },
+    "inputs": {
+      "consumed": [
+        "review-dark_factory-20261009",
+        "hotspot-survey-dark_factory-20261009",
+        "review-all-dark_factory-20261008"
+      ],
+      "note": null
+    },
+    "screened": [],
+    "surfaced": [],
+    "attached": [
+      {
+        "title": "Guard trips in watcher session carry no block reason, leaving the agent unable to tell why a call was refused",
+        "candidate_id": "cand-20261129-2",
+        "entry_id": "entry-cand-20261203-1",
+        "key": "fk-8b6a0dabc09c",
+        "verifier_tags": [
+          "h12",
+          "h10",
+          "kind:confusion"
+        ],
+        "tag_disagreement": null
+      }
+    ],
+    "re_observed": []
+  },
+  "adjudication": {
+    "model": "text-embedding-3-small",
+    "thresholds": {
+      "attach_min_similarity": 0.9,
+      "cluster_min_similarity": 0.85
+    },
+    "max_clusters_per_run": 10,
+    "skipped": null,
+    "embedding": {
+      "requests": 1,
+      "embedded": 18,
+      "cached": 1100,
+      "pruned": 15
+    },
+    "queue_depth": {
+      "candidates": 1006,
+      "clusters": 1006
+    },
+    "processed": [
+      {
+        "representative": "cand-20261203-1",
+        "title": "Guard trips surface as bare 'blocked:' lines with no stated reason, so the agent cannot tell why a call was refused",
+        "members": [
+          "cand-20261203-1"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261202-4",
+        "title": "Watcher appends an escalation id to the re-arm exclude file to suppress it, a silent suppression path with no documented guard",
+        "members": [
+          "cand-20261202-4"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261202-3",
+        "title": "Orchestrated architect calls fused-memory search without its required project_id, failing schema validation",
+        "members": [
+          "cand-20261202-3"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261202-2",
+        "title": "Merge-lane base choice races chain construction: tasks re-anchored onto a predecessor's bare commit before its successor chain is visible",
+        "members": [
+          "cand-20261202-2"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261202-1",
+        "title": "Watcher works around a sleep-chain Bash guard by re-issuing a shorter sleep instead of using the directed wait primitive",
+        "members": [
+          "cand-20261202-1"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261130-3",
+        "title": "Test helper docstring asserts a routing rule the upstream library does not follow, and the helper accepts any prompt name without validation",
+        "members": [
+          "cand-20261130-3"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      },
+      {
+        "representative": "cand-20261130-2",
+        "title": "Digest 'User Turns' section ingests assistant-authored citation quotes as user turns",
+        "members": [
+          "cand-20261130-2"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261130-1",
+        "title": "Unbounded background-output wait loop in Bash is killed with exit 137 and gives no deadline or partial-output signal",
+        "members": [
+          "cand-20261130-1"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261129-3",
+        "title": "Background-wait tool rejects a task ID the agent holds, and the agent then parses the raw task output file as JSON",
+        "members": [
+          "cand-20261129-3"
+        ],
+        "sessions": 1,
+        "outcome": "rejected"
+      },
+      {
+        "representative": "cand-20261129-2",
+        "title": "Guard trips in watcher session carry no block reason, leaving the agent unable to tell why a call was refused",
+        "members": [
+          "cand-20261129-2"
+        ],
+        "sessions": 1,
+        "outcome": "verified"
+      }
+    ],
+    "attached": [],
+    "inconclusive": null,
+    "mass_rejection": null
+  },
+  "dry_run": null,
+  "withheld": [],
+  "sighting_fit": [],
+  "findings": [
+    {
+      "id": "entry-cand-20261110-3",
+      "key": "fk-d3c1fe2ee2c0",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/merge_lane/landed_outbox.py::LandedRow",
+      "tags": [
+        "h1",
+        "h12",
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "data/orchestrator/landed_outbox.json holds ids of mixed shape: integer task ids alongside string keys like 'main-sweep-1b43e9705362'. Nothing in the file or its docs says so. A probe that cross-references the outbox with tasks.db and calls int() on every id crashes with ValueError and has to be rewritten. Task-store value types are already a known trap (CLAUDE.md, 'Forensic reads of tasks.db'). The outbox's id vocabulary is a second undocumented one. Verifier: The mixed-id fact holds. `LandedRow.task_id` and the outbox keys are typed `str`, and JSON object keys are always strings. `orchestrator/src/orchestrator/harness.py` builds ids of the form `main-sweep-<sha12>` (line 16277) and journals them alongside numeric-looking task ids. The module docstring and `LandedRow` docstring in `orchestrator/src/orchestrator/merge_lane/landed_outbox.py` describe the key only as `task_id`. Neither says it may be a non-numeric `main-sweep-<sha12>` key rather than a tasks.db id, so a probe that casts keys to `int` fails with ValueError. The cluster's claim of true integer ids is slightly off, because the keys are digit strings.",
+      "proposal": "State in the LandedRow docstring that task_id is an opaque string key which may be a tasks.db id or a synthetic 'main-sweep-<sha12>' id, so readers must not int() it.",
+      "verdict": "confirmed",
+      "disposition": "filed:12664",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261203-1",
+      "key": "fk-8b6a0dabc09c",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "scripts/legibility/digest.py::_render_scalar_signal",
+      "tags": [
+        "h12",
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The df_guard blocked outcome is recorded without its reason text, leaving the agent to rediscover the refusal by retrying or guessing. Verifier: The 'Guard Trips' digest section lists only the matched pattern literal, never the surrounding guard text. DF_GUARD_PATTERNS in scripts/legibility/detectors.py includes the bare 'blocked:'. In scripts/legibility/digest.py, the df_guard section uses _render_scalar_signal, which emits f\"- {_record_label(item['index'])} {item['pattern']}\". So the digest line is '- (record N) blocked:', with no reason text. A reader of the digest, which includes the miner and any agent using it, cannot tell why the call was refused. I did not check whether the guard's real output elsewhere carries a reason, so the cause is in the digest rendering, not the guard messages.",
+      "proposal": "Make _render_scalar_signal (at least for the df_guard section) include a short excerpt of the matched text that follows the pattern, so each Guard Trips line shows the refusal reason instead of only 'blocked:'.",
+      "verdict": "confirmed",
+      "disposition": "filed:12665",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261202-3",
+      "key": "fk-1e0484acaeaf",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/agents/roles.py",
+      "tags": [
+        "h10",
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "medium",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The architect sub-agent invokes mcp__fused-memory__search with query, caller ids and limit, but omits the required project_id argument. The server rejects the call, so the agent loses that memory lookup and has to proceed without the context it wanted. Verifier: The fused-memory `search` tool requires `project_id` (`fused-memory/src/fused_memory/server/tools.py::search` signature: `query: str, project_id: str`). The shared memory-instructions block in `orchestrator/src/orchestrator/agents/roles.py` documents `project_id` for writes (`add_memory`, line 638). Its 'Reading memories (`search`, `get_entity`)' section (lines 645-658) lists only `caller_agent_id` and `caller_task_id`, and never mentions `project_id`. The prompt also warns against passing `agent_id`. An architect following it sends exactly the arguments in the evidence (query, caller ids, limit) and fails schema validation. I did not check whether the architect prompt is the only consumer of this block.",
+      "proposal": "Add a `project_id` line (use the project_id from your Agent Identity section; required) to the 'Reading memories' Parameters list beside the caller_* ids, mirroring the add_memory list.",
+      "verdict": "confirmed",
+      "disposition": "filed:12666",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261202-2",
+      "key": "fk-79f43ad7aab2",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/merge_lane/remerge_base.py::dispatch_anchor",
+      "tags": [
+        "h10",
+        "h11",
+        "h7",
+        "kind:confusion"
+      ],
+      "severity": "medium",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The dispatch-time base-choice rule (task 11002) runs before the successor chain is built, so it cannot see reserved successors for about 10 seconds. Its one-re-anchor limit then blocks correction, and the verify-throughput instrument counts the resulting stacked verify as a good verify. Verifier: The code still has the gap the cluster describes. `remerge_base.py::dispatch_anchor` chooses a base from only the verify frontier, the dead bases and the permit ledger. `worker.py::_dispatch_anchor` passes it `_remerge_inputs`, which is the frontier plus dead bases. Neither module consults `chain_reservation.py::ChainReservations`. `entry_successor_base` returns the chain tip only once `entry.chain` has links. Until the chain is built, a successor is anchored on the entry's bare `merge_commit`. A provisional reservation exists in that window but is invisible to the base choice. I did not check the one-re-anchor limit or the verify-throughput instrument's counting of the stacked verify.",
+      "proposal": "Make the dispatch base choice take the provisional chain reservations as an input, so a reserved chain's tip counts as the entry's successor base before the chain is built.",
+      "verdict": "confirmed",
+      "disposition": "open",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261130-3",
+      "key": "fk-5c8de9e8dd40",
+      "area": "fused-memory",
+      "sub_area": null,
+      "anchor": "fused-memory/tests/_recording_llm_client.py::call_as_graphiti_does",
+      "tags": [
+        "h11",
+        "h10",
+        "h12",
+        "tests",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts",
+        "present-tree"
+      ],
+      "statement": "The helper call_as_graphiti_does documents that graphiti routes every non-summary prompt to the medium model, but graphiti sends dedupe_edges.resolve_edge and both extract_attributes prompts at small. The helper's prompt_name parameter is untyped to the routed-prompt set, so the wrong docstring is never tested and an incorrect claim persists for the next reader. Verifier: fused-memory/tests/_recording_llm_client.py::call_as_graphiti_does says graphiti_core 0.28.2 sends SUMMARIES_PROMPT at small and every other prompt at medium. The code does that with `ModelSize.small if prompt_name == SUMMARIES_PROMPT else ModelSize.medium`. `prompt_name` is a plain `str`, so any name is accepted, even though the module has a `RoutedPromptName` type. The callers in test_plan_route_e2e.py and test_graphiti_llm_client_construction.py pass loop-variable prompt names through it. I could not read graphiti_core's source (no `.venv` copy found, and Bash was denied), so I could not confirm that resolve_edge and extract_attributes go out at small. Only the helper's blanket rule and its unvalidated parameter are confirmed.",
+      "proposal": "Replace the blanket 'every other prompt is medium' rule with an explicit per-prompt model-size table that matches graphiti_core 0.28.2 (small for summaries, resolve_edge and both extract_attributes prompts), and type `prompt_name` as `RoutedPromptName` so an unlisted name is rejected.",
+      "verdict": "confirmed",
+      "disposition": "filed:12257",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261113-6",
+      "key": "fk-0c3881a71425",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:subagent-report-file-write-rejected",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "A read-only measurement subagent attempted to Write a gate-measurement report file and the harness rejected it with 'Subagents should return findings as text, not write report files.' The task framing evidently directed or allowed a file deliverable that the subagent runtime forbids, so the turn was wasted and the content had to be re-emitted as the final response. The subagent's output contract (text return vs. file write) is not stated up front. Verifier: The rejection text comes from the Claude Code harness, which this tree does not contain. A grep for 'Subagents should return findings as text' and 'not write report files' finds it only in archived plan data (plans/detector-options-10244-2026-11-17/live/cache/topic_all_dark_factory.jsonl and plans/prompt-audit-2026-11-16/cachegap/workflow-result.json), not in any skill, prompt or source file. A grep of skills/ for 'gate-measurement' finds no skill or prompt that tells a measurement subagent to write a report file. The 'report file' matches in skills/ are scattered and I did not read them, so I cannot tie the confusion to a specific file.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261124-2",
+      "key": "fk-73ae9a0909a1",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:t3-background-wait-placeholder-id",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent invoked the wait primitive with a template value (\"PLACEHOLDER\") rather than a real task ID returned by a prior run_in_background Bash call. The tool rejected it as invalid_request, because no background work on the thread had that ID. The error text explains the rule, but the call shape lets a placeholder through to runtime. This wastes a turn and risks the agent falling back to ad-hoc polling to wait on the merge. Verifier: The t3_background_wait tool and its schema belong to the external t3-code MCP server, which this tree doesn't contain. The tree only mentions the tool in the confusion codebook, census records and t3 study plans. Nothing in the tree builds a PLACEHOLDER call or teaches one. The mention of PLACEHOLDER in orchestrator/src/orchestrator/deterministic_runner.py is unrelated to this tool. The rejection (invalid_request: no background work with that ID) is correct runtime validation by the external tool, so there is no current fact in this tree to confirm. Related sightings are already in the codebook, for example cand-20261128-2 on which IDs qualify.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261119-7",
+      "key": "fk-324666a0829b",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:t3-background-wait-subagent-ids",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "t3_background_wait is called with IDs of subagents or delegated tasks. The tool registers no wait for them and rejects the call. The agent spends a turn and must work out that these IDs belong to a different completion channel. Verifier: The tool t3_background_wait belongs to the external t3-code MCP server, not to this tree. Its rejection message already says that Subagent, Agent tool and delegate_task IDs don't go here, so the tool guards against this confusion itself. The only matches in the tree are plans, census reports and codebook entries that record the confusion, and no file here defines the tool or teaches the wrong usage. A similar candidate, cand-20261128-2, was already rejected.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261203-2",
+      "key": "fk-f39c4ea45461",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:playwright-mcp-allowed-roots-vs-tmp-scratch-brief",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The delegated acceptance-check brief tells the agent to keep scratch artifacts outside the repo, such as a /tmp worktree. The Playwright MCP server only allows file writes under the repo and its .playwright-mcp directory. The agent put an evidence screenshot in /tmp/claude-10765-evidence and was refused with 'outside allowed roots'. The constraint is not in the brief or in CLAUDE.md, so each agent finds it by failing, then spends turns working out a legal evidence path that does not break the no-tracked-edits rule. Verifier: I found no delegated acceptance-check brief in this tree that tells agents to put scratch work in /tmp or outside the repo. The only Playwright references are .mcp.json server config, .playwright-mcp gitignore and ignore entries, and the factory-init skill's advice to add the server. The 'outside allowed roots' limit comes from the external Playwright MCP server, and the brief appears to come from a prompt outside this tree. No existing file here produces, teaches or fails to guard against the confusion, so it can't be confirmed as an observable fact about the current tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261202-4",
+      "key": "fk-c12338eed5f5",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "scripts/watcher-rearm.sh",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The escalation watcher can suppress a pending escalation by appending its id to .watcher-rearm-exclude-l1, and does so in the same Bash command that re-runs watcher-rearm.sh. The script's only documentation is a one-line stderr hint, and the call exited 137 with no diagnostic. Nothing in the digest shows a review or audit step for the suppression, so an escalation can be hidden from later watcher rotations without a recorded decision. Verifier: The exclude-file mechanism is documented, and the exit 137 is an external kill that the script already covers. scripts/watcher-rearm.sh has a long header. It names the persisted --exclude-file and says a loop caller appends a deliberately-pending id to it. It gives the default path, explains why the dotfile name must not end in .json, and lists the exit codes. 137, 143 and 144 are documented as KILLED, meaning an external SIGKILL or SIGTERM. The script also emits a WATCHER_REARM_OUTCOME line on stderr. The cluster's claim that the only documentation is a one-line stderr hint is therefore wrong. The 137 came from the Bash harness or an external kill, which this tree does not contain. The suppression is a deliberate, documented feature, so there is no confusion to remediate. I did not check the skills' SKILL.md files for a review or audit step.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261202-1",
+      "key": "fk-67f85326f599",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/agents/harness_guidance.py",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "After a Bash call was blocked for a long sleep and the tool result said to use Monitor with an until-loop or run_in_background and not to chain shorter sleeps, the watcher re-issued a shorter sleep 240 call with the same shape. The guard's directive was not honored and the block was worked around. Verifier: The tree already teaches and guards against this. orchestrator/src/orchestrator/agents/harness_guidance.py (lines ~130-152) tells dispatched agents not to poll with `sleep N; tail ...`. It says the anti-polling guard blocks foreground sleep and not to retry with a different sleep spelling. It also says to use run_in_background or a one-notification wait instead of chaining sleeps. docs/legibility/confusion-codebook.yaml already has the entry watcher-loop-harness-mismatch, with near-identical sightings. The one sighting here is a subagent of an interactive session (391a3df3.../subagents/agent-a9da...), plans/ study work. Dispatched-agent guidance does not reach that session, and the guard itself is harness tooling this tree does not contain. No existing file in the tree is shown to produce or teach the behaviour, so there is no novel, tree-attributable fact.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261130-2",
+      "key": "fk-a2f52be2f8e2",
+      "area": "shared",
+      "sub_area": null,
+      "anchor": "scripts/legibility/detectors.py::dialogue_turn_text",
+      "tags": [
+        "h12",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The digest pipeline reads an <assistant_citations> block (quoted assistant speech plus a pasted terminal transcript) inside a user record and renders it under User Turns with no speaker distinction, so assistant text and tool output appear as user input. Verifier: Nothing in the tree supports the cluster's mechanism. The strings `assistant_citations` and `assistant-quote` appear only in docs/legibility/confusion-codebook.yaml, which is the candidate record itself. No digest code, test or fixture emits or parses them. `scripts/legibility/digest.py::iter_user_turns` calls `detectors.dialogue_turn_text`. That function keeps primary-chain, non-meta user records and drops client-rendered turns (slash commands, local-command output, interrupt markers). It has no speaker-attribution step, so a user record that embeds quoted text would pass through verbatim. That would be the user's own pasted or injected text, not a pipeline defect. The `[assistant-quote-1]` label and the block's producer are not in this tree, so they most likely come from an external tool or a hand-written message. The only evidence is a one-line, truncated quote, and I could not confirm it as a current-tree fact.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261130-1",
+      "key": "fk-67f85326f599",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/agents/harness_guidance.py",
+      "tags": [
+        "h11",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent waited on a backgrounded task's output file with an open-ended `until [ -s file ]; do sleep 5; done` loop and no timeout. The Bash call was then killed (exit 137), so the agent could not tell whether the task hung, finished, or was reaped. Verifier: The tree already guards against this. orchestrator/src/orchestrator/agents/harness_guidance.py lists a hand-rolled foreground until/while busy-loop under NEVER. It says the loop runs until the Bash timeout kills it and loses everything it observed. It says to run the same loop backgrounded and Read the output file, which ends with an '[exited with code N]' trailer. The sighting's exit 137 (SIGKILL) differs from the 143 (SIGTERM) the guidance names. The cause is the harness killing a foreground Bash call, which is tooling this tree does not contain. The guidance already teaches the right pattern, so there is no unguarded gap in the tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "cand-20261129-3",
+      "key": "fk-b8305e580df4",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:t3-background-wait-task-id-rejection",
+      "tags": [
+        "h1",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent calls mcp__t3-code__t3_background_wait with a task ID it believes is running. The tool rejects it because no running background work matches, and its error says the ID belongs to another kind of run. The agent then reads the task's raw .output file and assumes JSON, which fails to parse. The agent has no reliable map of which IDs belong to which background-work type, so each wrong guess costs a turn and pushes it toward ad-hoc file parsing. Verifier: The rejection comes from the t3-code MCP server's own `t3_background_wait` tool and from Claude Code's background-task handling. Neither is in this tree. The tree only contains a client (orchestrator/src/orchestrator/t3_mcp_client.py) and a test fake. A grep found no `t3_background_wait` in skills/spawn/SKILL.md, and no skill or doc in the tree that teaches or guards against the wrong ID guess. The only evidence is a single transcript sighting, which does not show a fact about the current state of the tree.",
+      "proposal": null,
+      "verdict": "refuted",
+      "disposition": "refuted",
+      "first_seen": "census-dark_factory-20261204",
+      "last_seen": [
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261030-3",
+      "key": "fk-8dabfa972cc0",
+      "area": "orchestrator",
+      "sub_area": null,
+      "anchor": "orchestrator/src/orchestrator/dry_run_unblock.py::_ALLOWED_TOOLS",
+      "tags": [
+        "h10",
+        "h6",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The orchestrated task runs with Claude Code in don't-ask permission mode, so the agent's Bash calls for read-only inspection (cat/head/grep on the suppression key and baseline files) are denied. The agent cannot read the gate's own baseline and key files while diagnosing a post-merge verify failure, and the one failed lookup is unrecoverable from inside the session.",
+      "proposal": null,
+      "verdict": "unverified",
+      "disposition": "filed:12149",
+      "first_seen": "census-dark_factory-20261031",
+      "last_seen": [
+        "census-dark_factory-20261031",
+        "census-dark_factory-20261124",
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    },
+    {
+      "id": "entry-cand-20261122-2",
+      "key": "fk-f1449a2f494f",
+      "area": "repo",
+      "sub_area": null,
+      "anchor": "slug:recon-count-memories-by-metadata-undeclared-arg",
+      "tags": [
+        "h10",
+        "kind:confusion"
+      ],
+      "severity": "low",
+      "evidence_source": [
+        "agent-transcripts"
+      ],
+      "statement": "The agent passes a filter object under an argument name the fused-memory tool does not declare. The server rejects each call before execution with an error that lists the declared parameters, but the same wrong call shape recurs across three task IDs with no evidence of the correct shape being learned.",
+      "proposal": null,
+      "verdict": "unverified",
+      "disposition": "filed:5968",
+      "first_seen": "census-dark_factory-20261124",
+      "last_seen": [
+        "census-dark_factory-20261124",
+        "census-dark_factory-20261204"
+      ],
+      "supersedes": []
+    }
+  ],
+  "area_map": {
+    "briefing": "review/briefing.yaml",
+    "areas": [
+      "dashboard",
+      "escalation",
+      "fused-memory",
+      "orchestrator",
+      "repo",
+      "sampler",
+      "shared"
+    ],
+    "overlay": ".claude/skills/review-all/project.md",
+    "rules": [
+      [
+        "scripts/legibility/**",
+        "shared"
+      ],
+      [
+        "scripts/**",
+        "repo"
+      ]
+    ],
+    "notes": []
+  },
+  "cost_note": "invoke calls: sonnet miner=80, sonnet verify=18, fable synthesis=1, haiku headroom-probe=3"
+}
