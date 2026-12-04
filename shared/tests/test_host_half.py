@@ -147,6 +147,19 @@ def test_deterministic_spawned_from_is_a_successor_without_a_dependency(spawned_
     assert is_host_half_successor(task, parent_id)
 
 
+def test_padded_spawned_from_names_its_parent():
+    task = {'dependencies': [], 'metadata': {'task_kind': 'deterministic', 'spawned_from': ' 4510 '}}
+
+    assert is_host_half_successor(task, 4510)
+
+
+@pytest.mark.parametrize('spawned_from', [True, {'id': 4510}, ['4510'], '', None])
+def test_spawned_from_naming_no_task_is_no_link(spawned_from):
+    task = {'dependencies': [], 'metadata': {'task_kind': 'deterministic', 'spawned_from': spawned_from}}
+
+    assert not is_host_half_successor(task, 4510)
+
+
 def test_normal_dependent_is_not_a_successor():
     task = {'dependencies': [4510], 'metadata': {'task_kind': 'normal', 'spawned_from': '4510'}}
 

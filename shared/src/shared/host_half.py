@@ -13,6 +13,8 @@ import re
 from collections.abc import Iterable, Mapping
 from pathlib import PurePosixPath
 
+from shared.spawned_from import spawned_from_id
+
 __all__ = ['found_on_main_host_half', 'host_install_paths', 'is_host_half_successor']
 
 UNIT_SUFFIXES = ('.service', '.timer', '.socket', '.path', '.mount', '.target', '.slice')
@@ -64,7 +66,8 @@ def is_host_half_successor(task: Mapping[str, object], parent_id: object) -> boo
     """True iff *task* is deterministic and depends on *parent_id* or names it in ``spawned_from``.
 
     Ids compare as strings: stored dependencies and ``spawned_from`` occur as
-    both ints and strings.
+    both ints and strings, and ``spawned_from`` is read by
+    :func:`shared.spawned_from.spawned_from_id`.
     """
     metadata = task.get('metadata')
     if not isinstance(metadata, Mapping) or metadata.get('task_kind') != 'deterministic':
@@ -72,5 +75,4 @@ def is_host_half_successor(task: Mapping[str, object], parent_id: object) -> boo
     parent = str(parent_id)
     dependencies = task.get('dependencies')
     depends_on_parent = isinstance(dependencies, list) and parent in {str(dep) for dep in dependencies}
-    spawned_from = metadata.get('spawned_from')
-    return depends_on_parent or (spawned_from is not None and str(spawned_from) == parent)
+    return depends_on_parent or spawned_from_id(metadata.get('spawned_from')) == parent

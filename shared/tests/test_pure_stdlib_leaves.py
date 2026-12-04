@@ -103,6 +103,7 @@ PURE_STDLIB_LEAVES = (
     'secret_env',
     'secret_redaction',
     'session_liveness',
+    'spawned_from',
     'sqlite_durability',
     'streak',
     'task_claimant',
