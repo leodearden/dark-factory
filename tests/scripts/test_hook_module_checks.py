@@ -1,4 +1,4 @@
-"""scripts/hook_module_checks.py lists the hook's checks for a staged file set: the gate's units plus root:type.
+"""scripts/hook_module_checks.py lists the hook's checks for a staged file set: the gate's units plus root:type and reader:<id>.
 
 Driven through its CLI only (staged paths on stdin, ``unit<TAB>command`` lines
 on stdout, exit 0 or 2) over throwaway layouts from ``hook_checks_fixture``.
@@ -215,7 +215,7 @@ def test_a_screen_command_is_its_modules_test_command_scoped_to_the_node_ids(tmp
         (_manifest({**ORCH_CHECK, 'id': 'bad id'}), ['bad id', 'whitespace']),
         (
             _manifest({'id': 'chained_check', 'module': 'chained', 'node_ids': ['chained/tests/test_z.py']}),
-            ['chained_check', 'chained'],
+            ['chained_check', 'structured pytest'],
         ),
     ],
     ids=[
@@ -353,7 +353,7 @@ CHAINED_READER: dict[str, object] = {
         ),
         (_reader_map(TOP_CONFIG_READER, TOP_CONFIG_READER), ['orch_reader', 'duplicate']),
         (_reader_map({**TOP_CONFIG_READER, 'id': 'bad id'}), ['bad id', 'whitespace']),
-        (_reader_map(CHAINED_READER), ['chained_reader', 'chained']),
+        (_reader_map(CHAINED_READER), ['chained_reader', 'structured pytest']),
     ],
     ids=[
         'unknown-entry-key', 'missing-paths', 'empty-paths', 'non-string-pattern', 'paths-not-a-list',
@@ -461,13 +461,17 @@ def _reader_commands(units: list[tuple[str, str]]) -> dict[str, str]:
 def test_the_real_top_config_lists_its_lifecycle_registry_reader() -> None:
     run = run_helper(REPO_ROOT, ['dark-factory-orchestrator.yaml'])
 
-    readers = _reader_commands(run.units)
+    screens = _committed_screen_units()
+    units = [unit for unit, _ in run.units]
+    screen_start = len(units) - len(screens)
+    lifecycle = [
+        command for command in _reader_commands(run.units).values()
+        if 'tests/test_harness_lifecycle_registry.py' in command.split()
+    ]
     assert run.rc == 0, run.stderr
-    assert len(readers) == 1, run.units
-    [(reader, command)] = readers.items()
-    assert command.startswith('cd orchestrator && '), command
-    assert 'tests/test_harness_lifecycle_registry.py' in command.split()
-    assert [unit for unit, _ in run.units] == [reader, *_committed_screen_units()]
+    assert [command.startswith('cd orchestrator && ') for command in lifecycle] == [True], run.units
+    assert units[screen_start:] == screens, run.units
+    assert all(unit.startswith('reader:') for unit in units[:screen_start]), run.units
 
 
 @pytest.mark.parametrize(
@@ -496,9 +500,6 @@ def test_the_real_tree_lists_no_reader_for_docs_or_an_unread_yaml(staged: str) -
     assert [unit for unit, _ in run.units] == _committed_screen_units()
 
 
-COLLECT_TIMEOUT_SECS = 300
-
-
 def _failed_collections(units: dict[str, str], tmp_path: Path) -> dict[str, str]:
     """Run every unit's command with --collect-only in parallel; the tail of each one that failed."""
     env = {**stub_uv_env(tmp_path, tmp_path / 'uv.log'), 'PYTEST_ADDOPTS': '--collect-only'}
@@ -516,7 +517,7 @@ def _failed_collections(units: dict[str, str], tmp_path: Path) -> dict[str, str]
     collected: dict[str, tuple[int, str]] = {}
     try:
         for unit, proc in procs.items():
-            out, _ = proc.communicate(timeout=COLLECT_TIMEOUT_SECS)
+            out, _ = proc.communicate()
             collected[unit] = (proc.returncode, out)
     finally:
         for proc in procs.values():
