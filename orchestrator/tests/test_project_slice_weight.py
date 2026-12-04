@@ -1,4 +1,5 @@
-"""The startup step that gives this orchestrator's project slice its CPUWeight (task 3394).
+"""The startup step that gives this orchestrator's project slice and its service
+their CPUWeights (tasks 3394, 9984).
 
 Driven through the public ``ensure_project_slice_weight``. The recording
 ``systemctl`` of ``_fake_systemctl`` is put first on PATH, so the real
@@ -26,6 +27,11 @@ _VERIFY_SCOPE_IN_SLICE = (
     f'{_USER_MANAGER}/df.slice/df-my_proj.slice/df-verify-x-0123abcd-0123456789ab.scope'
 )
 _DAEMON_IN_SERVICE_IN_SLICE = f'{_SERVICE_IN_SLICE}/{DAEMON_SUBGROUP}'
+_WEIGHTS = {'slice_cpu_weight': 250, 'service_cpu_weight': 40}
+_BOTH_WEIGHTS_SET = sorted([
+    ['--user', 'set-property', '--runtime', 'df-my_proj.slice', 'CPUWeight=250'],
+    ['--user', 'set-property', '--runtime', 'orchestrator-x.service', 'CPUWeight=40'],
+])
 
 
 def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -33,19 +39,19 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_service_directly_under_its_slice_gets_the_weight(fake_systemctl):
-    outcome = await ensure_project_slice_weight('my-proj', _SERVICE_IN_SLICE)
+async def test_service_directly_under_its_slice_gets_both_weights(fake_systemctl):
+    outcome = await ensure_project_slice_weight('my-proj', _SERVICE_IN_SLICE, **_WEIGHTS)
 
     assert outcome is SliceWeightOutcome.APPLIED
-    assert recorded_calls(fake_systemctl) == [
-        ['--user', 'set-property', '--runtime', 'df-my_proj.slice', 'CPUWeight=100'],
-    ]
+    assert sorted(recorded_calls(fake_systemctl)) == _BOTH_WEIGHTS_SET
 
 
 @pytest.mark.asyncio
 async def test_service_still_in_app_slice_is_flagged_and_left_alone(fake_systemctl, caplog):
     with caplog.at_level(logging.WARNING):
-        outcome = await ensure_project_slice_weight('my-proj', _SERVICE_IN_APP_SLICE)
+        outcome = await ensure_project_slice_weight(
+            'my-proj', _SERVICE_IN_APP_SLICE, **_WEIGHTS,
+        )
 
     assert outcome is SliceWeightOutcome.UNIT_NOT_IN_SLICE
     assert recorded_calls(fake_systemctl) == []
@@ -60,7 +66,9 @@ async def test_service_under_another_projects_slice_is_flagged_and_left_alone(
 ):
     """The unit's Slice= disagrees with the declared fused_memory.project_id."""
     with caplog.at_level(logging.WARNING):
-        outcome = await ensure_project_slice_weight('my-proj', _SERVICE_IN_OTHER_PROJECT_SLICE)
+        outcome = await ensure_project_slice_weight(
+            'my-proj', _SERVICE_IN_OTHER_PROJECT_SLICE, **_WEIGHTS,
+        )
 
     assert outcome is SliceWeightOutcome.UNIT_NOT_IN_SLICE
     assert recorded_calls(fake_systemctl) == []
@@ -71,7 +79,7 @@ async def test_service_under_another_projects_slice_is_flagged_and_left_alone(
 
 @pytest.mark.asyncio
 async def test_process_inside_a_verify_scope_never_mutates_its_slice(fake_systemctl):
-    outcome = await ensure_project_slice_weight('my-proj', _VERIFY_SCOPE_IN_SLICE)
+    outcome = await ensure_project_slice_weight('my-proj', _VERIFY_SCOPE_IN_SLICE, **_WEIGHTS)
 
     assert outcome is SliceWeightOutcome.UNIT_NOT_IN_SLICE
     assert recorded_calls(fake_systemctl) == []
@@ -79,7 +87,7 @@ async def test_process_inside_a_verify_scope_never_mutates_its_slice(fake_system
 
 @pytest.mark.asyncio
 async def test_unresolved_own_cgroup_is_not_in_slice(fake_systemctl):
-    outcome = await ensure_project_slice_weight('my-proj', '')
+    outcome = await ensure_project_slice_weight('my-proj', '', **_WEIGHTS)
 
     assert outcome is SliceWeightOutcome.UNIT_NOT_IN_SLICE
     assert recorded_calls(fake_systemctl) == []
@@ -89,11 +97,17 @@ async def test_unresolved_own_cgroup_is_not_in_slice(fake_systemctl):
 async def test_failing_systemctl_is_reported_not_raised(fake_systemctl, monkeypatch, caplog):
     monkeypatch.setenv('FAKE_SYSTEMCTL_RC', '1')
     with caplog.at_level(logging.WARNING):
-        outcome = await ensure_project_slice_weight('my-proj', _SERVICE_IN_SLICE)
+        outcome = await ensure_project_slice_weight('my-proj', _SERVICE_IN_SLICE, **_WEIGHTS)
 
     assert outcome is SliceWeightOutcome.FAILED
-    (warning,) = _warnings(caplog)
-    assert 'rc=1' in warning
+    assert len(recorded_calls(fake_systemctl)) == 2
+    slice_warning, service_warning = sorted(
+        _warnings(caplog), key=lambda w: 'orchestrator-x.service' in w,
+    )
+    assert 'df-my_proj.slice' in slice_warning
+    assert 'rc=1' in slice_warning
+    assert 'orchestrator-x.service' in service_warning
+    assert 'rc=1' in service_warning
 
 
 @pytest.mark.asyncio
@@ -103,12 +117,13 @@ async def test_hanging_systemctl_is_killed_and_reported_not_raised(
     monkeypatch.setenv('FAKE_SYSTEMCTL_SLEEP_SECS', '30')
     with caplog.at_level(logging.WARNING):
         outcome = await ensure_project_slice_weight(
-            'my-proj', _SERVICE_IN_SLICE, set_property_timeout_secs=0.2,
+            'my-proj', _SERVICE_IN_SLICE, **_WEIGHTS, set_property_timeout_secs=0.2,
         )
 
     assert outcome is SliceWeightOutcome.FAILED
-    (warning,) = _warnings(caplog)
-    assert 'timed out after 0.2s' in warning
+    warnings = _warnings(caplog)
+    assert len(warnings) == 2
+    assert all('timed out after 0.2s' in warning for warning in warnings)
 
 
 @pytest.mark.asyncio
@@ -117,19 +132,21 @@ async def test_missing_systemctl_is_reported_not_raised(tmp_path, monkeypatch):
     empty.mkdir()
     monkeypatch.setenv('PATH', str(empty))
 
-    outcome = await ensure_project_slice_weight('my-proj', _SERVICE_IN_SLICE)
+    outcome = await ensure_project_slice_weight('my-proj', _SERVICE_IN_SLICE, **_WEIGHTS)
 
     assert outcome is SliceWeightOutcome.FAILED
 
 
 @pytest.mark.asyncio
-async def test_daemon_subgroup_of_a_service_under_its_slice_gets_the_weight(fake_systemctl):
-    outcome = await ensure_project_slice_weight('my-proj', _DAEMON_IN_SERVICE_IN_SLICE)
+async def test_daemon_subgroup_of_a_service_under_its_slice_gets_both_weights(
+    fake_systemctl,
+):
+    outcome = await ensure_project_slice_weight(
+        'my-proj', _DAEMON_IN_SERVICE_IN_SLICE, **_WEIGHTS,
+    )
 
     assert outcome is SliceWeightOutcome.APPLIED
-    assert recorded_calls(fake_systemctl) == [
-        ['--user', 'set-property', '--runtime', 'df-my_proj.slice', 'CPUWeight=100'],
-    ]
+    assert sorted(recorded_calls(fake_systemctl)) == _BOTH_WEIGHTS_SET
 
 
 @pytest.mark.parametrize(
@@ -160,7 +177,7 @@ async def test_other_children_and_misplaced_daemons_are_flagged_and_left_alone(
     own_cgroup_path, fake_systemctl, caplog,
 ):
     with caplog.at_level(logging.WARNING):
-        outcome = await ensure_project_slice_weight('my-proj', own_cgroup_path)
+        outcome = await ensure_project_slice_weight('my-proj', own_cgroup_path, **_WEIGHTS)
 
     assert outcome is SliceWeightOutcome.UNIT_NOT_IN_SLICE
     assert recorded_calls(fake_systemctl) == []
