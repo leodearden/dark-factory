@@ -7,7 +7,6 @@ the store, as the stock filed before the hold existed is, and read back through 
 from __future__ import annotations
 
 import ast
-import importlib.util
 import json
 import logging
 import pathlib
@@ -15,7 +14,8 @@ from collections.abc import Sequence
 from typing import Any
 
 import pytest
-from _ast_guard import calls_named, parse_python_module
+from _ast_guard import calls_named
+from _run_server_ast import run_server_ast
 from _submit_stack import Stack
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
@@ -320,20 +320,8 @@ async def test_a_disabled_backfill_touches_no_project(startup_roots: dict[str, s
     assert backfiller.seen == []
 
 
-def _run_server() -> ast.AsyncFunctionDef:
-    spec = importlib.util.find_spec('fused_memory.server.main')
-    assert spec is not None and spec.origin is not None
-    tree = parse_python_module(pathlib.Path(spec.origin).resolve())
-    found = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == 'run_server'
-    ]
-    assert len(found) == 1, 'run_server not found in server/main.py'
-    return found[0]
-
-
 def test_run_server_awaits_the_backfill_after_the_interceptor_starts_and_before_serving() -> None:
-    run_server = _run_server()
+    run_server = run_server_ast()
     backfills = calls_named(run_server, 'backfill_followup_holds_at_startup')
     awaited = [
         node.value for node in ast.walk(run_server)

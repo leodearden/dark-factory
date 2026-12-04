@@ -31,14 +31,13 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
-import importlib.util
 import inspect
 import logging
-import pathlib
 import time
 
 import pytest
-from _ast_guard import calls_named, parse_python_module
+from _ast_guard import calls_named
+from _run_server_ast import run_server_ast
 from pydantic import ValidationError
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -367,18 +366,7 @@ class TestLoopLagMonitorLifecycle:
         move as the `inspect.getsource` tripwires already retired elsewhere in
         this suite.
         """
-        spec = importlib.util.find_spec('fused_memory.server.main')
-        assert spec is not None and spec.origin is not None
-        tree = parse_python_module(pathlib.Path(spec.origin).resolve())
-        run_server = next(
-            (
-                node for node in ast.walk(tree)
-                if isinstance(node, ast.AsyncFunctionDef | ast.FunctionDef)
-                and node.name == 'run_server'
-            ),
-            None,
-        )
-        assert run_server is not None, 'run_server not found in server/main.py'
+        run_server = run_server_ast()
 
         # `ast.AnnAssign` as well as `ast.Assign`: the spawn is annotated
         # (`loop_lag_task: asyncio.Task[None] = ...`) and dropping the
