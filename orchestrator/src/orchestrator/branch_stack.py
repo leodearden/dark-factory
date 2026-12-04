@@ -172,15 +172,16 @@ class BaseEdge:
 
 @dataclass(frozen=True)
 class BaseEdgesRead:
-    """What the ledger says of one base's edges.  UNREADABLE is a failed or
-    malformed read, which is NOT "no record".  ``detail`` says why."""
+    """What the ledger says of one base's edges: RECORDED carries at least one.
+    UNREADABLE is a failed, malformed or unfinished read, which is NOT "no
+    record".  ``detail`` says why."""
 
     state: StackRecordState
     edges: frozenset[BaseEdge] = frozenset()
     detail: str = ''
 
     def __post_init__(self) -> None:
-        if self.edges and self.state is not StackRecordState.RECORDED:
+        if (self.state is StackRecordState.RECORDED) != bool(self.edges):
             raise ValueError(f'a {self.state} base-edges read cannot carry {len(self.edges)} edges')
 
     def names(self, edges: Iterable[BaseEdge]) -> bool:
@@ -343,7 +344,8 @@ class StackBaseLedger:
         """Record *edges* as *base*'s, once, and return the read-back.
 
         The ``base`` ref is created first and create-only: a base that already
-        has a record gets no new edge ref.  A failed git command is logged, not
+        has a record gets no new edge ref, and a write that loses that create
+        reads back the winner's progress.  A failed git command is logged, not
         raised; the caller asks the answer's ``names(edges)``.
         """
         require_full_sha(base, 'a base')
@@ -437,7 +439,8 @@ def _edges_of_listing(base: str, rows: list[str]) -> frozenset[BaseEdge]:
     :func:`_edges_prefix`.
 
     Raises ValueError, naming the ref, for anything but one ``base`` ref naming
-    *base* and edge refs of known kinds naming commits, one per task.
+    *base* and at least one edge ref of a known kind naming a commit, one per
+    task.  A ``base`` ref alone is a write still in progress, or one cut short.
     """
     has_base_ref = False
     ref_of_task: dict[str, str] = {}
@@ -459,6 +462,11 @@ def _edges_of_listing(base: str, rows: list[str]) -> frozenset[BaseEdge]:
     if not has_base_ref:
         raise ValueError(
             f'the edges under {_edges_prefix(base)} have no {_BASE_REF} ref, so a prune left them',
+        )
+    if not edges:
+        raise ValueError(
+            f'the edges under {_edges_prefix(base)} are only their {_BASE_REF} ref: '
+            'a write is in progress, or was interrupted',
         )
     return frozenset(edges)
 

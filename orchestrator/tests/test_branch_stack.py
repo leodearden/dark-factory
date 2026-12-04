@@ -16,6 +16,7 @@ Fixture shape (``stacked`` fixture):
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
 
@@ -249,6 +250,19 @@ def _runner_failing(*prefix: str, seen: list[list[str]] | None = None) -> GitRun
         if prefix and tuple(cmd[1:1 + len(prefix)]) == prefix:
             return 128, '', 'fatal: injected failure'
         return await _run(cmd, cwd=cwd)
+
+    return run
+
+
+def _runner_pausing_after(*prefix: str, then: Callable[[], Awaitable[None]]) -> GitRunner:
+    """The real runner, except that once a git call whose arguments start with
+    *prefix* has run, it awaits *then* before answering."""
+
+    async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        answer = await _run(cmd, cwd=cwd)
+        if tuple(cmd[1:1 + len(prefix)]) == prefix:
+            await then()
+        return answer
 
     return run
 
@@ -551,6 +565,48 @@ class TestBaseEdges:
         assert not read.names(_edges(stacked))
         assert read.state is StackRecordState.ABSENT
 
+    async def test_a_partial_write_reads_back_short_of_the_edges(self, stacked: Stacked) -> None:
+        prefix = StackBaseLedger(stacked.repo, _run).edges_ref_prefix(stacked.m_tip)
+        ledger = StackBaseLedger(
+            stacked.repo, _runner_failing('update-ref', f'{prefix}edges/lock/P'),
+        )
+
+        read = await ledger.record_edges(stacked.m_tip, _edges(stacked))
+
+        assert read.state is StackRecordState.RECORDED
+        assert read.edges == {BaseEdge('7', stacked.p_first, EdgeKind.DEPENDENCY)}
+        assert not read.names(_edges(stacked))
+
+    async def test_a_base_ref_without_edge_refs_is_unreadable(self, stacked: Stacked) -> None:
+        ledger = StackBaseLedger(stacked.repo, _run)
+        base_ref = f'{ledger.edges_ref_prefix(stacked.m_tip)}base'
+        await _git(stacked.repo, 'update-ref', base_ref, stacked.m_tip)
+
+        read = await ledger.edges_of(stacked.m_tip)
+
+        assert read.state is StackRecordState.UNREADABLE
+        assert 'in progress' in read.detail
+
+    async def test_a_write_that_loses_the_race_for_its_base_does_not_read_an_empty_set(
+        self, stacked: Stacked,
+    ) -> None:
+        later: list[BaseEdgesRead] = []
+
+        async def write_the_same_base() -> None:
+            ledger = StackBaseLedger(stacked.repo, _run)
+            later.append(await ledger.record_edges(stacked.m_tip, _edges(stacked)))
+
+        base_ref = f'{EDGES_NAMESPACE}{stacked.m_tip}/base'
+        first = StackBaseLedger(
+            stacked.repo, _runner_pausing_after('update-ref', base_ref, then=write_the_same_base),
+        )
+
+        read = await first.record_edges(stacked.m_tip, _edges(stacked))
+
+        assert read.names(_edges(stacked))
+        assert [lost.state for lost in later] == [StackRecordState.UNREADABLE]
+        assert 'in progress' in later[0].detail
+
     async def test_record_edges_refuses_an_empty_edge_set(self, stacked: Stacked) -> None:
         with pytest.raises(ValueError):
             await StackBaseLedger(stacked.repo, _run).record_edges(stacked.m_tip, frozenset())
@@ -722,6 +778,12 @@ class TestBaseEdgeInvariants:
             BaseEdgesRead(state, frozenset({BaseEdge('12', 'a' * 40, EdgeKind.LOCK)}))
 
         assert str(state) in str(raised.value)
+
+    def test_a_recorded_read_carries_at_least_one_edge(self) -> None:
+        with pytest.raises(ValueError) as raised:
+            BaseEdgesRead(StackRecordState.RECORDED)
+
+        assert str(StackRecordState.RECORDED) in str(raised.value)
 
     @pytest.mark.parametrize('state', [StackRecordState.ABSENT, StackRecordState.UNREADABLE])
     def test_a_read_that_is_not_recorded_names_no_edge_set(
