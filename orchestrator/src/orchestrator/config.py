@@ -3401,6 +3401,69 @@ class ChronicFlakeConfig(BaseModel):
     )
 
 
+class FlakeLedgerConfig(BaseModel):
+    """Flake-ledger health sweep: kill switch, cadence and thresholds (task 3792).
+
+    Ships enabled: the sweep reads only this project's own ledger in
+    ``data/orchestrator/runs.db``, so there is no cross-project substrate to
+    wait for. Every leaf is green-tier and read per sweep tick. Rationale for
+    each value: plans/flake-ledger-prd.md §5.6 and §10.
+    """
+
+    enabled: bool = Field(
+        default=True,
+        description='Set to false to stop the ledger-health sweep from filing any escalation.',
+    )
+    debt_age_escalate_days: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'Days an open flake-debt row may stay open before it escalates as '
+            'non-convergence; provisional, re-derived after ~30 days live.'
+        ),
+    )
+    gate_blind_rate_threshold: float = Field(
+        default=0.25,
+        gt=0,
+        le=1,
+        description=(
+            'Unconfirmable share of a call site\'s flake verdicts in the window '
+            'above which that call site escalates as gate-blind.'
+        ),
+    )
+    gate_blind_min_observations: int = Field(
+        default=8,
+        ge=1,
+        description='Fewest verdicts in the window before the gate-blind rate is trusted.',
+    )
+    gate_blind_window_hours: int = Field(
+        default=168,
+        ge=1,
+        description='Look-back window, in hours, over which the gate-blind rate is measured.',
+    )
+    systemic_distinct_tests: int = Field(
+        default=4,
+        ge=2,
+        description=(
+            'Distinct tests suppressed or cleared inside one systemic window '
+            'that mark the host, not the suite, as the cause.'
+        ),
+    )
+    systemic_window_minutes: int = Field(
+        default=60,
+        ge=1,
+        description='Width, in minutes, of the window the systemic distinct-test count is taken over.',
+    )
+    health_sweep_interval_secs: float = Field(
+        default=900.0,
+        gt=0,
+        description=(
+            'The sweep wakes on a fixed harness tick and runs a health pass '
+            'once this many seconds have passed since its last one.'
+        ),
+    )
+
+
 class ZeroProgressRequeueConfig(BaseModel):
     """Zero-progress requeue backstop configuration (task 3068).
 
@@ -6252,6 +6315,9 @@ class OrchestratorConfig(BaseSettings):
     # (gated until reify:5142's ledger/marker substrate is confirmed).
     chronic_flake: ChronicFlakeConfig = Field(default_factory=ChronicFlakeConfig)
 
+    # Flake-ledger health sweep (task 3792), plans/flake-ledger-prd.md §5.6.
+    flake_ledger: FlakeLedgerConfig = Field(default_factory=FlakeLedgerConfig)
+
     # Zero-progress requeue backstop (task 3068). An absent stanza in
     # orchestrator.yaml yields the ENABLED-by-default instance — this is the
     # only detector for requeue loops the per-task requeue cap cannot see.
@@ -7473,6 +7539,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # dedicated submodel, so its whole-submodel group auto-covers every
     # leaf (idiom shared with psi_admission/routing above).
     _submodel_leaf_paths('chronic_flake', ChronicFlakeConfig),
+    # Flake-ledger health sweep (task 3792): every leaf is read per sweep tick.
+    _submodel_leaf_paths('flake_ledger', FlakeLedgerConfig),
     # Zero-progress requeue backstop (task 3068) — same whole-submodel-group
     # idiom.  Green-tier deliberately: an operator must be able to retune the
     # threshold or silence a noisy detector WITHOUT a fleet restart, because a
