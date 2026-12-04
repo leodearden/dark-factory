@@ -266,12 +266,12 @@ class TestRunRecord:
     @pytest.mark.timing(reason='a module outliving its unscaled verify timeout is the behaviour under test')
     async def test_each_module_runs_under_its_timeout_scaled_for_the_tracer(self, tree, capsys):
         alpha = tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')),
-                            verify_command_timeout_secs=4)
-        (alpha / 'sleep').write_text('5')
+                            verify_command_timeout_secs=6)
+        (alpha / 'sleep').write_text('6.1')
 
         rc, lines = await _record(tree, capsys)
 
-        assert record_run.RECORD_TIMEOUT_FACTOR * 4 > 5
+        assert record_run.RECORD_TIMEOUT_FACTOR * 6 > 6.1 + 2
         assert rc == 0, lines
         assert await tree.recorded('alpha') == {f'{_TEST_FILES["alpha"]}::test_one'}
 
