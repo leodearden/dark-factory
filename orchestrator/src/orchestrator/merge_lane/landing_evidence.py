@@ -2072,13 +2072,13 @@ async def _candidate_effect_verdict(
 ) -> LandingVerdict:
     """The FIX 1' effect-present guard on an ALREADY-ATTRIBUTED sha.
 
-    The one copy of the step every attributed-candidate mode ends in —
-    :func:`validate_landing_evidence` CANDIDATE mode and
-    :func:`validate_reported_landing` — so the two cannot drift.  Accepts
-    under the legacy ``ok`` spelling on survival; on a survival reject it
-    records the divergence diagnostics and tries the delivered-checks
-    differential, which lives INSIDE the reject branch on purpose: it can only
-    ever rescue a rejection, never produce one (task 3116).
+    :func:`validate_landing_evidence` CANDIDATE mode's final step, and only
+    that mode's: :func:`validate_reported_landing` ends in
+    :func:`_patch_id_commit_verdict` instead (task 11477).  Accepts under the
+    legacy ``ok`` spelling on survival; on a survival reject it records the
+    divergence diagnostics and tries the delivered-checks differential, which
+    lives INSIDE the reject branch on purpose: it can only ever rescue a
+    rejection, never produce one (task 3116).
     """
     probe['citation'] = candidate_sha
     probe['effect_check_sha'] = candidate_sha
@@ -2094,6 +2094,42 @@ async def _candidate_effect_verdict(
             candidate_sha, reason=LandingReason.ok, probe=probe, method=method,
         )
     return _reject_verdict(LandingReason.effect_absent, probe=probe, method=method)
+
+
+async def _patch_id_commit_verdict(
+    git_ops: GitOps,
+    sha: str,
+    probe: dict[str, Any],
+    *,
+    method: LandingMethod,
+) -> LandingVerdict:
+    """The patch-id contract's landing check on ONE attributed commit claimed to be on main.
+
+    :func:`branch_work_landed`'s arms in their normative order, applied to
+    *sha* itself rather than to a branch: the no-op guard asks rung 3 of
+    :func:`_no_op_question` of the commit (its own change to main as main
+    stood just before it), then containment asks whether it is in main's
+    history.  Neither question decays, and neither touches line survival or
+    the delivered-checks differential.
+    """
+    upstream = _main_ref(git_ops)
+    probe['effect_check_sha'] = sha
+    probe['upstream_ref'] = upstream
+    net_empty = await git_ops.net_diff_is_empty(f'{sha}^1', sha, probe=probe)
+    probe['net_diff_is_empty'] = net_empty
+    if net_empty is None:
+        probe['git_error_stage'] = 'net_diff_is_empty'
+        return _reject_verdict(LandingReason.git_error, probe=probe, method=method)
+    if net_empty:
+        return _reject_verdict(LandingReason.no_op_landing, probe=probe, method=method)
+    reading = await _containment_by_ancestry(git_ops, sha, upstream)
+    probe['containment_by_ancestry'] = reading.on_target
+    if reading.containment is Containment.UNKNOWN:
+        probe['git_error_stage'] = 'patch_id_containment'
+        return _reject_verdict(LandingReason.git_error, probe=probe, method=method)
+    if reading.containment is Containment.NOT_CONTAINED:
+        return _reject_verdict(LandingReason.not_landed, probe=probe, method=method)
+    return _accept_verdict(sha, reason=LandingReason.landed, probe=probe, method=method)
 
 
 async def _content_equivalence_anchor(
@@ -2498,18 +2534,26 @@ async def validate_reported_landing(
     for a citation rather than judging a named sha, and CANDIDATE assumes the
     caller already attributed it.  Here the report's prose is never
     attribution; the task's own declarations are (see
-    :func:`_attribute_reported_commit`).  Once attributed, the commit gets
-    exactly the CANDIDATE effect-present guard, through the one shared copy.
+    :func:`_attribute_reported_commit`).  Once attributed, the commit is
+    judged by the patch-id contract (task 11477,
+    :func:`_patch_id_commit_verdict`): a non-empty change of its own, still in
+    main's history.  That does not decay, so a later rewrite or revert of its
+    lines on main never refuses it.
 
-    The caller must already have established that *reported_sha* exists and
-    is reachable from main.  ``probe['citation']`` is the reported sha on
-    every verdict, so a filed L1 carries it as ``citation_sha`` and an
-    identical refile is recognisable (task 4499).
+    The caller establishes that *reported_sha* is reachable from main before
+    calling, and this producer re-checks that premise itself, by ancestry,
+    rather than relying on it.  No added-line survival fallback exists: every
+    attribution rule needs ``<sha>^1``, so an attributed commit always has the
+    first parent the no-op guard measures from
+    (``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7).
+    ``probe['citation']`` is the reported sha on every verdict, so a filed L1
+    carries it as ``citation_sha`` and an identical refile is recognisable
+    (task 4499).
 
     Both declaration lists are REQUIRED: a caller that silently passed
     nothing would turn every report into a ``nothing_declared`` refusal.  So
     is *delivered_checks_enabled*, the project's ``delivered_checks.enabled``
-    leaf: disarmed, the declared checks neither attribute nor rescue.  And so
+    leaf: disarmed, the declared checks do not attribute.  And so
     is *review_parent_branch*: the branch of the task whose review spawned
     this one, None for every other task.
     """
@@ -2529,10 +2573,7 @@ async def validate_reported_landing(
     )
     if reject_reason is not None:
         return _reject_verdict(reject_reason, probe=probe, method=method)
-    return await _candidate_effect_verdict(
-        git_ops, reported_sha, delivered_checks, probe, method=method,
-        checks_enabled=delivered_checks_enabled,
-    )
+    return await _patch_id_commit_verdict(git_ops, reported_sha, probe, method=method)
 
 
 #: Operator-facing prose for every :class:`LandingReason` member.
