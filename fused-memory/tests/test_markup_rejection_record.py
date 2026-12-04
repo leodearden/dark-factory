@@ -92,6 +92,19 @@ async def test_a_repairable_leak_is_recorded_with_the_raw_content(journal):
 
 
 @pytest.mark.asyncio
+async def test_a_failing_recorder_leaves_the_refusal_intact(journal, monkeypatch):
+    monkeypatch.setattr(journal, 'log_rejected_write', AsyncMock(side_effect=RuntimeError('journal down')))
+    server, mock_service = _build_guarded_server(
+        'add_memory', known_projects={}, rejected_write_journal=journal,
+    )
+
+    payload = await _refusal(server, 'add_memory', _add_memory_arguments(_REPAIRABLE_CONTENT))
+
+    assert payload['error_type'] == 'mcp_markup_detected'
+    mock_service.add_memory.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_attribution_the_leak_swallowed_is_taken_from_the_repaired_call(journal):
     server, mock_service = _build_guarded_server(
         'add_memory', known_projects={}, rejected_write_journal=journal,

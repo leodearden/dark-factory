@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +16,8 @@ if TYPE_CHECKING:
     from shared.mcp_markup_middleware import MarkupGuardMiddleware
 
     from fused_memory.services.write_journal import WriteJournal
+
+logger = logging.getLogger(__name__)
 
 _RECORDED_TOOL = 'add_memory'
 
@@ -30,12 +33,16 @@ async def record_rejected_write(
 ) -> dict[str, Any]:
     """Record *submitted* as refused by *gate* when a journal is wired; return *refusal*, the same object.
 
-    Never raises: ``WriteJournal.log_rejected_write`` owns that contract.
+    Never raises, so a recording failure can never replace the refusal.
     """
-    if journal is not None:
+    if journal is None:
+        return refusal
+    try:
         await journal.log_rejected_write(submitted.rejected(
             gate, refusal, matched_memory_id=matched_memory_id, similarity=similarity,
         ))
+    except Exception:
+        logger.exception('rejected_write recording failed for gate %s; refusal unaffected', gate.value)
     return refusal
 
 
@@ -72,10 +79,17 @@ class RecordingMarkupGuard(Middleware):
             return await self._guard.on_call_tool(context, forward)
         except ToolError as exc:
             if not forwarded:
-                refusal = _refusal_payload(exc)
-                submitted = _submitted_write(raw_arguments, refusal.get('repaired_call'))
-                await record_rejected_write(self._journal, submitted, RejectingGate.MCP_MARKUP, refusal)
+                await self._record_refusal(raw_arguments, exc)
             raise
+
+    async def _record_refusal(self, raw_arguments: Mapping[str, Any], exc: ToolError) -> None:
+        """Never raises: an escape here would replace the refusal, and the bridge fails open on it."""
+        try:
+            refusal = _refusal_payload(exc)
+            submitted = _submitted_write(raw_arguments, refusal.get('repaired_call'))
+            await record_rejected_write(self._journal, submitted, RejectingGate.MCP_MARKUP, refusal)
+        except Exception:
+            logger.exception('rejected_write recording failed for add_memory; refusal unaffected')
 
 
 def _first_str(*candidates: object) -> str | None:
