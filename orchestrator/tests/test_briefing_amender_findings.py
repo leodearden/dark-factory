@@ -7,37 +7,16 @@ wording, and the suggestion wording stays the default.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from pathlib import Path
-from unittest.mock import AsyncMock
-
 import pytest
-from _briefing_helpers import memory_transport
 from _review_fixtures import review_issue
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.config import GitConfig, OrchestratorConfig
 
 pytestmark = pytest.mark.asyncio
 
 _PLAN = {'task_id': '1', 'title': 'T', 'analysis': 'A'}
 _BLOCKER = review_issue('b1', 'blocking')
-
-
-@pytest.fixture
-def briefing(tmp_path: Path) -> Iterator[BriefingAssembler]:
-    config = OrchestratorConfig(
-        project_root=tmp_path,
-        git=GitConfig(
-            main_branch='main',
-            branch_prefix='task/',
-            remote='origin',
-            worktree_dir='.worktrees',
-        ),
-    )
-    with memory_transport(AsyncMock(side_effect=ConnectionRefusedError('no memory in tests'))):
-        yield BriefingAssembler(config)
 
 
 async def _amender(briefing: BriefingAssembler, **kwargs) -> str:

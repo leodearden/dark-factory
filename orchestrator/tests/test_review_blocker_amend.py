@@ -21,7 +21,6 @@ from escalation.queue import EscalationQueue
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.resume_resolution import NO_CARRIED_RESOLUTIONS
 from orchestrator.review_outcome import ReviewRoundCounts
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -33,18 +32,9 @@ _B2, _S2 = review_issue('b2', 'blocking'), review_issue('s2')
 
 
 @pytest.fixture
-def briefing(tmp_path: Path) -> Iterator[BriefingAssembler]:
-    config = OrchestratorConfig(
-        project_root=tmp_path / 'briefing',
-        git=GitConfig(
-            main_branch='main',
-            branch_prefix='task/',
-            remote='origin',
-            worktree_dir='.worktrees',
-        ),
-    )
+def offline_briefing(briefing: BriefingAssembler) -> Iterator[BriefingAssembler]:
     with memory_transport(AsyncMock(side_effect=ConnectionRefusedError('no memory in tests'))):
-        yield BriefingAssembler(config)
+        yield briefing
 
 
 def _deferred_batches(wf: TaskWorkflow) -> list[list[dict]]:
@@ -53,11 +43,11 @@ def _deferred_batches(wf: TaskWorkflow) -> list[list[dict]]:
 
 
 async def test_a_capped_blocker_is_amended_with_the_blockers_alone(
-    tmp_path: Path, briefing: BriefingAssembler,
+    tmp_path: Path, offline_briefing: BriefingAssembler,
 ):
     wf = review_loop_workflow(tmp_path, max_review_cycles=1)
     del wf._amend
-    wf.briefing = briefing
+    wf.briefing = offline_briefing
     prompts: list[str] = []
 
     async def invoke_writer(role, build_prompt, **kwargs):
@@ -86,6 +76,7 @@ async def test_a_capped_blocker_is_amended_with_the_blockers_alone(
     assert _deferred_batches(wf) == [[_S1], [_S2]]
     cast(AsyncMock, wf._replan).assert_not_awaited()
     assert not wf.artifacts.review_archive_dir('amend-1').exists()
+    assert cast(AsyncMock, wf._review).await_args_list[1].kwargs['amendment_ctx'] is None
 
 
 async def test_a_capped_blocker_after_the_allowance_is_spent_blocks(tmp_path: Path):
@@ -108,6 +99,18 @@ async def test_a_capped_blocker_after_the_allowance_is_spent_blocks(tmp_path: Pa
     assert _B2['description'] in mark_blocked.await_args.kwargs['detail']
     assert wf.artifacts is not None
     assert wf.artifacts.get_amendment_rounds_total() == 1
+
+
+async def test_a_blocker_amendment_that_overwrote_the_plan_escalates_uncounted(tmp_path: Path):
+    wf = review_loop_workflow(tmp_path, max_review_cycles=1)
+    wf._amend = AsyncMock(return_value=False)
+    wf._review = AsyncMock(return_value=review_aggregation([_B1], [_S1]))
+
+    outcome = await wf._execute_verify_review_loop()
+
+    assert outcome == WorkflowOutcome.ESCALATED
+    cast(AsyncMock, wf._review).assert_awaited_once()
+    assert wf.metrics.amendment_rounds == 0
 
 
 async def test_a_capped_blocker_with_a_queue_still_escalates(tmp_path: Path):
