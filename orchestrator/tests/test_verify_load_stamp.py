@@ -1197,7 +1197,7 @@ class TestTheWindowClosesWhenTheCommandDoes:
             f'a sample was drawn outside the slot entirely: {events}'
         )
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_the_clock_closes_with_the_command_not_after_the_diagnostics(
         self, tmp_path,
     ):
@@ -1207,26 +1207,21 @@ class TestTheWindowClosesWhenTheCommandDoes:
         Driven through `_report_ruff_config_escape`, the one post-run step that
         genuinely blocks: it is gated to ruff-bearing LINT legs and spawns a
         subprocess. Stubbed here with a 0.5s sleep against a command that
-        returns instantly, so a clock closed after it reads ~0.5s and one
-        closed with the command reads ~0. The 250x margin is deliberate —
-        this must not become a timing-sensitive test.
+        returns instantly, so a clock closed after it reads at least 0.5s. It
+        runs on the virtual clock, so the verdict cannot depend on host load.
         """
         import asyncio
-        from unittest.mock import patch
 
         async def slow_escape_probe(worktree):
             await asyncio.sleep(0.5)
 
-        with patch(
-            'orchestrator.verify._report_ruff_config_escape',
-            side_effect=slow_escape_probe,
-        ):
+        with _virtual_clock_leg_io(slow_escape_probe):
             _result, summary = await _run_and_read_summary(
                 tmp_path, segmented=False, reader=_rising_reader(),
             )
 
         lint = next(c for c in summary['commands'] if c['label'] == 'lint')
-        assert lint['duration_secs'] < 0.25, (
+        assert lint['duration_secs'] < 0.5, (
             'the lint leg spent 0.5s in a post-run DIAGNOSTIC that its '
             'duration_secs must not describe; the command itself returned '
             f"instantly. Measured {lint['duration_secs']}s"
