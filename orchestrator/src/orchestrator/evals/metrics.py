@@ -423,8 +423,9 @@ def off_pin_roles(dispatched: Mapping[str, list[DispatchRecord]] | None) -> list
     In an eval cell the config pins a role's model only through its ModelsConfig
     seat, so the off-pin roles are the sorted roles with a seat that ran any model
     other than the seated one. A role with no seat (e.g.
-    workflow.py::_RESETTLED_ADJUDICATOR) runs its role default and is never
-    off-pin. ``None`` when the dispatches were not recorded.
+    agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR) runs its role
+    default and is never off-pin. ``None`` when the dispatches were not
+    recorded.
     """
     if dispatched is None:
         return None
