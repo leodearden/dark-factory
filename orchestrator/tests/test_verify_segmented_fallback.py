@@ -1284,11 +1284,12 @@ class TestPerSegmentJunitIsDeliberatelyUnwired:
     agent, is already served here by ``_extract_failing_test_ids``, the
     stdout-regex counterpart, over ``_run_segmented``'s aggregate output.
 
-    That claim is narrower than it once was. Since task 5671 a task leg with
-    an archive destination writes a COST-record junit, and a segmented one
-    writes one per segment at distinct paths (see
-    ``TestSegmentedTaskLegsArchivePerSegmentJunit``). Those are archived and
-    never parsed, so they attribute nothing.
+    That claim is narrower than it once was. A task leg whose verify names
+    its attempt and task writes a COST-record junit (task 5671), and a
+    segmented one writes one per segment at distinct paths (see
+    ``TestSegmentedTaskLegsArchivePerSegmentJunit``). Those are archived
+    only when the verify has an archive destination, and are read for cost
+    alone, never for failure attribution, so they attribute nothing.
 
     A decision that lives only in a comment is one nobody reads, so the
     second half of this class pins the LOUD guard instead: construct the

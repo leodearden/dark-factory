@@ -3490,11 +3490,12 @@ class _JunitReportPlan:
       written per segment (task 3478).
     - A caller-named report is ``'attributing'`` at the caller's path, whatever
       the role and breadth.
-    - ``'cost'``: a task verify naming its attempt and task. Never parsed, so
-      task-path attribution is unchanged; archived when the verify has an
-      archive destination, and listed on ``VerifyResult.junit_reports``
-      either way. A segmented leg writes one per segment instead, at
-      :meth:`segment_path`.
+    - ``'cost'``: a task verify naming its attempt and task. Never parsed for
+      failure attribution, so task-path attribution is unchanged; read only for
+      cost (the verify cache's junit counts, a runner's case timings).
+      Archived when the verify has an archive destination, and listed on
+      ``VerifyResult.junit_reports`` either way. A segmented leg writes one
+      per segment instead, at :meth:`segment_path`.
     - ``None``: no report, because nothing would consume it.
 
     ``leg_path`` is set exactly when ``kind`` is: a report directory that

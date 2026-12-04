@@ -2477,7 +2477,7 @@ Off `local`, each verify the dispatcher considers leaves
 (`remote`/`local`), `runner` and `reason` say where the verdict came from,
 and a remote run's streams sit beside it as `attempt-N.remote-<host>.*`.
 Every parsed remote verdict, task or merge, also leaves
-`attempt-N.remote-<host>.<module>[.<segment>].timings-<stamp>.json`: its test
+`attempt-N.remote-<host>[.<module>][.<segment>].timings-<stamp>.json`: its test
 legs' per-test rows at or above
 `shared/src/shared/testing_ceiling_anchors.py::evidence_floor_secs`, plus every
 timed-out or crashed row, which `scripts/timeout_headroom_selfcheck.py` judges
