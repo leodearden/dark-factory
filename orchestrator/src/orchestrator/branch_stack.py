@@ -101,7 +101,8 @@ def _is_one_ref_component(name: str) -> bool:
     )
 
 
-def _require_full_sha(sha: str, what: str) -> None:
+def require_full_sha(sha: str, what: str) -> None:
+    """ValueError naming *what* and *sha* unless *sha* is a full hex sha."""
     if not _FULL_SHA.fullmatch(sha):
         raise ValueError(f'{what} must be a full hex sha, got {sha!r}')
 
@@ -164,7 +165,7 @@ class BaseEdge:
     def __post_init__(self) -> None:
         if not _is_one_ref_component(self.task):
             raise ValueError(f'an edge task must be one ref-name component, got {self.task!r}')
-        _require_full_sha(self.tip, 'an edge tip')
+        require_full_sha(self.tip, 'an edge tip')
         if not isinstance(self.kind, EdgeKind):
             raise ValueError(f'an edge kind must be an EdgeKind, got {self.kind!r}')
 
@@ -314,8 +315,8 @@ class StackBaseLedger:
         )
 
     def edges_ref_prefix(self, base: str) -> str:
-        _require_full_sha(base, 'a base')
-        return f'{BASE_EDGES_REF_NAMESPACE}{base}/'
+        require_full_sha(base, 'a base')
+        return _edges_prefix(base)
 
     async def edges_of(self, base: str) -> BaseEdgesRead:
         """The edges recorded for *base*: none, exactly a set, or unreadable."""
@@ -333,7 +334,7 @@ class StackBaseLedger:
         if not rows:
             return BaseEdgesRead(StackRecordState.ABSENT)
         try:
-            edges = _edges_of_listing(base, prefix, rows)
+            edges = _edges_of_listing(base, rows)
         except ValueError as exc:
             return BaseEdgesRead(StackRecordState.UNREADABLE, detail=str(exc))
         return BaseEdgesRead(StackRecordState.RECORDED, edges)
@@ -345,13 +346,11 @@ class StackBaseLedger:
         has a record gets no new edge ref.  A failed git command is logged, not
         raised; the caller asks the answer's ``names(edges)``.
         """
-        prefix = self.edges_ref_prefix(base)
+        require_full_sha(base, 'a base')
         edge_set = one_edge_per_task(edges)
-        if await self._create_ref(f'{prefix}{_BASE_REF}', base):
+        if await self._create_ref(_base_ref(base), base):
             for edge in sorted(edge_set, key=lambda edge: (edge.kind, edge.task)):
-                await self._create_ref(
-                    f'{prefix}{_EDGES_DIR}/{edge.kind}/{edge.task}', edge.tip,
-                )
+                await self._create_ref(_edge_ref(base, edge), edge.tip)
         return await self.edges_of(base)
 
     async def _create_ref(self, ref: str, sha: str) -> bool:
@@ -359,6 +358,41 @@ class StackBaseLedger:
         if rc != 0:
             logger.warning('Could not create ledger ref %s -> %s: %s', ref, sha, err.strip())
         return rc == 0
+
+
+def _edges_prefix(base: str) -> str:
+    return f'{BASE_EDGES_REF_NAMESPACE}{base}/'
+
+
+def _base_ref(base: str) -> str:
+    return f'{_edges_prefix(base)}{_BASE_REF}'
+
+
+def _edge_ref(base: str, edge: BaseEdge) -> str:
+    return f'{_edges_prefix(base)}{_EDGES_DIR}/{edge.kind}/{edge.task}'
+
+
+def _split_edges_ref(refname: str) -> tuple[str, str]:
+    """The base a ref under :data:`BASE_EDGES_REF_NAMESPACE` belongs to, and
+    its name below :func:`_edges_prefix`: ``base`` or ``edges/<kind>/<task>``."""
+    base, _, name = refname.removeprefix(BASE_EDGES_REF_NAMESPACE).partition('/')
+    return base, name
+
+
+def _edge_of_ref(base: str, refname: str, sha: str) -> BaseEdge | None:
+    """The edge *refname* records, or None for the base's own ``base`` ref:
+    the inverse of :func:`_base_ref` and :func:`_edge_ref`."""
+    if refname == _base_ref(base):
+        if sha != base:
+            raise ValueError(f'{refname} names {sha}, not its base')
+        return None
+    parts = _split_edges_ref(refname)[1].split('/')
+    if len(parts) != 3 or parts[0] != _EDGES_DIR:
+        raise ValueError(f'{refname} is neither the base ref nor an edge ref')
+    try:
+        return BaseEdge(parts[2], sha, EdgeKind(parts[1]))
+    except ValueError as exc:
+        raise ValueError(f'{refname} is not an edge: {exc}') from exc
 
 
 def _orphaned_edge_sets(rows: list[str], *, cutoff: float) -> dict[str, list[str]]:
@@ -375,9 +409,9 @@ def _orphaned_edge_sets(rows: list[str], *, cutoff: float) -> dict[str, list[str
     for refname, _, committed in listed:
         if not refname.startswith(BASE_EDGES_REF_NAMESPACE):
             continue
-        base, _, name = refname.removeprefix(BASE_EDGES_REF_NAMESPACE).partition('/')
+        base, _ = _split_edges_ref(refname)
         refs_of_base.setdefault(base, []).append(refname)
-        if name == _BASE_REF:
+        if refname == _base_ref(base):
             base_committed[base] = committed
     return {
         base: _base_ref_first(base, refs)
@@ -387,8 +421,7 @@ def _orphaned_edge_sets(rows: list[str], *, cutoff: float) -> dict[str, list[str
 
 
 def _base_ref_first(base: str, refs: list[str]) -> list[str]:
-    base_ref = f'{BASE_EDGES_REF_NAMESPACE}{base}/{_BASE_REF}'
-    return sorted(refs, key=lambda ref: ref != base_ref)
+    return sorted(refs, key=lambda ref: ref != _base_ref(base))
 
 
 def _edges_expired(base_committed: str | None, cutoff: float) -> bool:
@@ -399,8 +432,9 @@ def _edges_expired(base_committed: str | None, cutoff: float) -> bool:
     return base_committed.isdecimal() and int(base_committed) <= cutoff
 
 
-def _edges_of_listing(base: str, prefix: str, rows: list[str]) -> frozenset[BaseEdge]:
-    """Parse the ``%(refname) %(objectname) %(objecttype)`` rows under *prefix*.
+def _edges_of_listing(base: str, rows: list[str]) -> frozenset[BaseEdge]:
+    """Parse the ``%(refname) %(objectname) %(objecttype)`` rows under *base*'s
+    :func:`_edges_prefix`.
 
     Raises ValueError, naming the ref, for anything but one ``base`` ref naming
     *base* and edge refs of known kinds naming commits, one per task.
@@ -412,7 +446,7 @@ def _edges_of_listing(base: str, prefix: str, rows: list[str]) -> frozenset[Base
         refname, sha, object_type = row.split(' ')
         if object_type != 'commit':
             raise ValueError(f'{refname} names {object_type} {sha}, not a commit')
-        edge = _edge_of_ref(base, refname, refname.removeprefix(prefix), sha)
+        edge = _edge_of_ref(base, refname, sha)
         if edge is None:
             has_base_ref = True
             continue
@@ -423,23 +457,10 @@ def _edges_of_listing(base: str, prefix: str, rows: list[str]) -> frozenset[Base
         ref_of_task[edge.task] = refname
         edges.add(edge)
     if not has_base_ref:
-        raise ValueError(f'the edges under {prefix} have no {_BASE_REF} ref, so a prune left them')
+        raise ValueError(
+            f'the edges under {_edges_prefix(base)} have no {_BASE_REF} ref, so a prune left them',
+        )
     return frozenset(edges)
-
-
-def _edge_of_ref(base: str, refname: str, name: str, sha: str) -> BaseEdge | None:
-    """The edge *refname* records, or None for the base's own ``base`` ref."""
-    if name == _BASE_REF:
-        if sha != base:
-            raise ValueError(f'{refname} names {sha}, not its base')
-        return None
-    parts = name.split('/')
-    if len(parts) != 3 or parts[0] != _EDGES_DIR:
-        raise ValueError(f'{refname} is neither the base ref nor an edge ref')
-    try:
-        return BaseEdge(parts[2], sha, EdgeKind(parts[1]))
-    except ValueError as exc:
-        raise ValueError(f'{refname} is not an edge: {exc}') from exc
 
 
 async def foreign_commit_cut(
