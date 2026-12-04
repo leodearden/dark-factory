@@ -26,6 +26,7 @@ from orchestrator import verify as verify_module
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_fallback_floor import NO_TESTS_RAN_CATEGORY
 
 # ---------------------------------------------------------------------------
@@ -893,6 +894,73 @@ class TestMainBaselineFailingIds:
             f'got {len(probe_calls)} call(s)'
         )
 
+    @staticmethod
+    def _probe_main_twice(
+        tmp_path: Path, probe_result: VerifyResult,
+    ) -> tuple[frozenset[str] | None, int]:
+        """The first answer for MAIN_SHA, and how many probes two asks made."""
+        config = _make_config(tmp_path)
+        git_ops = GitOps(config.git, config.project_root)
+        git_ops.worktree_base.mkdir(parents=True, exist_ok=True)
+        probe_calls: list[dict] = []
+
+        async def _fake_verify(*args, **kwargs) -> VerifyResult:
+            probe_calls.append(kwargs)
+            return probe_result
+
+        with (
+            patch.object(verify_module, 'run_scoped_verification', side_effect=_fake_verify),
+            patch('orchestrator.git_ops._run', side_effect=_fake_git_run),
+        ):
+            first = asyncio.run(
+                verify_module.main_baseline_failing_ids(config, [], git_ops, MAIN_SHA)
+            )
+            asyncio.run(
+                verify_module.main_baseline_failing_ids(config, [], git_ops, MAIN_SHA)
+            )
+        return first, len(probe_calls)
+
+    @pytest.mark.parametrize('host_category', sorted(INFRA_TRANSIENT_CATEGORIES))
+    @pytest.mark.parametrize(
+        'recorded_as',
+        [
+            pytest.param(
+                lambda host: ('test_failure', ['test_failure', host]),
+                id='behind-a-test-failure-leg',
+            ),
+            pytest.param(lambda host: (host, None), id='run-category-only'),
+        ],
+    )
+    def test_a_probe_that_hit_a_host_failure_is_unconfirmable_and_not_cached(
+        self, tmp_path: Path, host_category: str, recorded_as,
+    ) -> None:
+        category, leg_categories = recorded_as(str(host_category))
+        host_hit = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='',
+            summary='main side', failing_test_ids=['m::1'],
+            category=category, failing_leg_categories=leg_categories,
+        )
+
+        answer, probes = self._probe_main_twice(tmp_path, host_hit)
+
+        assert answer is None
+        assert verify_module.known_failing_ids_on_main(MAIN_SHA) == frozenset()
+        assert verify_module.cached_main_baseline_failing_ids(MAIN_SHA) is None
+        assert probes == 2
+
+    def test_a_red_probe_with_only_code_verdict_legs_is_cached(self, tmp_path: Path) -> None:
+        code_red = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='',
+            summary='main side', failing_test_ids=['m::1'],
+            category='test_failure', failing_leg_categories=['test_failure', 'lint_error'],
+        )
+
+        answer, probes = self._probe_main_twice(tmp_path, code_red)
+
+        assert answer == frozenset({'m::1'})
+        assert verify_module.known_failing_ids_on_main(MAIN_SHA) == frozenset({'m::1'})
+        assert probes == 1
+
     # Task 5627: a SHA is immutable, so its baseline is valid for as long as
     # that SHA can be main's tip. The cache is bounded by recency, not by a
     # wall-clock TTL.
@@ -1052,6 +1120,21 @@ class TestMainBaselineRedModuleProbe:
         assert verify_module.cached_main_baseline_failing_ids(MAIN_SHA) is None
         assert main_probe.baseline('B') is None
         assert main_probe.probed_prefixes() == ['B', 'B']
+
+    def test_a_host_failure_in_any_probed_module_leaves_the_whole_probe_uncached(
+        self, main_probe: MainProbeHarness,
+    ) -> None:
+        main_probe.main_ids = {'B': ['b1'], 'C': ['c1']}
+        main_probe.leg_categories = {'C': ['test_failure', 'env_transient']}
+
+        assert main_probe.baseline('B', 'C') is None
+        assert verify_module.known_failing_ids_on_main(MAIN_SHA) == frozenset()
+        assert verify_module.cached_main_baseline_failing_ids(
+            MAIN_SHA, red_module_prefixes=frozenset({'B'}),
+        ) is None
+
+        main_probe.baseline('B', 'C')
+        assert sorted(main_probe.probed_prefixes()) == ['B', 'B', 'C', 'C']
 
     def test_the_peek_answers_only_scopes_it_knows_completely(
         self, main_probe: MainProbeHarness,
