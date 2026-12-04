@@ -439,7 +439,7 @@ class TestWeeklyReport:
         assert _block(previous, 'Protected window on max-h') == ['0 calls']
         assert _block(current, 'Release window on max-h') == ['0 calls']
 
-    @pytest.mark.timing(reason='reserve waits end on a real max_wait_secs deadline')
+    @pytest.mark.timing(reason='the report reads reserve waits the gate timed in real seconds')
     def test_waits_by_project_tier_and_kind(self, fleet_report):
         current = _weeks(fleet_report.stdout)[-1]
         waits = _block(current, 'Reserve waits')
@@ -447,7 +447,7 @@ class TestWeeklyReport:
         assert waits[0].startswith('alpha / low / task: 2 waits, ')
         assert _hours_in(waits[0]) > 0
 
-    @pytest.mark.timing(reason='reserve waits end on a real max_wait_secs deadline')
+    @pytest.mark.timing(reason='the report reads reserve waits the gate timed in real seconds')
     def test_unclassified_waits_by_store_and_process(self, fleet: Fleet, fleet_report):
         current = _weeks(fleet_report.stdout)[-1]
         unclassified = _block(current, 'Unclassified waits')
@@ -455,7 +455,7 @@ class TestWeeklyReport:
         assert unclassified[0].startswith(f'{fleet.alpha} run run-a1: 1 wait, ')
         assert _hours_in(unclassified[0]) > 0
 
-    @pytest.mark.timing(reason='reserve waits end on a real max_wait_secs deadline')
+    @pytest.mark.timing(reason='the report reads reserve waits the gate timed in real seconds')
     def test_per_store_peak_against_slots_and_every_slot_held(self, fleet: Fleet, fleet_report):
         current = _weeks(fleet_report.stdout)[-1]
         alpha = _store_line(_block(current, 'Waits per store'), fleet.alpha)
@@ -474,7 +474,7 @@ class TestWeeklyReport:
         beta = _store_line(_block(current, 'Waits per store'), fleet.beta)
         assert beta == f'{fleet.beta}: reserve not active in this process'
 
-    @pytest.mark.timing(reason='reserve waits end on a real max_wait_secs deadline')
+    @pytest.mark.timing(reason='the report reads reserve waits the gate timed in real seconds')
     async def test_a_store_with_no_slot_count_says_it_is_not_recorded(self, tmp_path: Path):
         now = real_now()
         gamma = tmp_path / 'gamma'
@@ -652,7 +652,7 @@ class TestReportStates:
         assert current == ['delta: 1 call, $3.00', 'epsilon: 1 call, $2.00']
         assert '$5.00' in _line_with(weeks[-1], 'Limit:')
 
-    @pytest.mark.timing(reason='reserve waits end on a real max_wait_secs deadline')
+    @pytest.mark.timing(reason='the report reads reserve waits the gate timed in real seconds')
     async def test_a_process_started_before_the_reported_weeks_is_active(self, tmp_path: Path):
         zeta = tmp_path / 'zeta'
         await project_store_with_waits(
