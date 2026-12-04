@@ -235,7 +235,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_verify_chain_budget_on_loop_clock.py': 1,
     'orchestrator/tests/test_verify_env.py': 1,
     'orchestrator/tests/test_verify_host_skew_bench.py': 1,
-    'orchestrator/tests/test_verify_load_stamp.py': 1,
     'orchestrator/tests/test_verify_plan_integration.py': 1,
     'orchestrator/tests/test_verify_project_slice.py': 1,
     'orchestrator/tests/test_verify_scope_cpu_weight.py': 1,

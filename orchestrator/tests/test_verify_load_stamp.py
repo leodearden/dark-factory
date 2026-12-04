@@ -1175,18 +1175,19 @@ class TestTheWindowClosesWhenTheCommandDoes:
 
         Driven through `_report_ruff_config_escape`, the one post-run step that
         genuinely blocks: it is gated to ruff-bearing LINT legs and spawns a
-        subprocess. Its stub advances verify's monotonic clock by an hour
-        rather than sleeping, so a clock closed after it reads at least that
-        hour whatever the host's load, and one closed with the command reads
-        the command's own instant.
+        subprocess. Every command advances verify's monotonic clock by a minute
+        and the probe's stub advances it by an hour, neither by sleeping, so
+        the verdict cannot depend on host load. The minute is the positive
+        control: a `duration_secs` read on any other clock reads neither.
         """
         import time
         from unittest.mock import patch
 
+        command_secs = 60.0
         probe_cost_secs = 3600.0
 
-        class ClockTheProbeAdvances:
-            """`time` as verify sees it; its monotonic reading jumps during the probe."""
+        class ClockTheLegAdvances:
+            """`time` as verify sees it; its monotonic reading jumps by `offset`."""
 
             offset = 0.0
 
@@ -1196,7 +1197,10 @@ class TestTheWindowClosesWhenTheCommandDoes:
             def monotonic(self):
                 return time.monotonic() + self.offset
 
-        clock = ClockTheProbeAdvances()
+        clock = ClockTheLegAdvances()
+
+        def command_spends_a_minute(_capture):
+            clock.offset += command_secs
 
         async def costly_escape_probe(worktree):
             clock.offset += probe_cost_secs
@@ -1205,16 +1209,23 @@ class TestTheWindowClosesWhenTheCommandDoes:
             'orchestrator.verify._report_ruff_config_escape',
             side_effect=costly_escape_probe,
         ):
-            _result, summary = await _run_and_read_summary(
-                tmp_path, segmented=False, reader=_rising_reader(),
+            await _drive_run_verification(
+                tmp_path, _module_config(segmented=False), segmented=False,
+                reader=_rising_reader(), on_run_cmd=command_spends_a_minute,
             )
 
-        assert clock.offset == probe_cost_secs, 'the escape probe never ran'
+        summary_path = tmp_path / '.task' / 'verify' / 'attempt-1.__fallback__.summary.json'
+        summary = json.loads(summary_path.read_text(encoding='utf-8'))
         lint = next(c for c in summary['commands'] if c['label'] == 'lint')
+        assert lint['duration_secs'] >= command_secs, (
+            f'the lint command spent {command_secs}s on the clock this test '
+            'drives, so duration_secs is read on some other clock and this '
+            f"test no longer pins it. Measured {lint['duration_secs']}s"
+        )
         assert lint['duration_secs'] < probe_cost_secs, (
             f'the lint leg spent {probe_cost_secs}s in a post-run DIAGNOSTIC '
-            'that its duration_secs must not describe; the command itself '
-            f"returned instantly. Measured {lint['duration_secs']}s"
+            'that its duration_secs must not describe. '
+            f"Measured {lint['duration_secs']}s"
         )
 
     @pytest.mark.asyncio
