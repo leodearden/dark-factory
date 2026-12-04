@@ -67,6 +67,7 @@ EXPECTED_TIMERS: tuple[ExpectedTimer, ...] = (
     ExpectedTimer('scripts/transcript-retention-sweep.timer', 'scripts/install-transcript-retention-sweep-timer.sh'),
     ExpectedTimer('scripts/timeout-headroom-selfcheck.timer', 'scripts/install-timeout-headroom-selfcheck-timer.sh'),
     ExpectedTimer('scripts/lock-charter-drift-check.timer', 'scripts/install-lock-charter-drift-check-timer.sh'),
+    ExpectedTimer('scripts/declared-files-remap.timer', 'scripts/install-declared-files-remap-timer.sh'),
     ExpectedTimer('scripts/shared-repo-git-maintenance.timer', 'scripts/install-shared-repo-git-maintenance-timer.sh'),
     ExpectedTimer('scripts/fused-memory-link-heal.timer', 'scripts/install-link-heal-timer.sh'),
     ExpectedTimer('scripts/transcript-secret-sweep.timer', 'scripts/install-transcript-secret-sweep-timer.sh'),
