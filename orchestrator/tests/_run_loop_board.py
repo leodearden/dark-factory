@@ -83,7 +83,6 @@ class Board:
         self.live: set[str] = set()
         self.live_at_start: dict[str, int] = {}
         self.max_live = 0
-        self.leases: dict[str, SlotLease] = {}
         self.turnover_waits = 0
         self.restart_safe_waits = 0
         self.stranded_sweep = AsyncMock(return_value=0)
@@ -168,9 +167,8 @@ class Board:
             gate.set()
 
     async def run_slot(self, assignment: TaskAssignment, lease: SlotLease) -> TaskReport:
-        """Holds its run slot until the test opens its gate; records the lease it runs on."""
+        """Holds its run slot until the test opens its gate."""
         tid = assignment.task_id
-        self.leases[tid] = lease
         self.live.add(tid)
         self.live_at_start[tid] = len(self.live)
         self.max_live = max(self.max_live, len(self.live))
