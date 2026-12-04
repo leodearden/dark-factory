@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -221,11 +222,15 @@ class TestNonClaudeTimeouts:
         [spawn] = spy.spawns
         assert spawn.result == SubprocessResult(
             stdout='',
-            stderr='Process killed after 0.5s timeout (SIGTERM+SIGKILL)',
+            stderr=spawn.result.stderr,
             returncode=1,
             duration_ms=spawn.result.duration_ms,
             timed_out=True,
         )
+        assert re.fullmatch(
+            r'Process killed after \d+\.\ds: role_ceiling timeout \(bound=0\.5s\) \(SIGTERM\+SIGKILL\)',
+            spawn.result.stderr,
+        ), spawn.result.stderr
         assert agent.timed_out is True
         assert agent.success is False
 
