@@ -750,9 +750,14 @@ _SEED_ASSUME_LANE_LOCK_HELD_FLAG = '--assume-lane-lock-held'
 # the module global, so it costs no testability.
 _WARM_LANE_STEAL_MAX_ATTEMPTS: int = 3
 
-# Which acquire outcomes justify stealing a DIFFERENT lane.  Both are
+# Which acquire outcomes justify stealing a DIFFERENT lane.  All three are
 # LANE-scoped: the hostility lives in the lane that was just stolen, so another
-# lane is genuinely likely to be healthy.
+# lane is genuinely likely to be healthy.  LANE_LOCK_CONTENDED joined FAULT and
+# LANE_LOCK_TIMEOUT when acquire began holding <lane_dir>.lock up front (task
+# 12581): like LANE_LOCK_TIMEOUT it means a live holder on THAT lane, such as a
+# GC reseed, so a different lane helps.  It is now the only lock-contention
+# outcome the acquire path produces, since the seeds inside acquire run
+# HELD_BY_CALLER and can no longer time out on the lock.
 #
 # Deliberately ABSENT, and each for its own reason — do not widen this set
 # without one:
@@ -761,8 +766,6 @@ _WARM_LANE_STEAL_MAX_ATTEMPTS: int = 3
 #     burn the acquire hot path re-confirming a condition already established.
 #   * RESEED_CONTAMINATED — already requeues onto a different lane through its
 #     own typed exception (task 2854); retrying here would duplicate that.
-#   * LANE_LOCK_CONTENDED — seed's own rc-77 refusal (task 4211) likewise
-#     requeues through its own typed exception; same reason as above.
 #   * EXHAUSTED / STEAL_FAILED / DISABLED — not per-lane outcomes at all.
 _STEAL_RETRYABLE: frozenset['WarmLaneUnavailable'] = frozenset()  # populated below
 # The seed-warm-lane.sh opt-in flag under which BOTH of the script's lane-lock
@@ -1479,6 +1482,7 @@ def _seed_rc_to_unavailable(rc: int) -> WarmLaneUnavailable:
 _STEAL_RETRYABLE = frozenset({
     WarmLaneUnavailable.FAULT,
     WarmLaneUnavailable.LANE_LOCK_TIMEOUT,
+    WarmLaneUnavailable.LANE_LOCK_CONTENDED,
 })
 
 
@@ -2150,8 +2154,9 @@ class WarmLaneStealFailed(WarmLaneRequeue):
 
 
 class WarmLaneLockContention(WarmLaneRequeue):
-    """Seed exited 77 — it REFUSED because another live consumer holds
-    ``<lane_dir>.lock``.
+    """Another live consumer holds ``<lane_dir>.lock``: acquire's own bounded
+    hold on it timed out before any route touched the lane, or seed exited 77,
+    REFUSING to seed.
 
     See :func:`_seed_rc_to_unavailable` for the rc-77 contract and
     :data:`_SEED_DISTINCT_LOCK_REFUSAL_RC_FLAG` for the opt-in flag that makes
@@ -5176,14 +5181,14 @@ class GitOps:
                     f'requeue to re-acquire a different lane (task 2854)'
                 )
             if pool_info is WarmLaneUnavailable.LANE_LOCK_CONTENDED:
-                # Seed exited 77 — another live consumer holds <lane_dir>.lock.
-                # Transient shared-resource contention: requeue
-                # (WarmLaneRequeue), and say so.  The message deliberately
-                # never mentions disk pressure; see WarmLaneLockContention.
+                # Another live consumer holds <lane_dir>.lock: acquire's own
+                # bounded hold timed out, or seed exited 77.  Transient
+                # shared-resource contention: requeue (WarmLaneRequeue), and
+                # say so.  The message deliberately never mentions disk
+                # pressure; see WarmLaneLockContention.
                 raise WarmLaneLockContention(
-                    f'warm-lane seed refused: lane lock contention for branch '
-                    f'{branch_name!r} (another consumer holds the lane lock); '
-                    f'requeue (task 4211)'
+                    f'warm-lane lane lock contention for branch {branch_name!r} '
+                    f'(another consumer holds the lane lock); requeue'
                 )
             if pool_info is WarmLaneUnavailable.LANE_LOCK_TIMEOUT:
                 # Transient shared-resource contention (task 4930): the seed
@@ -7661,8 +7666,8 @@ class GitOps:
            FREE-lane failure is not evidence that a different lane is
            healthier, so its disposition is unchanged byte-for-byte; and
         2. the sentinel is in :data:`_STEAL_RETRYABLE` (``FAULT`` /
-           ``LANE_LOCK_TIMEOUT``) — every host-scoped or already-requeuing
-           sentinel passes straight through.
+           ``LANE_LOCK_TIMEOUT`` / ``LANE_LOCK_CONTENDED``) — every host-scoped
+           or already-requeuing sentinel passes straight through.
 
         Each failed lane joins a call-LOCAL exclusion set threaded back into
         the next attempt, which is what forces the loop onto a genuinely
