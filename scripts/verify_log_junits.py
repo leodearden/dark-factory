@@ -1,28 +1,26 @@
-"""Read the durable verify archive's junit reports into typed rows, each run tied to the tree it verified.
+"""Read the durable verify archive's per-test rows into typed runs, each tied to the tree it verified.
 
-The archive is ``data/verify-logs/<task>/`` in the main checkout.
+The archive is ``data/verify-logs/<task>/`` in the main checkout, and its
+per-test rows come from two sources: the junit reports of the legs this host
+ran, and the timings tables remote runners shipped back for theirs (rows at or
+above the runner's cut floor, plus every row with no duration of its own).
 :class:`ArchiveName` is the one public grammar for the artefact names read
-here; :func:`read_runs` streams every archived junit into a :class:`JunitRun`
+here; :func:`read_runs` streams both sources into :class:`JunitRun` values
 holding the rows at or above a duration floor.
 
-Two facts are decided once, here at the boundary, so no caller re-parses them:
+A row's outcome is classified by ``shared.junit_cases``, the one rule the
+host that ran a leg shares; a censored or timed-out row is kept whatever the
+floor and must never be read as a duration.  Each run's tree is decided once,
+here at the boundary, so no caller re-derives it: the ``tip_sha`` of the
+attempt's first dispatch sidecar stamped at or after the junit, else that
+dispatch's ``base_sha``, else the caller's HEAD, recorded as a typed
+:class:`TreeSource`.
 
-* a row whose ``<error>``/``<failure>`` message reports an xdist worker crash
-  is :attr:`CaseOutcome.CENSORED`, and one whose message IS pytest-timeout's
-  failure (``pytest_timeout.PYTEST_FAILURE_MESSAGE``, as junitxml words a
-  call failure or a setup or teardown error) is :attr:`CaseOutcome.TIMED_OUT`;
-  a message that merely quotes that text, say a child pytest's output, is not.
-  Neither a censored nor a timed-out row's junit ``time`` is the duration of a
-  test that ran to its own end, so such a row is kept whatever the floor and
-  must never be read as one;
-* each run's tree is the ``tip_sha`` of the attempt's first dispatch sidecar
-  stamped at or after the junit, else that dispatch's ``base_sha``, else the
-  caller's HEAD, recorded as a typed :class:`TreeSource`.
+A junit or table that cannot be read, or whose name ends as one but is
+outside the grammar, is a counted :class:`Skip`, not an exception, so
+``runs`` plus ``skipped`` account for every one the archive holds.
 
-An unreadable junit is a counted :class:`Skip`, never an exception, so
-``runs`` plus ``skipped`` account for every junit the archive holds.
-
-Stdlib only.
+Stdlib plus ``shared``.
 """
 
 from __future__ import annotations
@@ -32,17 +30,17 @@ import json
 import re
 import xml.etree.ElementTree as ET
 import zlib
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 
+from shared.junit_cases import CaseTimingTable, JunitCase, retained
+
 __all__ = [
     'ArchiveName',
     'ArtefactKind',
-    'CaseOutcome',
-    'JunitCase',
     'JunitCorpus',
     'JunitRun',
     'Skip',
@@ -51,52 +49,60 @@ __all__ = [
     'read_runs',
 ]
 
-_UNREADABLE_JUNIT = (OSError, EOFError, zlib.error, ET.ParseError)
-_WORKER_CRASH = re.compile(r"worker '[^']+' crashed while running")
-_PYTEST_TIMEOUT = re.compile(
-    r'(?:failed on (?:setup|teardown) with ")?Failed: Timeout \(>[0-9.]+s\) from pytest-timeout\.'
-)
-
-
 class ArtefactKind(StrEnum):
     """The archived verify artefacts this module names."""
 
     JUNIT = 'junit'
     SUMMARY = 'summary'
     DISPATCH = 'dispatch'
+    TIMINGS = 'timings'
 
 
 _SUFFIX = {
     ArtefactKind.JUNIT: '.xml.gz',
     ArtefactKind.SUMMARY: '.json',
     ArtefactKind.DISPATCH: '.json',
+    ArtefactKind.TIMINGS: '.json',
 }
-_NAME = re.compile(
-    r'^attempt-(?P<attempt>\d+)'
-    r'(?:\.(?P<infix>[^.]+))?(?:\.(?P<segment>[^.]+))?'
-    r'\.(?P<kind>junit|summary|dispatch)-'
+_SEGMENTED = frozenset({ArtefactKind.JUNIT, ArtefactKind.TIMINGS})
+_NEVER_REMOTE = frozenset({ArtefactKind.JUNIT, ArtefactKind.DISPATCH})
+_ALWAYS_REMOTE = frozenset({ArtefactKind.TIMINGS})
+_KIND_AND_STAMP = (
+    r'\.(?P<kind>junit|summary|dispatch|timings)-'
     r'(?P<stamp>\d{8}T\d{6})(?:_(?P<micros>\d{1,6}))?Z'
     r'(?P<suffix>\.xml\.gz|\.json)$'
 )
+_NAME = re.compile(
+    r'^attempt-(?P<attempt>\d+)'
+    r'(?:\.remote-(?P<runner>[^.]+))?'
+    r'(?:\.(?P<infix>[^.]+))?(?:\.(?P<segment>[^.]+))?' + _KIND_AND_STAMP
+)
+_ENDS_AS_AN_ARTEFACT = re.compile(_KIND_AND_STAMP)
 
 
 @dataclass(frozen=True)
 class ArchiveName:
-    """One archived artefact's name: ``attempt-N[.<infix>][.<segment>].<kind>-<stamp><suffix>``.
+    """One archived artefact's name: ``attempt-N[.remote-<runner>][.<infix>][.<segment>].<kind>-<stamp><suffix>``.
 
-    ``infix`` is the module prefix as ``verify._make_infix`` sanitises it;
-    ``segment`` names one segment of a segmented leg and only follows an
-    infix.  ``stamp`` is UTC, in either the microsecond or the older
+    A first qualifier spelled ``remote-<runner>`` is the remote-runner
+    marker: the artefact came back from that runner rather than from a leg
+    this host ran.  A timings table always carries it; a junit or a dispatch
+    sidecar never does; a summary may.  ``infix`` is the module prefix as
+    ``verify._make_infix`` sanitises it; ``segment`` names one segment of a
+    segmented leg, follows an infix, and qualifies only a junit or a timings
+    table.  ``stamp`` is UTC, in either the microsecond or the older
     whole-second spelling.  The producers are
     ``orchestrator/src/orchestrator/verify.py::_archive_junit_report``,
-    ``orchestrator/src/orchestrator/verify.py::_archive_attempt_summary`` and
-    ``orchestrator/src/orchestrator/task_verify_dispatch.py::_write_sidecar``;
+    ``orchestrator/src/orchestrator/verify.py::_archive_attempt_summary``,
+    ``orchestrator/src/orchestrator/task_verify_dispatch.py::_write_sidecar`` and
+    ``orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._archive_case_timings``;
     the grammar reads what they write today and is not a promise about
     names they wrote before.
     """
 
     kind: ArtefactKind
     attempt: int
+    runner: str | None
     infix: str | None
     segment: str | None
     stamp: datetime
@@ -108,31 +114,19 @@ class ArchiveName:
         if match is None:
             return None
         kind = ArtefactKind(match['kind'])
+        runner = match['runner']
         if match['suffix'] != _SUFFIX[kind]:
             return None
-        if kind is not ArtefactKind.JUNIT and match['segment'] is not None:
+        if kind not in _SEGMENTED and match['segment'] is not None:
             return None
         if kind is ArtefactKind.DISPATCH and match['infix'] is not None:
+            return None
+        if (kind in _ALWAYS_REMOTE and runner is None) or (kind in _NEVER_REMOTE and runner is not None):
             return None
         stamp = datetime.strptime(match['stamp'], '%Y%m%dT%H%M%S').replace(
             microsecond=int((match['micros'] or '0').ljust(6, '0')), tzinfo=UTC
         )
-        return cls(kind, int(match['attempt']), match['infix'], match['segment'], stamp)
-
-
-class CaseOutcome(StrEnum):
-    """What a junit row says happened; TIMED_OUT and CENSORED rows carry no duration of their own."""
-
-    PASSED = 'passed'
-    FAILED = 'failed'
-    SKIPPED = 'skipped'
-    TIMED_OUT = 'timed_out'
-    CENSORED = 'censored'
-
-    @property
-    def has_duration(self) -> bool:
-        """Whether the row's junit ``time`` is the duration of a test that ran to its own end."""
-        return self not in (CaseOutcome.TIMED_OUT, CaseOutcome.CENSORED)
+        return cls(kind, int(match['attempt']), runner, match['infix'], match['segment'], stamp)
 
 
 class TreeSource(StrEnum):
@@ -152,18 +146,14 @@ class TreeRef:
 
 
 @dataclass(frozen=True)
-class JunitCase:
-    """One kept junit row: ``seconds`` is the per-test total, setup + call + teardown."""
-
-    classname: str
-    name: str
-    seconds: float
-    outcome: CaseOutcome
-
-
-@dataclass(frozen=True)
 class JunitRun:
-    """One archived junit report and the rows of it at or above the floor."""
+    """One leg's archived per-test rows, a junit report or a remote timings table, at or above the floor.
+
+    ``runner`` is the remote runner that ran the leg, or None when this host
+    ran it and archived its junit itself.  ``retained_floor_secs`` is the
+    duration below which the source holds no rows: 0 for a full junit, the
+    runner's cut floor for a timings table.
+    """
 
     task_id: str
     attempt: int
@@ -174,11 +164,13 @@ class JunitRun:
     tree: TreeRef
     cases: tuple[JunitCase, ...]
     rows_below_floor: int
+    runner: str | None = None
+    retained_floor_secs: float = 0.0
 
 
 @dataclass(frozen=True)
 class Skip:
-    """An archived junit that could not be read, and why."""
+    """An archived junit or timings table that could not be read, and why."""
 
     path: Path
     reason: str
@@ -186,7 +178,7 @@ class Skip:
 
 @dataclass(frozen=True)
 class JunitCorpus:
-    """Every archived junit, read or skipped."""
+    """Every archived junit and timings table, read or skipped."""
 
     runs: tuple[JunitRun, ...]
     skipped: tuple[Skip, ...]
@@ -205,7 +197,7 @@ def read_runs(
     commit_exists: Callable[[str], bool],
     head_sha: str,
 ) -> JunitCorpus:
-    """Stream every junit under *archive_root*'s task directories into runs, keeping rows of at least *min_seconds*.
+    """Stream every junit and timings table under *archive_root*'s task directories into runs, keeping rows of at least *min_seconds*.
 
     *commit_exists* answers whether a sha is a commit the caller can read
     code at; *head_sha* is the tree used when no dispatched commit is.
@@ -213,50 +205,65 @@ def read_runs(
     runs: list[JunitRun] = []
     skipped: list[Skip] = []
     for task_dir in sorted(path for path in archive_root.iterdir() if path.is_dir()):
-        artefacts = list(_artefacts(task_dir))
+        artefacts, misnamed = _artefacts(task_dir)
+        skipped.extend(misnamed)
         dispatches = sorted(
             (a for a in artefacts if a.name.kind is ArtefactKind.DISPATCH), key=lambda a: a.name.stamp
         )
-        for junit in sorted(
-            (a for a in artefacts if a.name.kind is ArtefactKind.JUNIT), key=lambda a: a.path.name
-        ):
-            tree = _tree_for(junit.name, dispatches, commit_exists, head_sha)
+        for source in sorted((a for a in artefacts if a.name.kind in _ROW_READERS), key=lambda a: a.path.name):
+            tree = _tree_for(source.name, dispatches, commit_exists, head_sha)
+            reader = _ROW_READERS[source.name.kind]
             try:
-                cases, below = _read_cases(junit.path, min_seconds)
-            except _UNREADABLE_JUNIT as exc:
-                skipped.append(Skip(junit.path, f'{type(exc).__name__}: {exc}'))
+                rows = reader.read(source.path, min_seconds)
+            except reader.unreadable as exc:
+                skipped.append(Skip(source.path, f'{type(exc).__name__}: {exc}'))
                 continue
             runs.append(
                 JunitRun(
                     task_id=task_dir.name,
-                    attempt=junit.name.attempt,
-                    infix=junit.name.infix,
-                    segment=junit.name.segment,
-                    stamp=junit.name.stamp,
-                    path=junit.path,
+                    attempt=source.name.attempt,
+                    infix=source.name.infix,
+                    segment=source.name.segment,
+                    stamp=source.name.stamp,
+                    path=source.path,
                     tree=tree,
-                    cases=cases,
-                    rows_below_floor=below,
+                    cases=rows.cases,
+                    rows_below_floor=rows.below_floor,
+                    runner=source.name.runner,
+                    retained_floor_secs=rows.retained_floor_secs,
                 )
             )
     return JunitCorpus(tuple(runs), tuple(skipped))
 
 
-def _artefacts(task_dir: Path) -> Iterator[_Artefact]:
+def _artefacts(task_dir: Path) -> tuple[list[_Artefact], list[Skip]]:
+    """*task_dir*'s named artefacts, and a Skip for each file that ends as a junit or timings table but is outside the grammar."""
+    artefacts: list[_Artefact] = []
+    misnamed: list[Skip] = []
     for path in task_dir.iterdir():
+        if not path.is_file():
+            continue
         name = ArchiveName.parse(path.name)
-        if name is not None and path.is_file():
-            yield _Artefact(path, name)
+        if name is not None:
+            artefacts.append(_Artefact(path, name))
+        elif _names_a_row_source(path.name):
+            misnamed.append(Skip(path, 'its name is outside the archive grammar'))
+    return artefacts, misnamed
+
+
+def _names_a_row_source(filename: str) -> bool:
+    ending = _ENDS_AS_AN_ARTEFACT.search(filename)
+    return ending is not None and ArtefactKind(ending['kind']) in _ROW_READERS
 
 
 def _tree_for(
-    junit: ArchiveName,
+    artefact: ArchiveName,
     dispatches: Iterable[_Artefact],
     commit_exists: Callable[[str], bool],
     head_sha: str,
 ) -> TreeRef:
     dispatch = next(
-        (d for d in dispatches if d.name.attempt == junit.attempt and d.name.stamp >= junit.stamp),
+        (d for d in dispatches if d.name.attempt == artefact.attempt and d.name.stamp >= artefact.stamp),
         None,
     )
     shas = {} if dispatch is None else _dispatched_shas(dispatch.path)
@@ -277,46 +284,37 @@ def _dispatched_shas(path: Path) -> dict[str, str]:
     return {key: value for key, value in payload.items() if isinstance(value, str)}
 
 
-def _read_cases(path: Path, min_seconds: float) -> tuple[tuple[JunitCase, ...], int]:
-    kept: list[JunitCase] = []
-    below = 0
+@dataclass(frozen=True)
+class _Rows:
+    """One source's rows at or above the read floor, how many it held below, and the floor below which it held none."""
+
+    cases: tuple[JunitCase, ...]
+    below_floor: int
+    retained_floor_secs: float
+
+
+def _junit_rows(path: Path, min_seconds: float) -> _Rows:
     with gzip.open(path, 'rb') as report:
-        for _event, element in ET.iterparse(report, events=('end',)):
-            if element.tag != 'testcase':
-                continue
-            case = _case(element)
-            element.clear()
-            if not case.outcome.has_duration or case.seconds >= min_seconds:
-                kept.append(case)
-            else:
-                below += 1
-    return tuple(kept), below
+        table = CaseTimingTable.project(report, floor_secs=min_seconds)
+    return _Rows(table.cases, table.rows_below_floor, retained_floor_secs=0.0)
 
 
-def _case(element: ET.Element) -> JunitCase:
-    return JunitCase(
-        classname=element.get('classname', ''),
-        name=element.get('name', ''),
-        seconds=_seconds(element.get('time')),
-        outcome=_outcome(element),
-    )
+def _timings_rows(path: Path, min_seconds: float) -> _Rows:
+    shipped = CaseTimingTable.from_wire(json.loads(path.read_text(encoding='utf-8')))
+    kept = tuple(case for case in shipped.cases if retained(case, min_seconds))
+    return _Rows(kept, shipped.rows_below_floor + len(shipped.cases) - len(kept), shipped.floor_secs)
 
 
-def _seconds(raw: str | None) -> float:
-    try:
-        return float(raw) if raw is not None else 0.0
-    except ValueError:
-        return 0.0
+@dataclass(frozen=True)
+class _RowReader:
+    """How one kind of row source is read, and the exceptions that make one of them an unreadable Skip rather than an error."""
+
+    read: Callable[[Path, float], _Rows]
+    unreadable: tuple[type[Exception], ...]
 
 
-def _outcome(element: ET.Element) -> CaseOutcome:
-    messages = [child.get('message', '') for child in element if child.tag in ('error', 'failure')]
-    if any(_WORKER_CRASH.search(message) for message in messages):
-        return CaseOutcome.CENSORED
-    if any(_PYTEST_TIMEOUT.match(message) for message in messages):
-        return CaseOutcome.TIMED_OUT
-    if messages:
-        return CaseOutcome.FAILED
-    if any(child.tag == 'skipped' for child in element):
-        return CaseOutcome.SKIPPED
-    return CaseOutcome.PASSED
+_ROW_READERS: Mapping[ArtefactKind, _RowReader] = {
+    ArtefactKind.JUNIT: _RowReader(_junit_rows, (OSError, EOFError, zlib.error, ET.ParseError)),
+    # json.JSONDecodeError is a ValueError; CaseTimingTable.from_wire refuses a malformed table with TypeError or ValueError.
+    ArtefactKind.TIMINGS: _RowReader(_timings_rows, (OSError, ValueError, TypeError)),
+}

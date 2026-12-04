@@ -12,6 +12,7 @@ from shared.testing_ceiling_anchors import (
     CeilingAnchor,
     Population,
     PopulationKind,
+    evidence_floor_secs,
     registered_anchors,
     required_ceiling_secs,
 )
@@ -141,3 +142,22 @@ def test_every_recorded_anchor_still_justifies_its_ceiling(anchor: CeilingAnchor
         f'{required_ceiling_secs(anchor.measured_worst_secs)}s, above the '
         f'{anchor.ceiling_secs}s in force.'
     )
+
+
+@pytest.mark.parametrize(
+    ('anchors', 'floor'),
+    [
+        ((_anchor(ceiling_secs=800, measured_worst_secs=30.0), _anchor(ceiling_secs=600, measured_worst_secs=50.0)), 30.0),
+        ((_anchor(ceiling_secs=160, measured_worst_secs=50.0), _anchor(ceiling_secs=800, measured_worst_secs=30.0)), 20.0),
+    ],
+    ids=['a-recorded-worst', 'an-admissible-worst'],
+)
+def test_the_evidence_floor_is_the_least_recorded_or_admissible_worst_of_any_anchor(
+    anchors: tuple[CeilingAnchor, ...], floor: float
+) -> None:
+    assert evidence_floor_secs(anchors) == floor
+
+
+def test_the_evidence_floor_of_no_anchors_is_refused() -> None:
+    with pytest.raises(ValueError, match='empty anchor set'):
+        evidence_floor_secs(())

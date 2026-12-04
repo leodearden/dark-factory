@@ -22,6 +22,7 @@ subprocesses.
 from __future__ import annotations
 
 import pathlib
+import re
 from typing import Literal
 
 import pytest
@@ -60,6 +61,11 @@ _SEGMENT_KEYS = {
 def _as_the_test_leg_runs_it(command: str) -> str:
     """*command* as a segment runs it under the default defect mode: with ``-p _df_defect_plugin``."""
     return render(with_defect_plugin(parse_config_command(command)))
+
+
+def _as_the_cost_report_renders_it(command: str) -> str:
+    """*command* re-rendered from its parse, as injecting a cost report's ``--junitxml`` renders it, minus that flag."""
+    return render(parse_config_command(command))
 
 
 def _fleet_segments() -> list[ChainSegment]:
@@ -833,7 +839,7 @@ class TestRunVerificationSegmentChainedTestWiring:
 
         test_calls = [c for c in calls if 'pytest' in c['cmd']]
         assert len(test_calls) == len(segments)
-        assert [c['cmd'] for c in test_calls] == [
+        assert [_without_cost_report(c['cmd']) for c in test_calls] == [
             _as_the_test_leg_runs_it(s.command) for s in segments
         ]
         assert [c['cwd'] for c in test_calls] == [tmp_path / s.cwd_rel for s in segments]
@@ -1008,7 +1014,7 @@ class TestSegmentsAreDashNCapped:
 
     @classmethod
     def _segment_cmds(cls, calls: list) -> list[str]:
-        return [cls._unwrap_nice(c['cmd']) for c in calls if 'pytest' in c['cmd']]
+        return [cls._unwrap_nice(_without_cost_report(c['cmd'])) for c in calls if 'pytest' in c['cmd']]
 
     @pytest.mark.real_verify_admission
     @pytest.mark.parametrize('role', ['task', 'background'])
@@ -1081,13 +1087,13 @@ class TestSegmentsAreDashNCapped:
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
     async def test_the_shipped_auto_default_rewrites_nothing(self, tmp_path):
-        """Blast-radius guard: this repo's live value must stay byte-identical."""
+        """Blast-radius guard: this repo's live value must add no flag to any segment."""
         _result, calls, _runs = await self._run_capped(
             tmp_path, verify_admission_pytest_n='auto',
             defect_tests=DefectTestsConfig(mode=DefectTestsMode.OFF),
         )
 
-        assert self._segment_cmds(calls) == [s.command for s in _fleet_segments()]
+        assert self._segment_cmds(calls) == [_as_the_cost_report_renders_it(s.command) for s in _fleet_segments()]
 
     @pytest.mark.real_verify_admission
     @pytest.mark.asyncio
@@ -1103,7 +1109,7 @@ class TestSegmentsAreDashNCapped:
             defect_tests=DefectTestsConfig(mode=DefectTestsMode.OFF),
         )
 
-        assert self._segment_cmds(calls) == [s.command for s in _fleet_segments()]
+        assert self._segment_cmds(calls) == [_as_the_cost_report_renders_it(s.command) for s in _fleet_segments()]
 
 
 class TestTheSerialRecoveryRoundTripStaysUncapped:
@@ -1278,11 +1284,12 @@ class TestPerSegmentJunitIsDeliberatelyUnwired:
     agent, is already served here by ``_extract_failing_test_ids``, the
     stdout-regex counterpart, over ``_run_segmented``'s aggregate output.
 
-    That claim is narrower than it once was. Since task 5671 a task leg with
-    an archive destination writes a COST-record junit, and a segmented one
-    writes one per segment at distinct paths (see
-    ``TestSegmentedTaskLegsArchivePerSegmentJunit``). Those are archived and
-    never parsed, so they attribute nothing.
+    That claim is narrower than it once was. A task leg whose verify names
+    its attempt and task writes a COST-record junit (task 5671), and a
+    segmented one writes one per segment at distinct paths (see
+    ``TestSegmentedTaskLegsArchivePerSegmentJunit``). Those are archived
+    only when the verify has an archive destination, and are read for cost
+    alone, never for failure attribution, so they attribute nothing.
 
     A decision that lives only in a comment is one nobody reads, so the
     second half of this class pins the LOUD guard instead: construct the
@@ -1321,16 +1328,12 @@ class TestPerSegmentJunitIsDeliberatelyUnwired:
         return result, calls, runs
 
     @pytest.mark.asyncio
-    async def test_task_role_segmented_run_without_an_archive_collects_no_junit(
-        self, tmp_path,
-    ):
-        """No archive destination, no report of either kind.
-
-        Even with breadth explicitly 'full', a task-role segmented run writes
+    async def test_task_role_segmented_run_writes_no_attributing_junit(self, tmp_path):
+        """Even with breadth explicitly 'full', a task-role segmented run writes
         no attributing report (that gate is ``role == 'merge' and ...``, the
-        mutual exclusion the decision rests on), and this driver passes no
-        ``archive_root``, so it writes no cost-record report either: no
-        report directory, and ``--junitxml`` in no segment.
+        mutual exclusion the decision rests on): no report directory. Its
+        segments' cost reports, written with or without an archive destination
+        since task 11794, go to ``.task/verify/`` at one path per segment.
         """
         _result, calls, _runs = await TestRunVerificationSegmentChainedTestWiring._run(
             tmp_path,
@@ -1341,7 +1344,10 @@ class TestPerSegmentJunitIsDeliberatelyUnwired:
         )
 
         assert not (tmp_path / '.df-verify-junit').exists()
-        assert not any('--junitxml' in c['cmd'] for c in calls)
+        targets = [_segment_junit_target(c['cmd']) for c in calls if '--junitxml' in c['cmd']]
+        assert targets
+        assert all(t is not None and t.is_relative_to((tmp_path / '.task').resolve()) for t in targets)
+        assert len(set(targets)) == len(targets)
 
     @pytest.mark.asyncio
     async def test_task_role_segmented_run_reports_no_junit_derived_test_ids(self, tmp_path):
@@ -1898,6 +1904,14 @@ class TestEachSegmentRecordsItsOwnXdist:
         # names no flag for a raw-retained command although its text carries -n 8.
         assert by_label.pop(_cockpit_segment().label) is None
         assert set(by_label.values()) == {'8'}
+
+
+_COST_REPORT_FLAG = re.compile(r' --junitxml \S+')
+
+
+def _without_cost_report(cmd: str) -> str:
+    """*cmd* without the ``--junitxml`` a task leg's cost report injects (task 11794 writes it with no archive)."""
+    return _COST_REPORT_FLAG.sub('', cmd)
 
 
 def _segment_junit_target(cmd: str) -> pathlib.Path | None:

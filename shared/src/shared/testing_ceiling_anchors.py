@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import math
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -46,6 +47,7 @@ __all__ = [
     'CeilingAnchor',
     'Population',
     'PopulationKind',
+    'evidence_floor_secs',
     'registered_anchors',
     'required_ceiling_secs',
 ]
@@ -179,3 +181,15 @@ def registered_anchors() -> tuple[CeilingAnchor, ...]:
             provenance=f'{_THIS_MODULE}::INI_DEFAULT_MEASURED_WORST_SECS',
         ),
     )
+
+
+def evidence_floor_secs(anchors: Iterable[CeilingAnchor]) -> float:
+    """The shortest per-test total any of *anchors* can be judged on: its recorded or admissible worst, whichever is less.
+
+    A row below it can neither breach an anchor's headroom nor raise its
+    recorded worst, so it is evidence for none of them.
+    """
+    floors = [min(anchor.measured_worst_secs, anchor.admissible_worst_secs) for anchor in anchors]
+    if not floors:
+        raise ValueError('an evidence floor is undefined over an empty anchor set')
+    return min(floors)

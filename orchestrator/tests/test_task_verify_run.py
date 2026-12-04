@@ -5,21 +5,36 @@ PRD: plans/remote-task-leg-verify-prd.md §4.2, §5.3.
 
 from __future__ import annotations
 
+import dataclasses
+import os
+import subprocess
+import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
-from _task_verify_fixtures import seed_task_branch_repo, seed_verify_repo, task_verify_spec
+from _task_verify_fixtures import (
+    VERIFY_MODULE,
+    VERIFY_TASK_FILE,
+    seed_task_branch_repo,
+    seed_verify_repo,
+    task_verify_spec,
+)
+from shared.junit_cases import CaseOutcome
 
 from orchestrator.config import OrchestratorConfig, VerifyCacheConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.leg_timings import LegCaseTimings
 from orchestrator.task_verify_run import (
     prepare_task_verify_worktree,
     run_task_verify_on_worktree,
 )
 from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.registry import registry_db_path
-from orchestrator.verify_evidence import UnitOutcome
+from orchestrator.verify_evidence import UnitOutcome, module_leg_name
+from orchestrator.verify_runner import result_to_dict
+from orchestrator.verify_spec_shared import VerifyCommand
 
 
 class TestPrepareTaskVerifyWorktree:
@@ -90,5 +105,124 @@ async def test_a_runners_task_verify_consults_no_registry(tmp_path: Path) -> Non
             assert 'no_registry_on_runner' in (unit.reason or ''), unit
         assert not registry_db_path(repo).exists()
         assert not registry_db_path(wt).exists()
+    finally:
+        await git_ops.cleanup_merge_worktree(wt)
+
+
+_FAST_TEST = 'def test_fast() -> None:\n    pass\n'
+# Fails exactly as pytest-timeout fails a test, so junitxml records a timed-out
+# row with no wall-clock wait and whatever the child's timeout method.
+_TIMED_OUT_TEST = (
+    'import pytest\nimport pytest_timeout\n\n\n'
+    'def test_timed_out() -> None:\n    pytest.fail(pytest_timeout.PYTEST_FAILURE_MESSAGE % 1.0)\n'
+)
+
+
+def _module_test_file(module: str) -> str:
+    """The test file ``seed_task_branch_repo`` seeds in *module*."""
+    return f'{module}/test_x.py'
+
+
+def _commit_task_file(repo: Path, text: str, *, modules: tuple[str, ...] = (VERIFY_MODULE,)) -> str:
+    """Commit each of *modules*' test file holding *text* onto the checked-out branch; return the new tip."""
+    for module in modules:
+        (repo / _module_test_file(module)).write_text(text, encoding='utf-8')
+    for args in (('add', '-A'), ('commit', '-q', '-m', 'a pytest module')):
+        subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True)
+    return subprocess.run(
+        ['git', '-C', str(repo), 'rev-parse', 'HEAD'], check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _real_pytest_spec(head_sha: str, *, modules: tuple[str, ...] = (VERIFY_MODULE,)):
+    """The spec running the structured command ``pytest``, on this interpreter's pytest, in each of the seeded *modules*."""
+    return dataclasses.replace(
+        task_verify_spec(head_sha, 'pytest'),
+        verify_commands=tuple(VerifyCommand(module, test_command='pytest') for module in modules),
+        task_files=tuple(_module_test_file(module) for module in modules),
+        verify_env={'PATH': f'{Path(sys.executable).parent}{os.pathsep}{os.environ["PATH"]}'},
+    )
+
+
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+@pytest.mark.asyncio
+async def test_a_runners_task_verify_ships_its_test_legs_timings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv('PYTHONPATH', raising=False)
+    repo, _base, _tip = seed_task_branch_repo(tmp_path)
+    head_sha = _commit_task_file(repo, _FAST_TEST + '\n\n' + _TIMED_OUT_TEST)
+    config = OrchestratorConfig(project_root=repo, verify_cold_preprovision_command='')
+    git_ops = GitOps(config.git, repo)
+    wt = await git_ops.create_ephemeral_verify_worktree(head_sha)
+    try:
+        result = await run_task_verify_on_worktree(wt, config, _real_pytest_spec(head_sha))
+
+        assert not result.passed, result.summary
+        assert result.case_timings is not None, result.test_output
+        (leg,) = result.case_timings
+        assert isinstance(leg, LegCaseTimings)
+        assert (leg.module_prefix, leg.segment_label) == (VERIFY_MODULE, None)
+        assert [(case.classname, case.name, case.outcome) for case in leg.table.cases] == [
+            (VERIFY_TASK_FILE.removesuffix('.py').replace('/', '.'), 'test_timed_out', CaseOutcome.TIMED_OUT),
+        ]
+        assert leg.table.rows_below_floor == 1
+        assert 'junit_reports' not in result_to_dict(result)
+    finally:
+        await git_ops.cleanup_merge_worktree(wt)
+
+
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+@pytest.mark.asyncio
+async def test_a_runners_green_task_verify_reports_its_test_legs_junit_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The runner now writes its test leg's cost report, so the leg's junit count is known
+    and its admission is not refused as 'test counts unknown' (task 11656's defect)."""
+    monkeypatch.delenv('PYTHONPATH', raising=False)
+    repo, _base, _tip = seed_task_branch_repo(tmp_path)
+    head_sha = _commit_task_file(repo, _FAST_TEST)
+    config = OrchestratorConfig(
+        project_root=repo, verify_cold_preprovision_command='',
+        verify_cache=VerifyCacheConfig(task_mode=CacheMode.LOG),
+    )
+    git_ops = GitOps(config.git, repo)
+    wt = await git_ops.create_ephemeral_verify_worktree(head_sha)
+    try:
+        result = await run_task_verify_on_worktree(wt, config, _real_pytest_spec(head_sha))
+
+        assert result.passed, result.test_output
+        assert result.cache_report is not None
+        (test_unit,) = (
+            unit for unit in result.cache_report.units
+            if unit.unit.unit == module_leg_name(VERIFY_MODULE, 'test')
+        )
+        assert test_unit.admission is not None
+        assert test_unit.admission.admitted, test_unit.admission.reason
+    finally:
+        await git_ops.cleanup_merge_worktree(wt)
+
+
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+@pytest.mark.asyncio
+async def test_a_runners_task_verify_over_two_modules_ships_each_modules_timings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv('PYTHONPATH', raising=False)
+    modules = (VERIFY_MODULE, 'lib')
+    repo, _base, _tip = seed_task_branch_repo(tmp_path, modules=modules)
+    head_sha = _commit_task_file(repo, _FAST_TEST + '\n\n' + _TIMED_OUT_TEST, modules=modules)
+    config = OrchestratorConfig(project_root=repo, verify_cold_preprovision_command='')
+    git_ops = GitOps(config.git, repo)
+    wt = await git_ops.create_ephemeral_verify_worktree(head_sha)
+    try:
+        result = await run_task_verify_on_worktree(wt, config, _real_pytest_spec(head_sha, modules=modules))
+
+        assert Counter(report.module_prefix for report in result.junit_reports) == Counter(modules)
+        assert result.case_timings is not None, result.test_output
+        assert Counter(
+            (leg.module_prefix, tuple((case.name, case.outcome) for case in leg.table.cases))
+            for leg in result.case_timings
+        ) == Counter((module, (('test_timed_out', CaseOutcome.TIMED_OUT),)) for module in modules)
     finally:
         await git_ops.cleanup_merge_worktree(wt)

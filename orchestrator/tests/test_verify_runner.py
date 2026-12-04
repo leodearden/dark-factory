@@ -31,10 +31,12 @@ from _verify_cache_fixtures import (
     cache_module,
     put_pytest_on_path,
 )
+from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.narrow_gate_class import GateClassification, MergeGateResolution
 from orchestrator.narrow_gate_plan import NarrowGateDecision
@@ -46,6 +48,7 @@ from orchestrator.verify_runner import (
     CANCEL_PROBE_INTERVAL_SECS,
     GIT_PUSH_SSH_CONFIG,
     HEARTBEAT_STOP_JOIN_SECS,
+    UNSCOPED_TYPECHECK_FAILED_CATEGORY,
     LocalRunner,
     MergeVerifySpec,
     RemoteRunner,
@@ -1596,6 +1599,67 @@ def test_a_payload_without_the_type_gate_tree_decodes_to_none():
     del payload['typecheck_gate_passed_tree']
 
     assert result_from_dict(payload).typecheck_gate_passed_tree is None
+
+
+# ---------------------------------------------------------------------------
+# Task 11794: a remote leg's per-test timings tables cross the wire typed
+# ---------------------------------------------------------------------------
+
+_TIMED_OUT_MESSAGE = 'Failed: Timeout (>1.0s) from pytest-timeout.'
+
+
+def _shipped_timings() -> tuple[LegCaseTimings, ...]:
+    return (
+        LegCaseTimings(
+            'orchestrator', None,
+            CaseTimingTable(45.48, 7, (JunitCase('tests.test_a', 'test_hung', 1.2, CaseOutcome.TIMED_OUT),)),
+        ),
+    )
+
+
+def test_case_timings_cross_the_wire_typed():
+    sent = _make_fail_result(case_timings=_shipped_timings())
+
+    received = result_from_json(result_to_json(sent))
+
+    assert received.case_timings == sent.case_timings
+    assert received.case_timings is not None
+    (leg,) = received.case_timings
+    assert isinstance(leg, LegCaseTimings)
+    assert isinstance(leg.table, CaseTimingTable)
+    (case,) = leg.table.cases
+    assert isinstance(case, JunitCase)
+    assert case.outcome is CaseOutcome.TIMED_OUT
+
+
+def _with_case_timings(raw: object) -> dict:
+    payload = json.loads(result_to_json(_make_fail_result(case_timings=_shipped_timings())))
+    payload['case_timings'] = raw
+    return payload
+
+
+def _with_an_exploded_outcome() -> dict:
+    payload = _with_case_timings(None)
+    leg = json.loads(json.dumps(_shipped_timings()[0].to_wire()))
+    leg['table']['cases'][0]['outcome'] = 'exploded'
+    payload['case_timings'] = [leg]
+    return payload
+
+
+@pytest.mark.parametrize(
+    'payload',
+    [_with_an_exploded_outcome(), _with_case_timings('not a list'), _with_case_timings([17])],
+    ids=['unknown-outcome', 'a-string', 'a-non-mapping-leg'],
+)
+def test_malformed_case_timings_degrade_to_none_without_raising(payload, caplog):
+    """A raise here becomes RunnerUnavailable and costs a whole local re-verify."""
+    with caplog.at_level('WARNING'):
+        received = result_from_dict(payload)
+
+    assert received.case_timings is None
+    assert (received.passed, received.summary, received.test_output) == (False, 'test fail', 'FAILED')
+    warnings = [r for r in caplog.records if r.levelname == 'WARNING' and 'case_timings' in r.getMessage()]
+    assert len(warnings) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -10202,3 +10266,59 @@ class TestRemoteRunnerPushTransport:
         result = await asyncio.wait_for(runner.run_merge_verify('abc123', _make_spec()), timeout=5)
 
         assert result == self._PASS
+
+
+@pytest.mark.asyncio
+class TestARemoteMergeVerifyShipsItsTestLegsTimings:
+    """Task 11794: run_merge_verify_on_worktree cuts its legs' junits while the worktree still holds them."""
+
+    @staticmethod
+    def _junit(tmp_path: Path) -> Path:
+        report = tmp_path / 'report.orchestrator.xml'
+        report.write_text(
+            '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest" tests="2">'
+            '<testcase classname="tests.test_a" name="test_fast" time="0.01" />'
+            '<testcase classname="tests.test_a" name="test_hung" time="1.2">'
+            f'<failure message="{_TIMED_OUT_MESSAGE}">trace</failure></testcase>'
+            '</testsuite></testsuites>',
+            encoding='utf-8',
+        )
+        return report
+
+    async def _run(self, tmp_path: Path, gate: MagicMock) -> VerifyResult:
+        from orchestrator.verify_runner import run_merge_verify_on_worktree
+
+        scoped = dataclasses.replace(
+            _make_pass_result(), junit_reports=(JunitReportRef(self._junit(tmp_path), 'orchestrator', None),),
+        )
+        return await run_merge_verify_on_worktree(
+            MagicMock(), _narrow_config(), _make_spec(),
+            run_scoped=AsyncMock(return_value=scoped), run_unscoped=AsyncMock(return_value=gate),
+        )
+
+    @staticmethod
+    def _shipped_cases(result: VerifyResult) -> list[tuple[str | None, str, CaseOutcome]]:
+        assert result.case_timings is not None
+        return [
+            (leg.module_prefix, case.name, case.outcome)
+            for leg in result.case_timings for case in leg.table.cases
+        ]
+
+    async def test_a_green_merge_verify_ships_its_legs_timings(self, tmp_path):
+        gate = MagicMock(broken=False, timed_out=False, failing_subprojects=[], timed_out_subprojects=[])
+
+        result = await self._run(tmp_path, gate)
+
+        assert result.passed
+        assert self._shipped_cases(result) == [('orchestrator', 'test_hung', CaseOutcome.TIMED_OUT)]
+
+    async def test_a_broken_type_gate_still_ships_the_scoped_legs_timings(self, tmp_path):
+        gate = MagicMock(
+            broken=True, timed_out=False, timed_out_subprojects=[],
+            failing_subprojects=['orchestrator'], detail='type error line 10',
+        )
+
+        result = await self._run(tmp_path, gate)
+
+        assert result.category == UNSCOPED_TYPECHECK_FAILED_CATEGORY
+        assert self._shipped_cases(result) == [('orchestrator', 'test_hung', CaseOutcome.TIMED_OUT)]

@@ -68,6 +68,7 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 # surface is what makes that structural rather than a reviewing burden.
 # flake_ledger depends only on shared.sqlite_sync_base, so there is no cycle.
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
+from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_tip_sweep_cadence import SweepSeedMode
 from orchestrator.narrow_gate_class import (
     ChangedPath,
@@ -3489,9 +3490,12 @@ class _JunitReportPlan:
       written per segment (task 3478).
     - A caller-named report is ``'attributing'`` at the caller's path, whatever
       the role and breadth.
-    - ``'cost'``: a task verify with an archive destination. Archived, never
-      parsed, so task-path attribution is unchanged. A segmented leg writes
-      one per segment instead, at :meth:`segment_path`.
+    - ``'cost'``: a task verify naming its attempt and task. Never parsed for
+      failure attribution, so task-path attribution is unchanged; read only for
+      cost (the verify cache's junit counts, a runner's case timings).
+      Archived when the verify has an archive destination, and listed on
+      ``VerifyResult.junit_reports`` either way. A segmented leg writes one
+      per segment instead, at :meth:`segment_path`.
     - ``None``: no report, because nothing would consume it.
 
     ``leg_path`` is set exactly when ``kind`` is: a report directory that
@@ -3520,7 +3524,6 @@ class _JunitReportPlan:
         merge_breadth_full: bool,
         attempt_id: 'int | None',
         task_id: 'str | None',
-        archive_root: 'Path | None',
         report: 'Path | None' = None,
     ) -> '_JunitReportPlan':
         kind: Literal['attributing', 'cost'] | None = None
@@ -3533,12 +3536,7 @@ class _JunitReportPlan:
             # Shape-2 husk guard (task 2922): None, rather than re-creating a
             # torn-down worktree as an empty husk for a late writer.
             leg_path = _prepare_junit_report_path(worktree, module_prefix)
-        elif (
-            role == 'task'
-            and attempt_id is not None
-            and task_id is not None
-            and archive_root is not None
-        ):
+        elif role == 'task' and attempt_id is not None and task_id is not None:
             kind = 'cost'
             leg_path = _task_junit_report_path(worktree, attempt_id, module_prefix)
         return cls(
@@ -5620,6 +5618,11 @@ class VerifyResult:
     cache_record: CacheRecord | None = remote_gate.off_wire_field(default=None, compare=False)
     # The runner's report of its units for the dispatcher's recorder, on the wire (task 9123).
     cache_report: CacheReport | None = field(default=None, compare=False)
+    # Task 11794: the junit reports this verify's test legs wrote on this host.
+    # Off-wire, since the paths are this host's; a runner ships their cut
+    # tables as `case_timings` instead (orchestrator/src/orchestrator/leg_timings.py).
+    junit_reports: tuple[JunitReportRef, ...] = remote_gate.off_wire_field(default=(), compare=False)
+    case_timings: tuple[LegCaseTimings, ...] | None = field(default=None, compare=False)
     # Task 5411: the narrow merge gate this verdict ran, or None for every other verify.
     narrow_gate: MergeGateResolution | None = None
     # Task 10736: lane facts of a remote task verify (plans/task-verify-lanes-prd.md
@@ -8229,7 +8232,6 @@ async def run_verification(
         merge_breadth_full=verify_plan.merge_breadth_is_full(config),
         attempt_id=attempt_id,
         task_id=task_id,
-        archive_root=archive_root,
         report=junit_report,
     )
 
@@ -9128,7 +9130,9 @@ async def run_verification(
     # `not passed`, this deliberately is not. The gzip runs off the event
     # loop, which also carries the scheduler, the MCP server and the merge
     # worker: ~0.2s per 6MB report, and a segmented task leg archives several.
-    for report, segment_label in owned_reports:
+    # A runner has no archive: its reports leave as `junit_reports` instead.
+    archived_reports = owned_reports if archive_root is not None else []
+    for report, segment_label in archived_reports:
         await asyncio.to_thread(
             _archive_junit_report,
             report, archive_root, task_id, _archive_attempt_id(attempt_id),
@@ -9170,6 +9174,9 @@ async def run_verification(
             role=role, modes=config.verify_cache,
             legs=_leg_runs(attempt.checks, module_config, junit_testcases=junit_testcases),
         ) if in_verify_cache else None,
+        junit_reports=tuple(
+            JunitReportRef(report, module_prefix, segment_label) for report, segment_label in owned_reports
+        ),
     )
 
     # Mark the worktree warm whenever the build completed (no pure timeout),
@@ -9399,6 +9406,7 @@ def _aggregate_results(results: list[VerifyResult]) -> VerifyResult:
         admission_legs=tuple(leg for r in results for leg in (r.admission_legs or ())) or None,
         units=_aggregate_units(results),
         cache_record=CacheRecord.concat(r.cache_record for r in results),
+        junit_reports=tuple(report for r in results for report in r.junit_reports),
     )
 
 
