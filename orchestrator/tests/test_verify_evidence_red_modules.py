@@ -7,6 +7,7 @@ from orchestrator.verify_evidence import (
     UnitTier,
     VerifyUnit,
     module_leg_unit,
+    red_module_legs,
     red_modules,
 )
 
@@ -65,3 +66,10 @@ def test_a_red_test_tier_unit_alone_names_no_module():
     )
 
     assert red_modules((test_unit,), _PREFIXES) is None
+
+
+def test_red_module_legs_names_only_the_red_module_tier_units():
+    tree = VerifyUnit(unit='tree', tier=UnitTier.TREE, key=None, outcome=UnitOutcome.RAN_RED)
+    units = (module_leg_unit('A', 'test', 1), module_leg_unit(None, 'lint', 1), module_leg_unit('B', 'test', 0), tree)
+
+    assert red_module_legs(units) == frozenset({'module:A:test', module_leg_unit(None, 'lint', 1).unit})

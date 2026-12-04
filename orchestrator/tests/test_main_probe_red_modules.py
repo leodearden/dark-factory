@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,10 +19,10 @@ from unittest.mock import patch
 
 import pytest
 from _main_probe_doubles import PROBE_MODULES, MainProbeHarness
-from _verify_artifact_fixtures import registry_config
+from _verify_artifact_fixtures import ARTIFACT_MODULES, ARTIFACT_ORCH_MC, SPAWN_SH, registry_config
 
 from orchestrator import verify
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import VerifyUnit, module_leg_unit
 from orchestrator.verify_runner import result_from_dict, result_to_dict
@@ -78,20 +79,24 @@ def config(tmp_path: Path) -> OrchestratorConfig:
     return registry_config([A, B], project_root=tmp_path, verify_admission_enabled=False)
 
 
-@pytest.fixture
-def harness(config: OrchestratorConfig, tmp_path: Path) -> MainProbeHarness:
-    harness = MainProbeHarness(config, MAIN_SHA, tmp_path / 'probe')
-    for task_file in TASK_FILES:
-        path = tmp_path / 'probe' / task_file
-        path.parent.mkdir(parents=True)
+def _harness_with_files(config: OrchestratorConfig, probe: Path, task_files: list[str]) -> MainProbeHarness:
+    harness = MainProbeHarness(config, MAIN_SHA, probe)
+    for task_file in task_files:
+        path = probe / task_file
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text('def test_x():\n    pass\n')
     return harness
 
 
-def _failing(units: tuple[VerifyUnit, ...] | None) -> VerifyResult:
+@pytest.fixture
+def harness(config: OrchestratorConfig, tmp_path: Path) -> MainProbeHarness:
+    return _harness_with_files(config, tmp_path / 'probe', TASK_FILES)
+
+
+def _failing(units: tuple[VerifyUnit, ...] | None, cause_hint: str = A_HINT) -> VerifyResult:
     return VerifyResult(
         passed=False, test_output='', lint_output='', type_output='', summary='Failures: tests failed',
-        category='test_failure', cause_hint=A_HINT, units=units,
+        category='test_failure', cause_hint=cause_hint, units=units,
     )
 
 
@@ -104,10 +109,13 @@ def _probe(
     failing: VerifyResult,
     main_side: _MainSide,
     role: Literal['merge', 'task'] = 'task',
+    module_configs: list[ModuleConfig] | None = None,
+    task_files: list[str] | None = None,
 ) -> tuple[bool, str]:
     with patch.object(verify, 'run_verification', side_effect=main_side.run_verification):
         return asyncio.run(verify.verify_failure_is_preexisting_on_main(
-            config.project_root, config, [A, B], TASK_FILES, failing, harness.git_ops, role=role,
+            config.project_root, config, module_configs or [A, B], task_files or TASK_FILES, failing,
+            harness.git_ops, role=role,
         ))
 
 
@@ -137,12 +145,49 @@ def test_units_arriving_over_the_wire_still_narrow_the_probe(config, harness):
     assert set(main_side.prefixes) == {'A'}
 
 
-def test_a_red_module_outside_every_candidate_probes_the_full_scoped_plan(config, harness):
+def test_a_red_module_outside_every_candidate_probes_the_full_scoped_plan(config, harness, caplog):
     main_side = _MainSide({'A': A_RED})
 
-    _probe(config, harness, _failing((*A_RED_B_GREEN, module_leg_unit('C', 'test', 1))), main_side)
+    with caplog.at_level(logging.INFO, logger=verify.logger.name):
+        _probe(config, harness, _failing((*A_RED_B_GREEN, module_leg_unit('C', 'test', 1))), main_side)
 
     assert set(main_side.prefixes) == {'A', 'B'}
+    assert 'module:C:test' in caplog.text
+
+
+def test_a_failing_verify_with_no_red_module_leg_probes_the_full_scoped_plan(config, harness, caplog):
+    main_side = _MainSide({'A': A_RED})
+    all_green = (module_leg_unit('A', 'test', 0), module_leg_unit('B', 'test', 0))
+
+    with caplog.at_level(logging.INFO, logger=verify.logger.name):
+        _probe(config, harness, _failing(all_green), main_side)
+
+    assert set(main_side.prefixes) == {'A', 'B'}
+    assert 'no red module leg' in caplog.text
+
+
+def test_a_red_module_the_plan_demands_from_the_registry_is_probed_alone(tmp_path):
+    """'scripts' is in the registry but not the task's modules; the touched spawn script demands it."""
+    config = registry_config(ARTIFACT_MODULES, project_root=tmp_path, verify_admission_enabled=False)
+    task_files = ['orchestrator/src/mod.py', SPAWN_SH]
+    harness = _harness_with_files(config, tmp_path / 'probe', task_files)
+    scripts_hint = 'FAILED scripts/tests/test_legibility_inventory.py::test_x - AssertionError'
+    failing = _failing(
+        (
+            module_leg_unit('orchestrator', 'test', 0),
+            module_leg_unit('scripts', 'test', 1),
+            module_leg_unit('tests/scripts', 'test', 0),
+        ),
+        cause_hint=scripts_hint,
+    )
+    main_side = _MainSide({'scripts': _Red('test_failure', scripts_hint)})
+
+    verdict = _probe(
+        config, harness, failing, main_side, module_configs=[ARTIFACT_ORCH_MC], task_files=task_files,
+    )
+
+    assert verdict == (True, MAIN_SHA)
+    assert set(main_side.prefixes) == {'scripts'}
 
 
 def test_a_module_green_in_the_failing_verify_never_enters_mains_signature(config, harness):

@@ -9682,32 +9682,32 @@ def _executed_module_configs_from_plan(
     return executed
 
 
-def _only_modules_cut(
+def _only_modules_kept(
     executed: Sequence[ModuleConfig], only_modules: frozenset[str] | None,
 ) -> frozenset[str] | None:
-    """The *executed* modules *only_modules* names; None, which cuts nothing, when it names none of them."""
+    """The *executed* modules *only_modules* names; None, which keeps them all, when it names none of them."""
     if only_modules is None:
         return None
     executed_prefixes = sorted(mc.prefix for mc in executed)
-    cut = only_modules.intersection(executed_prefixes)
-    if not cut:
+    kept = only_modules.intersection(executed_prefixes)
+    if not kept:
         logger.info(
             'Verification scope: only_modules %s names none of the executed modules %s; running them all',
             sorted(only_modules), executed_prefixes,
         )
         return None
     logger.info(
-        'Verification scope: running only %s of the executed modules %s', sorted(cut), executed_prefixes,
+        'Verification scope: running only %s of the executed modules %s', sorted(kept), executed_prefixes,
     )
-    return frozenset(cut)
+    return frozenset(kept)
 
 
-def _cut_to_only_modules(
+def _keep_only_modules(
     executed: list[ModuleConfig], only_modules: frozenset[str] | None,
 ) -> list[ModuleConfig]:
-    """*executed* cut by :func:`_only_modules_cut`."""
-    cut = _only_modules_cut(executed, only_modules)
-    return executed if cut is None else [mc for mc in executed if mc.prefix in cut]
+    """*executed* restricted to :func:`_only_modules_kept`."""
+    kept = _only_modules_kept(executed, only_modules)
+    return executed if kept is None else [mc for mc in executed if mc.prefix in kept]
 
 
 # Maps a fallback PlannedRun's ModuleConfig attribute (as resolved by
@@ -10615,15 +10615,15 @@ async def _run_scoped_verification_body(
                                 return _trivial_pass(
                                     'No source files changed — verify trivially passes',
                                 )
-                    fanned_out = _cut_to_only_modules(module_configs, only_modules)
+                    fanned_out = _keep_only_modules(module_configs, only_modules)
                     logger.info(
                         'Verification mode: per-subproject fan-out (%d subprojects)',
                         len(fanned_out),
                     )
                     return await _execute(None, fanned_out, _verify_module)
-                cut = _only_modules_cut(scoped, only_modules)
-                if cut is not None:
-                    plan = plan.restricted_to(cut)
+                kept = _only_modules_kept(scoped, only_modules)
+                if kept is not None:
+                    plan = plan.restricted_to(kept)
                     scoped = _executed_module_configs_from_plan(module_configs, plan)
                 # Rewrite cargo --workspace → cargo -p <crate> when all task files
                 # are .rs and map to known workspace crates.
@@ -10712,7 +10712,7 @@ async def _run_scoped_verification_body(
                     )
                     scoped = scoped + widened
             else:
-                scoped = _cut_to_only_modules(module_configs, only_modules)
+                scoped = _keep_only_modules(module_configs, only_modules)
                 plan = None
                 plan_dict = None
                 logger.info('Verification mode: subproject-scoped (%d subprojects)', len(scoped))
@@ -11066,11 +11066,23 @@ async def _wholly_preexisting_after_flake_gate(
 def _red_modules_to_probe(
     failing_result: VerifyResult, config: 'OrchestratorConfig', module_configs: 'list[ModuleConfig]',
 ) -> frozenset[str] | None:
-    """The modules *failing_result* is red in, among the task's and the registry's; None probes them all."""
+    """The modules *failing_result* is red in, among the task's and the registry's; None probes them all.
+
+    Reads units, not :func:`red_module_prefixes_of`'s junit ids, because the
+    probe must also attribute lint and type reds, which carry no test id.
+    """
     if failing_result.units is None:
         return None
     candidates = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
-    return verify_evidence.red_modules(failing_result.units, candidates)
+    red = verify_evidence.red_modules(failing_result.units, candidates)
+    if red is None:
+        legs = sorted(verify_evidence.red_module_legs(failing_result.units))
+        reason = (
+            f'its red module legs {legs} are not all legs of the candidate modules {sorted(candidates)}'
+            if legs else 'it has no red module leg'
+        )
+        logger.info('Main probe: probing the full scoped plan, since the failing verify cannot be narrowed: %s', reason)
+    return red
 
 
 async def verify_failure_is_preexisting_on_main(
@@ -11169,6 +11181,10 @@ async def verify_failure_is_preexisting_on_main(
     avoids redundant probes from the same or sibling tasks against an unchanged main.
     Each *role* has its own (``_signature_probe_cache``): the role sets the
     probe's breadth, so a verdict measured at one role never answers the other.
+    A task-role signature probe re-runs only the modules red in the failing
+    verify (task 12047), and the cache key deliberately ignores that breadth:
+    the narrowed and full probes differ only when a module green in the
+    failing verify is red on main.
 
     The task worktree is NEVER mutated — all git ops target *config.project_root*
     (for worktree-level commands) and the detached probe path (for probe verify).
