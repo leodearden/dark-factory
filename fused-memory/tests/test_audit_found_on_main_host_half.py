@@ -17,6 +17,7 @@ import pytest
 from _fm_git_repos import _init_git_repo
 from _fm_helpers import load_script_module, make_zero_byte_task_store
 from shared.project_layout import tasks_db
+from shared.task_tags import DEFAULT_TAG
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -48,6 +49,7 @@ TASK_2901_HOST_HALF = [
     'scripts/legibility/install-transcript-check-timer.sh',
 ]
 PURE_GATE = {'task_kind': 'deterministic', 'always_escalates': True}
+OTHER_TAG = 'feature-x'
 
 
 def _row(
@@ -74,11 +76,16 @@ def _row(
     }
 
 
+def _audit(*rows: dict[str, Any]) -> dict[str, Any]:
+    return audit_host_halves({DEFAULT_TAG: list(rows)})
+
+
 def test_unfiled_host_half_is_a_finding():
-    report = audit_host_halves([_row('2901')])
+    report = _audit(_row('2901'))
 
     assert report['findings'] == [
         {
+            'tag': DEFAULT_TAG,
             'task_id': '2901',
             'title': 'Install the transcript-check timer',
             'commit': COMMIT,
@@ -101,7 +108,7 @@ def test_unfiled_host_half_is_a_finding():
     ids=['deterministic-dependent', 'deterministic-spawned-from'],
 )
 def test_filed_host_half_is_not_a_finding(successor):
-    report = audit_host_halves([_row('2901'), successor])
+    report = _audit(_row('2901'), successor)
 
     assert report['findings'] == []
     assert report['found_on_main_total'] == 1
@@ -117,33 +124,47 @@ def test_filed_host_half_is_not_a_finding(successor):
     ids=['merged-close', 'not-done', 'no-host-install-path'],
 )
 def test_rows_without_an_unexecuted_host_half_are_not_findings(row):
-    assert audit_host_halves([row])['findings'] == []
+    assert _audit(row)['findings'] == []
 
 
 def test_found_on_main_without_files_is_counted_not_flagged():
-    report = audit_host_halves([_row('13', files=None), _row('14')])
+    report = _audit(_row('13', files=None), _row('14'))
 
     assert report['without_files'] == 1
     assert report['found_on_main_total'] == 2
     assert [f['task_id'] for f in report['findings']] == ['14']
 
 
-def test_found_on_main_total_counts_every_done_found_on_main_close():
+def test_found_on_main_total_counts_every_done_non_deterministic_found_on_main_close():
     rows = [
         _row('1'),
         _row('2', files=None),
         _row('3', files=['docs/x.md']),
         _row('4', kind='merged'),
         _row('5', status='in-progress'),
+        _row('6', extra_metadata=PURE_GATE),
+        _row('7', files=None, extra_metadata=PURE_GATE),
     ]
 
-    assert audit_host_halves(rows)['found_on_main_total'] == 3
+    report = _audit(*rows)
+
+    assert report['found_on_main_total'] == 3
+    assert report['without_files'] == 1
 
 
 def test_findings_sort_by_numeric_id():
-    report = audit_host_halves([_row('100'), _row('9'), _row('10')])
+    report = _audit(_row('100'), _row('9'), _row('10'))
 
     assert [f['task_id'] for f in report['findings']] == ['9', '10', '100']
+
+
+def test_every_tag_is_swept_and_a_successor_counts_only_within_its_tag():
+    successor = _row('4543', status='pending', kind=None, files=None, dependencies=[2901], extra_metadata=PURE_GATE)
+
+    report = audit_host_halves({DEFAULT_TAG: [_row('2901')], OTHER_TAG: [successor, _row('7')]})
+
+    assert [(f['tag'], f['task_id']) for f in report['findings']] == [(OTHER_TAG, '7'), (DEFAULT_TAG, '2901')]
+    assert report['found_on_main_total'] == 2
 
 
 async def _seed_closed_parent(root: str, commit: str, event_db: Path) -> str:
@@ -226,6 +247,33 @@ def test_cli_reports_an_unfiled_host_half_until_one_is_filed(tmp_path, capsys):
 
     assert exit_code == 0
     assert report['findings'] == []
+
+
+async def _insert_found_on_main_close(root: str, tag: str) -> str:
+    """A done row closed found_on_main in *tag*, inserted straight into the store the sweep reads."""
+    backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
+    await backend.start()
+    try:
+        added = await backend.add_task(
+            project_root=root,
+            title='Install the transcript-check timer',
+            metadata=json.dumps(_row('0')['metadata']),
+            tag=tag,
+            status='done',
+        )
+        return str(added['id'])
+    finally:
+        await backend.close()
+
+
+def test_cli_sweeps_a_non_default_tag(tmp_path, capsys):
+    root = str(tmp_path)
+    parent_id = asyncio.run(_insert_found_on_main_close(root, OTHER_TAG))
+
+    exit_code, report = _run_cli(root, capsys)
+
+    assert exit_code == 1
+    assert [(f['tag'], f['task_id']) for f in report['findings']] == [(OTHER_TAG, parent_id)]
 
 
 def test_cli_refuses_a_zero_byte_store_before_building_a_backend(tmp_path):
