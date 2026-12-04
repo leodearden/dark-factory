@@ -168,7 +168,10 @@ class _Place(Enum):
 
 def classify_read(path: str | os.PathLike[str], scope: ObservationScope, *, existed: bool, cwd: Path) -> Access:
     """A read of *path* (relative to *cwd*) that did or did not exist when opened."""
-    target = _absolute(path, cwd)
+    return _classify_absolute_read(_absolute(path, cwd), scope, existed=existed)
+
+
+def _classify_absolute_read(target: str, scope: ObservationScope, *, existed: bool) -> Access:
     place = _place(target, scope)
     if place is _Place.REPO:
         return _repo_read(target, scope, existed=existed)
@@ -186,9 +189,12 @@ def classify_listing(path: str | os.PathLike[str], scope: ObservationScope, *, e
     """A listing of the directory *path* (relative to *cwd*). A tracked
     repository directory is keyed by its tree, so a file added there moves the
     key; a repository directory git tracks nothing in is unkeyable."""
-    target = _absolute(path, cwd)
+    return _classify_absolute_listing(_absolute(path, cwd), scope, existed=existed)
+
+
+def _classify_absolute_listing(target: str, scope: ObservationScope, *, existed: bool) -> Access:
     if _place(target, scope) is not _Place.REPO:
-        return classify_read(target, scope, existed=existed, cwd=cwd)
+        return _classify_absolute_read(target, scope, existed=existed)
     repo_path = target[len(os.fspath(scope.repo_root)) + 1:] or '.'
     if repo_path in scope.tracked_directories:
         return Access(AccessKind.READ, target, ReadClass.REPO, f'listing of tracked directory {repo_path!r}', repo_path)
@@ -399,24 +405,40 @@ class _VerifyCachePlugin:
             self._note_read(path, base)
 
     def _note_read(self, path: Any, base: str | None) -> None:
-        cwd = base or os.getcwd()
-        target = _absolute(os.fsdecode(path), cwd)
-        self._pend(functools.partial(classify_read, target, existed=os.path.exists(target), cwd=Path(cwd)))
+        try:
+            target = _anchored(path, base)
+            resolved = os.path.realpath(target)
+        except _BOOKKEEPING_FAILURES as exc:
+            self._pend(functools.partial(_unplaced, AccessKind.READ, repr(path), _failure(exc)))
+            return
+        self._pend_through(
+            functools.partial(_classify_absolute_read, existed=os.path.exists(target)), target, resolved,
+        )
 
     def note_spawn(self, frame: FrameType | None, arguments: Mapping[str, Any]) -> None:
-        if self._watching(frame):
-            cwd = arguments.get('cwd')
-            explicit = None if cwd is None else os.fsdecode(cwd)
-            process_cwd = os.getcwd()
-            spawn = _spawn(arguments, _absolute(process_cwd if explicit is None else explicit, process_cwd))
-            self._pend(functools.partial(classify_subprocess, explicit, process_cwd=Path(process_cwd), spawn=spawn))
+        if not self._watching(frame):
+            return
+        cwd = arguments.get('cwd')
+        try:
+            child_cwd = os.getcwd() if cwd is None else _anchored(cwd, None)
+            spawn = _spawn(arguments, child_cwd)
+        except _BOOKKEEPING_FAILURES as exc:
+            self._pend(functools.partial(_unplaced, AccessKind.SUBPROCESS, repr(cwd), _failure(exc)))
+            return
+        self._pend(functools.partial(classify_subprocess, child_cwd, process_cwd=Path(child_cwd), spawn=spawn))
 
     def note_listing(self, frame: FrameType | None, path: Any) -> None:
         if not self._watching(frame):
             return
-        cwd = os.getcwd()
-        target = _absolute(os.fsdecode(path), cwd)
-        self._pend(functools.partial(classify_listing, target, existed=os.path.isdir(target), cwd=Path(cwd)))
+        try:
+            target = _anchored(path, None)
+            resolved = os.path.realpath(target)
+        except _BOOKKEEPING_FAILURES as exc:
+            self._pend(functools.partial(_unplaced, AccessKind.READ, repr(path), _failure(exc)))
+            return
+        self._pend_through(
+            functools.partial(_classify_absolute_listing, existed=os.path.isdir(target)), target, resolved,
+        )
 
     def note_connect(self, frame: FrameType | None, family: int, address: object) -> None:
         if self._watching(frame):
@@ -428,6 +450,13 @@ class _VerifyCachePlugin:
 
     def _watching(self, frame: FrameType | None) -> bool:
         return self._observation is not None and self._origins.attributed(frame)
+
+    def _pend_through(self, classify: Callable[[str, ObservationScope], Access], target: str, resolved: str) -> None:
+        """Pend *classify* of *target*, and of where it leads when a symlink
+        on its way makes *resolved* differ."""
+        self._pend(functools.partial(classify, target))
+        if resolved != target:
+            self._pend(functools.partial(_through_link, classify, target, resolved))
 
     def _pend(self, classify: Classify) -> None:
         observation = self._observation
@@ -715,8 +744,8 @@ def _session_inputs(
     collected: frozenset[str],
 ) -> _SessionInputs:
     """The session's inputs. Read: the root modules and ini file, collection's
-    repository reads, and each file a function body of which ran outside every
-    test. Imported: each repository file that ran a line outside every test or
+    repository reads, and each file a function body of which may have run
+    outside every test. Imported: each repository file that ran a line outside every test or
     backs a module in sys.modules (the redundant check, for import routes
     coverage gives a test), less the collected test modules; a tracked one is
     keyed by import print, an untracked one is unkeyable, as is each unkeyable
@@ -724,7 +753,7 @@ def _session_inputs(
     imported = (set(split.session_lines) | _imported_repo_files(scope.environment_roots)) - collected
     bodies_ran = {
         relpath for relpath, lines in split.session_lines.items()
-        if _ran_a_function_body(scope.repo_root / relpath, lines)
+        if _may_have_run_a_function_body(scope.repo_root / relpath, lines)
     }
     collection_reads = {access.repo_path for access in collection if access.repo_path is not None}
     unkeyable = {access.describe() for access in collection if access.read_class is ReadClass.UNKEYABLE}
@@ -736,8 +765,11 @@ def _session_inputs(
     )
 
 
-def _ran_a_function_body(path: Path, lines: frozenset[int]) -> bool:
-    """Whether *lines* of *path* meet a function body; any line counts when *path* does not parse."""
+def _may_have_run_a_function_body(path: Path, lines: frozenset[int]) -> bool:
+    """Whether *lines* of *path* meet a function body; any line counts when *path*
+    does not parse. A one-line def's body shares its def line, which runs when
+    the def is executed, so line data cannot tell defining it from calling it:
+    defining one counts."""
     body_lines = _function_body_lines(path)
     return body_lines is None or not body_lines.isdisjoint(lines)
 
@@ -1032,6 +1064,10 @@ _PATCHES: tuple[tuple[object, str, Callable[[Any, _VerifyCachePlugin], Callable[
 )
 _MISSING = object()
 
+#: What the observer's own bookkeeping can raise (a removed cwd, a path the
+#: call itself will refuse); it is recorded, never raised into the test.
+_BOOKKEEPING_FAILURES = (OSError, ValueError, TypeError)
+
 
 def _install_patches(plugin: _VerifyCachePlugin) -> tuple[tuple[object, str, object], ...]:
     """Install every patch; a wrapper joins each os capability set its original
@@ -1210,6 +1246,36 @@ def _repo_read(target: str, scope: ObservationScope, *, existed: bool) -> Access
 
 def _absolute(path: str | os.PathLike[str], cwd: str | os.PathLike[str]) -> str:
     return os.path.normpath(os.path.join(os.fspath(cwd), os.fspath(path)))
+
+
+def _anchored(path: Any, base: str | None) -> str:
+    """*path* made absolute; only a relative one with no *base* consults the
+    process cwd, which a test may have removed."""
+    raw = os.fsdecode(path)
+    if os.path.isabs(raw):
+        return os.path.normpath(raw)
+    return _absolute(raw, base or os.getcwd())
+
+
+def _through_link(
+    classify: Callable[[str, ObservationScope], Access], target: str, resolved: str, scope: ObservationScope,
+) -> Access:
+    """What an access to *target* reaches at *resolved*, through a symlink:
+    *classify* of *resolved* whenever either end lies in the repository (a
+    tracked file or tree keyed by its id, a place outside the repository and
+    the scratch dirs unkeyable); otherwise of *target* again, adding nothing."""
+    reached = resolved if _Place.REPO in (_place(target, scope), _place(resolved, scope)) else target
+    return classify(reached, scope)
+
+
+def _unplaced(kind: AccessKind, described: str, failure: str, scope: ObservationScope) -> Access:
+    """An access the observer could not place: unkeyable, while the call it
+    observed runs exactly as unpatched."""
+    return Access(kind, described, ReadClass.UNKEYABLE, f'the observer could not place it: {failure}')
+
+
+def _failure(exc: Exception) -> str:
+    return f'{type(exc).__name__}: {exc}'
 
 
 def _under(target: str, root: Path) -> bool:

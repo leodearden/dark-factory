@@ -663,6 +663,9 @@ _REACH_FIXTURE_FILES = {
     'scripts/tool.sh': 'echo tool\n',
     'docs/thread.txt': 'thread\n',
     'docs/stat.txt': 'stat\n',
+    'docs/gone.txt': 'gone\n',
+    'docs/via_tmp.txt': 'via tmp\n',
+    'pkg/target.md': 'target\n',
     'df_pytest_isolation.py': '''\
 import subprocess
 
@@ -726,6 +729,37 @@ def test_resolve_only():
     (REPO / 'pkg' / '__init__.py').resolve()
 
 
+def test_read_through_tracked_link():
+    assert (REPO / 'docs' / 'link.md').read_text() == 'target\\n'
+
+
+def test_read_through_link_leaving_the_repo():
+    (REPO / 'docs' / 'passwd').exists()
+
+
+def test_read_through_tmp_link_into_the_repo(tmp_path):
+    (tmp_path / 'link').symlink_to(REPO / 'docs' / 'via_tmp.txt')
+    assert (tmp_path / 'link').read_text() == 'via tmp\\n'
+
+
+def test_reads_after_its_cwd_was_removed(tmp_path, monkeypatch):
+    gone = tmp_path / 'gone'
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    assert (REPO / 'docs' / 'gone.txt').read_text() == 'gone\\n'
+    assert (REPO / 'pkg' / 'a.py').exists()
+    assert 'a.py' in os.listdir(REPO / 'pkg')
+
+
+def test_spawns_after_its_cwd_was_removed(tmp_path, monkeypatch):
+    gone = tmp_path / 'gone'
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    subprocess.run(['true'], check=True)
+
+
 def test_thread_read():
     with ThreadPoolExecutor() as pool:
         pool.submit((REPO / 'docs' / 'thread.txt').read_text).result()
@@ -746,9 +780,17 @@ async def test_gathered_spawn_in_repo():
 _R = 'tests/test_reach.py::test_'
 
 
+#: Committed symlinks of the reach fixture: one to a tracked file, one leaving the repository.
+_REACH_FIXTURE_LINKS = {'docs/link.md': '../pkg/target.md', 'docs/passwd': '/etc/passwd'}
+
+
 @pytest.fixture(scope='class')
 def reached(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
-    return RecordRepo(tmp_path_factory.mktemp('reach'), _REACH_FIXTURE_FILES)
+    reach = RecordRepo(tmp_path_factory.mktemp('reach'), _REACH_FIXTURE_FILES)
+    for link, target in _REACH_FIXTURE_LINKS.items():
+        (reach.repo.root / link).symlink_to(target)
+    reach.repo.commit({})
+    return reach
 
 
 class TestRecordModeReach:
@@ -793,6 +835,44 @@ class TestRecordModeReach:
 
         assert record['unkeyable'] == []
         assert 'pkg/__init__.py' not in record['reads']
+
+    def test_a_read_through_a_tracked_symlink_keys_the_link_and_its_target(self, reached):
+        record = reached.tests('serial')[f'{_R}read_through_tracked_link']
+        before = asyncio.run(tree_objects.tree_of(reached.repo.root, 'HEAD'))
+
+        after = reached.repo.commit({'pkg/target.md': 'edited\\n'})
+
+        assert {'docs/link.md', 'pkg/target.md'} <= set(record['reads']), record
+        assert record['unkeyable'] == []
+        ids = [asyncio.run(tree_objects.keyed_ids(reached.repo.root, tree, ['docs/link.md', 'pkg/target.md']))
+               for tree in (before, after)]
+        assert ids[0]['docs/link.md'] == ids[1]['docs/link.md']
+        assert ids[0]['pkg/target.md'] != ids[1]['pkg/target.md']
+
+    def test_a_read_through_a_tracked_symlink_leaving_the_repo_is_unkeyable(self, reached):
+        record = reached.tests('serial')[f'{_R}read_through_link_leaving_the_repo']
+
+        assert 'docs/passwd' in record['reads']
+        assert any('/etc/passwd' in entry for entry in record['unkeyable']), record
+
+    def test_a_read_through_a_scratch_symlink_into_the_repo_keys_the_file_it_reaches(self, reached):
+        record = reached.tests('serial')[f'{_R}read_through_tmp_link_into_the_repo']
+
+        assert 'docs/via_tmp.txt' in record['reads'], record
+        assert record['unkeyable'] == []
+
+    def test_reads_after_the_cwd_was_removed_pass_and_are_recorded(self, reached):
+        record = reached.tests('serial')[f'{_R}reads_after_its_cwd_was_removed']
+
+        assert record['outcome'] == 'passed', record
+        assert {'docs/gone.txt', 'pkg/a.py', 'pkg'} <= set(record['reads']), record
+        assert record['unkeyable'] == []
+
+    def test_a_spawn_the_observer_cannot_place_passes_and_is_recorded_unkeyable(self, reached):
+        record = reached.tests('serial')[f'{_R}spawns_after_its_cwd_was_removed']
+
+        assert record['outcome'] == 'passed', record
+        assert any('could not place' in entry for entry in record['unkeyable']), record
 
     def test_a_read_on_a_worker_thread_is_the_tests(self, reached):
         assert 'docs/thread.txt' in reached.tests('serial')[f'{_R}thread_read']['reads']

@@ -5656,13 +5656,17 @@ worker. The root plugin `df_verify_cache_plugin.py`, which every test-root
 conftest arms, records on that coverage and never starts coverage itself. A
 recording keys its test by:
 
-- its test file and conftest chain, by object id;
+- its test file and conftest chain, by object id (as
+  `orchestrator/src/orchestrator/verify_cache/tree_objects.py::keyed_ids` reads
+  it: an executable or a symlink's id is led by its git mode, so a mode-only
+  change moves it);
 - the files it covered, by object id, including the setup of every fixture
   scoped wider than a test that is visible from it (defined in its file, or
   in a conftest whose directory holds it);
 - its repository reads, by object id (a path absent when read keys as absent;
-  an executable or a symlink's id is led by its git mode, so a mode-only change
-  moves it), existence and stat probes (`os.path.exists`/`isfile`/`isdir`/
+  a read through a symlink keys the link and also the file it leads to whenever
+  either end lies in the repository, so a tracked link leading outside the
+  repository and the scratch dirs is unkeyable), existence and stat probes (`os.path.exists`/`isfile`/`isdir`/
   `lexists`/`islink`/`getsize`/`getmtime`/`getatime`/`getctime`, `os.access`,
   `Path.exists`/`is_file`/`is_dir`/`stat`/`lstat`/`is_symlink`, and `os.stat`/
   `os.lstat` called by repository code) among them;
@@ -5670,8 +5674,8 @@ recording keys its test by:
   and through them `os.walk`, `glob` and `Path.glob`/`rglob`/`iterdir`), by
   tree object id, so a file added there moves the key;
 - the session reads, by object id: the root plugins, the ini file, files read
-  at collection, and files a function body of which ran at import or
-  collection;
+  at collection, and files a function body of which may have run at import or
+  collection (see the one-line def residual below);
 - the import print
   (`orchestrator/src/orchestrator/verify_cache/keys.py::import_print`) of every
   other imported module that is not a collected test module. The print keeps
@@ -5693,6 +5697,9 @@ An access a test makes through a helper in `df_pytest_isolation.py` or
 their guard fixtures and hooks, which pytest calls, are attributed to no test.
 Work a test hands to a thread or to the event loop (`asyncio.to_thread`, an
 executor, a gathered Task under pytest-asyncio) is the test's too.
+An access the observer itself cannot place (a relative path, or a spawn with no
+`cwd`, after the test removed its working directory) is unkeyable; the call it
+observed runs exactly as it would unobserved.
 
 Known residuals:
 
@@ -5707,8 +5714,21 @@ Known residuals:
 - `os.stat`/`os.lstat` called by library code are not probes (`realpath`
   lstats every ancestor of what it resolves), so a library helper without its
   own patch that stats a repository path on a test's behalf is not seen.
-- A thread or loop callback still running work of an earlier test when the
-  next one starts is attributed to the later test.
+- Any thread whose stack holds only library frames is attributed to the test
+  running when it acts: a thread or loop callback still running work of an
+  earlier test, and equally a background thread a library starts on its own
+  (a telemetry or exporter thread), which is no test's work. An unkeyable
+  access by such a thread refuses, and once enforcement is on fails, whichever
+  test it lands in, nondeterministically. Before marking a test
+  `repo_state` (task 11957), check that its flag repeats across record runs
+  and names its own access, not such a thread's.
+- A one-line def (`def m(self) -> int: ...`, `def f(): return x`) shares its
+  def line with its body, so line data cannot tell defining it at import from
+  calling it. A file whose import defines one is therefore a session read keyed
+  by object id, and a body-only edit to any function of it reruns every test of
+  the shard, not only the tests that ran it. That costs hit rate, never
+  soundness; ζ2's hit-rate measurement should expect it (77 source files under
+  `orchestrator/`, `shared/` and `fused-memory/` hold a one-line def).
 - Accesses made before the plugin is armed (modules imported by initial
   conftests, data files read in `pytest_configure` hooks) are not observed;
   startup coverage keys their code, but not a data file they read.
