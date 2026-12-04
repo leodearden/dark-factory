@@ -40,6 +40,7 @@ from _fm_helpers import (
     identity_lock_held_by_another_task,
 )
 from falkordb.asyncio import FalkorDB
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import (
     _PROVENANCE_RANK_CLAUSE,
@@ -96,11 +97,12 @@ class TestIdentityLock:
     """GraphitiBackend.identity_lock(group_id, *, timeout): the public context
     manager every in-process identity mutator holds (task 9194, C6/D8).
 
-    ``asyncio.timeout(_HANG_GUARD_S)`` wraps each body as a hang guard against
-    a deadlocking implementation; no case asserts on wall-clock timing.
+    Every case runs on the virtual clock, so a bounded wait expires only while
+    the loop is idle and never under host load. ``asyncio.timeout(_HANG_GUARD_S)``
+    wraps each body as a hang guard against a deadlocking implementation.
     """
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_the_hold_is_visible_inside_and_gone_after_a_normal_exit(
         self, mock_config, make_backend,
     ):
@@ -114,7 +116,7 @@ class TestIdentityLock:
             async with backend.identity_lock('g1', timeout=0.01):
                 assert backend.identity_lock_held('g1') is True
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_the_hold_is_released_when_the_body_raises(self, mock_config, make_backend):
         backend = make_backend(mock_config)
 
@@ -126,7 +128,7 @@ class TestIdentityLock:
             async with backend.identity_lock('g1', timeout=0.01):
                 pass
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_re_entry_by_the_holding_task_raises_instead_of_deadlocking(
         self, mock_config, make_backend,
     ):
@@ -142,7 +144,7 @@ class TestIdentityLock:
                 assert exc_info.value.group_id == 'g1'
                 assert backend.identity_lock_held('g1') is True
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_child_task_under_the_hold_inherits_it_and_re_entry_raises(
         self, mock_config, make_backend,
     ):
@@ -166,7 +168,7 @@ class TestIdentityLock:
         assert seen['held'] is True
         assert isinstance(seen['error'], IdentityLockReentry)
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_bounded_wait_on_a_held_lock_raises_identity_lock_busy(
         self, mock_config, make_backend,
     ):
@@ -189,7 +191,7 @@ class TestIdentityLock:
         assert 'g1' in str(busy)
         assert 'identity_lock.acquire_timeout_seconds' in str(busy)
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_both_spellings_of_a_group_name_one_hold(self, mock_config, make_backend):
         from fused_memory.backends.graphiti_client import IdentityLockReentry
 
@@ -202,7 +204,7 @@ class TestIdentityLock:
                     async with backend.identity_lock('know_live', timeout=1.0):
                         pass
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_hold_on_one_backend_leaves_another_backends_lock_free(
         self, mock_config, make_backend,
     ):
@@ -215,7 +217,7 @@ class TestIdentityLock:
                 async with backend_b.identity_lock('g1', timeout=0.01):
                     assert backend_b.identity_lock_held('g1') is True
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     @pytest.mark.parametrize('bad_timeout', [0, -1.0, True, 'x'])
     async def test_a_timeout_that_is_not_none_or_a_positive_number_is_refused(
         self, mock_config, make_backend, bad_timeout,
@@ -230,7 +232,7 @@ class TestIdentityLock:
         assert repr(bad_timeout) in str(exc_info.value)
         assert backend.identity_lock_held('g1') is False
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     @pytest.mark.parametrize('good_timeout', [None, 0.5])
     async def test_none_and_a_positive_number_are_accepted(
         self, mock_config, make_backend, good_timeout,
@@ -246,7 +248,7 @@ class TestIdentityLocks:
     """GraphitiBackend.identity_locks(group_ids, *, timeout): several groups
     held at once, entered in sorted canonical order (task 9194)."""
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_every_named_group_is_held_and_duplicates_are_entered_once(
         self, mock_config, make_backend,
     ):
@@ -259,7 +261,7 @@ class TestIdentityLocks:
             assert backend.identity_lock_held('a') is False
             assert backend.identity_lock_held('b') is False
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_two_spellings_of_one_group_are_deduped_after_canonicalization(
         self, mock_config, make_backend,
     ):
@@ -269,7 +271,7 @@ class TestIdentityLocks:
             async with backend.identity_locks(['know-live', 'know_live'], timeout=1.0):
                 assert backend.identity_lock_held('know_live') is True
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_opposite_orders_both_wait_on_the_first_sorted_group(
         self, mock_config, make_backend,
     ):

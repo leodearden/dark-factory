@@ -23,6 +23,7 @@ import pytest
 from _fm_helpers import extract_cypher, extract_params, identity_lock_held_by_another_task
 from _graph_access_fake import FakeGraphAccess, HangingRawGraph, with_backend_budgets
 from _relates_to_doubles import EdgeFixture, answer_edge_read, written_edge_properties
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graph_access import GraphHandle
 from fused_memory.backends.graphiti_client import (
@@ -3158,9 +3159,12 @@ def _every_lock_test_graph() -> dict:
 
 class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
     """C6 / row 14: each public mutator holds GraphitiBackend.identity_locks over
-    every graph it touches, bounded by identity_lock.acquire_timeout_seconds."""
+    every graph it touches, bounded by identity_lock.acquire_timeout_seconds.
 
-    @pytest.mark.asyncio
+    Runs on the virtual clock, so a bounded wait never expires under host load.
+    """
+
+    @virtual_clock_test
     @pytest.mark.parametrize(('call', 'touched'), _LOCKED_MUTATORS)
     async def test_a_busy_graph_refuses_before_any_graph_is_touched(
         self, mock_config, make_backend, call, touched,
@@ -3180,7 +3184,7 @@ class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
             raw.query.assert_not_awaited()
             raw.ro_query.assert_not_awaited()
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     @pytest.mark.parametrize(('call', 'touched'), _LOCKED_MUTATORS)
     async def test_re_entry_under_a_touched_graphs_hold_raises(
         self, mock_config, make_backend, call, touched,
@@ -3192,7 +3196,7 @@ class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
                 with pytest.raises(IdentityLockReentry):
                     await call(backend)
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_two_spellings_of_one_graph_take_its_lock_once(self, mock_config, make_backend):
         held_during_reads: list[bool] = []
 
@@ -3211,7 +3215,7 @@ class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
 
         assert held_during_reads and all(held_during_reads)
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_opposite_order_moves_serialize_without_interleaving(
         self, mock_config, make_backend,
     ):

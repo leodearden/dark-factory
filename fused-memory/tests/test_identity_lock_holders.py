@@ -8,8 +8,9 @@ gains a row here.
 
 TEST POSTURE: a MagicMock graphiti with ``install_identity_mocks``, which binds
 the real ``identity_lock`` methods over a real per-group Lock registry.
-``asyncio.timeout(_HANG_GUARD_S)`` guards every body against a deadlocking
-implementation; no case asserts on wall-clock timing.
+Every case runs on the virtual clock, so a bounded wait expires only while the
+loop is idle and never under host load. ``asyncio.timeout(_HANG_GUARD_S)``
+guards every body against a deadlocking implementation.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from _fm_helpers import (
     install_identity_mocks,
 )
 from _queued_write_fixtures import queued
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import IdentityLockBusy, IdentityLockReentry
 from fused_memory.services.memory_service import MemoryService, ReconcileStats
@@ -91,7 +93,7 @@ async def _yield_to_the_loop(times: int = 5) -> None:
 @pytest.mark.parametrize('holder', _HOLDERS, ids=[h.name for h in _HOLDERS])
 class TestEveryMcpMutatorHoldsTheIdentityLock:
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_the_backend_mutation_runs_under_the_hold(self, service, holder):
         held_during: list[bool] = []
         mutation = getattr(service.graphiti, holder.backend_mutation)
@@ -109,7 +111,7 @@ class TestEveryMcpMutatorHoldsTheIdentityLock:
         assert held_during == [True]
         assert service.graphiti.identity_lock_held(_P) is False
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_busy_lock_refuses_within_the_live_bound(self, service, holder):
         service.config.identity_lock.acquire_timeout_seconds = 0.01
         mutation = getattr(service.graphiti, holder.backend_mutation)
@@ -125,7 +127,7 @@ class TestEveryMcpMutatorHoldsTheIdentityLock:
         assert journal_row['success'] is False
         assert journal_row['error'].startswith('IdentityLockBusy')
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_re_entry_under_the_hold_raises_instead_of_deadlocking(self, service, holder):
         mutation = getattr(service.graphiti, holder.backend_mutation)
 
@@ -150,7 +152,7 @@ def _add_episode_payload() -> dict:
 
 class TestTheQueueWriteIsTheOneUnboundedHolder:
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_merge_waits_for_an_in_flight_queue_write(self, service):
         service.config.identity_lock.acquire_timeout_seconds = 30
         order: list[str] = []
@@ -188,7 +190,7 @@ class TestTheQueueWriteIsTheOneUnboundedHolder:
 
         assert order == ['write-start', 'write-end', 'merge-start', 'merge-end']
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_the_queue_write_ignores_the_configured_bound(self, service):
         service.config.identity_lock.acquire_timeout_seconds = 0.01
         service.graphiti.add_episode = AsyncMock(return_value=MockAddEpisodeResult())
