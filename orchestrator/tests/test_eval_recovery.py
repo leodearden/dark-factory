@@ -336,6 +336,8 @@ def _wf_metrics() -> MagicMock:
     wm.judge_early_exits = 0
     wm.bridge_settings = None
     wm.failed_invocations = ()
+    wm.review_rounds = ()
+    wm.amendment_rounds = 0
     return wm
 
 
