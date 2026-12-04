@@ -11,7 +11,10 @@ async resolver.  The PRD's B10 row records why these bounds replaced a p99
 bound.  Git is deliberately not touched: B10 is scoped to the cross-run read.
 The seed writes the store once, without fsync, and hands it back in WAL mode
 itself, so EventStore's reopen switches no journal mode; every replayed read
-then runs on it with production pragmas.
+then runs on it with production pragmas, while a connection held open for the
+module, as the running orchestrator holds runs.db, keeps each read's close from
+unlinking the -wal and -shm files, so the median times the indexed read and not
+file creation.
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ import sqlite3
 import statistics
 import time
 from collections.abc import Iterable, Iterator, Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -85,6 +88,12 @@ def _header_versions(db: Path) -> tuple[int, int]:
         f.seek(18)
         write, read = f.read(2)
     return (write, read)
+
+
+def _wal_file_inodes(db: Path) -> dict[str, int]:
+    """The inode of each of *db*'s -wal and -shm files that exists, keyed by file name."""
+    paths = (db.with_name(db.name + '-wal'), db.with_name(db.name + '-shm'))
+    return {path.name: path.stat().st_ino for path in paths if path.exists()}
 
 
 def _task_id(n: int) -> str:
@@ -163,8 +172,16 @@ def _return_to_wal(conn: sqlite3.Connection) -> None:
     require_wal_journal_mode(conn.execute('PRAGMA journal_mode=WAL').fetchone())
 
 
+@contextmanager
+def _held_open(db: Path) -> Iterator[None]:
+    """Hold *db* open as the running orchestrator holds runs.db, so no replayed read's close unlinks its -wal and -shm files (test_b10_a_replayed_read_neither_creates_nor_unlinks_the_wal_files)."""
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute('SELECT 1 FROM events LIMIT 1').fetchone()
+        yield
+
+
 @pytest.fixture(scope='module')
-def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededStore:
+def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_SeededStore]:
     db = tmp_path_factory.mktemp('merge_status_boundary_b10') / 'runs.db'
     before = _bytes_this_process_wrote()
     EventStore(db, 'run-seed')
@@ -184,11 +201,13 @@ def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededS
     assert merge_finalized == _MERGE_FINALIZED_ROWS, (merge_finalized, _MERGE_FINALIZED_ROWS)
     header_versions_after_seed = _header_versions(db)
     store = EventStore(db, 'run-current')
-    return _SeededStore(
+    seeded = _SeededStore(
         store=store, events=events, merge_finalized=merge_finalized,
         written_bytes=_bytes_this_process_wrote() - before, store_bytes=db.stat().st_size,
         header_versions_after_seed=header_versions_after_seed,
     )
+    with _held_open(db):
+        yield seeded
 
 
 def test_b10_seeding_writes_the_store_once(production_sized_store: _SeededStore) -> None:
@@ -397,6 +416,23 @@ async def test_b10_cross_run_lookup_median_is_under_50_ms(
         f'{shape}: median {median_ms:.2f} ms (max {max(durations_ms):.2f} ms) of {_SAMPLES} '
         f'wall-clock replays of {len(reads)} read(s) on a store of {seeded.events} events / '
         f'{seeded.merge_finalized} merge_finalized rows; load average {os.getloadavg()}'
+    )
+
+
+@pytest.mark.asyncio
+async def test_b10_a_replayed_read_neither_creates_nor_unlinks_the_wal_files(
+    production_sized_store: _SeededStore, tmp_path: Path,
+) -> None:
+    store = production_sized_store.store
+    reads = await _recorded_reads(store, 'request_id_miss', tmp_path / 'escalations')
+    before = _wal_file_inodes(store.db_path)
+    _replay(store, reads)
+    after = _wal_file_inodes(store.db_path)
+    assert sorted(before) == ['runs.db-shm', 'runs.db-wal'] and after == before, (
+        f'-wal/-shm inodes before a replay {before}, after it {after}. '
+        "Production's orchestrator holds runs.db open, so a cross-run read's close "
+        'neither checkpoints nor unlinks those files; B10 must time the read in that '
+        'state, not per-read file creation'
     )
 
 
