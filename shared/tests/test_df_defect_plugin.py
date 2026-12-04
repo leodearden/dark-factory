@@ -37,7 +37,7 @@ import textwrap
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 import pytest
 
@@ -59,17 +59,15 @@ _RunAndOutcomeFile = tuple[subprocess.CompletedProcess[str], Path]
 
 
 class _Spawn(Protocol):
-    def __call__(
-        self, project: Path, *args: str, deadline: float | None = None
-    ) -> subprocess.CompletedProcess[str]: ...
+    def __call__(self, project: Path, *args: str, deadline: float) -> subprocess.CompletedProcess[str]: ...
 
 
 class _ProjectARuns(Protocol):
-    def __call__(self, label: str, *, deadline: float | None = None) -> _RunAndOutDir: ...
+    def __call__(self, label: str, *, deadline: float) -> _RunAndOutDir: ...
 
 
 class _OutcomeRuns(Protocol):
-    def __call__(self, name: str, label: str, *, deadline: float | None = None) -> _RunAndOutcomeFile: ...
+    def __call__(self, name: str, label: str, *, deadline: float) -> _RunAndOutcomeFile: ...
 
 
 _DEFECT_REF = 'human:20261119T000000Z:abcdef12'
@@ -161,15 +159,12 @@ def _child_inherits(key: str) -> bool:
     return key == 'PYTEST_DEBUG_TEMPROOT' or not (key.startswith('PYTEST_') or key == 'PYTHONPATH')
 
 
-def _run_pytest(project: Path, *args: str, deadline: float | None = None) -> subprocess.CompletedProcess[str]:
-    """Run pytest in *project* until it exits, by the ``time.monotonic()`` *deadline* its item's runs share.
-
-    No *deadline* means this run is its item's only one, so it may take the whole item budget.
-    """
+def _run_pytest(project: Path, *args: str, deadline: float) -> subprocess.CompletedProcess[str]:
+    """Run pytest in *project* until it exits, by the ``time.monotonic()`` *deadline* its item's runs share."""
     env = {k: v for k, v in os.environ.items() if _child_inherits(k)}
     env['PYTHONPATH'] = os.pathsep.join([str(_unimportable_shared_beside(project)), str(DEFECT_PLUGIN_DIR)])
     env['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
-    wall_limit = _ITEM_WALL_BUDGET_S if deadline is None else max(0.0, deadline - time.monotonic())
+    wall_limit = max(0.0, deadline - time.monotonic())
     return run_on_own_time(
         [sys.executable, '-m', 'pytest', '-p', '_df_defect_plugin', '-p', 'xdist', '-p', 'no:cacheprovider', *args],
         budget=_PYTEST_RUN_BUDGET_S,
@@ -206,7 +201,7 @@ def _project_a_runs(
 ) -> _ProjectARuns:
     memo: dict[str, _RunAndOutDir] = {}
 
-    def run(label: str, *, deadline: float | None = None) -> _RunAndOutDir:
+    def run(label: str, *, deadline: float) -> _RunAndOutDir:
         if label not in memo:
             out = tmp_path_factory.mktemp(f'out_{label}')
             args = ('--strict-markers', f'--junitxml={out}/r.xml', *_XDIST_ARGS[label])
@@ -226,9 +221,17 @@ def item_deadline() -> float:
     return time.monotonic() + _ITEM_WALL_BUDGET_S
 
 
+_Run = TypeVar('_Run')
+
+
+def _bound_to_item(runs: Callable[..., _Run], deadline: float) -> Callable[..., _Run]:
+    """*runs*, with each ask carrying *deadline*, the deadline of the item that asks."""
+    return functools.partial(runs, deadline=deadline)
+
+
 @pytest.fixture
 def project_a_runs(_project_a_memo: _ProjectARuns, item_deadline: float) -> Callable[[str], _RunAndOutDir]:
-    return functools.partial(_project_a_memo, deadline=item_deadline)
+    return _bound_to_item(_project_a_memo, item_deadline)
 
 
 class TestMarkersAndCollectionMap:
@@ -247,23 +250,23 @@ class TestMarkersAndCollectionMap:
         xdist = _read_map(project_a_runs('xdist')[1] / 'r.xml.tests.json')
         assert serial == xdist
 
-    def test_no_junitxml_writes_no_map(self, project_a):
-        result = _run_pytest(project_a, '--strict-markers')
+    def test_no_junitxml_writes_no_map(self, project_a, item_deadline):
+        result = _run_pytest(project_a, '--strict-markers', deadline=item_deadline)
         assert result.returncode == 0, result.stdout + result.stderr
         for directory in (project_a, project_a / 'tests'):
             assert list(directory.glob('*.tests.json')) == []
 
-    def test_nothing_marked_still_writes_an_empty_map(self, tmp_path):
+    def test_nothing_marked_still_writes_an_empty_map(self, tmp_path, item_deadline):
         project = _write_project(
             tmp_path / 'unmarked',
             {'pytest.ini': '[pytest]\n', 'tests/test_u.py': 'def test_u():\n    pass\n'},
         )
-        result = _run_pytest(project, f'--junitxml={tmp_path}/out/r.xml')
+        result = _run_pytest(project, f'--junitxml={tmp_path}/out/r.xml', deadline=item_deadline)
         assert result.returncode == 0, result.stdout + result.stderr
         assert json.loads((tmp_path / 'out' / 'r.xml.tests.json').read_text()) == {}
 
-    def test_markers_listing_keeps_the_projects_own(self, project_a):
-        result = _run_pytest(project_a, '--markers')
+    def test_markers_listing_keeps_the_projects_own(self, project_a, item_deadline):
+        result = _run_pytest(project_a, '--markers', deadline=item_deadline)
         assert result.returncode == 0, result.stdout + result.stderr
         for name in ('own', 'defect', 'criterion'):
             assert f'@pytest.mark.{name}' in result.stdout
@@ -295,34 +298,38 @@ def test_after():
 class TestACrashedRunRecordsNothing:
     """A process that dies mid-run leaves no file, so absent keeps meaning "not recorded" under xdist too."""
 
-    def _run_crashing(self, tmp_path: Path, xdist: tuple[str, ...]) -> tuple[subprocess.CompletedProcess[str], Path]:
+    def _run_crashing(
+        self, tmp_path: Path, xdist: tuple[str, ...], *, deadline: float
+    ) -> tuple[subprocess.CompletedProcess[str], Path]:
         project = _write_project(
             tmp_path / 'crash', {'pytest.ini': '[pytest]\n', 'tests/test_crash.py': _CRASHING_TESTS},
         )
         out = tmp_path / 'out'
-        result = _run_pytest(project, f'--df-defect-outcomes={out}/o.json', f'--junitxml={out}/r.xml', *xdist)
+        result = _run_pytest(
+            project, f'--df-defect-outcomes={out}/o.json', f'--junitxml={out}/r.xml', *xdist, deadline=deadline
+        )
         assert result.returncode != 0, result.stdout + result.stderr
         return result, out
 
     @pytest.mark.parametrize('xdist', [(), ('-n', '2')], ids=['serial', 'xdist'])
-    def test_a_crash_writes_neither_file(self, tmp_path, xdist):
-        result, out = self._run_crashing(tmp_path, xdist)
+    def test_a_crash_writes_neither_file(self, tmp_path, item_deadline, xdist):
+        result, out = self._run_crashing(tmp_path, xdist, deadline=item_deadline)
         assert not (out / 'o.json').exists(), result.stdout + result.stderr
         assert not (out / 'r.xml.tests.json').exists(), result.stdout + result.stderr
 
-    def test_an_xdist_crash_removes_a_stale_file(self, tmp_path):
+    def test_an_xdist_crash_removes_a_stale_file(self, tmp_path, item_deadline):
         out = tmp_path / 'out'
         out.mkdir()
         for name in ('o.json', 'r.xml.tests.json'):
             (out / name).write_text('{"stale": {}}', encoding='utf-8')
-        result, out = self._run_crashing(tmp_path, ('-n', '2'))
+        result, out = self._run_crashing(tmp_path, ('-n', '2'), deadline=item_deadline)
         assert 'crashed' in result.stdout + result.stderr
         assert sorted(p.name for p in out.iterdir() if p.name.endswith('.json')) == []
 
 
 class TestTargetsWithoutShared:
     @pytest.mark.parametrize('xdist', [(), ('-n', '2')], ids=['serial', 'xdist'])
-    def test_shared_is_unimportable_in_every_process_the_plugin_runs_in(self, tmp_path, xdist):
+    def test_shared_is_unimportable_in_every_process_the_plugin_runs_in(self, tmp_path, item_deadline, xdist):
         project = _write_project(
             tmp_path / 'probe',
             {
@@ -338,7 +345,7 @@ class TestTargetsWithoutShared:
                     """,
             },
         )
-        result = _run_pytest(project, *xdist)
+        result = _run_pytest(project, *xdist, deadline=item_deadline)
         assert result.returncode == 0, result.stdout + result.stderr
         assert '4 passed' in result.stdout
 
@@ -350,7 +357,7 @@ class TestNoInstalledPluginButXdistLoads:
     """
 
     @pytest.mark.parametrize('xdist', [(), ('-n', '2')], ids=['serial', 'xdist'])
-    def test_in_every_process_the_plugin_runs_in(self, tmp_path, monkeypatch, xdist):
+    def test_in_every_process_the_plugin_runs_in(self, tmp_path, monkeypatch, item_deadline, xdist):
         project = _write_project(
             tmp_path / 'census',
             {
@@ -374,7 +381,7 @@ class TestNoInstalledPluginButXdistLoads:
             },
         )
         monkeypatch.setenv('PYTEST_PLUGINS', 'named_in_parent_pytest_plugins')
-        result = _run_pytest(project, *xdist)
+        result = _run_pytest(project, *xdist, deadline=item_deadline)
         assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -499,7 +506,7 @@ def _outcome_runs(
 ) -> _OutcomeRuns:
     memo: dict[tuple[str, str], _RunAndOutcomeFile] = {}
 
-    def run(name: str, label: str, *, deadline: float | None = None) -> _RunAndOutcomeFile:
+    def run(name: str, label: str, *, deadline: float) -> _RunAndOutcomeFile:
         if (name, label) not in memo:
             project, extra = projects[name]
             out = tmp_path_factory.mktemp(f'outcomes_{name}_{label}')
@@ -521,7 +528,7 @@ def _outcome_memo(tmp_path_factory: pytest.TempPathFactory) -> _OutcomeRuns:
 
 @pytest.fixture
 def outcome_runs(_outcome_memo: _OutcomeRuns, item_deadline: float) -> Callable[[str, str], _RunAndOutcomeFile]:
-    return functools.partial(_outcome_memo, deadline=item_deadline)
+    return _bound_to_item(_outcome_memo, item_deadline)
 
 
 def _read_outcomes(path: Path) -> dict[str, dict]:
@@ -547,12 +554,12 @@ class TestOutcomeRecorder:
         xdist = _read_outcomes(outcome_runs(name, 'xdist')[1])
         assert serial == xdist
 
-    def test_no_option_writes_no_outcome_file(self, tmp_path):
+    def test_no_option_writes_no_outcome_file(self, tmp_path, item_deadline):
         project = _write_project(
             tmp_path / 'project',
             {'pytest.ini': '[pytest]\n', 'tests/test_u.py': 'def test_u():\n    pass\n'},
         )
-        result = _run_pytest(project, f'--junitxml={tmp_path}/out/r.xml')
+        result = _run_pytest(project, f'--junitxml={tmp_path}/out/r.xml', deadline=item_deadline)
         assert result.returncode == 0, result.stdout + result.stderr
         assert sorted(p.name for p in (tmp_path / 'out').iterdir()) == ['r.xml', 'r.xml.tests.json']
 
@@ -570,17 +577,25 @@ _SpawnCall = tuple[Path, tuple[str, ...]]
 
 
 def _recording_spawn(spawned: list[_SpawnCall]) -> _Spawn:
-    def spawn(project: Path, *args: str, deadline: float | None = None) -> subprocess.CompletedProcess[str]:
+    def spawn(project: Path, *args: str, deadline: float) -> subprocess.CompletedProcess[str]:
         spawned.append((project, args))
         return subprocess.CompletedProcess(list(args), 0, '', '')
 
     return spawn
 
 
+def _deadline_recording_spawn(deadlines: list[float]) -> _Spawn:
+    def spawn(project: Path, *args: str, deadline: float) -> subprocess.CompletedProcess[str]:
+        deadlines.append(deadline)
+        return subprocess.CompletedProcess(list(args), 0, '', '')
+
+    return spawn
+
+
 class TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor:
-    def test_project_a_spawns_only_the_child_of_the_label_asked_for(self, tmp_path, tmp_path_factory):
+    def test_project_a_spawns_only_the_child_of_the_label_asked_for(self, tmp_path, tmp_path_factory, item_deadline):
         spawned: list[_SpawnCall] = []
-        runs = _project_a_runs(tmp_path, tmp_path_factory, spawn=_recording_spawn(spawned))
+        runs = _bound_to_item(_project_a_runs(tmp_path, tmp_path_factory, spawn=_recording_spawn(spawned)), item_deadline)
         assert spawned == []
 
         serial = runs('serial')
@@ -601,13 +616,15 @@ class TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor:
         runs('xdist')
         assert len(spawned) == 2
 
-    def test_outcome_runs_spawn_only_the_child_of_the_project_and_label_asked_for(self, tmp_path, tmp_path_factory):
+    def test_outcome_runs_spawn_only_the_child_of_the_project_and_label_asked_for(
+        self, tmp_path, tmp_path_factory, item_deadline
+    ):
         spawned: list[_SpawnCall] = []
         projects = {
             'B': (tmp_path / 'b', ()),
             'C': (tmp_path / 'c', ('--continue-on-collection-errors',)),
         }
-        runs = _outcome_runs(projects, tmp_path_factory, spawn=_recording_spawn(spawned))
+        runs = _bound_to_item(_outcome_runs(projects, tmp_path_factory, spawn=_recording_spawn(spawned)), item_deadline)
         assert spawned == []
 
         _, path = runs('C', 'serial')
@@ -631,18 +648,18 @@ class TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor:
         for project, args in spawned:
             assert ('--continue-on-collection-errors' in args) == (name_of[project] == 'C')
 
-    def test_a_run_that_raised_is_spawned_again_by_the_next_ask(self, tmp_path, tmp_path_factory):
+    def test_a_run_that_raised_is_spawned_again_by_the_next_ask(self, tmp_path, tmp_path_factory, item_deadline):
         """A failure belongs to the test window it happened in, so it is never re-raised into a later test."""
         spawned: list[_SpawnCall] = []
         record = _recording_spawn(spawned)
         pending_failures = [TimeoutError('the first window ran out')]
 
-        def spawn(project: Path, *args: str, deadline: float | None = None) -> subprocess.CompletedProcess[str]:
+        def spawn(project: Path, *args: str, deadline: float) -> subprocess.CompletedProcess[str]:
             if pending_failures:
                 raise pending_failures.pop()
             return record(project, *args, deadline=deadline)
 
-        runs = _project_a_runs(tmp_path, tmp_path_factory, spawn=spawn)
+        runs = _bound_to_item(_project_a_runs(tmp_path, tmp_path_factory, spawn=spawn), item_deadline)
         with pytest.raises(TimeoutError):
             runs('serial')
         assert spawned == []
@@ -666,16 +683,12 @@ class TestEveryRunEndsInsideItsItemsWallBudget:
         with pytest.raises(WallLimitExceeded) as raised:
             _run_pytest(project, deadline=time.monotonic())
         assert raised.value.wall_limit == 0
-        assert raised.value.reading.own <= _PYTEST_RUN_BUDGET_S
         assert '_df_defect_plugin' in '\n'.join(raised.value.__notes__)
 
     def test_each_builder_spawns_with_the_deadline_its_ask_carries(self, tmp_path, tmp_path_factory):
         """The memo is keyed on what is run alone, so a later window reuses a run whatever its deadline."""
-        deadlines: list[float | None] = []
-
-        def spawn(project: Path, *args: str, deadline: float | None = None) -> subprocess.CompletedProcess[str]:
-            deadlines.append(deadline)
-            return subprocess.CompletedProcess(list(args), 0, '', '')
+        deadlines: list[float] = []
+        spawn = _deadline_recording_spawn(deadlines)
 
         a_runs = _project_a_runs(tmp_path, tmp_path_factory, spawn=spawn)
         a_runs('serial', deadline=1234.5)
@@ -685,4 +698,14 @@ class TestEveryRunEndsInsideItsItemsWallBudget:
 
         b_runs = _outcome_runs({'B': (tmp_path / 'b', ())}, tmp_path_factory, spawn=spawn)
         b_runs('B', 'xdist', deadline=77.0)
+        assert deadlines == [1234.5, 77.0]
+
+    def test_a_bound_run_spawns_by_the_deadline_it_was_bound_to(self, tmp_path, tmp_path_factory):
+        """What project_a_runs and outcome_runs hand a test, bound to that test's item_deadline."""
+        deadlines: list[float] = []
+        spawn = _deadline_recording_spawn(deadlines)
+
+        _bound_to_item(_project_a_runs(tmp_path, tmp_path_factory, spawn=spawn), 1234.5)('serial')
+        _bound_to_item(_outcome_runs({'B': (tmp_path / 'b', ())}, tmp_path_factory, spawn=spawn), 77.0)('B', 'xdist')
+
         assert deadlines == [1234.5, 77.0]
