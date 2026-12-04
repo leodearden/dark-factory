@@ -28,8 +28,10 @@ from orchestrator.lane_record_divergence import (
     DivergenceStreak,
     LaneDivergence,
 )
+from orchestrator.park_stop_trip import PARK_STOP_TRIP_SPEC, park_stop_escalation
 from orchestrator.run_store import RunStore
 from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
+from orchestrator.trip_escalation import TripFiling, TripVerdict
 
 
 class TestUpdateEwa:
@@ -1539,6 +1541,23 @@ class TestCountsTowardEwaNumerator:
     ) -> None:
         esc = _escalation_by(digest.EWA_RATE_TRIP_ROLE, level)
         assert digest.counts_toward_ewa_numerator(esc) is False
+
+    @pytest.mark.defect('explore:20261204T182500:1')
+    @pytest.mark.parametrize('filing', [TripFiling.TRIP, TripFiling.STREAK])
+    def test_a_park_stop_trip_record_is_an_observation_not_a_fault(
+        self, filing: TripFiling,
+    ) -> None:
+        record = park_stop_escalation(
+            escalation_id='esc-park-stop-1',
+            verdict=TripVerdict(
+                filing,
+                suppressed_in_window=(3 if filing is TripFiling.STREAK else 0),
+                spec=PARK_STOP_TRIP_SPEC,
+            ),
+            facts={'blocked_in_window': 15, 'window_secs': 3600.0, 'threshold': 15},
+            filing_claimant_run_id=None,
+        )
+        assert digest.counts_toward_ewa_numerator(record) is False
 
 
 # ---------------------------------------------------------------------------
