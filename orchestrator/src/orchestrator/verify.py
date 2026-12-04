@@ -8457,7 +8457,9 @@ async def run_verification(
             slot_taken = time.monotonic()
             slot_wait_secs = slot_taken - slot_requested if slot_gated else None
             started_at = datetime.now(UTC).isoformat()
-            t0 = time.monotonic()
+            # The clock `_run_cmd` enforces this command's timeout on.
+            clock = asyncio.get_running_loop().time
+            t0 = clock()
             # INSIDE the admission slot, beside the clock it belongs to: the
             # recorded load must be the load the command RAN under, not the
             # load while it queued for a slot — which on a busy host is a
@@ -8687,7 +8689,7 @@ async def run_verification(
             # `captures` removes the capture directories, a removal that spawns
             # an `rm -rf` child (orchestrator/tree_removal.py::remove_tree):
             # tests/test_verify_load_stamp.py::TestTheWindowClosesWhenTheCommandDoes::test_the_window_closes_before_the_capture_directories_are_removed.
-            elapsed = time.monotonic() - t0
+            elapsed = clock() - t0
             load_end = _load_sample()
         slot_released = time.monotonic()
         # Mis-resolved interpreter (task 3367 / esc-3359-1): make the condition
