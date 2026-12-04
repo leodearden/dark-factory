@@ -19,12 +19,12 @@ from _merge_lane_fakes import verifies as verifies
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import MergeResult
+from orchestrator.merge_lane import tested_tree
 from orchestrator.merge_lane.contained_entries import (
     contained_entries,
     entries_to_adopt,
     stack_is_current,
 )
-from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
 from orchestrator.merge_lane.types import (
     ChainResult,
     DecidedItem,
@@ -100,9 +100,9 @@ def _real(entry: InflightEntry) -> RealMergeItem:
     return item
 
 
-def _own_members(entry: InflightEntry) -> list[TreeMember]:
+def _own_members(entry: InflightEntry) -> list[tested_tree.TreeMember]:
     item = _real(entry)
-    owner = TreeMember(
+    owner = tested_tree.TreeMember(
         request_id=item.request.request_id,
         task_id=item.request.task_id,
         merge_commit=item.merge_result.merge_commit or '',
@@ -111,7 +111,7 @@ def _own_members(entry: InflightEntry) -> list[TreeMember]:
     )
     links = entry.chain.links if entry.chain is not None else []
     return [owner] + [
-        TreeMember(
+        tested_tree.TreeMember(
             request_id=f'r-{task_id}', task_id=task_id, merge_commit=commit,
             tip=f'tip-{task_id}', own=True,
         )
@@ -119,10 +119,12 @@ def _own_members(entry: InflightEntry) -> list[TreeMember]:
     ]
 
 
-def _tree(entry: InflightEntry, *, built_on: Sequence[TestedTree] = ()) -> TestedTree:
+def _tree(
+    entry: InflightEntry, *, built_on: Sequence[tested_tree.TestedTree] = (),
+) -> tested_tree.TestedTree:
     """The tree production publishes for *entry*: its base resolved by commit."""
     base = _real(entry).base_sha
-    return resolve_tested_tree(
+    return tested_tree.resolve_tested_tree(
         base_commit=base,
         base_on_main=base == _MAIN,
         live_trees=built_on,
@@ -142,6 +144,7 @@ def _ids(entries: Sequence[InflightEntry]) -> list[str]:
     return [entry.item.request.task_id for entry in entries]
 
 
+@pytest.mark.asyncio
 class TestTheStackIsCurrent:
     async def test_main_at_the_root_or_at_a_built_on_member_is_current(
         self, config: OrchestratorConfig,
@@ -176,6 +179,7 @@ class TestTheStackIsCurrent:
         assert not stack_is_current(tree, _MAIN)
 
 
+@pytest.mark.asyncio
 class TestTheContainedRun:
     async def test_a_stack_contains_every_entry_it_was_built_on_oldest_first(
         self, config: OrchestratorConfig,
@@ -253,6 +257,7 @@ class TestTheContainedRun:
         assert contained[1] is b
 
 
+@pytest.mark.asyncio
 class TestWhichContainedEntriesAreAdopted:
     async def test_an_undecided_or_undelivered_red_entry_is_adopted_in_order(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
