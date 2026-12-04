@@ -8389,12 +8389,12 @@ class TestSchedulerPause:
         return scheduler
 
     def test_pause_sets_is_paused_and_reason(self, scheduler: Scheduler):
-        scheduler.pause('parked-threshold', PauseClass.PARK_STOP)
+        scheduler.pause('watcher-crashloop', PauseClass.WATCHER_GUARD)
         assert scheduler.is_paused is True
-        assert scheduler.pause_reason == 'parked-threshold'
+        assert scheduler.pause_reason == 'watcher-crashloop'
 
     def test_resume_clears_pause(self, scheduler: Scheduler):
-        scheduler.pause('parked-threshold', PauseClass.PARK_STOP)
+        scheduler.pause('watcher-crashloop', PauseClass.WATCHER_GUARD)
         scheduler.resume()
         assert scheduler.is_paused is False
         assert scheduler.pause_reason is None
@@ -8479,7 +8479,7 @@ class TestSchedulerPause:
         """get_state_snapshot() reflects the current pause state.
 
         - Fresh scheduler: is_paused=False, pause_reason=None.
-        - After pause('park-stop: test reason'): is_paused=True, pause_reason=='park-stop: test reason'.
+        - After pause('watcher_crashloop: test reason'): is_paused=True, pause_reason=='watcher_crashloop: test reason'.
         - After resume(): is_paused=False, pause_reason=None.
         """
         # Fresh scheduler — not paused.
@@ -8492,8 +8492,8 @@ class TestSchedulerPause:
         )
 
         # After pause — snapshot must reflect the paused state.
-        reason = 'park-stop: 3 tasks parked in 1h'
-        scheduler.pause(reason, PauseClass.PARK_STOP)
+        reason = 'watcher_crashloop: 3 restarts in 1h'
+        scheduler.pause(reason, PauseClass.WATCHER_GUARD)
         snap_paused = scheduler.get_state_snapshot()
         assert snap_paused.is_paused is True, (
             f"Expected is_paused=True after pause; got {snap_paused.is_paused!r}"

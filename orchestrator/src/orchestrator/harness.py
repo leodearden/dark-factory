@@ -19399,9 +19399,9 @@ class Harness:
         blocks startup.
 
         Each class's policy decides through ``_reassert_restored_pause``: a
-        class that may no longer halt, such as a legacy ewa_rate row, is
-        declined and its row cleared, and a NULL or unrecognised stored class
-        reads as operator and re-asserts (PRD open question 3).  The stored
+        class that may no longer halt, such as a legacy ewa_rate or park_stop
+        row, is declined and its row cleared, and a NULL or unrecognised stored
+        class reads as operator and re-asserts (PRD open question 3).  The stored
         ``ewa_value`` is evidence only, reported on the event, never seeded.
         """
         if not self._run_store:

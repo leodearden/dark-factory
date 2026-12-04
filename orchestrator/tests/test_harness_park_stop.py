@@ -94,7 +94,7 @@ class TestHarnessPauseScheduler:
         """Every pause class records the EWA — it is evidence, not a trip flag.
 
         The restore-time decision keys on the pause class, never on the
-        presence of a value.  So a park-stop pause records the EWA too: it is forensic context for the
+        presence of a value.  So a watcher-guard pause records the EWA too: it is forensic context for the
         operator reading the row, and recording it uniformly is what makes the
         evidence-vs-halt split structural to pause_scheduler rather than
         EWA-specific.
@@ -102,7 +102,7 @@ class TestHarnessPauseScheduler:
         harness, mock_run_store, _ = _make_harness_with_mocks(tmp_path)
         harness._ewa_value = 4.2
 
-        await harness.pause_scheduler('park-stop: 5 blocked', PauseClass.PARK_STOP)
+        await harness.pause_scheduler('watcher_crashloop: 5 restarts', PauseClass.WATCHER_GUARD)
 
         mock_run_store.save_scheduler_pause.assert_called_once()
         recorded = mock_run_store.save_scheduler_pause.call_args.kwargs.get('ewa_value')
@@ -297,7 +297,7 @@ class TestHarnessRestartPersistence:
 
     @pytest.mark.asyncio
     async def test_non_ewa_pause_does_not_seed_live_ewa_value(self, tmp_path: Path) -> None:
-        """A park-stop restore keeps the stored EWA as forensics, not live state.
+        """A watcher-guard restore keeps the stored EWA as forensics, not live state.
 
         The stored scalar is pause-time evidence for every class (task 4687);
         seeding it into ``_ewa_value`` would turn a restart into a head start
@@ -306,8 +306,8 @@ class TestHarnessRestartPersistence:
         event payload.
         """
         harness, _, _ = self._seed_and_load(
-            tmp_path, reason='park-stop: 5 blocked', ewa_value=22.0,
-            pause_class=PauseClass.PARK_STOP, threshold=24.6,
+            tmp_path, reason='watcher_crashloop: 5 restarts', ewa_value=22.0,
+            pause_class=PauseClass.WATCHER_GUARD, threshold=24.6,
         )
 
         await harness._load_persisted_scheduler_pause()
@@ -318,9 +318,9 @@ class TestHarnessRestartPersistence:
         )
         # The blind halt restore is unchanged for this pause class.
         assert harness.scheduler.is_paused is True, (
-            'A park-stop halt must still be restored blind'
+            'A watcher-guard halt must still be restored blind'
         )
-        assert harness._restored_pause_reason == 'park-stop: 5 blocked'
+        assert harness._restored_pause_reason == 'watcher_crashloop: 5 restarts'
         # ...and the forensics survive where the operator actually reads them.
         assert harness.event_store is not None, 'The helper wires a real EventStore'
         events = _query_events(harness.event_store, 'scheduler_pause_restored')
@@ -337,7 +337,7 @@ class TestHarnessRestartPersistence:
     async def test_resume_after_non_ewa_restore_leaves_ewa_at_zero(
         self, tmp_path: Path,
     ) -> None:
-        """The end-to-end carryover: a park-stop restore + resume leaves EWA at 0.
+        """The end-to-end carryover: a watcher-guard restore + resume leaves EWA at 0.
 
         ``resume_scheduler`` never touches ``_ewa_value`` (task 4687), so a
         value seeded from a stored row would survive an operator resume as a
@@ -345,8 +345,8 @@ class TestHarnessRestartPersistence:
         to never seed it.
         """
         harness, _, _ = self._seed_and_load(
-            tmp_path, reason='park-stop: 5 blocked', ewa_value=22.0,
-            pause_class=PauseClass.PARK_STOP, threshold=24.6,
+            tmp_path, reason='watcher_crashloop: 5 restarts', ewa_value=22.0,
+            pause_class=PauseClass.WATCHER_GUARD, threshold=24.6,
         )
 
         await harness._load_persisted_scheduler_pause()
@@ -370,8 +370,8 @@ class TestHarnessRestartPersistence:
         on every restart.
         """
         harness, seeder, _ = self._seed_and_load(
-            tmp_path, reason='park-stop: 5 blocked', ewa_value=None,
-            pause_class=PauseClass.PARK_STOP,
+            tmp_path, reason='watcher_crashloop: 5 restarts', ewa_value=None,
+            pause_class=PauseClass.WATCHER_GUARD,
         )
         harness.scheduler = Scheduler(
             harness.config, pause_policy_lookup=_refusing_every_halt,
@@ -390,7 +390,7 @@ class TestHarnessRestartPersistence:
         [event] = _query_events(harness.event_store, 'scheduler_pause_restored')
         payload = json.loads(event['data'])
         assert payload['reasserted'] is False
-        assert payload['pause_class'] == 'park_stop'
+        assert payload['pause_class'] == 'watcher_guard'
         assert 'may not halt' in payload['disposition']
 
     @pytest.mark.asyncio
@@ -407,10 +407,10 @@ class TestHarnessRestartPersistence:
         seeder = RunStore(db_path)
         seeder.save_scheduler_pause(
             project_id='dark_factory',
-            reason='pre-restart park-stop',
+            reason='pre-restart watcher guard',
             pause_at_iso='2026-05-13T22:00:00+00:00',
             set_by_run_id='prior-run-id',
-            pause_class=PauseClass.PARK_STOP,
+            pause_class=PauseClass.WATCHER_GUARD,
         )
 
         # Build a fresh Harness (without calling run()) and inject the real RunStore.
@@ -426,10 +426,10 @@ class TestHarnessRestartPersistence:
         assert harness.scheduler.is_paused is True, (
             'Scheduler must be paused after loading persisted pause state'
         )
-        assert harness.scheduler.pause_reason == 'pre-restart park-stop', (
-            f'Expected pause_reason "pre-restart park-stop"; got {harness.scheduler.pause_reason!r}'
+        assert harness.scheduler.pause_reason == 'pre-restart watcher guard', (
+            f'Expected pause_reason "pre-restart watcher guard"; got {harness.scheduler.pause_reason!r}'
         )
-        assert harness.scheduler.pause_class is PauseClass.PARK_STOP
+        assert harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
 
         # Assert the persisted row was NOT re-written on restart: re-load from
         # disk and check every field still matches the seed values.  This is
@@ -438,12 +438,12 @@ class TestHarnessRestartPersistence:
         reloaded = RunStore(db_path).load_scheduler_pause('dark_factory')
         assert reloaded is not None, 'Seed row must still exist after load'
         assert reloaded == {
-            'reason': 'pre-restart park-stop',
+            'reason': 'pre-restart watcher guard',
             'pause_at': '2026-05-13T22:00:00+00:00',
             'set_by_run_id': 'prior-run-id',
             # Task 4559: the seed above omits ewa_value, so it reads back NULL.
             'ewa_value': None,
-            'pause_class': PauseClass.PARK_STOP,
+            'pause_class': PauseClass.WATCHER_GUARD,
             'hold_owner': None,
             'expires_at': None,
         }, (
@@ -468,10 +468,10 @@ class TestHarnessRestartPersistence:
         seeder = RunStore(db_path)
         seeder.save_scheduler_pause(
             project_id='dark_factory',
-            reason='pre-restart park-stop',
+            reason='pre-restart watcher guard',
             pause_at_iso='2026-05-13T22:00:00+00:00',
             set_by_run_id='prior-run-007',
-            pause_class=PauseClass.PARK_STOP,
+            pause_class=PauseClass.WATCHER_GUARD,
         )
 
         # Build a Harness with a real EventStore so we can query emitted events.
@@ -495,8 +495,8 @@ class TestHarnessRestartPersistence:
         )
         import json
         data = json.loads(rows[0]['data'])
-        assert data['reason'] == 'pre-restart park-stop', (
-            f'Expected reason "pre-restart park-stop"; got {data["reason"]!r}'
+        assert data['reason'] == 'pre-restart watcher guard', (
+            f'Expected reason "pre-restart watcher guard"; got {data["reason"]!r}'
         )
         assert data['pause_at'] == '2026-05-13T22:00:00+00:00', (
             f'Expected pause_at to match; got {data["pause_at"]!r}'
@@ -504,7 +504,7 @@ class TestHarnessRestartPersistence:
         assert data['restored_from_run_id'] == 'prior-run-007', (
             f'Expected restored_from_run_id "prior-run-007"; got {data["restored_from_run_id"]!r}'
         )
-        assert data['pause_class'] == 'park_stop'
+        assert data['pause_class'] == 'watcher_guard'
 
     @pytest.mark.asyncio
     async def test_legacy_null_class_row_reasserts_as_operator(self, tmp_path: Path) -> None:
@@ -573,8 +573,8 @@ class TestSchedulerPauseEscalation:
         harness._escalation_queue = queue
 
         await harness.pause_scheduler(
-            'park-stop: 15 tasks transitioned to blocked within 1.0h (threshold=15)',
-            PauseClass.PARK_STOP,
+            'watcher_crashloop: 5 restarts in 1h',
+            PauseClass.WATCHER_GUARD,
         )
 
         sentinel = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
@@ -622,10 +622,10 @@ class TestSchedulerPauseEscalation:
         seeder = RunStore(db_dir / 'runs.db')
         seeder.save_scheduler_pause(
             project_id='dark_factory',
-            reason='park-stop: 15 tasks transitioned to blocked within 1.0h (threshold=15)',
+            reason='watcher_crashloop: 5 restarts in 1h',
             pause_at_iso='2026-05-27T09:00:00+00:00',
             set_by_run_id='prior-run-xyz',
-            pause_class=PauseClass.PARK_STOP,
+            pause_class=PauseClass.WATCHER_GUARD,
         )
 
         harness, _, _ = _make_harness_with_mocks(tmp_path)
@@ -652,10 +652,10 @@ class TestSchedulerPauseEscalation:
         seeder = RunStore(db_dir / 'runs.db')
         seeder.save_scheduler_pause(
             project_id='dark_factory',
-            reason='park-stop: prior',
+            reason='watcher_crashloop: prior',
             pause_at_iso='2026-05-27T09:00:00+00:00',
             set_by_run_id='prior-run-xyz',
-            pause_class=PauseClass.PARK_STOP,
+            pause_class=PauseClass.WATCHER_GUARD,
         )
 
         harness, _, _ = _make_harness_with_mocks(tmp_path)

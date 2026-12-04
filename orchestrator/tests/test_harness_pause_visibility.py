@@ -412,7 +412,7 @@ class TestPauseEndedByRestart:
         restarted = await _restart_second_process(digest_rig, cost_store)
         assert restarted.harness.scheduler.is_paused is False
         await restarted.harness.pause_scheduler(
-            'park_stop_trip: later', PauseClass.PARK_STOP, file_escalation=False,
+            'watcher_crashloop: later', PauseClass.WATCHER_GUARD, file_escalation=False,
         )
         section = _paused_waiting(await _write_digest(restarted))
 
@@ -423,7 +423,7 @@ class TestPauseEndedByRestart:
         self, digest_rig: _DigestRig, cost_store: CostStore,
     ) -> None:
         await _pause_and_repend_in_first_process(
-            digest_rig, 'park_stop_trip: test', PauseClass.PARK_STOP,
+            digest_rig, 'watcher_crashloop: test', PauseClass.WATCHER_GUARD,
         )
 
         restarted = await _restart_second_process(digest_rig, cost_store)

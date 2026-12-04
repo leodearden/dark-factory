@@ -81,12 +81,12 @@ _EWA_RATE = PausePolicy(
 )
 _PARK_STOP = PausePolicy(
     pause_class=PauseClass.PARK_STOP,
-    may_halt=True,
+    may_halt=False,
     predicate_retestable=Retestability.NO,
-    persisted=True,
-    rehydration=Rehydration.REASSERT,
-    live_recovery=LiveRecovery.NEVER,
-    bound=Bound.UNBOUNDED,
+    persisted=False,
+    rehydration=Rehydration.NOT_APPLICABLE,
+    live_recovery=LiveRecovery.NOT_APPLICABLE,
+    bound=Bound.NOT_APPLICABLE,
 )
 _COST_CEILING = PausePolicy(
     pause_class=PauseClass.COST_CEILING,
