@@ -7,7 +7,8 @@ ambiguous stamp reads as not current, so the record is re-examined.
 
 Two readers apply this one rule: skills/escalation-watcher-auto/SKILL.md
 "Triage-ack freshness contract" (drain step 5) and
-orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1.
+escalation/src/escalation/actionable_l1.py::actionable_l1s, which the
+watcher launch check and the ``--level 1`` wait both call.
 escalation/src/escalation/authority.py::CLAIM_TTL is this same window
 (plans/decision-stream-prd.md §3 decision 4), so executor claims expire with it.
 """
