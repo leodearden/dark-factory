@@ -47,7 +47,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 import pytest
-from _git_fixtures import RepoSeed, seed_repo
+from _git_fixtures import RepoSeed, copy_repo, seed_repo
 from _markup_helpers import (
     INVOKE_CLOSER,
     closer,
@@ -395,7 +395,7 @@ def _observed_plan_keys(root) -> dict[str | None, set[str]]:
 
 
 def _alternate_writer_changed_the_cell(
-    root, collection: str | None, field: str, tool_name: str
+    seeded_root: Path, root, collection: str | None, field: str, tool_name: str
 ) -> tuple[bool, Mapping[str, object] | None]:
     """(changed, refusal) for calling *tool_name* on a plan seeded through the
     real writers, addressed at the (*collection*, *field*) cell.
@@ -428,10 +428,13 @@ def _alternate_writer_changed_the_cell(
     without ever taking a ``description`` argument at all. Proving the write
     behaviourally is the invariant the signature proxy was standing in for.
 
-    Seeds via :func:`_seed_plan_through_real_writers` (same five real writers
-    as :func:`_observed_plan_keys`), snapshots the addressed cell, invokes
-    *tool_name* with arguments synthesized from ITS OWN live signature — never
-    a hardcoded call. A parameter name this synthesis does not recognise
+    Runs on a COPY, at *root*, of *seeded_root* — a root
+    :func:`_seed_plan_through_real_writers` already seeded (same five real
+    writers as :func:`_observed_plan_keys`) — so every probe starts from the
+    same pristine real-writer plan; the seeding's durable, fsync'd writes are
+    invariant across probes, so a sweep pays them once rather than per probe.
+    It snapshots the addressed cell, then invokes *tool_name* with arguments
+    synthesized from ITS OWN live signature — never a hardcoded call. A parameter name this synthesis does not recognise
     raises loudly rather than being silently left unset, so a probe can never
     pass by having quietly called the alternate with a hole in its arguments.
 
@@ -444,7 +447,8 @@ def _alternate_writer_changed_the_cell(
     on-branch guard (``orchestrator/mcp/branch_probes.py::sha_exists_on_branch``)
     passes for real.
     """
-    artifacts = _seed_plan_through_real_writers(root)
+    copy_repo(seeded_root, root)
+    artifacts = TaskArtifacts(root)
 
     seeded_id = None
     address_by_index = False
@@ -569,10 +573,13 @@ def _undeclared_alternates(
     # Derived ONCE, not once per row: the module walk (a `vars(plan_tools)`
     # scan plus an `inspect.getsource`/`ast.parse` per artifacts-first private
     # function) cannot change while this loop runs, and paying it per row made
-    # its cost grow as rows x plan-tools surface. Deliberately hoisted rather
-    # than `lru_cache`d — the completeness tests monkeypatch new writers onto
-    # the module BETWEEN calls, and a cache would hide them.
+    # its cost grow as rows x plan-tools surface; likewise the seeded root,
+    # whose fsync'd real-writer plan every probe copies rather than re-seeds.
+    # Deliberately hoisted rather than `lru_cache`d — the completeness tests
+    # monkeypatch new writers onto the module BETWEEN calls, and a cache would
+    # hide them.
     candidates = _plan_writing_tool_names(registered)
+    seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
     undeclared: set[tuple[str, str | None, str]] = set()
     for record in plan_tools._REPAIRABLE_PLAN_FIELDS:
         owner = _COLLECTION_SCHEMA_TOOL_NAME[record.collection]
@@ -581,7 +588,7 @@ def _undeclared_alternates(
                 continue  # already reported as `tool`, not an "alternate"
             root = tmp_path / f'{record.collection}-{record.field}-{tool_name}'
             changed, _refusal = _alternate_writer_changed_the_cell(
-                root, record.collection, record.field, tool_name
+                seeded_root, root, record.collection, record.field, tool_name
             )
             if not changed:
                 continue
@@ -750,6 +757,7 @@ class TestRepairableFieldTable:
         AND one that names a real entry point that simply does not write the
         field (which the signature proxy could not).
         """
+        seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
         for record in plan_tools._REPAIRABLE_PLAN_FIELDS:
             assert isinstance(record.also_written_by, tuple)
             owner = _COLLECTION_SCHEMA_TOOL_NAME[record.collection]
@@ -761,7 +769,7 @@ class TestRepairableFieldTable:
                 )
                 root = tmp_path / f'{record.collection}-{record.field}-{name}'
                 changed, refusal = _alternate_writer_changed_the_cell(
-                    root, record.collection, record.field, name
+                    seeded_root, root, record.collection, record.field, name
                 )
                 assert changed, (
                     f'{name!r} refused the probe call: {refusal!r} — the probe '
@@ -845,9 +853,11 @@ class TestRepairableFieldTable:
         first (the probe below), THEN assert the declaration — half (c) is the
         invariant; the table is only a restatement of it.
         """
+        seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
         for collection in ('steps', 'prerequisites'):
             changed, refusal = _alternate_writer_changed_the_cell(
-                tmp_path / collection, collection, 'description', 'mark_step_committed'
+                seeded_root, tmp_path / collection, collection, 'description',
+                'mark_step_committed',
             )
             assert changed, (
                 f'mark_step_committed refused the probe call: {refusal!r} — the '
@@ -1122,9 +1132,10 @@ class TestRepairableFieldTable:
             plan_tools, '_tuple_returning_writer', _tuple_returning_writer, raising=False
         )
 
+        seeded_root = _seed_plan_through_real_writers(tmp_path / 'seeded').worktree
         with pytest.raises(AssertionError) as exc_info:
             _alternate_writer_changed_the_cell(
-                tmp_path, 'steps', 'description', 'tuple_returning_writer'
+                seeded_root, tmp_path / 'probe', 'steps', 'description', 'tuple_returning_writer'
             )
         assert 'tuple_returning_writer' in str(exc_info.value)
 
@@ -1183,6 +1194,40 @@ class TestRepairableFieldTable:
         message = str(exc_info.value)
         assert 'probe_flavoured' in message
         assert 'flavour' in message
+
+    def test_a_sweep_seeds_through_the_real_writers_once_not_per_probe(
+        self, tmp_path, monkeypatch,
+    ):
+        seedings: list[Path] = []
+        real_init = TaskArtifacts.init
+
+        def counting_init(self, *args, **kwargs):
+            seedings.append(self.worktree)
+            return real_init(self, *args, **kwargs)
+
+        monkeypatch.setattr(TaskArtifacts, 'init', counting_init)
+
+        _undeclared_alternates(
+            tmp_path, registered=frozenset({'replace_plan_step', 'update_plan_metadata'}),
+        )
+
+        assert len(seedings) == 1, (
+            f'the sweep seeded through the real writers {len(seedings)} times '
+            f'({[root.name for root in seedings]}); it must seed once and probe '
+            "copies, since every extra seeding re-pays seven fsync'd artifact "
+            'writes per probe'
+        )
+
+    def test_a_probe_works_on_a_copy_and_leaves_the_seed_untouched(self, tmp_path):
+        seeded_artifacts = _seed_plan_through_real_writers(tmp_path / 'seeded')
+        seeded_plan = seeded_artifacts.artifact_path('plan.json').read_bytes()
+
+        for probe_root in (tmp_path / 'probe-1', tmp_path / 'probe-2'):
+            assert _alternate_writer_changed_the_cell(
+                seeded_artifacts.worktree, probe_root, 'steps', 'description', 'replace_plan_step',
+            ) == (True, None)
+
+        assert seeded_artifacts.artifact_path('plan.json').read_bytes() == seeded_plan
 
 
 # ---------------------------------------------------------------------------
