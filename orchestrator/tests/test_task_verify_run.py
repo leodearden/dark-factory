@@ -33,6 +33,7 @@ from orchestrator.verify_cache.modes import CacheMode
 from orchestrator.verify_cache.registry import registry_db_path
 from orchestrator.verify_evidence import UnitOutcome, module_leg_name
 from orchestrator.verify_runner import result_to_dict
+from orchestrator.verify_spec_shared import VerifyCommand
 
 
 class TestPrepareTaskVerifyWorktree:
@@ -108,15 +109,23 @@ async def test_a_runners_task_verify_consults_no_registry(tmp_path: Path) -> Non
 
 
 _FAST_TEST = 'def test_fast() -> None:\n    pass\n'
-_HUNG_TEST = (
-    'import time\n\nimport pytest\n\n\n'
-    '@pytest.mark.timeout(1)\ndef test_hung() -> None:\n    time.sleep(5)\n'
+# Fails exactly as pytest-timeout fails a test, so junitxml records a timed-out
+# row with no wall-clock wait and whatever the child's timeout method.
+_TIMED_OUT_TEST = (
+    'import pytest\nimport pytest_timeout\n\n\n'
+    'def test_timed_out() -> None:\n    pytest.fail(pytest_timeout.PYTEST_FAILURE_MESSAGE % 1.0)\n'
 )
 
 
-def _commit_task_file(repo: Path, text: str) -> str:
-    """Commit the spec's task file holding *text* onto the checked-out branch; return the new tip."""
-    (repo / VERIFY_TASK_FILE).write_text(text, encoding='utf-8')
+def _module_test_file(module: str) -> str:
+    """The test file ``seed_task_branch_repo`` seeds in *module*."""
+    return f'{module}/test_x.py'
+
+
+def _commit_task_file(repo: Path, text: str, *, modules: tuple[str, ...] = (VERIFY_MODULE,)) -> str:
+    """Commit each of *modules*' test file holding *text* onto the checked-out branch; return the new tip."""
+    for module in modules:
+        (repo / _module_test_file(module)).write_text(text, encoding='utf-8')
     for args in (('add', '-A'), ('commit', '-q', '-m', 'a pytest module')):
         subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True)
     return subprocess.run(
@@ -124,10 +133,12 @@ def _commit_task_file(repo: Path, text: str) -> str:
     ).stdout.strip()
 
 
-def _real_pytest_spec(head_sha: str):
-    """The seeded module's spec running the structured command ``pytest`` on this interpreter's pytest."""
+def _real_pytest_spec(head_sha: str, *, modules: tuple[str, ...] = (VERIFY_MODULE,)):
+    """The spec running the structured command ``pytest``, on this interpreter's pytest, in each of the seeded *modules*."""
     return dataclasses.replace(
         task_verify_spec(head_sha, 'pytest'),
+        verify_commands=tuple(VerifyCommand(module, test_command='pytest') for module in modules),
+        task_files=tuple(_module_test_file(module) for module in modules),
         verify_env={'PATH': f'{Path(sys.executable).parent}{os.pathsep}{os.environ["PATH"]}'},
     )
 
@@ -139,7 +150,7 @@ async def test_a_runners_task_verify_ships_its_test_legs_timings(
 ) -> None:
     monkeypatch.delenv('PYTHONPATH', raising=False)
     repo, _base, _tip = seed_task_branch_repo(tmp_path)
-    head_sha = _commit_task_file(repo, _FAST_TEST + '\n\n' + _HUNG_TEST)
+    head_sha = _commit_task_file(repo, _FAST_TEST + '\n\n' + _TIMED_OUT_TEST)
     config = OrchestratorConfig(project_root=repo, verify_cold_preprovision_command='')
     git_ops = GitOps(config.git, repo)
     wt = await git_ops.create_ephemeral_verify_worktree(head_sha)
@@ -152,7 +163,7 @@ async def test_a_runners_task_verify_ships_its_test_legs_timings(
         assert isinstance(leg, LegCaseTimings)
         assert (leg.module_prefix, leg.segment_label) == (VERIFY_MODULE, None)
         assert [(case.classname, case.name, case.outcome) for case in leg.table.cases] == [
-            (VERIFY_TASK_FILE.removesuffix('.py').replace('/', '.'), 'test_hung', CaseOutcome.TIMED_OUT),
+            (VERIFY_TASK_FILE.removesuffix('.py').replace('/', '.'), 'test_timed_out', CaseOutcome.TIMED_OUT),
         ]
         assert leg.table.rows_below_floor == 1
         assert 'junit_reports' not in result_to_dict(result)
@@ -187,5 +198,30 @@ async def test_a_runners_green_task_verify_reports_its_test_legs_junit_count(
         )
         assert test_unit.admission is not None
         assert test_unit.admission.admitted, test_unit.admission.reason
+    finally:
+        await git_ops.cleanup_merge_worktree(wt)
+
+
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+@pytest.mark.asyncio
+async def test_a_runners_task_verify_over_two_modules_ships_each_modules_timings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv('PYTHONPATH', raising=False)
+    modules = (VERIFY_MODULE, 'lib')
+    repo, _base, _tip = seed_task_branch_repo(tmp_path, modules=modules)
+    head_sha = _commit_task_file(repo, _FAST_TEST + '\n\n' + _TIMED_OUT_TEST, modules=modules)
+    config = OrchestratorConfig(project_root=repo, verify_cold_preprovision_command='')
+    git_ops = GitOps(config.git, repo)
+    wt = await git_ops.create_ephemeral_verify_worktree(head_sha)
+    try:
+        result = await run_task_verify_on_worktree(wt, config, _real_pytest_spec(head_sha, modules=modules))
+
+        assert sorted(report.module_prefix for report in result.junit_reports) == sorted(modules)
+        assert result.case_timings is not None, result.test_output
+        assert sorted(
+            (leg.module_prefix, [(case.name, case.outcome) for case in leg.table.cases])
+            for leg in result.case_timings
+        ) == sorted((module, [('test_timed_out', CaseOutcome.TIMED_OUT)]) for module in modules)
     finally:
         await git_ops.cleanup_merge_worktree(wt)
