@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     # nothing at import time.
     from orchestrator.artifacts import TaskArtifacts
     from orchestrator.config import ModelsConfig
+    from orchestrator.review_outcome import ReviewRoundCounts
     from orchestrator.routing import DispatchedRoute
     from orchestrator.workflow import FailedInvocation
 
@@ -112,6 +113,13 @@ class DispatchRecord(TypedDict):
     rejected: list[str]
 
 
+class ReviewRoundRecord(TypedDict):
+    """The persisted, JSON-safe counts of one decided review round."""
+
+    blocking: int
+    suggestions: int
+
+
 @dataclass
 class EvalMetrics:
     """Metrics collected from a single eval run."""
@@ -188,6 +196,12 @@ class EvalMetrics:
     # Quality signals
     review_blocking_issues: int = 0
     review_suggestions: int = 0
+    # One entry per decided review round, in order, and the implementer amendment
+    # passes, suggestion- or blocker-driven. None means not recorded: a cell before
+    # task 9921, an architect cell, or a collection that raised. The two counts
+    # above stay final-round.
+    review_rounds: list[ReviewRoundRecord] | None = None
+    amendment_rounds: int | None = None
     lines_changed: int = 0
     files_changed: int = 0
 
@@ -415,6 +429,13 @@ def dispatched_models(
         if record not in records:
             records.append(record)
     return by_role
+
+
+def review_round_records(rounds: Iterable[ReviewRoundCounts]) -> list[ReviewRoundRecord]:
+    """The persisted form of each decided review round's counts, in order."""
+    return [
+        ReviewRoundRecord(blocking=r.blocking, suggestions=r.suggestions) for r in rounds
+    ]
 
 
 def off_pin_roles(dispatched: Mapping[str, list[DispatchRecord]] | None) -> list[str] | None:

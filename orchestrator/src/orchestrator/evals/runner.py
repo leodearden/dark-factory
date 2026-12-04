@@ -91,6 +91,7 @@ from .metrics import (
     off_pin_roles,
     reached_done,
     resolve_cost_usd,
+    review_round_records,
     workflow_taint_stamps,
 )
 from .profile import apply_eval_profile
@@ -932,6 +933,8 @@ async def collect_metrics(
         cache_create_tokens=wf_metrics.total_cache_create_tokens,
         review_blocking_issues=blocking_issues,
         review_suggestions=suggestions,
+        review_rounds=review_round_records(wf_metrics.review_rounds),
+        amendment_rounds=wf_metrics.amendment_rounds,
         lines_changed=lines_changed,
         files_changed=files_changed,
         tokens_per_second=round(tps, 2),
