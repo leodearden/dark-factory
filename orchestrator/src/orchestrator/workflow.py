@@ -8312,9 +8312,10 @@ class TaskWorkflow:
         **Attribution** (task 4704): reachability
         proves only that the commit EXISTS on main, so the report is
         corroborated against the task's own declared ``metadata.files`` /
-        ``delivered_checks`` and the commit's effect must survive at main
-        (``validate_reported_landing``); the report's prose is never
-        attribution. A review-suggestion follow-up may also be attributed a
+        ``delivered_checks``, and the attributed commit is judged by the
+        patch-id landing check (a non-empty change still in main's history,
+        task 11477; ``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_reported_landing``);
+        the report's prose is never attribution. A review-suggestion follow-up may also be attributed a
         commit its spawning task's landing merge brought into main.
         **Capability** (task 3057, seam 5 of eleven): when the
         task declares ``metadata.delivered_checks`` those are re-checked

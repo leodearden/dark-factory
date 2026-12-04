@@ -127,8 +127,9 @@ fallback accepts), and everything else about its public surface is unchanged.
 :func:`validate_reported_landing` (task 4704) is a third mode,
 :attr:`LandingMethod.reported_claim`, for a commit an agent REPORTS as the
 task's work: it corroborates the report against the task's declared files or
-checks, then shares CANDIDATE mode's effect-present step rather than copying
-it.
+checks, then judges the attributed commit by the patch-id contract
+(:func:`_patch_id_commit_verdict`, task 11477), reusing
+:func:`branch_work_landed`'s no-op guard and containment arms.
 
 **Two modes**, selected by whether ``candidate_sha`` is given:
 
@@ -435,8 +436,9 @@ class LandingReason(enum.StrEnum):
     would build an identical runtime vocabulary and silently fail the gate.
 
     ONE vocabulary, not two.  The first six members are the PRD Contract's
-    closed set, emitted by :func:`branch_work_landed` (and ``no_attribution``
-    / ``git_error`` also by :func:`validate_reported_landing`).  The last three
+    closed set, emitted by :func:`branch_work_landed`;
+    :func:`validate_reported_landing` emits ``landed`` / ``no_op_landing`` /
+    ``not_landed`` / ``no_attribution`` / ``git_error``.  The last three
     are the PRE-CONTRACT spelling :func:`validate_landing_evidence` still
     emits, kept
     here rather than in a separate legacy enum because a second vocabulary
@@ -511,7 +513,9 @@ class LandingMethod(enum.StrEnum):
     #: anchor is the tip's patch-id twin there (task 4862).
     content_equivalence = 'content_equivalence'
     #: :func:`validate_reported_landing` — an agent-REPORTED commit
-    #: corroborated against the task's own declared files or checks.
+    #: corroborated against the task's own declared files or checks, then
+    #: given a no-op guard on its own change and containment on main, which
+    #: do not decay.
     reported_claim = 'reported_claim'
     #: No attribution path ran: the verdict was hand-constructed rather than
     #: produced by this module (the shape several gate-wiring test files
@@ -2594,12 +2598,18 @@ _REASON_EXPLANATIONS: dict[str, str] = {
         'branch). The merge is genuine; the deliverable is not. Stamping '
         'this done would record a task as delivered when nothing shipped '
         '(the task-1175 shape), so it is rejected on purpose. Check whether '
-        'the work was backed out mid-branch or landed on a different branch.'
+        'the work was backed out mid-branch or landed on a different branch. '
+        'For an agent-reported commit (method reported_claim) the reported '
+        "commit's own change relative to its first parent is empty: it "
+        "carries none of the task's work, so check whether another commit "
+        'did.'
     ),
     'not_landed': (
         "The branch's commits are genuinely absent from main: no commit on "
         'main carries an equivalent patch. This is the ordinary negative — '
-        'the task has not landed and should be dispatched normally.'
+        'the task has not landed and should be dispatched normally. For an '
+        'agent-reported commit (method reported_claim) the reported commit '
+        "is not in main's history, and the task is held, not dispatched."
     ),
     'no_attribution': (
         'No main-reachable commit could be attributed to THIS task. For a '
@@ -2712,8 +2722,10 @@ _METHOD_EXPLANATIONS: dict[str, str] = {
         'metadata.files entry; with no files declared, the commit must '
         'have made a declared delivered_check true; a review-suggestion '
         'follow-up declaring no files may instead name a commit its parent '
-        "task's own landing merge brought into main), then given the same "
-        'effect-present guard as CANDIDATE mode.'
+        "task's own landing merge brought into main), then given a no-op "
+        'guard on its own change (relative to its first parent) and a '
+        "containment check on main's history. Both are NON-DECAYING: later "
+        'commits rewriting or reverting its lines do not refuse it.'
     ),
     'unspecified': (
         'No attribution path ran: this verdict was hand-constructed rather '
@@ -3064,11 +3076,11 @@ def _render_delivered_checks_differential(
 
     outcome = verdict.probe.get('delivered_checks_outcome')
     if outcome is None:
-        # Checks were supplied but the differential never ran — the survival
-        # check accepted, so there was nothing to rescue.
+        # Checks were supplied but the differential never ran: no survival
+        # rejection existed for it to rescue.
         return (
-            'delivered-checks differential: not consulted (the effect check '
-            'did not reject).\n\n'
+            'delivered-checks differential: not consulted (no survival '
+            'rejection for it to rescue).\n\n'
         )
     if outcome == DifferentialOutcome.disabled:
         return (

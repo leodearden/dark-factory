@@ -985,6 +985,7 @@ def _arm_parent_landing(f: _Fixture, *, introduced: bool) -> AsyncMock:
     """Main carries task/5494's landing merge; it brought the reported commit in iff *introduced*."""
     answers = {
         (_AD_COMMIT, _AD_MAIN_SHA): True,
+        (_AD_COMMIT, 'main'): True,
         (_AD_COMMIT, _PARENT_MERGE): True,
         (_AD_COMMIT, f'{_PARENT_MERGE}^1'): not introduced,
     }
