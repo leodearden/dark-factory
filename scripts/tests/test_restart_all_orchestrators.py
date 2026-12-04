@@ -2711,16 +2711,19 @@ def _assert_each_units_cap_counts_from_its_own_request(tmp_path, *, spawn_latenc
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
         tmp_path,
         {
-            UNIT_R: _hb_drain([_verifying_entry(deadline_in=3600)]),
-            UNIT_S: _hb_drain([_verifying_entry(deadline_in=3600)]),
+            UNIT_R: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
+            UNIT_S: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
             UNIT_SELF: _hb_drain([]),
         },
     )
+    _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
     if spawn_latency_secs is not None:
         _install_spawn_latency(bin_dir, spawn_latency_secs)
     env["ORCH_DRAIN_VERIFY_MAX_WAIT_SECS"] = str(cap_secs)
 
-    result = _run_script(bin_dir, state_path, fleet_dir, "--drain", env=env, timeout=30)
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+    )
 
     polls = read_drain_poll_trace(trace_path)
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
@@ -2730,19 +2733,27 @@ def _assert_each_units_cap_counts_from_its_own_request(tmp_path, *, spawn_latenc
             f"force-restarting {unit}: drain verify-wait cap of {cap_secs}s exceeded"
             in result.stdout
         ), context
-        assert polls.count(("verifying", unit)) >= 2, (
-            f"{unit} must be polled again after its first verifying read: its "
-            f"cap starts at its own request. One poll means the clock was "
-            f"already spent when the sweep reached it. {context}"
-        )
-    assert polls[-1] == ("idle", UNIT_SELF), context
+    assert polls == (
+        [("verifying", UNIT_R)] * (cap_secs + 1)
+        + [("verifying", UNIT_S)] * (cap_secs + 1)
+        + [("idle", UNIT_SELF)]
+    ), (
+        f"each unit must be polled once per virtual second of its own {cap_secs}s cap and "
+        f"once more when that cap is spent: fewer polls for {UNIT_S} mean its cap's clock "
+        f"was already running before its request. {context}"
+    )
+    assert "sweep-wide drain verify-wait ceiling" not in result.stdout, (
+        f"the per-unit cap, not the sweep-wide ceiling, must restart the units. {context}"
+    )
     return len(_load_state(state_path)["calls"]) + len(polls)
 
 
 def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
     """Two units whose verifies never end: each is force-restarted by the cap,
     and the second gets the cap's full wait from ITS request rather than
-    whatever is left of a sweep-wide clock the first unit already used up."""
+    whatever is left of a sweep-wide clock the first unit already used up.
+    Runs on the script's virtual clock (script_virtual_clock), so each poll is one
+    second of the cap."""
     _assert_each_units_cap_counts_from_its_own_request(tmp_path)
 
 
