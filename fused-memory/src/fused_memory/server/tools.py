@@ -207,6 +207,7 @@ from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorizat
 from fused_memory.server.near_duplicate_guard import (
     build_near_duplicate_block,
     build_topic_cluster_block,
+    cosine_of,
     find_matching_topic_cluster,
     find_near_duplicate_memory,
     resolve_near_dup_guard_enabled,
@@ -215,6 +216,7 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_topic_cluster_autoseed_enabled,
     resolve_topic_guard_clusters,
 )
+from fused_memory.server.rejected_write_recording import record_rejected_write
 from fused_memory.server.resolve_prefix_route import (
     register_resolve_prefix_route,
     resolver_unavailable_body,
@@ -281,6 +283,7 @@ from fused_memory.services.read_telemetry import (
     summarize_search_query,
     summarize_search_results,
 )
+from fused_memory.services.rejected_writes import RejectingGate, SubmittedWrite
 from fused_memory.services.supersession_mark import mark_superseded
 from fused_memory.utils.clip_disclosure import truncation_fields
 from fused_memory.utils.mem0_content_keys import payload_without_text
@@ -3856,6 +3859,14 @@ def create_mcp_server(
         # UNCHANGED to a tool that declares `metadata`.
         # The uuid-prefix guard forwards allow_uuid_prefix the same way, so it
         # is stripped here too.
+        submitted = SubmittedWrite(
+            content=content,
+            category=category,
+            metadata=metadata,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+        )
         metadata = strip_markup_override(metadata)
         metadata = strip_uuid_prefix_override(metadata)
         if (
@@ -4051,12 +4062,17 @@ def create_mcp_server(
                 topic_match = find_matching_topic_cluster(content, topic_clusters)
                 if topic_match is not None:
                     matched_cluster, matched_phrases = topic_match
-                    return {
-                        **build_topic_cluster_block(
-                            agent_id, content, matched_cluster, matched_phrases
-                        ),
-                        'category': category,
-                    }
+                    return await record_rejected_write(
+                        write_journal,
+                        submitted,
+                        RejectingGate.TOPIC_CLUSTER,
+                        {
+                            **build_topic_cluster_block(
+                                agent_id, content, matched_cluster, matched_phrases
+                            ),
+                            'category': category,
+                        },
+                    )
         # Cosine near-duplicate search — kept procedural_knowledge-only. Unlike
         # the topic pre-check above (task 3430 widened that one to also cover
         # preferences_and_norms), this path stays scoped to procedural_knowledge:
@@ -4120,8 +4136,15 @@ def create_mcp_server(
                 near_dup_results = []
             near_dup_match = find_near_duplicate_memory(near_dup_results, near_dup_threshold)
             if near_dup_match is not None:
-                return build_near_duplicate_block(
-                    agent_id, content, near_dup_match, near_dup_threshold
+                return await record_rejected_write(
+                    write_journal,
+                    submitted,
+                    RejectingGate.NEAR_DUPLICATE,
+                    build_near_duplicate_block(
+                        agent_id, content, near_dup_match, near_dup_threshold
+                    ),
+                    matched_memory_id=near_dup_match.id,
+                    similarity=cosine_of(near_dup_match),
                 )
         # task 4715: checked after every tool-level reject guard above, so a
         # write they reject pays no authority I/O; for every writer, like
