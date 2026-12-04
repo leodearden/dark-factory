@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 from pathlib import Path
+
+from shared.testing_own_time import run_on_own_time
+
+_IMPORT_PROBE_BUDGET_S = 120.0
 
 
 def test_background_loops_imports_nothing_from_the_composition_root():
@@ -27,11 +30,9 @@ def test_background_loops_imports_nothing_from_the_composition_root():
         'taskmaster=None, recon_journal=None, event_buffer=None, '
         'ticket_store=None, write_journal=None, memory_service=None) == []'
     )
-    result = subprocess.run(
+    result = run_on_own_time(
         [sys.executable, '-c', probe],
-        capture_output=True,
-        text=True,
-        timeout=120,
+        budget=_IMPORT_PROBE_BUDGET_S,
         env={
             **os.environ,
             'PYTHONPATH': f'{tree_under_test_src}{os.pathsep}'
