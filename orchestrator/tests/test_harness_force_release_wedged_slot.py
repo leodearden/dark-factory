@@ -133,7 +133,7 @@ class _Rig:
         deadline = loop.time() + BARRIER
         while not self.harness.is_workflow_active(TID):
             assert loop.time() < deadline, 'the slot never registered'
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0)
 
     async def scan(self, polls: int) -> None:
         for _ in range(polls):
