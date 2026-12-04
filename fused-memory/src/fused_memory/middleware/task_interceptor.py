@@ -1998,15 +1998,15 @@ class TaskInterceptor:
             #
             # 2c. Phantom-done gate: refuse when metadata.files lists paths
             # absent at project_root. Skipped when 2b's resolved provenance
-            # vouches for the work some other way (_provenance_vouches_for_files):
-            # a kind in ``DoneProvenance.COMMIT_REQUIRED_KINDS`` with a verified
+            # vouches for the work some other way
+            # (``DoneProvenance.vouches_for_declared_files``): a verified
             # commit, since the architect's plan can include files that get
             # squashed/refactored away before merge and the ancestor-checked
-            # commit already vouches that the work is on main; or a kind in
-            # ``DoneProvenance.DECLARED_FILES_EXEMPT_KINDS``, whose close cites
-            # a resolved gate escalation rather than delivered files (task
-            # 11685). Defense for non-workflow callers (no provenance / any
-            # other commitless kind) preserves the original gate behaviour.
+            # commit already vouches that the work is on main; or a kind whose
+            # close cites a resolved gate escalation rather than delivered
+            # files (task 11685). Defense for non-workflow callers (no
+            # provenance / any other commitless kind) preserves the original
+            # gate behaviour.
             if status == 'done':
                 validation_err, resolved_provenance = await validate_done_provenance(
                     task_id,
@@ -2063,7 +2063,7 @@ class TaskInterceptor:
                 if _reopen_freshness_err is not None:
                     return _reopen_freshness_err
 
-                if not _provenance_vouches_for_files(resolved_provenance):
+                if not DoneProvenance.vouches_for_declared_files(resolved_provenance):
                     declared = _extract_metadata_files(before)
                     if declared:
                         missing = _missing_files(project_root, declared)
@@ -7284,19 +7284,6 @@ def _extract_metadata_files(task_data: Any) -> list[str]:
             repr(files)[:200],
         )
     return filtered
-
-
-def _provenance_vouches_for_files(resolved_provenance: object) -> bool:
-    """Whether a resolved done provenance stands in for the declared-files check."""
-    if not isinstance(resolved_provenance, dict):
-        return False
-    kind = resolved_provenance.get('kind')
-    if kind in DoneProvenance.DECLARED_FILES_EXEMPT_KINDS:
-        return True
-    return (
-        kind in DoneProvenance.COMMIT_REQUIRED_KINDS
-        and resolved_provenance.get('commit') is not None
-    )
 
 
 def _missing_files(project_root: str, declared: list[str]) -> list[str]:
