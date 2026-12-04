@@ -65,6 +65,7 @@ from fused_memory.backends.task_backend_types import (
     TaskFactsRow,
 )
 from fused_memory.config.schema import CuratorConfig
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import (
     deferral_gate,
     gate_stamp_lifecycle,
@@ -1806,6 +1807,11 @@ class TaskInterceptor:
                     task_metadata=before.get('metadata') if isinstance(before, dict) else None,
                     task_snapshot=before if isinstance(before, dict) else None,
                     dependency_statuses=dependency_statuses,
+                    max_worktree_age_hours=(
+                        self._config.reconciliation.live_workflow_max_worktree_age_hours
+                        if self._config is not None
+                        else DEFAULT_MAX_WORKTREE_AGE_HOURS
+                    ),
                 )
                 if verdict.is_rejection:
                     return verdict.to_error_dict()

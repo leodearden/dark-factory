@@ -170,10 +170,10 @@ POSITIVE evidence: a LIVE (non-prunable) worktree is registered for
 own beyond ``base_branch`` (``git rev-list --count <base_branch>..<branch> >
 0`` — a bare branch's tip is just the base-branch commit, not task work); and
 the branch's newest commit is older than *max_worktree_age_hours* (default:
-168 h / 7 days — unlike *max_commit_age_hours*, this default is ON, since no
-production caller overrides it, so the signal must default on to ever
-resolve without caller wiring). Passing ``None`` or any non-positive value
-disables the check entirely. When ``worktree_stale`` is True AND
+168 h / 7 days, and ON, unlike *max_commit_age_hours*). Every production
+caller passes ``reconciliation.live_workflow_max_worktree_age_hours``, whose
+default this is. Passing ``None`` or any non-positive value disables the
+check entirely. When ``worktree_stale`` is True AND
 ``orchestrator_live`` is False AND the caller has not supplied
 ``corroborated=True``, ``is_live`` is downgraded to False and the result is
 flagged ``indeterminate=True`` — the same semantics as the task-2963 gate
@@ -216,22 +216,18 @@ from shared.task_fields import dependency_ids as task_dependency_ids
 from shared.task_metadata import RoutingState
 from shared.task_statuses import ACTIVE, TaskStatus
 
-from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
+from fused_memory.mcp_tools.scheduler_state import read_scheduler_state_strict
+from fused_memory.services.orchestrator_detector import (
+    is_orchestrator_live_for,
+    orchestrator_started_at,
+)
 
 logger = logging.getLogger(__name__)
 
 # Default age threshold for the recent-commit signal.  A commit newer than this
 # value (relative to ``now``) counts as evidence of an active workflow.
 DEFAULT_MAX_COMMIT_AGE_HOURS: float = 6.0
-
-# Default age threshold for the worktree-staleness signal (task 3947) — 28x
-# the 6 h recent-commit threshold above.  This is the DEFAULT, not merely a
-# suggested value: no production caller overrides it, so it must default ON
-# for a lingering worktree registration to ever resolve into a stale verdict
-# without caller wiring.  ``None`` or any non-positive value disables the
-# staleness check entirely (fail-safe toward live — see
-# `_worktree_age_exceeded`).
-DEFAULT_MAX_WORKTREE_AGE_HOURS: float = 168.0  # 7 days
 
 # Orchestrator branch naming convention: ``task/<id>``.
 DEFAULT_BRANCH_PREFIX: str = 'task/'
@@ -366,8 +362,10 @@ async def detect_live_workflow(
             Defaults to :data:`DEFAULT_MAX_WORKTREE_AGE_HOURS` (168 h / 7
             days, deliberately ON — see the module docstring's "Stale
             worktree registrations" section for the full rationale and
-            fail-safe contract). Pass ``None`` or any non-positive value to
-            disable the check entirely. Independent of *max_commit_age_hours*
+            fail-safe contract). Every production caller passes
+            ``reconciliation.live_workflow_max_worktree_age_hours``. Pass
+            ``None`` or any non-positive value to disable the check
+            entirely. Independent of *max_commit_age_hours*
             — a commit inside that window sets ``recent_commit`` True, which
             the stale-gate computation requires False, so the two windows
             overlapping is harmless.
@@ -445,14 +443,9 @@ async def detect_live_workflow(
             evidence). ``corroborated is None`` (the default) and
             ``corroborated is True`` both leave the gate inert, so the
             detector's behavior is byte-for-byte unchanged for any caller that
-            does not pass this kwarg. The verdict is computed by
-            :func:`corroboration_for_task` and passed in by the three consumers
-            that hold the task dict, which task 2964 made agree with each other:
-            :func:`~fused_memory.reconciliation.live_workflow_section.render_live_workflow_section`
-            (the render-time Live-Workflow Signals section),
-            ``recon_write_policy.check``'s Gate 2 (via its
-            ``_corroboration_verdict`` helper), and ``reconciliation/harness.py``'s
-            integrity-escalation gate over cited tasks. ``corroborated is
+            does not pass this kwarg. Every consumer derives it through
+            :func:`corroboration_verdict` and :meth:`Corroboration.detector_input`
+            (see the "Per-task corroboration" section). ``corroborated is
             True`` also inhibits the stale-worktree downgrade gate (task
             3947, see the module docstring) — a caller-supplied positive
             corroboration is never overridden by branch age alone.
@@ -601,7 +594,7 @@ async def detect_live_workflow(
     # None (default, every existing caller) or True leaves behavior unchanged.
     # recent_commit is exempt: it is genuine per-task work evidence.
     gate_fires = (
-        status == 'in-progress'
+        status == TaskStatus.IN_PROGRESS
         and not recent_commit
         and (worktree_registered or orchestrator_live)
         and corroborated is False
@@ -681,6 +674,11 @@ async def is_workflow_live_for_task(
 #      orchestrator restart).
 #   3. routing.latest.decided_at newer than the orchestrator's start time (a
 #      dispatch predating the last restart cannot have a live workflow).
+#
+# The three consumers (the Live-Workflow Signals renderer, recon_write_policy's
+# Gate 2 and the harness integrity-escalation gate) all assemble the verdict
+# through one path: read_corroboration_inputs, then corroboration_verdict, then
+# Corroboration.detector_input.
 
 
 def has_live_workflow_corroboration(
@@ -726,10 +724,9 @@ def corroboration_for_task(
         (degrades to ``None`` on missing/invalid metadata — never raises);
 
     then delegates to :func:`has_live_workflow_corroboration`. The *scheduler_state*
-    and *orchestrator_started_at* inputs are hoisted once per render by the
-    caller (see
-    ``reconciliation/live_workflow_section.py::render_live_workflow_section``)
-    and threaded through.
+    and *orchestrator_started_at* inputs are read once per call site by
+    :func:`read_corroboration_inputs` and threaded through by
+    :func:`corroboration_verdict`, its one production caller.
 
     Returns True when any signal corroborates a live workflow for *task_id*.
     """
@@ -743,6 +740,128 @@ def corroboration_for_task(
         routing_latest_decided_at=routing_latest_decided_at,
         orchestrator_started_at=orchestrator_started_at,
     )
+
+
+def is_corroboration_gated(status: str | None, task: object) -> bool:
+    return status == TaskStatus.IN_PROGRESS and isinstance(task, Mapping)
+
+
+@dataclass(frozen=True)
+class CorroborationInputs:
+    """The project-wide corroboration inputs; ``complete`` is False when any read raised."""
+
+    scheduler_state: SchedulerStateSnapshot | None
+    orchestrator_started_at: datetime | None
+    complete: bool
+
+    def __post_init__(self) -> None:
+        if self.complete and self.scheduler_state is None:
+            raise ValueError(
+                f'complete={self.complete} with scheduler_state={self.scheduler_state}: '
+                'a complete read carries a snapshot, since None reads as no holder or park'
+            )
+
+
+def read_corroboration_inputs(project_root: str | Path) -> CorroborationInputs:
+    """Read the scheduler state and the orchestrator start time from disk.
+
+    Blocking: callers on an event loop offload it. An absent file is a
+    successful read; a read that raises is logged and leaves ``complete``
+    False, so a negative verdict over these inputs is UNKNOWN, never absent.
+    Only the scheduler-state read can leave ``complete`` False today:
+    ``orchestrator_started_at`` reads an unreadable or unparseable lock as
+    absent and does not raise, until task 12550 adds a strict lock reader.
+    """
+    root = Path(project_root)
+    complete = True
+    try:
+        scheduler_state = read_scheduler_state_strict(root)
+        if scheduler_state is None:
+            scheduler_state = SchedulerStateSnapshot.empty()
+    except Exception:
+        logger.warning(
+            'live_workflow_detector.corroboration_input_unreadable: read_scheduler_state_strict '
+            'failed for %s; a negative corroboration this read could have changed is unknown',
+            root, exc_info=True,
+        )
+        scheduler_state = None
+        complete = False
+    try:
+        started_at = orchestrator_started_at(root)
+    except Exception:
+        logger.warning(
+            'live_workflow_detector.corroboration_input_unreadable: orchestrator_started_at '
+            'failed for %s; a negative corroboration this read could have changed is unknown',
+            root, exc_info=True,
+        )
+        started_at = None
+        complete = False
+    return CorroborationInputs(
+        scheduler_state=scheduler_state,
+        orchestrator_started_at=started_at,
+        complete=complete,
+    )
+
+
+class Corroboration(StrEnum):
+    """The task-2963 verdict for one task, with UNKNOWN for a failed probe or input.
+
+    Whether LIVE is the safe answer varies by consumer: LIVE protects in the
+    renderer (the row stays) and in Gate 2 (the write is blocked), but
+    suppresses an escalation in the harness gate. So an UNKNOWN keeps the 2963
+    gate inert where LIVE protects, and demands per-task evidence where LIVE
+    suppresses (task 5370).
+    """
+
+    NOT_GATED = 'not_gated'
+    CORROBORATED = 'corroborated'
+    UNCORROBORATED = 'uncorroborated'
+    UNKNOWN = 'unknown'
+
+    def detector_input(self, *, live_is_protective: bool) -> bool | None:
+        """The ``corroborated`` argument :func:`detect_live_workflow` takes for this verdict."""
+        if self is Corroboration.CORROBORATED:
+            return True
+        if self is Corroboration.UNCORROBORATED:
+            return False
+        if self is Corroboration.UNKNOWN and not live_is_protective:
+            return False
+        return None
+
+
+def corroboration_verdict(
+    task: object,
+    task_id: str | int,
+    *,
+    status: str | None,
+    now: datetime,
+    inputs: CorroborationInputs,
+) -> Corroboration:
+    """Corroborate *task* for the task-2963 gate, with every failure reported as UNKNOWN.
+
+    *now* has no default: the harness ages heartbeats at the moment it fetched
+    the task tree, not the wall clock (task 2964 amendment).
+    """
+    if not is_corroboration_gated(status, task):
+        return Corroboration.NOT_GATED
+    assert isinstance(task, Mapping)
+    try:
+        corroborated = corroboration_for_task(
+            task,
+            task_id,
+            now=now,
+            scheduler_state=inputs.scheduler_state,
+            orchestrator_started_at=inputs.orchestrator_started_at,
+        )
+    except Exception:
+        logger.warning(
+            'live_workflow_detector.corroboration_unknown: corroboration for task %s raised',
+            task_id, exc_info=True,
+        )
+        return Corroboration.UNKNOWN
+    if corroborated:
+        return Corroboration.CORROBORATED
+    return Corroboration.UNCORROBORATED if inputs.complete else Corroboration.UNKNOWN
 
 
 class ClaimantLabel(StrEnum):

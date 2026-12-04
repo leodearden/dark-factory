@@ -15904,6 +15904,7 @@ class TestIntegrityGateInputParityWithRenderer:
         import uuid as _uuid
 
         import fused_memory.reconciliation.harness as harness_module
+        import fused_memory.services.live_workflow_detector as live_workflow_detector
         from fused_memory.reconciliation.harness import (
             _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
         )
@@ -15919,23 +15920,25 @@ class TestIntegrityGateInputParityWithRenderer:
 
         monkeypatch.setattr(harness_module, 'is_workflow_live_for_task', fake_is_live)
 
-        # Pin the two on-disk corroboration inputs to their empty forms. Every
-        # case in this class rests on "no scheduler/orchestrator signal can
-        # corroborate" — but _make_test_harness hard-codes project_root to the
-        # shared, pytest-unmanaged /tmp/test-project, so leaving these real would
-        # make the premise depend on that directory happening not to exist on the
-        # machine. A stale /tmp/test-project/data/orchestrator/scheduler_state.json
-        # dropped by any other process or developer would flip `corroborated` and
-        # break test_uncorroborated_in_progress_cited_task_escalates for reasons
-        # having nothing to do with the code under test. Stub values mirror the
-        # real absent-file returns exactly: read_scheduler_state's
+        # Pin the two on-disk corroboration inputs to their empty forms, on the
+        # live_workflow_detector module whose read_corroboration_inputs reads
+        # them. Every case in this class rests on "no scheduler/orchestrator
+        # signal can corroborate" — but _make_test_harness hard-codes
+        # project_root to the shared, pytest-unmanaged /tmp/test-project, so
+        # leaving these real would make the premise depend on that directory
+        # happening not to exist on the machine. A stale
+        # /tmp/test-project/data/orchestrator/scheduler_state.json dropped by
+        # any other process or developer would flip `corroborated` and break
+        # test_uncorroborated_in_progress_cited_task_escalates for reasons
+        # having nothing to do with the code under test. Stub values are what
+        # the detector's readers yield for an absent file:
         # SchedulerStateSnapshot.empty() and orchestrator_started_at's None
         # for an absent/unparseable lock.
         monkeypatch.setattr(
-            harness_module, 'read_scheduler_state',
+            live_workflow_detector, 'read_scheduler_state_strict',
             lambda _root: SchedulerStateSnapshot.empty(),
         )
-        monkeypatch.setattr(harness_module, 'orchestrator_started_at', lambda _root: None)
+        monkeypatch.setattr(live_workflow_detector, 'orchestrator_started_at', lambda _root: None)
 
         n_seed = max(1, _INTEGRITY_FINDING_RECURRENCE_THRESHOLD - 2)
         base_time = datetime.now(UTC) - timedelta(minutes=n_seed + 1)
@@ -16498,7 +16501,7 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         Verbatim reuse of the setup
         TestIntegrityGateInputParityWithRenderer._run_gate uses —
         _make_queued_test_harness, the
-        read_scheduler_state/orchestrator_started_at empty-form stubs (so
+        read_scheduler_state_strict/orchestrator_started_at empty-form stubs (so
         neither of the other two corroboration signals can fire), and the
         recurrence-threshold journal seeding loop — but calls
         `_run_remediation_pass` directly instead of `run_full_cycle`, so the
@@ -16517,6 +16520,7 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         import uuid as _uuid
 
         import fused_memory.reconciliation.harness as harness_module
+        import fused_memory.services.live_workflow_detector as live_workflow_detector
         from fused_memory.reconciliation.harness import (
             _INTEGRITY_FINDING_RECURRENCE_THRESHOLD,
             TierConfig,
@@ -16541,15 +16545,16 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
 
         monkeypatch.setattr(harness_module, 'is_workflow_live_for_task', _fake_is_live)
 
-        # Pin the two on-disk corroboration inputs to their empty forms — see
+        # Pin the two on-disk corroboration inputs to their empty forms, on the
+        # live_workflow_detector module — see
         # TestIntegrityGateInputParityWithRenderer._run_gate for why these
         # must be stubbed rather than left real (shared, pytest-unmanaged
         # /tmp/test-project root).
         monkeypatch.setattr(
-            harness_module, 'read_scheduler_state',
+            live_workflow_detector, 'read_scheduler_state_strict',
             lambda _root: SchedulerStateSnapshot.empty(),
         )
-        monkeypatch.setattr(harness_module, 'orchestrator_started_at', lambda _root: None)
+        monkeypatch.setattr(live_workflow_detector, 'orchestrator_started_at', lambda _root: None)
 
         # Seed threshold-1 prior completed runs carrying the finding; together
         # with this remediation run's own persisted S3 report, the persistence

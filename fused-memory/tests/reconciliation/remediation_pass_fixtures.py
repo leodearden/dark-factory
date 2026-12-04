@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock
 from escalation.queue import EscalationQueue
 from shared.scheduler_state import SchedulerStateSnapshot
 
-import fused_memory.reconciliation.harness as harness_module
+import fused_memory.services.live_workflow_detector as live_workflow_detector
 from fused_memory.models.reconciliation import (
     ReconciliationRun,
     RunStatus,
@@ -155,10 +155,10 @@ async def prepare_remediation_pass(
     # of the other corroboration signals can fire against whatever lives at
     # the project root (by default the shared, pytest-unmanaged PROJECT_ROOT).
     monkeypatch.setattr(
-        harness_module, 'read_scheduler_state',
+        live_workflow_detector, 'read_scheduler_state_strict',
         lambda _root: SchedulerStateSnapshot.empty(),
     )
-    monkeypatch.setattr(harness_module, 'orchestrator_started_at', lambda _root: None)
+    monkeypatch.setattr(live_workflow_detector, 'orchestrator_started_at', lambda _root: None)
 
     await seed_persistence(journal, findings)
 

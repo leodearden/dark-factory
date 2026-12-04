@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 from _config_overlay_files import calibration, write_overlay
+from pydantic import ValidationError
 
 from fused_memory.config.overlay import OVERLAY_ENV_VAR
 from fused_memory.config.reload import (
@@ -34,7 +35,9 @@ from fused_memory.config.schema import (
     EntityMintConfig,
     FusedMemoryConfig,
     PackSweepConfig,
+    ReconciliationConfig,
 )
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.pack_bounds import PACK_MAX_ITEMS
 from fused_memory.server.entity_mint_authz import resolve_entity_mint_authorization
 from fused_memory.server.mem0_update_authz import resolve_mem0_update_authorization
@@ -1089,6 +1092,61 @@ class TestTopicAnchoredRecallReloadTier:
         # Same service object, no reconstruction — the next search skips the I/O.
         await _search()
         assert service.mem0.scroll_by_metadata.await_count == 1
+
+
+class TestLiveWorkflowWorktreeAgeLeafIsGreenTier:
+    """The stale-worktree threshold (task 3947) is an operator knob read live (task 4341).
+
+    `null` is the incident kill switch that disables the staleness gate, so it
+    must hot-apply like any other value: a restart-only kill switch is no kill
+    switch.
+    """
+
+    PATH = 'reconciliation.live_workflow_max_worktree_age_hours'
+
+    def test_leaf_is_allowlisted(self):
+        assert self.PATH in RELOADABLE_FIELDS, f'{self.PATH} must be allowlisted for hot-reload'
+
+    def test_unconfigured_server_keeps_the_threshold_default(self):
+        assert (
+            FusedMemoryConfig().reconciliation.live_workflow_max_worktree_age_hours
+            == DEFAULT_MAX_WORKTREE_AGE_HOURS
+        )
+
+    @pytest.mark.parametrize('new_value', [24.0, None], ids=['changed', 'disabled'])
+    def test_changed_leaf_lands_in_applied_candidates(self, new_value):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        old = live.reconciliation.live_workflow_max_worktree_age_hours
+        object.__setattr__(fresh.reconciliation, 'live_workflow_max_worktree_age_hours', new_value)
+
+        d = diff_config(live, fresh)
+
+        assert d.applied_candidates[self.PATH] == {'old': old, 'new': new_value}
+        assert self.PATH not in d.restart_required
+
+    def test_apply_reload_mutates_the_live_leaf_in_place(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        recon_before = live.reconciliation
+        object.__setattr__(fresh.reconciliation, 'live_workflow_max_worktree_age_hours', 24.0)
+
+        report = apply_reload(live, fresh)
+
+        assert report['reloaded'] is True
+        assert self.PATH in report['applied']
+        assert live.reconciliation is recon_before
+        assert recon_before.live_workflow_max_worktree_age_hours == 24.0
+
+    @pytest.mark.parametrize('invalid', [0, -1])
+    def test_non_positive_threshold_is_rejected(self, invalid):
+        with pytest.raises(ValidationError):
+            ReconciliationConfig(live_workflow_max_worktree_age_hours=invalid)
+
+    @pytest.mark.parametrize('valid', [None, 12.5])
+    def test_null_and_positive_thresholds_are_accepted(self, valid):
+        config = ReconciliationConfig(live_workflow_max_worktree_age_hours=valid)
+        assert config.live_workflow_max_worktree_age_hours == valid
 
 
 class TestWriteJournalIsRestartOnly:

@@ -1303,6 +1303,7 @@ Review the above data and perform memory consolidation:
             tree.active_tasks,
             self.scope.project_root,
             claims_read_at=claims_read_at,
+            max_worktree_age_hours=self.config.live_workflow_max_worktree_age_hours,
         )
         section = self._live_workflow_snapshot.render()
         return '\n' + section if section else ''

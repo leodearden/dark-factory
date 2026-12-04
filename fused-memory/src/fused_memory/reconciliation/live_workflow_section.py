@@ -13,13 +13,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from pathlib import Path
 
-from shared.scheduler_state import SchedulerStateSnapshot
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
 from shared.timestamps import parse_timestamp_or_warn
 
-from fused_memory.mcp_tools.scheduler_state import read_scheduler_state
+from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.models.reconciliation import FindingSeverity
 from fused_memory.models.scope import ProjectRoot
 from fused_memory.reconciliation.task_filter import (
@@ -31,17 +29,16 @@ from fused_memory.services.landed_on_main import LandingQuery, LandingVerdict, p
 from fused_memory.services.live_workflow_detector import (
     DEFAULT_BRANCH_PREFIX,
     ClaimantLabel,
+    CorroborationInputs,
     WorkflowLiveness,
     claimant_label,
-    corroboration_for_task,
+    corroboration_verdict,
     detect_live_workflow,
     is_pure_gate_metadata,
+    read_corroboration_inputs,
     worktree_index_kwargs,
 )
-from fused_memory.services.orchestrator_detector import (
-    is_orchestrator_live_for,
-    orchestrator_started_at,
-)
+from fused_memory.services.orchestrator_detector import is_orchestrator_live_for
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +75,16 @@ class LiveSignal(StrEnum):
 
 #: The signals a row can carry; ORCHESTRATOR belongs to the project line.
 PER_TASK_SIGNALS = (LiveSignal.WORKTREE, LiveSignal.RECENT_COMMIT)
+
+#: A registered worktree whose branch's newest own commit is past the detector's
+#: staleness threshold: a lingering registration, weaker evidence still.
+STALE_WORKTREE_TOKEN = f'{LiveSignal.WORKTREE} (stale)'
+
+_STALE_WORKTREE_DAYS = int(DEFAULT_MAX_WORKTREE_AGE_HOURS // 24)
+
+
+def _signal_token(signal: LiveSignal, *, worktree_stale: bool) -> str:
+    return STALE_WORKTREE_TOKEN if worktree_stale and signal is LiveSignal.WORKTREE else signal
 
 
 class LandedToken(StrEnum):
@@ -121,7 +128,11 @@ def render_live_workflow_authority_rules() -> str:
         f'that line is project context, never evidence about any one task. A row '
         f'reading `{NO_PER_TASK_SIGNAL_TOKEN}` is listed only through that lock. A '
         f'registered worktree survives task completion, so it does not prove a task '
-        f'is running either.\n\n'
+        f'is running either. `{STALE_WORKTREE_TOKEN}` is a registered worktree whose '
+        f"branch's newest own commit is older than the staleness threshold "
+        f'({_STALE_WORKTREE_DAYS} days unless reconfigured): a lingering registration '
+        f'and weaker evidence still, so apply the `get_task` test below before '
+        f'treating the task as running.\n\n'
         f'A listed row is a HINT that triggers the authoritative check. It never '
         f'substitutes for that check, and on its own it is never grounds for '
         f'suppressing a write. The authoritative per-task liveness test is '
@@ -201,7 +212,11 @@ def _project_line(project_orchestrator_live: bool | None) -> str | None:
 
 
 def _legend() -> str:
-    signals = ' | '.join(PER_TASK_SIGNALS)
+    signals = ' | '.join(dict.fromkeys(
+        _signal_token(signal, worktree_stale=stale)
+        for signal in PER_TASK_SIGNALS
+        for stale in (False, True)
+    ))
     claimants = ' | '.join(f'{CLAIMANT_FIELD}{label}' for label in ClaimantLabel)
     landed = ' | '.join(LandedToken)
     return (
@@ -229,6 +244,7 @@ class LiveWorkflowRow:
 
     *signals* are the per-task live signals that fired, and are empty for a row
     that is not live or is live only through the project-wide lock.
+    *worktree_stale* qualifies the worktree signal, so it requires it.
     """
 
     task_id: str
@@ -237,6 +253,14 @@ class LiveWorkflowRow:
     signals: tuple[LiveSignal, ...]
     claimant: ClaimantLabel
     landing: LandingVerdict
+    worktree_stale: bool = False
+
+    def __post_init__(self) -> None:
+        if self.worktree_stale and LiveSignal.WORKTREE not in self.signals:
+            raise ValueError(
+                f'task {self.task_id}: worktree_stale={self.worktree_stale} without '
+                f'{LiveSignal.WORKTREE!s} in signals={[str(s) for s in self.signals]}'
+            )
 
     def render(self) -> str:
         return (
@@ -247,7 +271,8 @@ class LiveWorkflowRow:
     def _state(self) -> str:
         if not self.is_live:
             return NOT_LIVE_TOKEN
-        return ', '.join(self.signals) or NO_PER_TASK_SIGNAL_TOKEN
+        tokens = (_signal_token(s, worktree_stale=self.worktree_stale) for s in self.signals)
+        return ', '.join(tokens) or NO_PER_TASK_SIGNAL_TOKEN
 
 
 @dataclass(frozen=True)
@@ -291,10 +316,12 @@ async def render_live_workflow_section(
     *,
     now: datetime | None = None,
     claims_read_at: datetime | None = None,
+    max_worktree_age_hours: float | None = DEFAULT_MAX_WORKTREE_AGE_HOURS,
 ) -> str:
     """Render the section for *tasks*: :func:`build_live_workflow_snapshot`, rendered."""
     snapshot = await build_live_workflow_snapshot(
         tasks, project_root, now=now, claims_read_at=claims_read_at,
+        max_worktree_age_hours=max_worktree_age_hours,
     )
     return snapshot.render()
 
@@ -305,6 +332,7 @@ async def build_live_workflow_snapshot(
     *,
     now: datetime | None = None,
     claims_read_at: datetime | None = None,
+    max_worktree_age_hours: float | None = DEFAULT_MAX_WORKTREE_AGE_HOURS,
 ) -> LiveWorkflowSnapshot:
     """Probe *tasks* and return the '### Live-Workflow Signals' snapshot.
 
@@ -328,7 +356,7 @@ async def build_live_workflow_snapshot(
 
     Each task's ``status``, ``metadata.task_kind``, pure-gate shape
     (:func:`is_pure_gate_metadata`) and, for an in-progress task, its
-    corroboration verdict (:func:`corroboration_for_task`, task 2963) are
+    corroboration verdict (:func:`corroboration_verdict`, task 2963) are
     forwarded to :func:`detect_live_workflow`, whose docstring owns the rules
     those inputs drive.  A detector error for one task is logged at WARNING and
     that task is treated as not live (fail-safe, matching the harness gate).
@@ -345,11 +373,11 @@ async def build_live_workflow_snapshot(
 
     PER-RENDER HOISTS.  Four inputs to :func:`detect_live_workflow` are
     invariant across every task in one render, so each is computed ONCE here
-    and threaded down through ``kwargs``:
+    and threaded down:
 
     1. :func:`is_orchestrator_live_for` — one lock file per project_root.
-    2. :func:`read_scheduler_state` — one snapshot per project_root.
-    3. :func:`orchestrator_started_at` — one restart boundary per project_root.
+    2-3. :func:`read_corroboration_inputs` — the scheduler snapshot and the
+       restart boundary, read once through the detector's corroboration seam.
     4. :func:`worktree_index_kwargs` — the whole-repo ``git worktree list
        --porcelain``.
 
@@ -367,7 +395,9 @@ async def build_live_workflow_snapshot(
     synchronous file I/O behind would just shrink the stall rather than end it.
     One hop rather than three keeps the thread-pool churn flat.
 
-    All four are wrapped fail-safe.  The worktree index owns its own wrapper,
+    All four are wrapped fail-safe.  A failed corroboration-input read is
+    logged by the detector and makes a negative verdict UNKNOWN, which leaves
+    the task-2963 gate inert here.  The worktree index owns its own wrapper,
     :func:`worktree_index_kwargs`, because the same three-valued contract has
     to hold for the harness integrity gate's identical hoist: *unknown* omits
     the kwarg and restores exactly the pre-hoist behaviour (each task probes for
@@ -439,6 +469,8 @@ async def build_live_workflow_snapshot(
             render time whatever the truth (task 6027).  Defaults to *now*.
             Must be timezone-aware: a naive instant raises ``ValueError``
             rather than being silently read as UTC.
+        max_worktree_age_hours: The detector's stale-worktree threshold; the
+            stages pass ``reconciliation.live_workflow_max_worktree_age_hours``.
     """
     if claims_read_at is not None and claims_read_at.tzinfo is None:
         raise ValueError(
@@ -453,7 +485,7 @@ async def build_live_workflow_snapshot(
     ]
     claims_reference = claims_read_at or now or datetime.now(UTC)
     (project_orchestrator_live, livenesses), landings = await asyncio.gather(
-        _detect_liveness(probed, project_root, now, claims_reference),
+        _detect_liveness(probed, project_root, now, claims_reference, max_worktree_age_hours),
         _landing_verdicts(project_root, probed),
     )
     rows = (
@@ -502,26 +534,17 @@ def _metadata_of(task: Mapping) -> Mapping:
 
 def _read_local_hoists(
     project_root: ProjectRoot,
-) -> tuple[bool | None, SchedulerStateSnapshot | None, datetime | None]:
-    """The three local-file hoists, each fail-safe to None; run in ONE thread hop.
+) -> tuple[bool | None, CorroborationInputs]:
+    """The local-file hoists, run in ONE thread hop.
 
     A None orchestrator check lets :func:`detect_live_workflow` derive it per
-    task; a None scheduler snapshot or start time means that corroboration
-    signal cannot fire.
+    task.
     """
     try:
         orch_live: bool | None = is_orchestrator_live_for(project_root)
     except Exception:
         orch_live = None
-    try:
-        sched: SchedulerStateSnapshot | None = read_scheduler_state(Path(project_root))
-    except Exception:
-        sched = None
-    try:
-        started: datetime | None = orchestrator_started_at(project_root)
-    except Exception:
-        started = None
-    return orch_live, sched, started
+    return orch_live, read_corroboration_inputs(project_root)
 
 
 async def _detect_liveness(
@@ -529,12 +552,13 @@ async def _detect_liveness(
     project_root: ProjectRoot,
     now: datetime | None,
     claims_read_at: datetime,
+    max_worktree_age_hours: float | None,
 ) -> tuple[bool | None, list[WorkflowLiveness | None]]:
     """The hoisted project-wide lock check, and each probed task's liveness (None on error)."""
-    project_orch_live, scheduler_state, orch_started = await asyncio.to_thread(
-        _read_local_hoists, project_root
-    )
-    kwargs: dict = {} if now is None else {'now': now}
+    project_orch_live, inputs = await asyncio.to_thread(_read_local_hoists, project_root)
+    kwargs: dict = {'max_worktree_age_hours': max_worktree_age_hours}
+    if now is not None:
+        kwargs['now'] = now
     if project_orch_live is not None:
         kwargs['_orchestrator_live'] = project_orch_live
     # worktree_index_kwargs owns the whole three-valued contract: fail-safe,
@@ -543,39 +567,11 @@ async def _detect_liveness(
 
     livenesses: list[WorkflowLiveness | None] = []
     for task_id, task in probed:
-        corroborated = _corroboration(
-            task, task_id, claims_read_at, scheduler_state, orch_started,
-        )
+        corroborated = corroboration_verdict(
+            task, task_id, status=task.get('status'), now=claims_read_at, inputs=inputs,
+        ).detector_input(live_is_protective=True)
         livenesses.append(await _detect_one(task_id, task, project_root, corroborated, kwargs))
     return project_orch_live, livenesses
-
-
-def _corroboration(
-    task: dict,
-    task_id: str,
-    claims_read_at: datetime,
-    scheduler_state: SchedulerStateSnapshot | None,
-    orchestrator_started: datetime | None,
-) -> bool | None:
-    """The task-2963 verdict for an in-progress task; None (gate inert) otherwise or on error.
-
-    Failing to None is failing TOWARD live: only an explicit False downgrades.
-    """
-    if task.get('status') != 'in-progress':
-        return None
-    try:
-        return corroboration_for_task(
-            task, task_id, now=claims_read_at,
-            scheduler_state=scheduler_state,
-            orchestrator_started_at=orchestrator_started,
-        )
-    except Exception:
-        logger.warning(
-            'reconciliation.render_live_workflow_section: '
-            'corroboration error for task_id=%s; leaving the gate inert',
-            task_id,
-        )
-        return None
 
 
 async def _detect_one(
@@ -659,4 +655,5 @@ def _row(
         signals=_per_task_signals(live) if live is not None else (),
         claimant=claimant,
         landing=landing,
+        worktree_stale=live.worktree_stale if live is not None else False,
     )

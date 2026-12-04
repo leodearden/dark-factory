@@ -31,6 +31,7 @@ from fused_memory.reconciliation import live_workflow_section as section_module
 from fused_memory.reconciliation.live_workflow_section import (
     LIVE_WORKFLOW_SECTION_HEADER,
     NOT_LIVE_TOKEN,
+    STALE_WORKTREE_TOKEN,
     LandedToken,
     LiveSignal,
     LiveWorkflowSnapshot,
@@ -40,6 +41,10 @@ from fused_memory.reconciliation.live_workflow_section import (
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.services.landed_on_main import LandingEvidence, LandingVerdict
 from fused_memory.services.live_workflow_detector import ClaimantLabel
+from reconciliation.stage_fixtures import (
+    make_configured_task_knowledge_sync_stage,
+    mock_stage_deps,
+)
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
@@ -418,12 +423,10 @@ class TestLiveWorkflowSectionIsHonest:
 
     @pytest.mark.asyncio
     async def test_stage2_payload_delivers_the_honest_section(self, repo: Path) -> None:
-        from test_stages import _mock_stage_deps, make_configured_task_knowledge_sync_stage
-
         _hold_project_lock(repo)
         _pending_with_worktree(repo, 3254, when=datetime.now(UTC) - timedelta(hours=48))
         stage = make_configured_task_knowledge_sync_stage(
-            _mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
+            mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
         )
         stage.filtered_task_tree = _tree([_unclaimed(3254)])
 
@@ -520,13 +523,11 @@ class TestClaimsAreAgedAtTheTreeReadInstant:
     async def test_stage2_payload_ages_claims_at_the_injected_tree_read_instant(
         self, repo: Path,
     ) -> None:
-        from test_stages import _mock_stage_deps, make_configured_task_knowledge_sync_stage
-
         _pending_with_worktree(repo, 6027, when=datetime.now(UTC) - timedelta(hours=48))
         read_at = datetime.now(UTC) - timedelta(minutes=20)
         task = _heartbeating(6027, heartbeat_at=read_at - timedelta(minutes=1))
         stage = make_configured_task_knowledge_sync_stage(
-            _mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
+            mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
         )
         stage.filtered_task_tree = _tree([task])
         stage.filtered_task_tree_fetched_at = read_at
@@ -598,3 +599,186 @@ class TestClaimsAreAgedAtTheTreeReadInstant:
             and 'reconciliation.stage1_task_tree_read_instant_missing' in record.getMessage()
         ]
         assert [record.__dict__['reason'] for record in warnings] == [reason]
+
+
+def _corrupt_scheduler_state(repo: Path) -> None:
+    """A scheduler_state.json that exists but is not JSON: an unreadable input, not an absent one."""
+    state = repo / 'data' / 'orchestrator' / 'scheduler_state.json'
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text('not json {\n')
+
+
+class TestAnUnknownCorroborationKeepsTheRow:
+    """LIVE keeps a row here, so a corroboration the renderer could not read resolves toward live."""
+
+    _DETECTOR_LOGGER = 'fused_memory.services.live_workflow_detector'
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_scheduler_state_keeps_the_in_progress_row(
+        self, repo: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _pending_with_worktree(repo, 2963)
+        _corrupt_scheduler_state(repo)
+
+        with caplog.at_level(logging.WARNING, logger=self._DETECTOR_LOGGER):
+            snapshot = await _snapshot(repo, _task(2963, status='in-progress'))
+
+        row = snapshot.row_for('2963')
+        assert row is not None, 'an unknown corroboration must not downgrade the task'
+        assert row.is_live is True
+        assert [
+            record for record in caplog.records
+            if record.name == self._DETECTOR_LOGGER and record.levelno == logging.WARNING
+        ], caplog.text
+
+    @pytest.mark.asyncio
+    async def test_readable_inputs_with_no_fresh_signal_drop_the_row(self, repo: Path) -> None:
+        _pending_with_worktree(repo, 2963)
+
+        snapshot = await _snapshot(repo, _task(2963, status='in-progress'))
+
+        assert snapshot.row_for('2963') is None, (
+            'every input read and none corroborates, so the 2963 gate downgrades the task'
+        )
+
+
+class TestTheWorktreeAgeThresholdIsConfigurable:
+    """A deferred task's 30-day-old worktree is stale under the 168 h default; null disables the gate.
+
+    No lock is held, and rule 1 drops it for a deferred task anyway, so the
+    stale-worktree gate is the only thing between the task and a live row.
+    """
+
+    _TASK_ID = 4341
+
+    def _stale_deferred(self, repo: Path, *, now: datetime) -> dict:
+        _pending_with_worktree(repo, self._TASK_ID, when=now - timedelta(days=30))
+        return _task(self._TASK_ID, status='deferred')
+
+    @pytest.mark.asyncio
+    async def test_the_default_threshold_drops_a_stale_registration(self, repo: Path) -> None:
+        task = self._stale_deferred(repo, now=NOW)
+
+        snapshot = await build_live_workflow_snapshot([task], ProjectRoot(str(repo)), now=NOW)
+
+        assert snapshot.row_for(str(self._TASK_ID)) is None
+
+    @pytest.mark.asyncio
+    async def test_a_null_threshold_keeps_the_registration_live(self, repo: Path) -> None:
+        task = self._stale_deferred(repo, now=NOW)
+
+        snapshot = await build_live_workflow_snapshot(
+            [task], ProjectRoot(str(repo)), now=NOW, max_worktree_age_hours=None,
+        )
+
+        row = snapshot.row_for(str(self._TASK_ID))
+        assert row is not None and row.is_live is True
+        assert LiveSignal.WORKTREE in row.signals
+
+    @staticmethod
+    def _stage2(repo: Path, task: dict):
+        stage = make_configured_task_knowledge_sync_stage(
+            mock_stage_deps(), project_id='dark_factory', project_root=str(repo),
+        )
+        stage.filtered_task_tree = _tree([task])
+        return stage
+
+    @staticmethod
+    def _stage1(repo: Path, task: dict):
+        from reconciliation.consolidator_fixtures import make_consolidator
+
+        stage = make_consolidator(project_root=str(repo))
+        stage.filtered_task_tree = _tree([task])
+        return stage
+
+    @staticmethod
+    async def _stage2_payload(stage) -> str:
+        return await stage.assemble_payload([], Watermark(project_id='dark_factory'), [])
+
+    @staticmethod
+    async def _stage1_payload(stage) -> str:
+        return await stage.assemble_payload(
+            events=[], watermark=Watermark(project_id='dark_factory'), prior_reports=[],
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('stage_name', ['stage1', 'stage2'])
+    async def test_the_stage_reads_the_threshold_live(self, repo: Path, stage_name: str) -> None:
+        task = self._stale_deferred(repo, now=datetime.now(UTC))
+        build = self._stage1 if stage_name == 'stage1' else self._stage2
+        assemble = self._stage1_payload if stage_name == 'stage1' else self._stage2_payload
+        row_prefix = f'- task/{self._TASK_ID}:'
+
+        default_payload = await assemble(build(repo, task))
+        stage = build(repo, task)
+        stage.config.live_workflow_max_worktree_age_hours = None
+        disabled_payload = await assemble(stage)
+
+        assert row_prefix not in default_payload, 'the 168 h default drops the stale registration'
+        assert row_prefix in disabled_payload, (
+            'a threshold set after construction must reach the render: a live read, not a captured value'
+        )
+
+
+class TestAStaleWorktreeReadsAsStale:
+    """A row listed through a lingering registration says so, so the stage LLM weighs it as weaker evidence.
+
+    The lock is genuinely held, so ``orchestrator_live`` is True for a pending
+    task and the stale-worktree gate does not drop the row.
+    """
+
+    _TASK_ID = 4334
+
+    @pytest.mark.asyncio
+    async def test_a_30_day_old_registration_renders_the_stale_token(self, repo: Path) -> None:
+        _hold_project_lock(repo)
+        _pending_with_worktree(repo, self._TASK_ID, when=NOW - timedelta(days=30))
+
+        snapshot = await _snapshot(repo, _unclaimed(self._TASK_ID))
+
+        row = snapshot.row_for(str(self._TASK_ID))
+        assert row is not None and row.is_live is True
+        assert row.worktree_stale is True
+        assert LiveSignal.WORKTREE in row.signals, (
+            'a stale registration is still the worktree signal the citation guard counts'
+        )
+        assert STALE_WORKTREE_TOKEN in _line_for(snapshot.render(), f'task/{self._TASK_ID}')
+
+    @pytest.mark.asyncio
+    async def test_a_48_hour_old_registration_renders_a_bare_worktree(self, repo: Path) -> None:
+        _hold_project_lock(repo)
+        _pending_with_worktree(repo, self._TASK_ID)
+
+        snapshot = await _snapshot(repo, _unclaimed(self._TASK_ID))
+
+        row = snapshot.row_for(str(self._TASK_ID))
+        assert row is not None and row.worktree_stale is False
+        line = _line_for(snapshot.render(), f'task/{self._TASK_ID}')
+        assert LiveSignal.WORKTREE in line
+        assert STALE_WORKTREE_TOKEN not in line
+
+    @pytest.mark.asyncio
+    async def test_the_legend_names_the_stale_token(self, repo: Path) -> None:
+        _hold_project_lock(repo)
+        _pending_with_worktree(repo, self._TASK_ID, when=NOW - timedelta(days=30))
+
+        rendered = (await _snapshot(repo, _unclaimed(self._TASK_ID))).render()
+
+        legends = _legend_lines(rendered)
+        assert len(legends) == 1, rendered
+        assert STALE_WORKTREE_TOKEN in legends[0]
+
+    @pytest.mark.asyncio
+    async def test_the_stage1_payload_inherits_the_stale_token(self, repo: Path) -> None:
+        from reconciliation.consolidator_fixtures import make_consolidator
+
+        _hold_project_lock(repo)
+        _pending_with_worktree(repo, self._TASK_ID, when=datetime.now(UTC) - timedelta(days=30))
+        stage = make_consolidator(project_root=str(repo))
+        stage.filtered_task_tree = _tree([_unclaimed(self._TASK_ID)])
+
+        payload = await stage.assemble_payload(
+            events=[], watermark=Watermark(project_id='dark_factory'), prior_reports=[],
+        )
+
+        assert STALE_WORKTREE_TOKEN in _line_for(_section_of(payload), f'task/{self._TASK_ID}')

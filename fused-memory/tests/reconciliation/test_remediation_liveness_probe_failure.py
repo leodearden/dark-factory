@@ -25,6 +25,7 @@ from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
 
 import fused_memory.reconciliation.harness as harness_module
+import fused_memory.services.live_workflow_detector as live_workflow_detector
 from fused_memory.reconciliation.finding_task_escalation import LIVENESS_UNKNOWN_DETAIL_KEY
 from reconciliation.harness_fixtures import (
     make_memory_service,
@@ -39,6 +40,7 @@ from reconciliation.remediation_pass_fixtures import (
 )
 
 _HARNESS_LOGGER = 'fused_memory.reconciliation.harness'
+_DETECTOR_LOGGER = 'fused_memory.services.live_workflow_detector'
 
 
 @pytest_asyncio.fixture
@@ -93,7 +95,7 @@ def _stub_corroboration(monkeypatch, *, raising_for: frozenset[str] = frozenset(
             raise RuntimeError(f'corroboration inputs unreadable for {tid}')
         return False
 
-    monkeypatch.setattr(harness_module, 'corroboration_for_task', _corroboration)
+    monkeypatch.setattr(live_workflow_detector, 'corroboration_for_task', _corroboration)
 
 
 def _stub_detector(
@@ -122,10 +124,10 @@ def _stranded(esc_queue) -> list:
     ]
 
 
-def _warnings_naming(caplog, needle: str) -> list[logging.LogRecord]:
+def _warnings_naming(caplog, needle: str, *, logger: str) -> list[logging.LogRecord]:
     return [
         r for r in caplog.records
-        if r.name == _HARNESS_LOGGER and r.levelno == logging.WARNING
+        if r.name == logger and r.levelno == logging.WARNING
         and needle in r.getMessage()
     ]
 
@@ -139,12 +141,12 @@ class TestAFailedProbeCannotSuppress:
         _stub_corroboration(monkeypatch, raising_for=frozenset({'901'}))
         _stub_detector(monkeypatch, lingering=frozenset({'901'}))
 
-        with caplog.at_level(logging.WARNING, logger=_HARNESS_LOGGER):
+        with caplog.at_level(logging.WARNING, logger=_DETECTOR_LOGGER):
             esc_queue = await drive([finding_citing('901')], [in_progress_task('901')])
 
         [esc] = _stranded(esc_queue)
         assert json.loads(esc.detail)[LIVENESS_UNKNOWN_DETAIL_KEY] == ['901']
-        assert _warnings_naming(caplog, '901'), caplog.text
+        assert _warnings_naming(caplog, '901', logger=_DETECTOR_LOGGER), caplog.text
 
     @pytest.mark.asyncio
     async def test_a_raising_detector_escalates_with_the_task_marked_unknown(
@@ -169,9 +171,9 @@ class TestAFailedProbeCannotSuppress:
             raise OSError('scheduler state unreadable')
 
         def _break_scheduler_state(_harness):
-            monkeypatch.setattr(harness_module, 'read_scheduler_state', _unreadable)
+            monkeypatch.setattr(live_workflow_detector, 'read_scheduler_state_strict', _unreadable)
 
-        with caplog.at_level(logging.WARNING, logger=_HARNESS_LOGGER):
+        with caplog.at_level(logging.WARNING, logger=_DETECTOR_LOGGER):
             esc_queue = await drive(
                 [finding_citing('901')], [in_progress_task('901')],
                 before_run=_break_scheduler_state,
@@ -179,7 +181,9 @@ class TestAFailedProbeCannotSuppress:
 
         [esc] = _stranded(esc_queue)
         assert json.loads(esc.detail)[LIVENESS_UNKNOWN_DETAIL_KEY] == ['901']
-        assert _warnings_naming(caplog, 'read_scheduler_state'), caplog.text
+        assert _warnings_naming(
+            caplog, 'read_scheduler_state', logger=_DETECTOR_LOGGER,
+        ), caplog.text
 
 
 class TestAHealthyProbeIsUnchanged:
@@ -298,3 +302,29 @@ class TestTheRoutedTargetGateFailsClosedToo:
         assert LIVENESS_UNKNOWN_DETAIL_KEY not in json.loads(record.detail)
         assert (filed.task_id, filed.liveness_unknown) == ('777', False)
         assert filed.levelno == logging.INFO
+
+
+class TestTheGateReadsTheConfiguredWorktreeAge:
+
+    @pytest.mark.asyncio
+    async def test_the_detector_receives_the_threshold_set_on_the_live_config(
+        self, drive, monkeypatch,
+    ):
+        """Set after construction, so only a per-pass read of the shared config can forward it."""
+        _stub_corroboration(monkeypatch)
+        received: dict[str, dict] = {}
+
+        async def _capturing(tid, _project_root, **kw):
+            received[str(tid)] = kw
+            return False
+
+        monkeypatch.setattr(harness_module, 'is_workflow_live_for_task', _capturing)
+
+        def _configure(harness):
+            harness.config.live_workflow_max_worktree_age_hours = 12.0
+
+        await drive(
+            [finding_citing('901')], [in_progress_task('901')], before_run=_configure,
+        )
+
+        assert received['901']['max_worktree_age_hours'] == 12.0
