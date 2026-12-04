@@ -375,7 +375,7 @@ class TestCorruptRows:
 
 def _recording(
     module: str = 'alpha', name: str = 'test_a', *, reads: tuple[str, ...] = ('alpha/src/a.py',),
-    recorded_at: datetime = _NOW,
+    import_time: tuple[str, ...] = (), recorded_at: datetime = _NOW,
 ) -> registry.TestRecording:
     test_file = f'{module}/tests/test_{module}.py'
     return registry.TestRecording(
@@ -385,7 +385,7 @@ def _recording(
             test_file=(test_file, 'f' * 40),
             conftest_chain=(('conftest.py', 'c' * 40), (f'{module}/tests/conftest.py', 'd' * 40)),
             reads=reads,
-            import_time=(),
+            import_time=import_time,
         ),
         interpreter='/usr/bin/python3.13',
         uv_lock_blob='l' * 40,
@@ -416,6 +416,37 @@ class TestTestRecordings:
 
         assert await store.test_recordings('alpha') == {refreshed.nodeid: refreshed}
         assert await store.test_recordings('beta') == {beta.nodeid: beta}
+
+    @pytest.mark.asyncio
+    async def test_a_recordings_import_time_round_trips(self, store):
+        recorded = _recording(import_time=('pkg/a.py', 'pkg/b.py'))
+
+        await store.replace_module_recordings('alpha', [recorded])
+        read = await store.test_recordings('alpha')
+
+        assert read[recorded.nodeid].inputs.import_time == ('pkg/a.py', 'pkg/b.py')
+
+    @pytest.mark.asyncio
+    async def test_recordings_sharing_an_import_set_and_one_with_another_all_round_trip(self, store):
+        shared = ('pkg/a.py', 'pkg/b.py')
+        rows = [
+            _recording(name='test_a', import_time=shared),
+            _recording(name='test_b', import_time=shared),
+            _recording(name='test_c', import_time=('pkg/c.py',)),
+        ]
+
+        await store.replace_module_recordings('alpha', rows)
+
+        assert await store.test_recordings('alpha') == {row.nodeid: row for row in rows}
+
+    @pytest.mark.asyncio
+    async def test_a_second_replace_with_a_new_import_set_returns_only_the_new_set(self, store):
+        await store.replace_module_recordings('alpha', [_recording(import_time=('pkg/old.py',))])
+        refreshed = _recording(import_time=('pkg/new.py',))
+
+        await store.replace_module_recordings('alpha', [refreshed])
+
+        assert await store.test_recordings('alpha') == {refreshed.nodeid: refreshed}
 
     @pytest.mark.asyncio
     async def test_recordings_can_be_read_for_named_nodeids_only(self, store):
