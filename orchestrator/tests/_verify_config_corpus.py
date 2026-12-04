@@ -240,7 +240,7 @@ FLEET_LINT_MEMBERS = (
     'client-feed',
 )
 ROOT_LINT_RUFF_CLAUSE = 'uv run ruff check ' + ' '.join(
-    (*FLEET_LINT_MEMBERS, 'conftest.py', 'df_pytest_isolation.py', 'df_pytest_child_env.py', 'skills'),
+    (*FLEET_LINT_MEMBERS, 'conftest.py', 'df_pytest_isolation.py', 'df_pytest_child_env.py', 'df_verify_cache_plugin.py', 'skills'),
 )
 ROOT_LINT_CHECKER_CLAUSE = 'python3 fused-memory/scripts/check_bare_magicmock_config.py ' + ' '.join(
     f'{member}/tests' for member in FLEET_LINT_MEMBERS

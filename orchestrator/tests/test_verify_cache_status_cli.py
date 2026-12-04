@@ -38,6 +38,15 @@ def _store(project: Path) -> registry.Registry:
     return registry.Registry(registry.registry_db_path(project))
 
 
+def _recording(module: str, name: str) -> registry.TestRecording:
+    test_file = f'{module}/tests/test_{module}.py'
+    return registry.TestRecording(
+        module=module, nodeid=f'{test_file}::{name}',
+        inputs=keys.RecordedInputs(test_file=(test_file, 'f' * 40), conftest_chain=(), reads=(), import_time=()),
+        interpreter=None, uv_lock_blob=None, sha='s' * 40, recorded_at=datetime.now(UTC),
+    )
+
+
 class TestVerifyCacheStatus:
     def test_a_project_without_a_registry_reports_a_cold_start_and_creates_nothing(self, tmp_path):
         result = _status(_config(tmp_path))
@@ -67,6 +76,25 @@ class TestVerifyCacheStatus:
         for shown in ('tree=1', 'module=1', 'test=0', 'present'):
             assert shown in result.output, result.output
 
+    def test_recordings_are_counted_per_module_in_module_order(self, tmp_path):
+        store = _store(tmp_path)
+        asyncio.run(store.replace_module_recordings('beta', [_recording('beta', 'test_a')]))
+        asyncio.run(store.replace_module_recordings(
+            'alpha', [_recording('alpha', 'test_a'), _recording('alpha', 'test_b')],
+        ))
+
+        result = _status(_config(tmp_path))
+
+        assert result.exit_code == 0, result.output
+        assert 'recordings: 3 (alpha=2 beta=1)' in result.output.splitlines(), result.output
+
+    def test_a_project_without_a_registry_reports_no_recordings_and_creates_nothing(self, tmp_path):
+        result = _status(_config(tmp_path))
+
+        assert result.exit_code == 0, result.output
+        assert 'recordings: 0' in result.output.splitlines(), result.output
+        assert not registry.registry_db_path(tmp_path).exists(), result.output
+
     def test_a_tripped_kill_switch_shows_until_when_and_why(self, tmp_path):
         until = (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0)
         state = registry.PolicyState(disabled_until=until, reason='two leaks', streak=2, leaks=('l1', 'l2'))
@@ -90,6 +118,7 @@ class TestVerifyCacheStatus:
         assert 'not a database' in result.output, result.output
         assert 'tree=0' not in result.output, result.output
         assert 'policy:' not in result.output, result.output
+        assert 'recordings:' not in result.output, result.output
 
     def test_a_policy_row_of_the_wrong_type_is_unreadable_not_a_traceback(self, tmp_path):
         asyncio.run(_store(tmp_path).policy_state())

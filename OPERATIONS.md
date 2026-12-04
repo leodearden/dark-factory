@@ -5620,13 +5620,13 @@ Both are `LaneCommand` entries on `git.offline_lane_commands`, run by the
 offline lane at idle nice against the latest landed head. The lane coalesces:
 heads that land while a pass runs collapse into one re-run at the then-current
 head, so an intermediate head gets no pass of its own
-(`orchestrator/src/orchestrator/offline_lane.py::OfflineLaneWorker`). Both
-commands arrive with the tasks named.
+(`orchestrator/src/orchestrator/offline_lane.py::OfflineLaneWorker`). The
+table names the task that landed each command.
 
 | Lane command | Task | What it does |
 |---|---|---|
 | `verify-cache-audit` | 5655 (ε) | Runs every module's test leg uncached (`DF_VERIFY_CACHE=off`) at the head each lane pass runs from (above). Lint and type legs are not audited until task 9094. A red attributable to a `cache_hit` unit evicts that unit's entries, bumps the streak and returns the leak record as an evidence note; the lane renders it into the fix task it files once the red persists. A repeated pass of the same leak is counted once |
-| the separate recording lane command | 5656 (ζ1) | Records per-test input sets from green runs for the per-test tier. It consumes green runs' coverage only, so it does not wait for the audit |
+| `verify-cache-record` | 5656 (ζ1) | Runs every module's test leg with per-test recording on (`orchestrator/src/orchestrator/verify_cache/record_run.py::run_record`). Only a green module is recorded, and its recordings replace that module's earlier ones wholesale. A red module is reported `not recorded` and left to the audit. It exits 1 only when recording itself failed (no verdict, no shard, a malformed shard, or an unreadable tree or registry), never for a red test. It consumes green runs only, so it does not wait for the audit |
 
 The audit plugs into the offline lane's red path through the `on_pass_outcome`
 hook ([`plans/offline-lane-red-path-prd.md`](plans/offline-lane-red-path-prd.md)
@@ -5635,6 +5635,111 @@ PRD (D5, D11); the runbook is "The offline lane's red path" above. A red not
 attributable to a replay (main was red anyway) returns no notes and takes that
 path untouched. The blocker the audit files itself when it trips the kill switch
 is under "Kill switch and re-enabling".
+
+### Per-test recordings
+
+The `verify-cache-record` report prints, per module, one
+`# <module>: recorded N` line, ending `, refused <reason>=<n> …` when any test
+was refused; then, per test whose run saw an unkeyable input, one
+`# unkeyable <module> <nodeid>: <reason>` line.
+Node ids are printed with `::` as `:`, so the lane lifts none of them.
+`orchestrator verify-cache status` prints `recordings: <total> (<module>=<n> …)`.
+A recording keys its test only while it is at most 30 days old and was
+recorded under the current interpreter and uv.lock blob
+(`orchestrator/src/orchestrator/verify_cache/recording.py::liveness`).
+
+`record-run` writes a coverage rc per module
+(`orchestrator/src/orchestrator/verify_cache/recording.py::coverage_rc`) and
+sets `COVERAGE_PROCESS_START` to it, so coverage's installed `a1_coverage.pth`
+starts ctrace coverage at interpreter startup, in pytest and in every xdist
+worker. The root plugin `df_verify_cache_plugin.py`, which every test-root
+conftest arms, records on that coverage and never starts coverage itself. A
+recording keys its test by:
+
+- its test file and conftest chain, by object id (as
+  `orchestrator/src/orchestrator/verify_cache/tree_objects.py::keyed_ids` reads
+  it: an executable or a symlink's id is led by its git mode, so a mode-only
+  change moves it);
+- the files it covered, by object id, including the setup of every fixture
+  scoped wider than a test that is visible from it (defined in its file, or
+  in a conftest whose directory holds it);
+- its repository reads, by object id (a path absent when read keys as absent;
+  a read through a symlink keys the link and also the file it leads to whenever
+  either end lies in the repository, so a tracked link leading outside the
+  repository and the scratch dirs is unkeyable), existence and stat probes (`os.path.exists`/`isfile`/`isdir`/
+  `lexists`/`islink`/`getsize`/`getmtime`/`getatime`/`getctime`, `os.access`,
+  `Path.exists`/`is_file`/`is_dir`/`stat`/`lstat`/`is_symlink`, and `os.stat`/
+  `os.lstat` called by repository code) among them;
+- each tracked repository directory it listed (`os.scandir`, `os.listdir`,
+  and through them `os.walk`, `glob` and `Path.glob`/`rglob`/`iterdir`), by
+  tree object id, so a file added there moves the key;
+- the session reads, by object id: the root plugins, the ini file, files read
+  at collection, and files a function body of which may have run at import or
+  collection (see the one-line def residual below);
+- the import print
+  (`orchestrator/src/orchestrator/verify_cache/keys.py::import_print`) of every
+  other imported module that is not a collected test module. The print keeps
+  each function's name, signature (defaults and annotations included),
+  decorators and docstring and drops its body, so a body-only edit reruns only
+  the tests that ran it.
+
+An unkeyable access at collection, or an import of an untracked repository
+file, refuses every test of that shard as unkeyable. So does, for its test, a
+listing of a repository directory git tracks nothing in, and a subprocess
+that runs in the repository, runs Python (a child imports repository code
+through the editable install), or names a repository path in its argv or in
+`GIT_DIR`/`GIT_WORK_TREE`, wherever it runs. The plugin hides
+`DF_VERIFY_CACHE_RECORD`, `DF_VERIFY_CACHE_RECORD_DIR`,
+`DF_VERIFY_CACHE_ENFORCE_REPO_STATE` and `COVERAGE_PROCESS_START` from each
+test, so a test's child processes neither record nor enforce.
+An access a test makes through a helper in `df_pytest_isolation.py` or
+`df_pytest_child_env.py` (`run_in_new_session` and its siblings) is the test's;
+their guard fixtures and hooks, which pytest calls, are attributed to no test.
+Work a test hands to a thread or to the event loop (`asyncio.to_thread`, an
+executor, a gathered Task under pytest-asyncio) is the test's too.
+An access the observer itself cannot place (a relative path, or a spawn with no
+`cwd`, after the test removed its working directory) is unkeyable; the call it
+observed runs exactly as it would unobserved.
+
+Known residuals:
+
+- Function bodies run during a lazy first import inside a test are attributed
+  to that test only.
+- A shared fixture's teardown is attributed to the test whose teardown ran it.
+- A test module's import-time side effects on other files' tests are not keyed.
+- A listing of a tracked directory is keyed by its tree, so untracked or
+  ignored entries there (`__pycache__`, a stray untracked file) are not keyed.
+- A non-Python child that reads the repository without naming a repository
+  path (a path it derives itself, or one passed on stdin) is not seen.
+- `os.stat`/`os.lstat` called by library code are not probes (`realpath`
+  lstats every ancestor of what it resolves), so a library helper without its
+  own patch that stats a repository path on a test's behalf is not seen.
+- Any thread whose stack holds only library frames is attributed to the test
+  running when it acts: a thread or loop callback still running work of an
+  earlier test, and equally a background thread a library starts on its own
+  (a telemetry or exporter thread), which is no test's work. An unkeyable
+  access by such a thread refuses, and once enforcement is on fails, whichever
+  test it lands in, nondeterministically. Before marking a test
+  `repo_state` (task 11957), check that its flag repeats across record runs
+  and names its own access, not such a thread's.
+- A one-line def (`def m(self) -> int: ...`, `def f(): return x`) shares its
+  def line with its body, so line data cannot tell defining it at import from
+  calling it. A file whose import defines one is therefore a session read keyed
+  by object id, and a body-only edit to any function of it reruns every test of
+  the shard, not only the tests that ran it. That costs hit rate, never
+  soundness; ζ2's hit-rate measurement should expect it (77 source files under
+  `orchestrator/`, `shared/` and `fused-memory/` hold a one-line def).
+- Accesses made before the plugin is armed (modules imported by initial
+  conftests, data files read in `pytest_configure` hooks) are not observed;
+  startup coverage keys their code, but not a data file they read.
+
+Setting `DF_VERIFY_CACHE_ENFORCE_REPO_STATE: "1"` in
+`verify_env` makes a **task-role** verify fail an unmarked test that reads
+outside the tracked tree, runs a subprocess in the repository or opens a
+network connection. It is OFF until the tests the record report flags carry
+`@pytest.mark.repo_state`. Design:
+[`plans/verify-result-cache-prd.md`](plans/verify-result-cache-prd.md)
+§ Per-test tier (DF), amendments A3 and A4.
 
 ### Kill switch and re-enabling
 
@@ -5675,9 +5780,9 @@ blocker. `orchestrator verify-cache status` shows the switch meanwhile
 - A remote dispatch that carries no view decides nothing; its cacheable units
   report `unavailable`.
 - An entry recorded under a different spec hash never serves another spec's unit.
-- Per-test tier (arrives with tasks 5656 and 5657, ζ1/ζ2; neither the tier nor
-  the `repo_state` marker exists yet):
-  - Tests marked `repo_state`.
+- Per-test tier (recordings from task 5656, ζ1; replay arrives with task 5657, ζ2):
+  - Tests marked `repo_state`, and tests whose recorded run saw an unkeyable
+    input: neither has a recording.
   - A test whose file or conftest chain differs in object id from the one it
     was recorded against has no recording and runs.
 

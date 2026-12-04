@@ -7,8 +7,10 @@ missed.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
+import itertools
 import posixpath
 import shlex
 from collections.abc import Iterable, Iterator, Mapping
@@ -83,14 +85,14 @@ class TreeInputs:
 
     tree_oid: str
     root_blobs: tuple[tuple[str, str], ...]
-    object_ids: Mapping[str, str | None]
+    keyed_ids: Mapping[str, str | None]
     workspace: WorkspaceGraph
 
     def oid(self, path: str) -> str | None:
         if path == WHOLE_TREE:
             return self.tree_oid
         try:
-            return self.object_ids[path]
+            return self.keyed_ids[path]
         except KeyError:
             raise KeyError(f'path {path!r} was not read for this plan') from None
 
@@ -135,7 +137,7 @@ def unit_input_paths(run: PlannedRun, inputs: TreeInputs) -> Inputs:
 
 async def read_tree_inputs(repo: Path, tree: str, plan: VerifyPlan) -> TreeInputs:
     """Read every path *plan*'s module keys need from tree oid *tree*: its root
-    files, its workspace manifests, then one batch of object ids."""
+    files, its workspace manifests, then one batch of keyed ids."""
     root_blobs, workspace = await asyncio.gather(
         tree_objects.root_blobs(repo, tree), read_workspace(repo, tree),
     )
@@ -145,8 +147,8 @@ async def read_tree_inputs(repo: Path, tree: str, plan: VerifyPlan) -> TreeInput
             paths |= _anchor_paths(run)
             paths |= {candidate.path for candidate in command_path_candidates(run)}
     paths.discard(WHOLE_TREE)
-    object_ids = await tree_objects.object_ids(repo, tree, sorted(paths))
-    return TreeInputs(tree, root_blobs, MappingProxyType(object_ids), workspace)
+    keyed_ids = await tree_objects.keyed_ids(repo, tree, sorted(paths))
+    return TreeInputs(tree, root_blobs, MappingProxyType(keyed_ids), workspace)
 
 
 def tree_unit_key(tree_oid: str, plan_hash: str, toolchain: ToolchainFingerprint) -> UnitKey:
@@ -178,24 +180,53 @@ def module_unit_keys(inputs: TreeInputs, plan: VerifyPlan, toolchain: ToolchainF
 @dataclass(frozen=True)
 class RecordedInputs:
     """What one test read when it last ran green: its file and conftest chain as
-    ``(path, oid)``, and every other path it read."""
+    ``(path, oid)``, every other path it read, and the modules imported before
+    it ran, keyed by their import prints rather than their oids."""
 
     test_file: tuple[str, str]
     conftest_chain: tuple[tuple[str, str], ...]
     reads: tuple[str, ...]
+    import_time: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for path in (*self.paths, *self.import_time):
+            _require_tree_path(path)
+        _require_sorted_unique('read', self.reads)
+        _require_sorted_unique('import_time path', self.import_time)
+        pinned = {self.test_file[0], *(path for path, _oid in self.conftest_chain)}
+        for path in self.reads:
+            if path in pinned:
+                raise ValueError(f'recorded read {path!r} repeats the test file or a conftest')
+        oid_keyed = set(self.paths)
+        for path in self.import_time:
+            if path in oid_keyed:
+                raise ValueError(f'recorded import_time path {path!r} repeats the test file, a conftest or a read')
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        """The paths keyed by oid: the test file, then each conftest, then each read."""
+        return (self.test_file[0], *(path for path, _oid in self.conftest_chain), *self.reads)
+
+    @property
+    def import_paths(self) -> tuple[str, ...]:
+        """The paths keyed by import print."""
+        return self.import_time
 
 
 def test_unit_key(
     nodeid: str,
     recorded: RecordedInputs,
     current_oids: Mapping[str, str | None],
+    current_prints: Mapping[str, str | None],
     run: PlannedRun,
     toolchain: ToolchainFingerprint,
 ) -> UnitKey | None:
-    """The per-test key in a tree whose oids are *current_oids*; None when the
-    test file or a conftest moved since the recording (A4: re-record, never key).
+    """The per-test key in a tree whose ids, as tree_objects.py::keyed_ids reads
+    them, are *current_oids* and whose import prints are *current_prints*; None
+    when the test file or a conftest moved since the recording (A4: re-record,
+    never key).
 
-    Shape only: the recordings come from the per-test tier's recorder.
+    Recordings come from verify_cache/recording.py.
     """
     pinned = (recorded.test_file, *recorded.conftest_chain)
     if any(current_oids[path] != oid for path, oid in pinned):
@@ -205,11 +236,64 @@ def test_unit_key(
         f'test:{nodeid}', UnitTier.TEST, spec_hash,
         (
             *((f'tree:{path}', oid) for path, oid in pinned),
-            *((f'read:{path}', current_oids[path] or ABSENT) for path in dict.fromkeys(recorded.reads)),
+            *((f'read:{path}', current_oids[path] or ABSENT) for path in recorded.reads),
+            *((f'import:{path}', current_prints[path] or ABSENT) for path in recorded.import_paths),
             ('spec', spec_hash),
             *toolchain.as_inputs(),
         ),
     )
+
+
+async def read_import_prints(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, str | None]:
+    """{path: import print} for each of *paths* in tree oid *tree*, None where absent."""
+    contents = await tree_objects.blob_bytes(repo, tree, paths)
+    return {path: None if source is None else import_print(source) for path, source in contents.items()}
+
+
+def import_print(source: bytes) -> str:
+    """What a module's import executes or exposes, so an edit to code that runs
+    only when called does not move it: sha256 of the module's AST with every
+    function cut to its name, signature (defaults and annotations included),
+    decorators and docstring, all of which a test can read without calling it.
+    Source that does not parse prints as its bytes."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return hashlib.sha256(b'unparsed\0' + source).hexdigest()
+    surface = _ImportSurface().visit(tree)
+    return hashlib.sha256(ast.dump(surface, annotate_fields=True, include_attributes=False).encode()).hexdigest()
+
+
+class _ImportSurface(ast.NodeTransformer):
+    """Cuts a module's AST down to what importing it executes or exposes."""
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
+        node.body = _signature_body(node.body)
+        return node
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AsyncFunctionDef:
+        node.body = _signature_body(node.body)
+        return node
+
+
+def _signature_body(body: list[ast.stmt]) -> list[ast.stmt]:
+    """A function body cut to its docstring, or to ``pass`` when it has none."""
+    first = body[0] if body else None
+    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+        return [first]
+    return [ast.Pass()]
+
+
+def _require_sorted_unique(label: str, paths: tuple[str, ...]) -> None:
+    for before, path in itertools.pairwise(paths):
+        if path <= before:
+            raise ValueError(f'recorded {label} {path!r} is not after {before!r}: they are sorted and unique')
+
+
+def _require_tree_path(path: str) -> None:
+    """A recorded path is tree-relative: not absolute, no '..' or empty segment, no newline."""
+    if path.startswith('/') or '\n' in path or any(part in ('', '..') for part in path.split('/')):
+        raise ValueError(f'recorded path {path!r} is not a plain tree-relative path')
 
 
 def _unit_id_fits(tier: UnitTier, unit_id: str) -> bool:
