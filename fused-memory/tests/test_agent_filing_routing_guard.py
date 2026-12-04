@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import copy
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
 
 import pytest
+from _submit_stack import Stack
+from _submit_stack import curator_creates as curator_creates
+from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
+from _submit_stack import stack as stack
 from shared.agent_filing_sources import AgentFilingSource
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY, is_pure_gate_shape
 from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 
 from fused_memory.middleware.agent_filing_routing_guard import route_agent_filing
+from fused_memory.middleware.curator_types import PreparedCandidate
 from fused_memory.middleware.gitignored_deliverable_guard import GitignoredDeliverableFinding
 
 _IGNORED = '.taskmaster/tasks/tasks.json'
@@ -123,3 +132,154 @@ class TestRouteAgentFiling:
 
         assert result.metadata is metadata
         assert result.lint_finding is None
+
+
+_ENFORCE_ENV_VAR = 'FUSED_GITIGNORED_DELIVERABLE_ENFORCE'
+_COMMITTABLE = 'src/app/a.py'
+
+# The keys each source's prompt template sends beside source and files.
+_TEMPLATE_KEYS: dict[AgentFilingSource, dict[str, str]] = {
+    AgentFilingSource.AGENT_FOLLOWUP: {'spawn_context': 'agent_followup'},
+    AgentFilingSource.STEWARD_TRIAGE: {
+        'spawn_context': 'steward-triage', 'escalation_id': 'esc-1-1', 'suggestion_hash': 'h-triage',
+    },
+    AgentFilingSource.STEWARD_SWEEPUP: {
+        'spawn_context': 'steward-sweepup', 'escalation_id': 'esc-1-2', 'suggestion_hash': 'h-sweepup',
+    },
+    AgentFilingSource.REVIEW_CYCLE: {
+        'review_id': 'review-1', 'escalation_id': 'esc-review-1-1', 'suggestion_hash': 'h-review',
+    },
+}
+
+
+@pytest.fixture
+def ignoring_stack(stack: Stack, monkeypatch: pytest.MonkeyPatch) -> Stack:
+    """The stack's root as a real git repo ignoring ``.taskmaster/``, with the lint in warn mode."""
+    if shutil.which('git') is None:
+        pytest.skip('git is not available')
+    subprocess.run(['git', 'init', '-q', stack.root], check=True)
+    Path(stack.root, '.gitignore').write_text('.taskmaster/\n')
+    monkeypatch.delenv(_ENFORCE_ENV_VAR, raising=False)
+    return stack
+
+
+async def _parent(stack: Stack) -> str:
+    return await stack.seed('Ship the retry budget', {'files': [_COMMITTABLE]}, status='done')
+
+
+def _filing_metadata(source: AgentFilingSource, parent: str, files: list[str], **extra: Any) -> dict[str, Any]:
+    spawned_from = {} if source is AgentFilingSource.REVIEW_CYCLE else {'spawned_from': parent}
+    return {'source': source.value, 'files': files, **_TEMPLATE_KEYS[source], **spawned_from, **extra}
+
+
+async def _submit(stack: Stack, metadata: dict[str, Any], **args: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The submit_task response and the ticket's resolve_ticket answer."""
+    submitted = await stack.call(
+        'submit_task', title='Edit the task store', description='Edit the task store: one observation.',
+        priority='low', metadata=metadata, **args,
+    )
+    assert 'ticket' in submitted, submitted
+    return submitted, await stack.resolve(submitted['ticket'])
+
+
+async def _stored_metadata(stack: Stack, resolved: dict[str, Any]) -> dict[str, Any]:
+    assert resolved.get('status') == 'created', resolved
+    return await stack.metadata(str(resolved['task_id']))
+
+
+def _assert_stored_pure_gate(metadata: dict[str, Any], trigger: str) -> None:
+    assert metadata['task_kind'] == 'deterministic', metadata
+    assert metadata['always_escalates'] is True, metadata
+    assert metadata[PURE_GATE_FROM_KEY] == trigger, metadata
+
+
+class TestAgentFilingRoutingAtSubmit:
+    """Through tools.py::submit_task, the real interceptor and SqliteTaskBackend, against a real git repo."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('source', list(AgentFilingSource))
+    async def test_agent_filing_of_gitignored_files_is_stored_as_a_pure_gate(
+        self, ignoring_stack: Stack, curator_creates: list[PreparedCandidate], source: AgentFilingSource,
+    ) -> None:
+        parent = await _parent(ignoring_stack)
+
+        submitted, resolved = await _submit(ignoring_stack, _filing_metadata(source, parent, [_IGNORED]))
+
+        assert submitted['routing_notice']['pure_gate_from'] == 'gitignored_deliverable', submitted
+        assert 'gitignored_deliverable_warning' not in submitted, submitted
+        _assert_stored_pure_gate(await _stored_metadata(ignoring_stack, resolved), 'gitignored_deliverable')
+
+    @pytest.mark.asyncio
+    async def test_planning_mode_agent_filing_is_stored_as_a_pure_gate(self, ignoring_stack: Stack) -> None:
+        parent = await _parent(ignoring_stack)
+
+        result = await ignoring_stack.call(
+            'submit_task', title='Edit the task store', description='Edit the task store: one observation.',
+            priority='low', planning_mode=True,
+            metadata=_filing_metadata(AgentFilingSource.AGENT_FOLLOWUP, parent, [_IGNORED]),
+        )
+
+        assert 'error' not in result, result
+        assert result['routing_notice']['pure_gate_from'] == 'gitignored_deliverable', result
+        assert 'gitignored_deliverable_warning' not in result, result
+        _assert_stored_pure_gate(await ignoring_stack.metadata(str(result['task_id'])), 'gitignored_deliverable')
+
+    @pytest.mark.asyncio
+    async def test_non_agent_filing_keeps_the_warn_posture(
+        self, ignoring_stack: Stack, curator_creates: list[PreparedCandidate],
+    ) -> None:
+        submitted, resolved = await _submit(ignoring_stack, {'files': [_IGNORED]})
+
+        assert 'gitignored_deliverable_warning' in submitted, submitted
+        assert 'routing_notice' not in submitted, submitted
+        stored = await _stored_metadata(ignoring_stack, resolved)
+        assert stored['task_kind'] == 'normal', stored
+        assert PURE_GATE_FROM_KEY not in stored, stored
+
+    @pytest.mark.asyncio
+    async def test_enforce_mode_converts_an_agent_filing_rather_than_rejecting_it(
+        self, ignoring_stack: Stack, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(_ENFORCE_ENV_VAR, '1')
+        parent = await _parent(ignoring_stack)
+
+        submitted, resolved = await _submit(
+            ignoring_stack, _filing_metadata(AgentFilingSource.AGENT_FOLLOWUP, parent, [_IGNORED]),
+        )
+
+        assert 'error' not in submitted, submitted
+        _assert_stored_pure_gate(await _stored_metadata(ignoring_stack, resolved), 'gitignored_deliverable')
+
+    @pytest.mark.asyncio
+    async def test_agent_filing_with_human_curator_gate_is_stored_as_a_human_gate(
+        self, ignoring_stack: Stack, curator_creates: list[PreparedCandidate],
+    ) -> None:
+        parent = await _parent(ignoring_stack)
+
+        submitted, resolved = await _submit(
+            ignoring_stack,
+            _filing_metadata(
+                AgentFilingSource.AGENT_FOLLOWUP, parent, [_COMMITTABLE], **{HUMAN_CURATOR_GATE_KEY: True},
+            ),
+        )
+
+        assert submitted['routing_notice']['pure_gate_from'] == 'human_curator_gate', submitted
+        stored = await _stored_metadata(ignoring_stack, resolved)
+        _assert_stored_pure_gate(stored, 'human_curator_gate')
+        assert stored[HUMAN_CURATOR_GATE_KEY] is True, stored
+
+    @pytest.mark.asyncio
+    async def test_agent_filing_with_one_committable_path_stays_normal(
+        self, ignoring_stack: Stack, curator_creates: list[PreparedCandidate],
+    ) -> None:
+        parent = await _parent(ignoring_stack)
+
+        submitted, resolved = await _submit(
+            ignoring_stack,
+            _filing_metadata(AgentFilingSource.AGENT_FOLLOWUP, parent, [_IGNORED, _COMMITTABLE]),
+        )
+
+        assert 'routing_notice' not in submitted, submitted
+        stored = await _stored_metadata(ignoring_stack, resolved)
+        assert stored['task_kind'] == 'normal', stored
+        assert PURE_GATE_FROM_KEY not in stored, stored
