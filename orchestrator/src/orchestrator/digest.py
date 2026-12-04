@@ -23,7 +23,8 @@ Design decisions (see plan.json):
   submissions-only gate would fire no digest at all during a drain, freezing a
   tripped EWA forever.  Task 3821: ``counts_toward_ewa_numerator`` keeps the
   starvation watchdog's alarms out of the numerator; they are observations of
-  the queue, not faults (they still advance the gate).
+  the queue, not faults (they still advance the gate).  The EWA and park-stop
+  trip reports are kept out the same way (task 12749).
 - EWA state is process-local and starts at 0.0 on every process start.
   scheduler_state.ewa_value is pause-time evidence, never restored.
 - write_digest_entry never raises; digest_dir is auto-created if missing.
@@ -54,6 +55,7 @@ from shared.quality_series.landings import landings, parse_utc
 from orchestrator.chain_telemetry import ChainTelemetry, summarize_chain_telemetry
 from orchestrator.event_store import EventType
 from orchestrator.lane_record_divergence import LANE_RECORD_DIVERGENCE, LaneDivergence
+from orchestrator.park_stop_trip import PARK_STOP_TRIP_ROLE
 from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
 from orchestrator.workflow import WorkflowOutcome
 
@@ -81,8 +83,12 @@ PER_DONE_RUN_LABEL = '$ per done run'
 EWA_RATE_TRIP_ROLE: str = 'orchestrator-ewa-rate'
 
 # Roles whose escalations observe the queue rather than report a fault: the
-# starvation watchdog (task 3821) and the EWA detector's own trip report.
-_OBSERVATION_ROLES: frozenset[str] = frozenset({STARVATION_WATCHDOG_ROLE, EWA_RATE_TRIP_ROLE})
+# starvation watchdog (task 3821), the EWA detector's own trip report, and the
+# park-stop trip report (task 12749), which aggregates blocked transitions whose
+# own escalations were already counted.
+_OBSERVATION_ROLES: frozenset[str] = frozenset(
+    {STARVATION_WATCHDOG_ROLE, EWA_RATE_TRIP_ROLE, PARK_STOP_TRIP_ROLE}
+)
 
 
 def counts_toward_ewa_numerator(escalation: Escalation) -> bool:
