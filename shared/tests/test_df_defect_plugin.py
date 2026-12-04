@@ -31,6 +31,7 @@ import sys
 import textwrap
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Protocol
 
 import pytest
 
@@ -44,7 +45,13 @@ _PYTEST_RUN_BUDGET_S = 240.0
 
 _XDIST_ARGS: dict[str, tuple[str, ...]] = {'serial': (), 'xdist': ('-n', '2')}
 
-_Run = tuple[subprocess.CompletedProcess[str], Path]
+_RunAndOutDir = tuple[subprocess.CompletedProcess[str], Path]
+_RunAndOutcomeFile = tuple[subprocess.CompletedProcess[str], Path]
+
+
+class _Spawn(Protocol):
+    def __call__(self, project: Path, *args: str) -> subprocess.CompletedProcess[str]: ...
+
 
 _DEFECT_REF = 'human:20261119T000000Z:abcdef12'
 _SECOND_REF = 'human:20261119T000000Z:12345678'
@@ -170,10 +177,10 @@ def _project_a_runs(
     project: Path,
     tmp_path_factory: pytest.TempPathFactory,
     *,
-    spawn: Callable[..., subprocess.CompletedProcess[str]] = _run_pytest,
-) -> Callable[[str], _Run]:
+    spawn: _Spawn = _run_pytest,
+) -> Callable[[str], _RunAndOutDir]:
     @functools.cache
-    def run(label: str) -> _Run:
+    def run(label: str) -> _RunAndOutDir:
         out = tmp_path_factory.mktemp(f'out_{label}')
         return spawn(project, '--strict-markers', f'--junitxml={out}/r.xml', *_XDIST_ARGS[label]), out
 
@@ -181,7 +188,7 @@ def _project_a_runs(
 
 
 @pytest.fixture(scope='module')
-def project_a_runs(project_a: Path, tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], _Run]:
+def project_a_runs(project_a: Path, tmp_path_factory: pytest.TempPathFactory) -> Callable[[str], _RunAndOutDir]:
     return _project_a_runs(project_a, tmp_path_factory)
 
 
@@ -449,10 +456,10 @@ def _outcome_runs(
     projects: Mapping[str, tuple[Path, tuple[str, ...]]],
     tmp_path_factory: pytest.TempPathFactory,
     *,
-    spawn: Callable[..., subprocess.CompletedProcess[str]] = _run_pytest,
-) -> Callable[[str, str], _Run]:
+    spawn: _Spawn = _run_pytest,
+) -> Callable[[str, str], _RunAndOutcomeFile]:
     @functools.cache
-    def run(name: str, label: str) -> _Run:
+    def run(name: str, label: str) -> _RunAndOutcomeFile:
         project, extra = projects[name]
         out = tmp_path_factory.mktemp(f'outcomes_{name}_{label}')
         return spawn(project, f'--df-defect-outcomes={out}/o.json', *extra, *_XDIST_ARGS[label]), out / 'o.json'
@@ -461,7 +468,7 @@ def _outcome_runs(
 
 
 @pytest.fixture(scope='module')
-def outcome_runs(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str, str], _Run]:
+def outcome_runs(tmp_path_factory: pytest.TempPathFactory) -> Callable[[str, str], _RunAndOutcomeFile]:
     projects = {
         name: (_write_project(tmp_path_factory.mktemp(f'project_{name.lower()}'), files), extra)
         for name, (files, extra) in _OUTCOME_PROJECTS.items()
@@ -511,7 +518,7 @@ class TestOutcomeRecorder:
         assert recorded == {outcome.value for outcome in SideOutcome} - {SideOutcome.NOT_COLLECTED.value}
 
 
-def _recording_spawn(spawned: list[tuple[str, ...]]) -> Callable[..., subprocess.CompletedProcess[str]]:
+def _recording_spawn(spawned: list[tuple[str, ...]]) -> _Spawn:
     def spawn(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
         spawned.append(args)
         return subprocess.CompletedProcess(list(args), 0, '', '')
