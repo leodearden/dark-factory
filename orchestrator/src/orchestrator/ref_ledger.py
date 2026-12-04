@@ -7,11 +7,15 @@ ref per branch, and ``orchestrator/src/orchestrator/rebase_drops.py::RebaseDropL
 one ref per dropped commit beneath the branch.  A ref is atomic, is shared by
 every worktree, survives restarts, and keeps the commit it names reachable.
 
-The lifetime rules live here, once, so both ledgers obey them alike: a record
-lives no longer than its branch (:func:`prune_orphaned_records`), and a
-record moves with its branch when the branch is renamed
-(:func:`move_branch_records`).  A failed git command in either is logged,
-not raised.
+The branch-keyed lifetime rules live here, once, so both ledgers obey them
+alike: a record lives no longer than its branch
+(:func:`prune_orphaned_records`), and a record moves with its branch when the
+branch is renamed (:func:`move_branch_records`).  A failed git command in
+either is logged, not raised.  The stack-base ledger also keeps edges keyed
+by a BASE commit, not a branch; they outlive no branch record naming their
+base, and need no move, because a rename changes no base.  That rule lives
+with the ledger, in
+``orchestrator/src/orchestrator/branch_stack.py::StackBaseLedger.prune_orphans``.
 
 Layering: this module sits below both ledgers and imports neither.  The git
 runner is injected, exactly as

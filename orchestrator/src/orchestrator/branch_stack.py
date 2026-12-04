@@ -44,6 +44,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -59,6 +60,7 @@ from orchestrator.rebase_recovery import (
 from orchestrator.ref_ledger import (
     GitReadError,
     GitRunner,
+    delete_ref,
     git_lines,
     git_out,
     move_branch_records,
@@ -76,6 +78,10 @@ BASE_EDGES_REF_NAMESPACE = 'refs/dark-factory/stack-base-edges/'
 
 _BASE_REF = 'base'
 _EDGES_DIR = 'edges'
+
+#: How long a base's edges outlive no branch record naming the base: the
+#: builder writes them before the worktree that records the base exists.
+ORPHANED_EDGES_GRACE_SECS = 24 * 60 * 60
 
 STACKED_ON_UNLANDED_BASE_REASON_PREFIX = 'Branch is stacked on an unlanded base'
 
@@ -261,15 +267,40 @@ class StackBaseLedger:
                 'Could not clear stack base of %s: %s', full_branch, err.strip(),
             )
 
-    async def prune_orphans(self) -> tuple[str, ...]:
+    async def prune_orphans(self, *, now: float | None = None) -> tuple[str, ...]:
         """Drop every record whose branch no longer exists; return those branches.
 
         A record lives no longer than its branch, however the branch ended.
+        A base's edges live no longer than a record naming the base, once the
+        base is :data:`ORPHANED_EDGES_GRACE_SECS` old at *now* (default: the
+        clock); edges that lost their ``base`` ref are dropped at any age.
         A failed git command is logged, not raised.
         """
-        return await prune_orphaned_records(
+        pruned = await prune_orphaned_records(
             self.run, self.repo_root, STACK_BASE_REF_NAMESPACE, branch_of=lambda key: key,
         )
+        await self._prune_orphaned_edges(time.time() if now is None else now)
+        return pruned
+
+    async def _prune_orphaned_edges(self, now: float) -> None:
+        """Judge every edge set against ONE listing of both namespaces, so a set
+        written after the listing is never judged by it."""
+        rc, out, err = await self.run(
+            [
+                'git', 'for-each-ref',
+                '--format=%(refname) %(objectname) %(committerdate:unix)',
+                STACK_BASE_REF_NAMESPACE, BASE_EDGES_REF_NAMESPACE,
+            ],
+            cwd=self.repo_root,
+        )
+        if rc != 0:
+            logger.warning('Could not list stack-base records and edges: %s', err.strip())
+            return
+        orphans = _orphaned_edge_sets(out.splitlines(), cutoff=now - ORPHANED_EDGES_GRACE_SECS)
+        for base, refnames in orphans.items():
+            for refname in refnames:
+                await delete_ref(self.run, self.repo_root, refname)
+            logger.info('Pruned the edges of base %s: no stack-base record names it', base)
 
     async def move_branch(self, old_branch: str, new_branch: str) -> None:
         """Re-key *old_branch*'s record to *new_branch*, which it was renamed to.
@@ -326,6 +357,44 @@ class StackBaseLedger:
         if rc != 0:
             logger.warning('Could not create ledger ref %s -> %s: %s', ref, sha, err.strip())
         return rc == 0
+
+
+def _orphaned_edge_sets(rows: list[str], *, cutoff: float) -> dict[str, list[str]]:
+    """Each base no record names whose edges have expired at *cutoff*, mapped
+    to its refs with the ``base`` ref FIRST: a delete cut short then leaves a
+    set without it, which the next prune drops.
+
+    *rows* are ``%(refname) %(objectname) %(committerdate:unix)`` over both
+    namespaces."""
+    listed = [row.split(' ') for row in rows]
+    recorded = {sha for refname, sha, _ in listed if refname.startswith(STACK_BASE_REF_NAMESPACE)}
+    refs_of_base: dict[str, list[str]] = {}
+    base_committed: dict[str, str] = {}
+    for refname, _, committed in listed:
+        if not refname.startswith(BASE_EDGES_REF_NAMESPACE):
+            continue
+        base, _, name = refname.removeprefix(BASE_EDGES_REF_NAMESPACE).partition('/')
+        refs_of_base.setdefault(base, []).append(refname)
+        if name == _BASE_REF:
+            base_committed[base] = committed
+    return {
+        base: _base_ref_first(base, refs)
+        for base, refs in refs_of_base.items()
+        if base not in recorded and _edges_expired(base_committed.get(base), cutoff)
+    }
+
+
+def _base_ref_first(base: str, refs: list[str]) -> list[str]:
+    base_ref = f'{BASE_EDGES_REF_NAMESPACE}{base}/{_BASE_REF}'
+    return sorted(refs, key=lambda ref: ref != base_ref)
+
+
+def _edges_expired(base_committed: str | None, cutoff: float) -> bool:
+    """A set without its ``base`` ref is a prune's leftover; one with it
+    expires once the base was committed at or before *cutoff*."""
+    if base_committed is None:
+        return True
+    return base_committed.isdecimal() and int(base_committed) <= cutoff
 
 
 def _edges_of_listing(base: str, prefix: str, rows: list[str]) -> frozenset[BaseEdge]:
