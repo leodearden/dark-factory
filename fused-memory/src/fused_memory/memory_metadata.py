@@ -73,6 +73,7 @@ from fused_memory.backends.mem0_client import MEM0_MANAGED_METADATA_KEYS
 
 # Re-exported as the same object, like the topic_slug names below.
 from fused_memory.canonical_marker import is_canonical
+from fused_memory.models.enums import CATEGORY_SOURCE_METADATA_KEY
 
 # Re-exported, NOT redefined (task 3198, leaf ε).  These are bound to the
 # *same objects* the leaf module defines, so this registry remains the
@@ -640,6 +641,10 @@ KIND_REGISTRY: frozenset[str] = frozenset({
 #:                     DISCARD a caller-supplied value
 #:                     (``services/memory_service.py::_stamp_unverified_claim``),
 #:                     so a caller can neither forge the tag nor persist False.
+#: * ``category_source`` -- stamped beside ``category`` at both write seams
+#:                     (``services/memory_service.py::MemoryService.add_memory``
+#:                     and ``::MemoryService.add_system_record``), overwriting
+#:                     any caller value, like ``unverified_claim``.
 #:
 #: DELIBERATELY ABSENT: ``run_id``.  It *is* server-stamped, by the same
 #: ``_apply_cycle_summary_metadata_tagging`` helper (``memory_service.py:389``)
@@ -654,6 +659,7 @@ SERVER_STAMPED_KEYS: frozenset[str] = frozenset({
     'recon_pool',
     'planned',
     'unverified_claim',
+    CATEGORY_SOURCE_METADATA_KEY,
 })
 
 #: The five keys this PRD reserves and gives shape rules to (V1).  Every one
