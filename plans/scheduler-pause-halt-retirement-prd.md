@@ -175,15 +175,15 @@ No other novel substrate; the rest is deletion and re-wiring of existing calls.
 
 | Other PRD / task | Direction | Seam mechanism | Owner | Status |
 |---|---|---|---|---|
-| `plans/server-side-api-error-handling-prd.md` | consumes | decision 11 + boundary row 12 `park_stop_auto_resume` — an auto-resume for a halt this PRD deletes | **this PRD** (ratified 2026-08-24) | correction carried by leaf γ |
-| task **3328** (pending, never dispatched) | consumes | its item 2 builds the same `park_stop_auto_resume` | **this PRD** | leaf γ amends 3328's text to drop item 2 |
-| `plans/stranding-remediation-scheduler-ergonomics-prd.md` | consumes | §4 "Out of scope: Auto-resuming a paused scheduler; changing EWA thresholds" — a ratified decision this PRD reverses | **this PRD** | leaf γ records the amendment + rationale |
-| task **2890** (pending) | consumes | "Resolution stays human-reserved — no auto-resume" | **this PRD** | leaf γ amends |
-| task **2892** (pending, low) | consumes | EWA trip storm-classification annotation on the *pause reason string* | **this PRD** | leaf γ re-points it at the escalation; annotation survives, its carrier changes |
+| `plans/server-side-api-error-handling-prd.md` | consumes | decision 11 + boundary row 12 `park_stop_auto_resume` — an auto-resume for a halt this PRD deletes | **this PRD** (ratified 2026-08-24) | done — task 4688 |
+| task **3328** (pending, never dispatched) | consumes | its item 2 builds the same `park_stop_auto_resume` | **this PRD** | amended 2026-10-31 (task 4688) |
+| `plans/stranding-remediation-scheduler-ergonomics-prd.md` | consumes | §4 "Out of scope: Auto-resuming a paused scheduler; changing EWA thresholds" — a ratified decision this PRD reverses | **this PRD** | done — task 4688 |
+| task **2890** (pending) | consumes | "Resolution stays human-reserved — no auto-resume" | **this PRD** | amended 2026-10-31 (task 4688) |
+| task **2892** (pending, low) | consumes | EWA trip storm-classification annotation on the *pause reason string* | **this PRD** | amended 2026-10-31 (task 4688): re-pointed at the escalation; the annotation survives, its carrier changes |
 | task **3876** (pending, high) | produces | merge-halt rehydration re-asserting a `wip_conflict` halt without re-testing its predicate | **this PRD** | folded in as leaf η |
 | task **4642** (pending, low) | consumes | "a restart can release an `ewa_trip_` halt but a running process never does" — both its acceptable outcomes (A: add an in-process release edge; B: document the asymmetry) are **mooted** by leaf β, which deletes the halt the asymmetry is about | **this PRD** | **CANCELLED 2026-08-24** at Leo's instruction, ahead of γ's dispatch; rationale recorded on 4642's `details`. γ item 9 is discharged — verify only |
 | task **4632** (pending, low) | neither | documents the `digest_*` green-tier reload knobs in OPERATIONS.md — adjacent to leaf ι but **not** overlapping (tier documentation vs. the threshold's derivation) | 4632 | unaffected; verified at decompose |
-| reify (fleet peer) | consumes | park-stop retirement is fleet-wide, and reify is where park-stop actually fires | **this PRD**; reify's operator is the consumer to notify | leaf γ |
+| reify (fleet peer) | consumes | park-stop retirement is fleet-wide, and reify is where park-stop actually fires | **this PRD**; reify's operator is the consumer to notify | done — task 4688. What reify operators observe after the fleet redeploy: a `park_stop` hold held at deploy time is declined and its row cleared at the next restart (`scheduler_pause_restored` with `reasserted=false`); later trips file `park_stop_exceeded` on `__park_stop__`, with a streak record on `__park_stop_streak__`, and never pause dispatch |
 
 The api-error PRD's *primary* remedy for the reify park-stop incident is M3 (5xx failures
 requeue instead of writing `blocked`, so park-stop never trips). That remedy is untouched
