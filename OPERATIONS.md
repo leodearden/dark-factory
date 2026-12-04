@@ -5440,6 +5440,42 @@ How to read the columns:
   `add_episode` and `add_memory_graphiti` stay distinct.
   `backend_ops.operation` reads `add_episode` for both.
 
+### Rejected add_memory writes (`rejected_writes`)
+
+The same write journal,
+`/home/leo/src/dark-factory/data/reconciliation/write_journal.db` (the server's
+`reconciliation.data_dir`), has a `rejected_writes` table. Each row is one
+add_memory write that a gate soft-blocked: the full submitted content and
+metadata, the project, agent and session, which gate refused it, and what the
+caller was told.
+
+- **`gate`** holds one of the nine
+  `fused-memory/src/fused_memory/services/rejected_writes.py::RejectingGate`
+  values: `mcp_markup` (the boundary markup guard), the six recon and flag
+  gates in the add_memory tool body, `topic_cluster` and `near_duplicate`.
+- **`refusal`** is the JSON block or guard payload the caller received, and
+  **`error_type`** is its `error_type`. `near_duplicate` rows also fill
+  `matched_memory_id` and `similarity` (the cosine the block reported).
+- The startup retention sweep never prunes the table
+  (`fused-memory/src/fused_memory/services/journal_retention.py::TABLES_WITHOUT_RETENTION`).
+
+In code, read it with `WriteJournal.get_rejected_writes(since=..., until=...,
+gate=...)` or `WriteJournal.count_rejected_writes_by_gate(since=..., until=...)`
+(`fused-memory/src/fused_memory/services/write_journal.py`). Ad hoc, a read-only
+sqlite3 query works against the live journal; `created_at` is indexed:
+
+```bash
+sqlite3 -readonly /home/leo/src/dark-factory/data/reconciliation/write_journal.db \
+    "SELECT gate, COUNT(*) FROM rejected_writes
+     WHERE created_at >= '2026-12-01T00:00:00+00:00' GROUP BY gate ORDER BY gate"
+```
+
+To get a guard's false-positive rate without agent transcripts, read its rows'
+`content` and `refusal` and judge each refusal. The two procedural_knowledge
+guards (`topic_cluster`, `near_duplicate`) fire only where `write_triage` is
+off. Production runs it on, and there an explicit Mem0-primary write is
+redirected instead of refused, so expect few such rows.
+
 ---
 
 ## 11a. Verify-result cache
