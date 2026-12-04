@@ -533,11 +533,32 @@ class TestDefaults:
 
 
 class TestYamlLoading:
-    def test_load_config_raises_when_explicit_path_nonexistent(self, tmp_path: Path):
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_raises_when_explicit_path_nonexistent(
+        self, tmp_path: Path, path_type: type,
+    ):
         """Explicit --config pointing at a missing file raises ConfigRequiredError."""
-        nonexistent = tmp_path / 'nonexistent.yaml'
         with pytest.raises(ConfigRequiredError, match='Config file not found'):
-            load_config(nonexistent)
+            load_config(path_type(tmp_path / 'nonexistent.yaml'))
+
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_loads_explicit_path(self, tmp_path: Path, path_type: type):
+        cfg = tmp_path / 'config.yaml'
+        cfg.write_text(yaml.dump({'max_concurrent_tasks': 7}))
+        config = load_config(path_type(cfg))
+        assert config.max_concurrent_tasks == 7
+
+    @pytest.mark.parametrize('path_type', [Path, str])
+    def test_load_config_raises_when_explicit_path_is_directory(
+        self, tmp_path: Path, path_type: type,
+    ):
+        with pytest.raises(ConfigRequiredError, match='Config file not found'):
+            load_config(path_type(tmp_path))
+
+    def test_load_config_raises_when_explicit_path_is_empty_str(self):
+        """'' would otherwise resolve to cwd, which load_config never discovers from."""
+        with pytest.raises(ConfigRequiredError, match='Config file not found'):
+            load_config('')
 
     def test_load_config_uses_orch_config_path_env_var(self, tmp_path: Path, monkeypatch):
         """ORCH_CONFIG_PATH alone (no --config flag) loads the right config."""
