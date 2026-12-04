@@ -7,6 +7,7 @@ the store, as the stock filed before the hold existed is, and read back through 
 from __future__ import annotations
 
 import ast
+import importlib.util
 import json
 import logging
 import pathlib
@@ -23,7 +24,7 @@ from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY, FOLLOWUP_HO
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.server import main as server_main
+from fused_memory.server import background_loops
 
 _FOLLOWUP = {'source': 'agent-followup', 'spawn_context': 'agent_followup', 'spawned_from': '101'}
 _REVIEW = {'spawn_context': 'review_suggestions'}
@@ -296,9 +297,9 @@ async def test_startup_backfills_every_real_root_and_isolates_a_failure(
     startup_roots: dict[str, str], caplog: pytest.LogCaptureFixture,
 ) -> None:
     backfiller = _RecordingBackfiller(failing={startup_roots['broken']})
-    caplog.set_level(logging.WARNING, logger='fused_memory.server.main')
+    caplog.set_level(logging.WARNING, logger='fused_memory.server.background_loops')
 
-    await server_main.backfill_followup_holds_at_startup(FusedMemoryConfig(), backfiller, startup_roots.values())
+    await background_loops.backfill_followup_holds_at_startup(FusedMemoryConfig(), backfiller, startup_roots.values())
 
     real_roots = [startup_roots['first'], startup_roots['broken'], startup_roots['last']]
     assert backfiller.seen == real_roots
@@ -314,13 +315,15 @@ async def test_a_disabled_backfill_touches_no_project(startup_roots: dict[str, s
     backfiller = _RecordingBackfiller(failing=set())
     config = FusedMemoryConfig.model_validate({'followup_hold': {'backfill_enabled': False}})
 
-    await server_main.backfill_followup_holds_at_startup(config, backfiller, startup_roots.values())
+    await background_loops.backfill_followup_holds_at_startup(config, backfiller, startup_roots.values())
 
     assert backfiller.seen == []
 
 
 def _run_server() -> ast.AsyncFunctionDef:
-    tree = parse_python_module(pathlib.Path(server_main.__file__).resolve())
+    spec = importlib.util.find_spec('fused_memory.server.main')
+    assert spec is not None and spec.origin is not None
+    tree = parse_python_module(pathlib.Path(spec.origin).resolve())
     found = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.AsyncFunctionDef) and node.name == 'run_server'

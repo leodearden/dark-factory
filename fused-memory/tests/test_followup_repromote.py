@@ -32,7 +32,7 @@ from fused_memory.middleware.followup_hold import (
     unregister_promotion_guard,
 )
 from fused_memory.models.reconciliation import EventType
-from fused_memory.server import main as server_main
+from fused_memory.server import background_loops
 
 _FOLLOWUP = {'source': 'agent-followup', 'spawn_context': 'agent_followup', 'spawned_from': '101'}
 _SET_MEMBER = {
@@ -344,7 +344,7 @@ async def test_a_disabled_sweep_is_not_started() -> None:
     repromoter = _RecordingRepromoter(expected_calls=1)
     config = FusedMemoryConfig.model_validate({'followup_hold': {'repromote_enabled': False}})
 
-    assert server_main.start_followup_repromote_sweep(config, repromoter, ['/a']) is None
+    assert background_loops.start_followup_repromote_sweep(config, repromoter, ['/a']) is None
     assert repromoter.calls == []
 
 
@@ -356,7 +356,7 @@ async def test_the_started_sweep_passes_over_every_real_root(tmp_path: pathlib.P
     phantom = str(tmp_path / 'phantom')
     repromoter = _RecordingRepromoter(expected_calls=len(real_roots))
 
-    task = server_main.start_followup_repromote_sweep(
+    task = background_loops.start_followup_repromote_sweep(
         FusedMemoryConfig(), repromoter, [real_roots[0], phantom, real_roots[1]],
     )
     assert task is not None
