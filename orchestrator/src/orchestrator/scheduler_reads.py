@@ -3,13 +3,12 @@
 Task 10476, plans/early-start-on-predecessor-branch-prd.md §5.4: each writing
 step of ``Scheduler.acquire_next`` is a read part, which consults the pass's
 caches only by key and writes nothing, followed by a write part. The read
-parts return these frozen values; ``Scheduler.build_task_picture`` assembles
-them into a ``TaskPicture`` without running any write part.
+parts return these frozen values.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from shared.mcp_envelope import resolver_failed
@@ -146,15 +145,6 @@ class OverrideRead:
 
     rows: Mapping[str, OverrideRow] = field(default_factory=dict)
     terminal_or_missing: frozenset[str] = frozenset()
-
-    def in_force(self, status_map: Mapping[str, str], expired: Collection[str]) -> dict[str, OverrideRow]:
-        """The rows the clean-up leaves: not terminal or missing, not TTL-expired, no unpending watchdog pin."""
-        return {
-            tid: row for tid, row in self.rows.items()
-            if tid not in self.terminal_or_missing
-            and tid not in expired
-            and not is_unpending_watchdog_pin(row, status_map.get(tid))
-        }
 
 
 @dataclass(frozen=True)

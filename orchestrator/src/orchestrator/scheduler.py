@@ -17,7 +17,6 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -188,7 +187,6 @@ from orchestrator.starvation_watchdog import (
 )
 from orchestrator.streaks import StreakCounter, StreakRegistry
 from orchestrator.strict_event_reads import task_ids_with_event
-from orchestrator.task_picture import TaskPicture
 from orchestrator.task_priority import TaskPriority
 from orchestrator.task_status import ACTIVE_TASK_STATUSES, TERMINAL_STATUSES
 from orchestrator.time_sources import resolve_monotonic_time_source, resolve_wall_time_source
@@ -6062,12 +6060,11 @@ class Scheduler:
         """The read part of the terminal-record backfill: serve from the cache, fetch the rest.
 
         Reads ``self._terminal_dep_record_cache`` by key only and never adds
-        to it.  It never raises: this is the backfill's one fail-safe, for the
-        ordinary pass and the task picture alike.  An unexpected failure logs
-        a WARNING and answers with what was planned before it, so a failed
-        fetch still serves the cached records (a held record stays held) and
-        still names the deferred deps, while each of its fetches reads as
-        unreadable.
+        to it.  It never raises: this is the backfill's one fail-safe.  An
+        unexpected failure logs a WARNING and answers with what was planned
+        before it, so a failed fetch still serves the cached records (a held
+        record stays held) and still names the deferred deps, while each of
+        its fetches reads as unreadable.
         """
         read = TerminalRecordRead()
         try:
@@ -6873,13 +6870,11 @@ class Scheduler:
         cache into ``_eligible_for_dispatch`` → ``_deps_satisfied``; park GC
         and the park-eviction drain read it through ``_park_hold_refusal``.
         The gate's rules (the kill switch, the pending-task sweep and the
-        fail-safe empty cache) live in :meth:`_delivered_check_projection`,
-        which this phase drives with the writing sweep
-        ``_compute_delivered_check_cache``. Always continues.
+        fail-safe empty cache) live in :meth:`_delivered_check_projection`.
+        Always continues.
         """
         ctx.delivered_check_cache = await self._delivered_check_projection(
             ctx.tasks, ctx.status_map, ctx.tasks_by_id, ctx.terminal_dep_records,
-            sweep=self._compute_delivered_check_cache,
         )
         return _CONTINUE
 
@@ -6889,16 +6884,10 @@ class Scheduler:
         status_map: dict[str, str],
         tasks_by_id: dict[str, dict],
         terminal_dep_records: dict[str, dict],
-        *,
-        sweep: Callable[
-            [list[dict], dict[str, str], dict[str, dict], dict[str, dict]],
-            Awaitable[Mapping[str, bool]],
-        ],
     ) -> dict[str, bool] | None:
-        """The delivered-check gate's projection over *tasks*, by *sweep*.
+        """The delivered-check gate's projection over *tasks*, by :meth:`_compute_delivered_check_cache`.
 
-        The one home of the gate's rules, for the ordinary pass (whose sweep
-        writes) and the task picture (whose sweep only reads). *sweep* is
+        The one home of the gate's rules for the ordinary pass. The sweep is
         handed every pending task; it collects the relevant (terminal,
         checked) deps itself, so a dep-free or check-free task is a no-op.
 
@@ -6907,7 +6896,7 @@ class Scheduler:
         dispatches, and the sweep retries next tick.
 
         **Kill switch (task 2583, epsilon):** when ``delivered_checks.enabled``
-        is ``False`` the answer is ``None`` and *sweep* never runs (no git,
+        is ``False`` the answer is ``None`` and the sweep never runs (no git,
         no streaks, no escalation). This MUST be ``None`` and not ``{}``:
         ``_deps_satisfied``'s delivered-check arm only disables itself when
         the cache is exactly ``None`` — an empty dict would still activate
@@ -6918,7 +6907,7 @@ class Scheduler:
             return None
         pending = [t for t in tasks if t.get('status') == 'pending']
         try:
-            return dict(await sweep(pending, status_map, tasks_by_id, terminal_dep_records))
+            return await self._compute_delivered_check_cache(pending, status_map, tasks_by_id, terminal_dep_records)
         except Exception:
             logger.warning(
                 'Delivered-check gate sweep raised — degrading to fail-safe '
@@ -6926,17 +6915,6 @@ class Scheduler:
                 exc_info=True,
             )
             return {}
-
-    async def _read_delivered_check_projection(
-        self,
-        pending_tasks: list[dict],
-        status_map: dict[str, str],
-        tasks_by_id: dict[str, dict],
-        terminal_dep_records: dict[str, dict],
-    ) -> Mapping[str, bool]:
-        """The read-only sweep: the projection :meth:`_read_delivered_checks` evaluates."""
-        sweep = await self._read_delivered_checks(pending_tasks, status_map, tasks_by_id, terminal_dep_records)
-        return sweep.projection
 
     async def _phase_stamp_milestone(self, ctx: TickContext) -> object:
         """Stamp the frozen-once ``milestone_deps_satisfied_at`` anchor.
@@ -6992,13 +6970,6 @@ class Scheduler:
                 | (set(rows) - set(tasks_by_id))
             ),
         )
-
-    def _overrides_in_force(self, read: OverrideRead, status_map: Mapping[str, str]) -> dict[str, OverrideRow]:
-        """The rows :meth:`_apply_override_gc` would leave, found without removing any (the picture's view)."""
-        store = self._override_store
-        if store is None or not read.rows:
-            return dict(read.rows)
-        return read.in_force(status_map, frozenset(store.expired_ids(self._project_root, self._wall_now())))
 
     def _apply_override_gc(
         self, read: OverrideRead, status_map: Mapping[str, str],
@@ -8269,48 +8240,6 @@ class Scheduler:
             self.event_store.emit(EventType.dispatch_reserve_hold, task_id=None, data=hold.event_data())
         except Exception:
             logger.warning('dispatch_reserve_hold emit failed', exc_info=True)
-
-    async def build_task_picture(self) -> TaskPicture | None:
-        """What the ordinary pass's read parts see now, built without writing anything.
-
-        The task fetch of :meth:`acquire_next`, then the read parts of its
-        writing steps in the pass's order, with the phases' fail-safe values;
-        ``None`` when the fetch fails. It touches no age anchor, streak,
-        cache, event, snapshot or store (PRD §5.4 "From what: the task
-        picture", invariant 12).
-        """
-        built_at = self._time_source()
-        tasks = await self.get_tasks(statuses=ACTIVE_TASK_STATUSES, distinguish_failure=True)
-        if tasks is None:
-            return None
-        index = index_tasks(tasks)
-        dep_statuses = await self._read_dep_statuses(tasks, index.status_map)
-        status_map = {**index.status_map, **dep_statuses.resolved}
-        records = await self._read_terminal_dep_records(tasks, status_map, index.tasks_by_id)
-        # Copies, so a consumer's edit never reaches the cross-tick record cache.
-        terminal_dep_records = {dep_id: dict(record) for dep_id, record in records.records.items()}
-        external = await self._read_external_statuses(tasks)
-        delivered = await self._delivered_check_projection(
-            tasks, status_map, index.tasks_by_id, terminal_dep_records,
-            sweep=self._read_delivered_check_projection,
-        )
-        overrides = self._overrides_in_force(self._read_overrides(status_map, index.tasks_by_id), status_map)
-        priorities = self._read_priorities(tasks, index.tasks_by_id, status_map, overrides)
-        return TaskPicture(
-            built_at=built_at,
-            tasks=tuple(tasks),
-            status_map=status_map,
-            tasks_by_id=index.tasks_by_id,
-            max_id=index.max_id,
-            terminal_dep_records=terminal_dep_records,
-            deferred_terminal_deps=records.deferred_new,
-            external_statuses=dict(external.statuses),
-            external_resolver_failed=external.error is not None,
-            delivered_check_cache=delivered,
-            overrides=MappingProxyType(overrides),
-            effective_priorities=MappingProxyType(priorities.effective_priorities),
-            transitive_counts=MappingProxyType(priorities.transitive_counts),
-        )
 
     def _emit_tick_telemetry(
         self,
