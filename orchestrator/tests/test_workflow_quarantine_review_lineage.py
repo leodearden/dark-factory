@@ -23,6 +23,7 @@ from _workflow_helpers import PLAN, AgentStub, FakeBriefing, _make_review
 from shared.cli_invoke import AgentResult
 from test_workflow_escalation_rulings import _WorkflowRun
 
+from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.escalation_rulings import Ruling
@@ -73,9 +74,12 @@ class _LineageRecordingBriefing(FakeBriefing):
         context: str | None = None, task_id: str | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        findings: AmendmentFindings = AmendmentFindings.SUGGESTIONS,
     ) -> str:
         self.amended.append([s['description'] for s in suggestions])
-        return await super().build_amender_prompt(plan, suggestions, locked_modules, context, task_id)
+        return await super().build_amender_prompt(
+            plan, suggestions, locked_modules, context, task_id, findings=findings,
+        )
 
 
 class _OneSuggestionReviewerStub(AgentStub):

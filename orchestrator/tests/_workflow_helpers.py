@@ -33,6 +33,7 @@ from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.locking import normalize_lock
 from shared.task_submit import SubmitFailed, SubmitOutcome
 
+from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.artifacts import TaskArtifacts
@@ -591,6 +592,7 @@ class FakeBriefing:
         context: str | None = None, task_id: str | None = None,
         *, rulings: Sequence[Ruling] = (),
         scope_drift=None,
+        findings: AmendmentFindings = AmendmentFindings.SUGGESTIONS,
     ) -> str:
         return 'Amend the plan'
 
