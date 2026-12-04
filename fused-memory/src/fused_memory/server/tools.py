@@ -3875,24 +3875,34 @@ def create_mcp_server(
             and agent_id.startswith('recon-stage-')
             and is_count_snapshot(content)
         ):
-            return {
-                'error': 'count_snapshot_write_blocked',
-                'error_type': 'ReconSnapshotWriteRejected',
-                'agent_id': agent_id,
-                **excerpt_fields(content_excerpt=content),
-            }
+            return await record_rejected_write(
+                write_journal,
+                submitted,
+                RejectingGate.RECON_COUNT_SNAPSHOT,
+                {
+                    'error': 'count_snapshot_write_blocked',
+                    'error_type': 'ReconSnapshotWriteRejected',
+                    'agent_id': agent_id,
+                    **excerpt_fields(content_excerpt=content),
+                },
+            )
         if (
             category == 'temporal_facts'
             and isinstance(agent_id, str)
             and agent_id.startswith('recon-stage-')
             and is_mixed_temporal_framing(content)
         ):
-            return {
-                'error': 'mixed_temporal_framing_write_blocked',
-                'error_type': 'ReconMixedFramingWriteRejected',
-                'agent_id': agent_id,
-                **excerpt_fields(content_excerpt=content),
-            }
+            return await record_rejected_write(
+                write_journal,
+                submitted,
+                RejectingGate.RECON_MIXED_TEMPORAL_FRAMING,
+                {
+                    'error': 'mixed_temporal_framing_write_blocked',
+                    'error_type': 'ReconMixedFramingWriteRejected',
+                    'agent_id': agent_id,
+                    **excerpt_fields(content_excerpt=content),
+                },
+            )
         if (
             category == 'temporal_facts'
             and isinstance(agent_id, str)
@@ -3900,29 +3910,41 @@ def create_mcp_server(
         ):
             conflicting_task_ids = find_conflicting_task_status_ids(content)
             if conflicting_task_ids:
-                return {
-                    'error': 'conflicting_task_status_framing_write_blocked',
-                    'error_type': 'ReconConflictingTaskStatusWriteRejected',
-                    'agent_id': agent_id,
-                    **excerpt_fields(content_excerpt=content),
-                    'conflicting_task_ids': sorted(conflicting_task_ids),
-                    'hint': _CONFLICTING_TASK_STATUS_HINT,
-                }
+                return await record_rejected_write(
+                    write_journal,
+                    submitted,
+                    RejectingGate.RECON_CONFLICTING_TASK_STATUS,
+                    {
+                        'error': 'conflicting_task_status_framing_write_blocked',
+                        'error_type': 'ReconConflictingTaskStatusWriteRejected',
+                        'agent_id': agent_id,
+                        **excerpt_fields(content_excerpt=content),
+                        'conflicting_task_ids': sorted(conflicting_task_ids),
+                        'hint': _CONFLICTING_TASK_STATUS_HINT,
+                    },
+                )
         if (block := _flag_kind_refusal_block(agent_id, content, metadata)) is not None:
-            return block
+            return await record_rejected_write(
+                write_journal, submitted, RejectingGate.FLAG_MARKER, block
+            )
         if (
             category in _LIVE_STATUS_GATED_CATEGORIES
             and isinstance(agent_id, str)
             and agent_id.startswith('recon-stage-')
             and frames_live_task_status_as_current_fact(content)
         ):
-            return {
-                'error': 'live_task_status_current_fact_write_blocked',
-                'error_type': 'ReconLiveTaskStatusWriteRejected',
-                'agent_id': agent_id,
-                **excerpt_fields(content_excerpt=content),
-                'hint': _LIVE_TASK_STATUS_HINT,
-            }
+            return await record_rejected_write(
+                write_journal,
+                submitted,
+                RejectingGate.RECON_LIVE_TASK_STATUS,
+                {
+                    'error': 'live_task_status_current_fact_write_blocked',
+                    'error_type': 'ReconLiveTaskStatusWriteRejected',
+                    'agent_id': agent_id,
+                    **excerpt_fields(content_excerpt=content),
+                    'hint': _LIVE_TASK_STATUS_HINT,
+                },
+            )
         # task 2824: reject a recon-stage present-tense completion claim ("task N
         # has landed / is done / now enforces X") naming a task whose LIVE status
         # is still non-terminal. Ordered after the 2628 live-status gate; fails
@@ -3934,7 +3956,12 @@ def create_mcp_server(
         ):
             premature_block = await _premature_completion_block(content, agent_id, project_id)
             if premature_block is not None:
-                return premature_block
+                return await record_rejected_write(
+                    write_journal,
+                    submitted,
+                    RejectingGate.RECON_PREMATURE_COMPLETION,
+                    premature_block,
+                )
         allow_near_duplicate = (
             isinstance(metadata, dict) and metadata.get('allow_near_duplicate') is True
         )
