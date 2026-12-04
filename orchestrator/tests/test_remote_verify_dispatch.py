@@ -39,10 +39,12 @@ from _gate_fixtures import (
     tag_refspec,
 )
 from _xdist_crash_fixtures import XDIST_IN_FLIGHT_NODEID, XDIST_SESSION_ABORTED_OUTPUT
+from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 
 from orchestrator import verify
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
+from orchestrator.leg_timings import LegCaseTimings
 from orchestrator.task_verify_spec import TaskVerifySpec, task_spec_from_json, task_spec_to_json
 from orchestrator.verify import (
     SIGNAL_KILL_SUMMARY_MARKER,
@@ -687,6 +689,161 @@ class TestNoVerdictArchive:
         assert excinfo.value.kind == 'no_verdict'
         assert 'archived at' not in str(excinfo.value)
         assert runner.dispatch_in_flight is False
+
+
+_CASE_TIMINGS = (
+    LegCaseTimings('orchestrator', None, CaseTimingTable(
+        floor_secs=45.48,
+        rows_below_floor=3,
+        cases=(JunitCase('tests.test_slow', 'test_long', 60.0, CaseOutcome.PASSED),),
+    )),
+    LegCaseTimings('tests/scripts', 'seg1', CaseTimingTable(
+        floor_secs=45.48,
+        rows_below_floor=7,
+        cases=(JunitCase('tests.scripts.test_x', 'test_hangs', 0.1, CaseOutcome.TIMED_OUT),),
+    )),
+)
+
+_TIMINGS_NAMES = {
+    'orchestrator.timings-*.json': _CASE_TIMINGS[0].table,
+    'tests_scripts.seg1.timings-*.json': _CASE_TIMINGS[1].table,
+}
+
+
+def _timed(result: VerifyResult) -> str:
+    return result_to_json(dataclasses.replace(result, case_timings=_CASE_TIMINGS))
+
+
+def _assert_timings_archived(task_dir: Path, attempt_id: int) -> set[Path]:
+    archived = set()
+    for tail, table in _TIMINGS_NAMES.items():
+        path = _one(task_dir, f'attempt-{attempt_id}.remote-laptop.{tail}')
+        assert CaseTimingTable.from_wire(json.loads(path.read_text())) == table
+        archived.add(path)
+    assert set(task_dir.glob('*.timings-*')) == archived
+    return archived
+
+
+def _stamp(path: Path) -> str:
+    return path.name.rsplit('-', 1)[1].removesuffix('.json')
+
+
+class TestRemoteCaseTimingsArchive:
+    """Every parsed remote verdict leaves its test legs' timings tables in the archive."""
+
+    @pytest.mark.asyncio
+    async def test_a_green_task_verify_archives_each_table_beside_its_pass_summary(
+        self, tmp_path: Path,
+    ):
+        transport = _FakeTransport(ssh_stdout=_timed(_green()))
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        timings = _assert_timings_archived(task_dir, attempt_id=4)
+        pass_summary = _one(task_dir, 'attempt-4.remote-laptop.pass-summary-*.json')
+        assert set(task_dir.iterdir()) == timings | {pass_summary}
+        assert result.archive_log_paths == [str(pass_summary)]
+        assert result.passed
+
+    @pytest.mark.asyncio
+    async def test_a_red_task_verify_archives_each_table_beside_its_streams(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=_timed(_red()), ssh_stderr='LAPTOP LOG')
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        timings = _assert_timings_archived(task_dir, attempt_id=4)
+        logs = {
+            _one(task_dir, 'attempt-4.remote-laptop.test-*.log'),
+            _one(task_dir, 'attempt-4.remote-laptop.type-*.log'),
+            _one(task_dir, 'attempt-4.remote-laptop.summary-*.json'),
+            _one(task_dir, 'attempt-4.remote-laptop-*.stderr.log'),
+        }
+        assert set(task_dir.iterdir()) == timings | logs
+        assert sorted(result.archive_log_paths) == sorted(str(path) for path in logs)
+
+    @pytest.mark.asyncio
+    async def test_a_merge_verify_archives_each_table_under_attempt_one(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=_timed(_green()))
+
+        await _remote_runner(transport).run_merge_verify(
+            'abc123', _merge_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        _assert_timings_archived(task_dir, attempt_id=1)
+        _one(task_dir, 'attempt-1.remote-laptop.pass-summary-*.json')
+        assert list(task_dir.glob('attempt-4.*')) == []
+
+    @pytest.mark.asyncio
+    async def test_a_no_verdict_archives_each_table_before_it_raises(self, tmp_path: Path):
+        worktree = tmp_path / 'worktree'
+        worktree.mkdir()
+        transport = _FakeTransport(
+            ssh_stdout=_timed(await _xdist_worker_death_result(worktree)), ssh_stderr='LAPTOP LOG',
+        )
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await _remote_runner(transport).run_task_verify(
+                _task_spec(), task_id='6667', archive_root=tmp_path / 'archive',
+            )
+
+        assert excinfo.value.kind == 'no_verdict'
+        task_dir = tmp_path / 'archive' / '6667'
+        _assert_timings_archived(task_dir, attempt_id=4)
+        _one(task_dir, 'attempt-4.remote-laptop.no-verdict-*.json')
+
+    @pytest.mark.asyncio
+    async def test_no_archive_root_writes_nothing(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=_timed(_green()))
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=None,
+        )
+
+        assert list(tmp_path.rglob('*')) == []
+        assert result.case_timings == _CASE_TIMINGS
+
+    @pytest.mark.asyncio
+    async def test_a_verdict_without_timings_archives_no_timings_file(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        assert list((tmp_path / '6667').glob('*.timings-*')) == []
+
+    @pytest.mark.asyncio
+    async def test_an_unwritable_archive_leaves_the_verdict_unchanged(self, tmp_path: Path):
+        archive_root = tmp_path / 'archive'
+        archive_root.write_text('a file, so no archive directory can be made under it')
+        transport = _FakeTransport(ssh_stdout=_timed(_red()), ssh_stderr='LAPTOP LOG')
+
+        result = await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=archive_root,
+        )
+
+        assert result == dataclasses.replace(_red(), worktree_log_paths=[], archive_log_paths=[])
+        assert result.case_timings == _CASE_TIMINGS
+
+    @pytest.mark.asyncio
+    async def test_the_tables_are_stamped_no_later_than_the_pass_summary(self, tmp_path: Path):
+        transport = _FakeTransport(ssh_stdout=_timed(_green()))
+
+        await _remote_runner(transport).run_task_verify(
+            _task_spec(), task_id='6667', archive_root=tmp_path,
+        )
+
+        task_dir = tmp_path / '6667'
+        pass_summary = _one(task_dir, 'attempt-4.remote-laptop.pass-summary-*.json')
+        timings = _assert_timings_archived(task_dir, attempt_id=4)
+        assert max(_stamp(path) for path in timings) <= _stamp(pass_summary)
 
 
 class TestExclusiveDispatchAcrossPaths:
