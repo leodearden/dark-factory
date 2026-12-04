@@ -869,6 +869,13 @@ _ESC_5471_1 = (
     'so a new Bool exemplar here would duplicate it'
 )
 
+# Verbatim from dark_factory esc-unverified-claim-10474-2: 10474 was in-progress when written; the parenthetical is its title gloss.
+_ESC_10474_2_CLAIM = (
+    'Task 10474 (early-start landed question + pausing replay) had task 11411 '
+    '(git_ops.py split) as a dependency only because it declared '
+    "orchestrator/src/orchestrator/git_ops.py in its files (the split's blanket gate)"
+)
+
 
 class TestAttributiveMarkersBindForwardOnly:
 
@@ -928,6 +935,73 @@ class TestAttributiveMarkersBindForwardOnly:
     )
     def test_a_possessive_lead_still_claims_its_owner(self, text, ref):
         assert _triples(text) == [('applied_work', 'task', ref)]
+
+    @pytest.mark.parametrize(
+        'text',
+        [
+            pytest.param(_ESC_10474_2_CLAIM, id='esc-unverified-claim-10474-2'),
+            pytest.param(
+                'task 1750 (run-spanning landed-check) correctly deferred gated on 1749',
+                id='mem0-a5b25b8c-title-gloss',
+            ),
+        ],
+    )
+    def test_a_marker_after_a_parenthesised_compound_modifier_is_attributive(self, text):
+        assert _triples(text, 'dark_factory') == []
+
+    def test_a_hyphenated_noun_heading_a_parenthetical_is_an_accepted_residual(self):
+        # Accepted residual (task 12600): 'merged' is predicative here, but the hyphenated noun
+        # heading the parenthetical reads as a modifier. It had zero occurrences in the
+        # 83k-record Mem0 replay.
+        assert _triples('task 5422 (follow-up merged) fixed it', 'dark_factory') == []
+
+    @pytest.mark.parametrize(
+        ('text', 'claim'),
+        [
+            pytest.param(
+                'task 5024 (merged d25fa3fdb0)', ('applied_work', 'task', '5024'),
+                id='marker-heads-the-parenthetical',
+            ),
+            pytest.param(
+                'task 2644 (hotfix 65cb4257d0 landed 4 min later)',
+                ('applied_work', 'task', '2644'),
+                id='unhyphenated-inner-subject',
+            ),
+            pytest.param(
+                'task 5422 (de-flake fix merged) is green', ('applied_work', 'task', '5422'),
+                id='compound-not-directly-before-the-marker',
+            ),
+            pytest.param(
+                'task 5422 (early-start) landed on main', ('applied_work', 'task', '5422'),
+                id='parenthetical-closed-before-the-marker',
+            ),
+            pytest.param(
+                'task 5422 (2026-11-30 merged)', ('applied_work', 'task', '5422'),
+                id='hyphenated-date-is-not-a-modifier',
+            ),
+            pytest.param(
+                'task 5422 (step-4 landed)', ('applied_work', 'task', '5422'),
+                id='hyphenated-step-number-is-not-a-modifier',
+            ),
+            pytest.param(
+                'task 4262 (follow-up filed as task 4263)',
+                ('filing_dispatch', 'task', '4263'),
+                id='still-binds-forward',
+            ),
+        ],
+    )
+    def test_a_parenthetical_status_note_still_claims(self, text, claim):
+        assert _triples(text) == [claim]
+
+    def test_a_determiner_led_compound_modifier_is_a_known_residual(self):
+        # The esc-unverified-claim-10474-1 shape. Widening the determiner slot to hyphenated
+        # compounds would also drop the genuine filing claim in dark_factory Mem0 bd9ec14f,
+        # 'task 5126 is the follow-up filed from the L0'.
+        text = (
+            'task 10474 (the four-valued landed question and a replay onto main that '
+            'pauses at a conflict)'
+        )
+        assert _triples(text, 'dark_factory') == [('applied_work', 'task', '10474')]
 
 
 class TestReportedDescriptionsAreNotClaims:

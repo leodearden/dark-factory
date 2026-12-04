@@ -759,16 +759,22 @@ _NOT_ADVERBIAL_ONCE: str = (
     r'(?:(?!once\b)|(?<!\bis\s)(?<!\b(?:was|are|has|had)\s)(?<!\b(?:were|have|been)\s))'
 )
 
+_HYPHENATED_COMPOUND: str = r'[A-Za-z]+(?:-[A-Za-z]+)+'
+
 # A marker with no subject of its own binds forward only. After a determiner it is
 # attributive ('the shipped examples'), and after 'no' it is negated besides ('gets no
 # landed-outbox hit'); after a temporal cue it heads a verbless clause
 # ('holds once merged') with no auxiliary for the _MOOD_SCOPES tense gate to read.
+# After a compound modifier opening a parenthetical gloss it is attributive too
+# ('Task N (early-start landed question)'): the parenthesis opens the noun phrase as
+# a determiner does.
 # Pinned by tests/test_completion_claim_mood.py::TestNonAssertiveScopes (temporal
-# cue) and ::TestAttributiveMarkersBindForwardOnly (determiner).
+# cue) and ::TestAttributiveMarkersBindForwardOnly (determiner, parenthesised compound).
 _FORWARD_ONLY_LEAD_RE: re.Pattern[str] = re.compile(
-    r'(?:\b(?:the|a|an|no|its|their|our|your|his|her|my)|'
+    r'(?:(?:\b(?:the|a|an|no|its|their|our|your|his|her|my)|'
     + _NOT_ADVERBIAL_ONCE + _TEMPORAL_CUE + r')'
-    r'\s+(?:(?:\w+ly|already|just|now)\s+)?$',
+    r'\s+(?:(?:\w+ly|already|just|now)\s+)?'
+    r'|\(\s*' + _HYPHENATED_COMPOUND + r'\s+)$',
     re.IGNORECASE,
 )
 
@@ -819,8 +825,8 @@ def _bind_marker(
     BACKWARD: the nearest ref before the marker, when :func:`_binds_backward`
     admits it, which a barrier between them or a non-asserting head governing
     the ref (:data:`_NON_ASSERTING_GOVERNOR_RE`) refuses.
-    A marker led by a determiner or a temporal cue (:data:`_FORWARD_ONLY_LEAD_RE`)
-    binds forward only.
+    A marker led by a determiner, a temporal cue or a parenthesised compound
+    modifier (:data:`_FORWARD_ONLY_LEAD_RE`) binds forward only.
     """
     following = next((m for m in mentions if m.start >= marker.end), None)
     if following is not None and _binds_forward(clause, marker, following):
