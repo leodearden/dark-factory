@@ -18,6 +18,7 @@ from orchestrator.dependency_verdict import (
     DepKind,
     DepState,
     DepsVerdict,
+    UnfinishedDependencyGraph,
     deps_verdict,
     task_external_deps,
 )
@@ -374,7 +375,7 @@ class TestTaskExternalDeps:
         assert all(isinstance(dep, str) for dep in task_external_deps(task))
 
 
-# --- The early-start dependency answer (PRD plans/early-start-on-predecessor-branch-prd.md section 7) ---
+# --- The start-on-queued-work dependency answer (plans/start-on-queued-work-prd.md section 5.3) ---
 
 
 def _train_member(train_id: str, *local_deps: str) -> dict:
@@ -385,7 +386,7 @@ def _merge_deferred(dep_id: str, train_id: str) -> dict:
     return {'id': dep_id, 'status': 'merge-deferred', 'metadata': {'train': {'id': train_id}}}
 
 
-#: Answers recorded from deps_verdict before the waiting_predecessors input existed.
+#: Answers recorded from deps_verdict before the early-start input existed.
 _RECORDED = [
     pytest.param(_dependent(), {}, {}, SATISFIED, id='no-deps'),
     pytest.param(_dependent('D', 'E'), {'D': 'done', 'E': 'done'}, {}, SATISFIED, id='all-done'),
@@ -486,20 +487,20 @@ _RECORDED = [
 
 @pytest.mark.parametrize(('task', 'status_map', 'kwargs', 'recorded'), _RECORDED)
 class TestCallersWithoutTheInputGetTodaysAnswers:
-    """Invariant 9: the input is opt-in, and it never turns an unfinished dependency satisfied."""
+    """Invariant 12: the input is opt-in, and it never turns an unfinished dependency satisfied."""
 
     def test_no_input_answers_as_recorded(self, task, status_map, kwargs, recorded):
         assert deps_verdict(task, status_map, **kwargs) == recorded
 
     def test_an_empty_input_answers_as_recorded(self, task, status_map, kwargs, recorded):
-        verdict = deps_verdict(task, status_map, **kwargs, waiting_predecessors=frozenset())
+        verdict = deps_verdict(task, status_map, **kwargs, sealed_dependencies=frozenset())
         assert verdict == recorded
 
-    def test_every_dep_waiting_keeps_the_recorded_state_and_kind(
+    def test_every_dep_sealed_keeps_the_recorded_state_and_kind(
         self, task, status_map, kwargs, recorded
     ):
         every_dep = frozenset(task['dependencies'])
-        verdict = deps_verdict(task, status_map, **kwargs, waiting_predecessors=every_dep)
+        verdict = deps_verdict(task, status_map, **kwargs, sealed_dependencies=every_dep)
         assert (verdict.satisfied, verdict.state, verdict.kind) == (
             recorded.satisfied, recorded.state, recorded.kind,
         )
@@ -512,30 +513,33 @@ def _checked(dep_id: str) -> dict:
     return {'id': dep_id, 'status': 'done', 'metadata': {'delivered_checks': ['check']}}
 
 
-class TestTheEarlyStartAnswer:
-    def test_the_only_unfinished_dep_waiting_names_its_predecessor(self):
-        verdict = deps_verdict(_dependent('P'), {'P': 'in-progress'}, waiting_predecessors={'P'})
-
-        assert verdict == DepsVerdict.waiting_on('P')
-        assert not verdict.satisfied
-        assert (verdict.state, verdict.kind) == (DepState.UNSATISFIED, DepKind.LOCAL)
-        assert verdict.waiting_predecessor == 'P'
-
-    def test_a_dep_outside_the_set_gets_the_plain_answer(self):
-        verdict = deps_verdict(_dependent('P'), {'P': 'in-progress'}, waiting_predecessors={'Z'})
-
-        assert verdict == PLAIN_LOCAL
-        assert verdict.waiting_predecessor is None
-
-    @pytest.mark.parametrize('waiting', [{'P'}, {'P', 'Q'}], ids=['one-waiting', 'both-waiting'])
-    def test_two_unfinished_deps_get_the_plain_answer(self, waiting):
+class TestTheSealedDependenciesAnswer:
+    def test_every_unfinished_dep_sealed_names_them_all(self):
         verdict = deps_verdict(
             _dependent('P', 'Q'),
             {'P': 'in-progress', 'Q': 'in-progress'},
-            waiting_predecessors=waiting,
+            sealed_dependencies={'P', 'Q'},
+        )
+
+        assert verdict == DepsVerdict.waiting_on(frozenset({'P', 'Q'}))
+        assert not verdict.satisfied
+        assert (verdict.state, verdict.kind) == (DepState.UNSATISFIED, DepKind.LOCAL)
+        assert verdict.sealed_dependencies == frozenset({'P', 'Q'})
+
+    def test_one_unfinished_dep_not_sealed_gets_the_plain_answer(self):
+        verdict = deps_verdict(
+            _dependent('P', 'Q'),
+            {'P': 'in-progress', 'Q': 'in-progress'},
+            sealed_dependencies={'P'},
         )
 
         assert verdict == PLAIN_LOCAL
+        assert verdict.sealed_dependencies == frozenset()
+
+    def test_a_sealed_set_naming_a_finished_dep_is_satisfied(self):
+        verdict = deps_verdict(_dependent('P'), {'P': 'done'}, sealed_dependencies={'P'})
+
+        assert verdict == SATISFIED
 
     @pytest.mark.parametrize(
         ('task', 'kwargs'),
@@ -554,6 +558,11 @@ class TestTheEarlyStartAnswer:
             ),
             pytest.param(
                 _dependent('P', 'D', external_deps=(EXTERNAL_DEP,)),
+                {'tasks_by_id': {}, 'external_status_cache': {EXTERNAL_DEP: 'in-progress'}},
+                id='external-dep-not-done',
+            ),
+            pytest.param(
+                _dependent('P', 'D', external_deps=(EXTERNAL_DEP,)),
                 {'tasks_by_id': {}, 'external_status_cache': {}},
                 id='external-dep-unknown',
             ),
@@ -566,26 +575,26 @@ class TestTheEarlyStartAnswer:
     )
     def test_another_arm_that_does_not_pass_gives_the_plain_answer(self, task, kwargs):
         verdict = deps_verdict(
-            task, {'P': 'in-progress', 'D': 'done'}, **kwargs, waiting_predecessors={'P'},
+            task, {'P': 'in-progress', 'D': 'done'}, **kwargs, sealed_dependencies={'P'},
         )
 
         assert verdict == PLAIN_LOCAL
 
-    def test_every_other_arm_passing_names_the_predecessor(self):
+    def test_every_other_arm_passing_names_the_sealed_deps(self):
         verdict = deps_verdict(
-            _dependent('P', 'D', 'E', external_deps=(EXTERNAL_DEP,)),
-            {'P': 'in-progress', 'D': 'done', 'E': 'done'},
+            _dependent('P', 'Q', 'D', 'E', external_deps=(EXTERNAL_DEP,)),
+            {'P': 'in-progress', 'Q': 'pending', 'D': 'done', 'E': 'done'},
             {},
             external_status_cache={EXTERNAL_DEP: 'done'},
             delivered_check_cache={'D': True, 'E': True},
             terminal_dep_records={'D': _checked('D'), 'E': _checked('E')},
-            waiting_predecessors={'P'},
+            sealed_dependencies={'P', 'Q'},
         )
 
-        assert verdict == DepsVerdict.waiting_on('P')
+        assert verdict == DepsVerdict.waiting_on(frozenset({'P', 'Q'}))
 
 
-class TestTheWaitingPredecessorInvariant:
+class TestTheSealedDependenciesInvariant:
     @pytest.mark.parametrize(
         ('state', 'kind'),
         [
@@ -595,22 +604,23 @@ class TestTheWaitingPredecessorInvariant:
             (DepState.UNSATISFIED, DepKind.DELIVERED_CHECK),
         ],
     )
-    def test_only_an_unsatisfied_local_verdict_names_a_predecessor(self, state, kind):
+    def test_only_an_unsatisfied_local_verdict_names_sealed_deps(self, state, kind):
         with pytest.raises(ValueError) as excinfo:
-            DepsVerdict(state, kind, waiting_predecessor='P')
+            DepsVerdict(state, kind, sealed_dependencies=frozenset({'P'}))
         assert str(state) in str(excinfo.value)
+        assert str(kind) in str(excinfo.value)
         assert "'P'" in str(excinfo.value)
 
-    def test_an_empty_predecessor_id_is_refused(self):
+    def test_waiting_on_no_dependency_is_refused(self):
         with pytest.raises(ValueError):
-            DepsVerdict.waiting_on('')
+            DepsVerdict.waiting_on(frozenset())
 
 
 def _blocked_line(dep_id: str) -> str:
     return f'Task T blocked: dep {dep_id} has status in-progress, need done or cancelled'
 
 
-class TestTheEarlyStartAnswerLogsEachDepOnce:
+class TestTheSealedDependenciesAnswerLogsEachDepOnce:
     """The opt-in answer walks the local deps once, so each dep's DEBUG line appears once per call."""
 
     def _logged(self, caplog, task, status_map, *args, **kwargs) -> list[str]:
@@ -618,22 +628,28 @@ class TestTheEarlyStartAnswerLogsEachDepOnce:
             deps_verdict(task, status_map, *args, **kwargs)
         return [r.getMessage() for r in caplog.records if r.name == 'orchestrator.scheduler']
 
-    def test_the_waiting_predecessor_is_logged_once(self, caplog):
+    def test_the_sealed_dep_is_logged_once(self, caplog):
         logged = self._logged(
-            caplog, _dependent('P'), {'P': 'in-progress'}, waiting_predecessors={'P'},
+            caplog, _dependent('P'), {'P': 'in-progress'}, sealed_dependencies={'P'},
         )
 
         assert logged == [_blocked_line('P')]
 
-    def test_two_unfinished_deps_are_each_logged_once(self, caplog):
+    @pytest.mark.parametrize('sealed', [{'P'}, {'P', 'Q'}], ids=['one-sealed', 'both-sealed'])
+    def test_two_unfinished_deps_are_each_logged_once(self, caplog, sealed):
         logged = self._logged(
             caplog,
             _dependent('P', 'Q'),
             {'P': 'in-progress', 'Q': 'in-progress'},
-            waiting_predecessors={'P'},
+            sealed_dependencies=sealed,
         )
 
         assert logged == [_blocked_line('P'), _blocked_line('Q')]
+
+    def test_without_the_input_the_walk_stops_at_the_first_unfinished_dep(self, caplog):
+        logged = self._logged(caplog, _dependent('P', 'Q'), {'P': 'in-progress', 'Q': 'in-progress'})
+
+        assert logged == [_blocked_line('P')]
 
     def test_an_intra_train_allowance_is_logged_once(self, caplog):
         logged = self._logged(
@@ -641,10 +657,87 @@ class TestTheEarlyStartAnswerLogsEachDepOnce:
             _train_member('t1', 'M', 'P'),
             {'M': 'merge-deferred', 'P': 'in-progress'},
             {'M': _merge_deferred('M', 't1')},
-            waiting_predecessors={'P'},
+            sealed_dependencies={'P'},
         )
 
         assert logged == [
             'Task T: intra-train dep satisfied: dep=M train_id=t1',
             _blocked_line('P'),
         ]
+
+
+# --- The unfinished-dependency closure the lock table's depends_on reads (PRD section 5.1) ---
+
+
+def _record(task_id: str, *deps: str, train_id: str | None = None) -> dict:
+    metadata = {'train': {'id': train_id}} if train_id else {}
+    return {'id': task_id, 'dependencies': list(deps), 'metadata': metadata}
+
+
+def _graph(records: list[dict], status_map: dict[str, str]) -> UnfinishedDependencyGraph:
+    return UnfinishedDependencyGraph.of({r['id']: r for r in records}, status_map)
+
+
+class TestUnfinishedDependencyGraph:
+    def test_a_direct_unfinished_dep(self):
+        graph = _graph([_record('A', 'B'), _record('B')], {'A': 'pending', 'B': 'in-progress'})
+
+        assert graph.depends_on('A', 'B') is True
+        assert graph.depends_on('B', 'A') is False
+
+    def test_through_two_unfinished_steps(self):
+        graph = _graph(
+            [_record('A', 'B'), _record('B', 'C'), _record('C')],
+            {'A': 'pending', 'B': 'in-progress', 'C': 'in-progress'},
+        )
+
+        assert graph.depends_on('A', 'C') is True
+
+    @pytest.mark.parametrize('middle_status', ['done', 'cancelled'])
+    def test_a_finished_middle_task_breaks_the_chain(self, middle_status):
+        graph = _graph(
+            [_record('A', 'B'), _record('B', 'C'), _record('C')],
+            {'A': 'pending', 'B': middle_status, 'C': 'in-progress'},
+        )
+
+        assert graph.depends_on('A', 'B') is False
+        assert graph.depends_on('A', 'C') is False
+
+    def test_a_dep_absent_from_the_records_ends_the_walk_there(self):
+        graph = _graph([_record('A', 'B')], {'A': 'pending', 'B': 'in-progress', 'C': 'pending'})
+
+        assert graph.depends_on('A', 'B') is True
+        assert graph.depends_on('A', 'C') is False
+
+    def test_unrelated_tasks(self):
+        graph = _graph([_record('A'), _record('B')], {'A': 'pending', 'B': 'pending'})
+
+        assert graph.depends_on('A', 'B') is False
+        assert graph.depends_on('Z', 'A') is False
+
+    def test_a_dependency_cycle_terminates(self):
+        graph = _graph(
+            [_record('A', 'B'), _record('B', 'A')], {'A': 'pending', 'B': 'pending'},
+        )
+
+        assert graph.depends_on('A', 'B') is True
+        assert graph.depends_on('A', 'Z') is False
+
+    def test_an_intra_train_merge_deferred_dep_counts_as_finished(self):
+        graph = _graph(
+            [_record('A', 'B', train_id='t1'), _merge_deferred('B', 't1')],
+            {'A': 'pending', 'B': 'merge-deferred'},
+        )
+
+        assert graph.depends_on('A', 'B') is False
+
+    def test_a_merge_deferred_dep_of_another_train_is_unfinished(self):
+        graph = _graph(
+            [_record('A', 'B', train_id='t1'), _merge_deferred('B', 't2')],
+            {'A': 'pending', 'B': 'merge-deferred'},
+        )
+
+        assert graph.depends_on('A', 'B') is True
+
+    def test_the_empty_graph_depends_on_nothing(self):
+        assert UnfinishedDependencyGraph.empty().depends_on('A', 'B') is False
