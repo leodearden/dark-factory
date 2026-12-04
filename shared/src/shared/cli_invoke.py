@@ -4542,6 +4542,7 @@ async def run_cli_subprocess(
     pgid = proc.pid
 
     comm_task: asyncio.Task[tuple[bytes, bytes]] | None = None
+    watchdog_start = time.monotonic()
     try:
         try:
             # ── Two-regime liveness watchdog ────────────────────────────────
@@ -4566,7 +4567,6 @@ async def run_cli_subprocess(
             # re-raises.  Existing tests that mock communicate(side_effect=
             # TimeoutError) land in `done` on the first poll, result() re-raises,
             # and the unchanged except-TimeoutError kill block runs as today.
-            watchdog_start = time.monotonic()
             seen_turn = False  # latched True once ≥1 assistant turn observed
             live_turns: int | None = None  # last non-None turn count read
             # WORKING-regime progress extension (task 2360): last observed
@@ -4889,7 +4889,7 @@ async def run_cli_subprocess(
             else:
                 # Only a mocked communicate() raises bare: keep its meaning (the role ceiling).
                 kill = WatchdogKill(
-                    KillRegime.ROLE_CEILING, timeout_seconds, time.monotonic() - start_ms / 1000
+                    KillRegime.ROLE_CEILING, timeout_seconds, time.monotonic() - watchdog_start
                 )
             if transcript is None:
                 return await _kill_group_on_flat_timeout(proc, pgid, kill, start_ms)
@@ -4918,9 +4918,7 @@ async def run_cli_subprocess(
                 stdout_text = ''
                 stderr_text = render_kill_stderr(kill, sigkilled=True)
                 logger.warning(
-                    f'Subprocess SIGKILLed after {kill.elapsed_secs:.1f}s '
-                    f'({kill.regime.value} timeout, bound={kill.bound_secs}s): '
-                    f'model={model} pgid={pgid} — no stdout produced before kill'
+                    f'{stderr_text}: model={model} pgid={pgid} — no stdout produced before kill'
                 )
             else:
                 stdout_text = stdout.decode() if stdout else ''
@@ -4965,9 +4963,7 @@ async def run_cli_subprocess(
         # Also cancel comm_task (initialised to None above) so the communicate
         # coroutine is not left dangling after the process group is killed.
         if comm_task is not None and not comm_task.done():
-            comm_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await comm_task
+            await _cancel_and_reap(comm_task)
         if proc.returncode is None:
             await _terminate_cancelled_group(proc)
         raise

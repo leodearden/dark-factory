@@ -4501,6 +4501,7 @@ _KILL_STDERR_RE = re.compile(
     r'after (\d+\.\d)s: (\w+) timeout \(bound=([^),]+)(?:, idle=(\d+\.\d)s)?\)'
 )
 _ELAPSED_ROUNDING_SECS = 0.05
+_SLOW_SPAWN_SECS = 0.5
 
 
 def _parse_kill_stderr(stderr: str) -> tuple[float, str, str, float | None]:
@@ -4540,8 +4541,9 @@ class TestWatchdogKillAttribution:
         return proc
 
     @staticmethod
-    async def _run(tmp_path, proc, *, timeout_seconds, transcript, turns_patch):
+    async def _run(tmp_path, proc, *, timeout_seconds, transcript, turns_patch, spawn_secs=0.0):
         async def fake_exec(*args, **kwargs):
+            await asyncio.sleep(spawn_secs)
             return proc
 
         with contextlib.ExitStack() as stack:
@@ -4673,6 +4675,27 @@ class TestWatchdogKillAttribution:
             result, regime=KillRegime.ROLE_CEILING, bound='0.2s', timeout_seconds=0.2
         )
         assert 'SIGTERM+SIGKILL' in result.stderr
+
+    async def test_a_bare_timeout_is_timed_from_the_watchdog_start_not_the_spawn(self, tmp_path):
+        """Only a mocked communicate() raises a bare TimeoutError, and its kill keeps the
+        ``WatchdogKill.elapsed_secs`` contract: a slow spawn is not part of the elapsed time.
+        """
+        proc = MagicMock()
+        proc.communicate = AsyncMock(side_effect=TimeoutError)
+        proc.returncode = None
+        proc.pid = 12345
+
+        result = await self._run(
+            tmp_path, proc, timeout_seconds=30.0, transcript=None, turns_patch=None,
+            spawn_secs=_SLOW_SPAWN_SECS,
+        )
+
+        elapsed, regime, _, _ = _parse_kill_stderr(result.stderr)
+        assert regime == KillRegime.ROLE_CEILING.value
+        assert elapsed + _SLOW_SPAWN_SECS <= result.duration_ms / 1000 + _ELAPSED_ROUNDING_SECS, (
+            f'kill elapsed {elapsed}s counts the {_SLOW_SPAWN_SECS}s spawn '
+            f'(duration {result.duration_ms}ms)'
+        )
 
     @pytest.mark.parametrize(
         'row', scf.load_startup_completion_corpus(), ids=lambda row: row['id']
