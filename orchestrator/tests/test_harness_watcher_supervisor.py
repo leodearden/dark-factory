@@ -29,6 +29,7 @@ import pytest
 from _orch_helpers import _init_harness_state_for_test
 from _roles_helpers import tool_is_granted
 from escalation import watcher
+from escalation.actionable_l1 import actionable_l1s
 from escalation.models import RESOLUTION_CLASSES
 from escalation.queue import EscalationQueue
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
@@ -3982,8 +3983,10 @@ class TestLaunchCheckAndWaitAgree:
     Each scene is built on a real EscalationQueue, then both readers judge it
     at the same virtual wall-clock instant: Harness._watcher_has_actionable_l1
     (via queue.get_pending) and escalation.watcher.watch(level=1) (off the
-    queue dir on disk).  With timeout=0 the wait returns right after its
-    initial scan, so no event source is read.
+    queue dir on disk).  When the wait fires, it must fire on a record the
+    launch check counts, not a covered or stamped one beside it.  With
+    timeout=0 the wait returns right after its initial scan, so no event
+    source is read.
     """
 
     @pytest.mark.parametrize(
@@ -4049,8 +4052,11 @@ class TestLaunchCheckAndWaitAgree:
             wall_clock=clock,
         )
 
+        actionable_ids = {esc.id for esc in actionable_l1s(queue.get_pending(), now=clock())}
+
         assert launch is expected
         assert (fired is not None) is expected
+        assert fired is None or fired.id in actionable_ids
 
 
 # ---------------------------------------------------------------------------
