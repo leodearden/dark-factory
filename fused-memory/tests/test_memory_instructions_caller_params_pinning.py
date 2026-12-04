@@ -2,16 +2,17 @@
 
 The prose in `orchestrator/agents/roles.py::MEMORY_READ_INSTRUCTIONS` (the
 read-side block spliced into `_MEMORY_INSTRUCTIONS`) is hand-transcribed and
-must agree with the real `search` and `get_entity` signatures; nothing
+must agree with the input schemas the server publishes for `search` and
+`get_entity`, which are what it validates a call against; nothing
 mechanically enforces that, and the survey's "prompt text drifted twice in one
 file" shape is exactly this (INV-5).
 
-SCOPE DISCIPLINE — this file pins SIGNATURE-DERIVED NAMES ONLY.  No bullet or
+SCOPE DISCIPLINE — this file pins SCHEMA-DERIVED NAMES ONLY.  No bullet or
 em-dash shape, no verbatim prose substrings, no wording pins, no splice-order
 `endswith` check.  So a rewording of the instructions never produces a false
 failure, while a RENAMED parameter still produces a true one.
 
-This file pins the read-side block's signature-derived names: the `search`
+This file pins the read-side block's schema-derived names: the `search`
 tool's caller_* params, and every parameter both `search` and `get_entity`
 require (task 12666).  The write-side `entities` teaching in
 `_MEMORY_INSTRUCTIONS` is certified by executing it, in
@@ -30,36 +31,24 @@ one file rather than duplicating the harness.
 
 from __future__ import annotations
 
-import inspect
-from unittest.mock import AsyncMock
-
+from _fused_memory_tool_surface import FUSED_MEMORY_TOOL_PREFIX, registered_fused_memory_tools
 from orchestrator.agents.roles import MEMORY_READ_INSTRUCTIONS, ROLES
 
-from fused_memory.server.tools import create_mcp_server
 
-
-def _tool_fn(name: str):
-    """Return the LIVE function behind the named MCP tool.
-
-    The tools are closures inside `create_mcp_server`, so there is no
-    module-level symbol to import — `_tool_manager.get_tool(...).fn` is the
-    established accessor spelling in this suite.
-    """
-    tool = create_mcp_server(AsyncMock())._tool_manager.get_tool(name)
+def _input_schema(name: str) -> dict:
+    """Return the input schema the server publishes, and validates calls against, for a tool."""
+    tool = registered_fused_memory_tools().get(f'{FUSED_MEMORY_TOOL_PREFIX}{name}')
     assert tool is not None, f'the {name} tool is not registered on the MCP server'
-    return tool.fn
+    return tool.inputSchema
 
 
-def _required_params(fn) -> set[str]:
-    return {
-        n for n, p in inspect.signature(fn).parameters.items()
-        if p.default is inspect.Parameter.empty
-    }
+def _required_params(name: str) -> set[str]:
+    return set(_input_schema(name).get('required', []))
 
 
 def _caller_param_names() -> list[str]:
-    """Read the caller_* parameter names off the LIVE search tool signature."""
-    return [n for n in inspect.signature(_tool_fn('search')).parameters if n.startswith('caller_')]
+    """Read the caller_* parameter names off the LIVE search tool schema."""
+    return [n for n in _input_schema('search')['properties'] if n.startswith('caller_')]
 
 
 def test_read_instructions_name_every_caller_param():
@@ -79,7 +68,7 @@ def test_read_instructions_name_every_caller_param():
 
 
 def test_read_instructions_name_every_param_both_read_tools_require():
-    shared = _required_params(_tool_fn('search')) & _required_params(_tool_fn('get_entity'))
+    shared = _required_params('search') & _required_params('get_entity')
 
     assert shared, (
         'search and get_entity share NO required parameter, so this pin would pass '

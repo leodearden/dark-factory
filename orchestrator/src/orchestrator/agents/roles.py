@@ -612,7 +612,7 @@ alone, and escalate. Full rule and cross-links: `docs/task-authoring.md`,
 section "In-place memory amendments are not task-agent work".
 """
 
-# fused-memory/tests/test_memory_instructions_caller_params_pinning.py ties these names to the live read-tool signatures.
+# fused-memory/tests/test_memory_instructions_caller_params_pinning.py ties these names to the live read-tool schemas.
 MEMORY_READ_INSTRUCTIONS = """
 ### Reading memories (`search`, `get_entity`)
 
@@ -623,10 +623,10 @@ Use when you need context not in your briefing:
 
 Parameters:
 - `project_id`: Use the project_id from your Agent Identity section (required by both `search` and `get_entity`)
-- `caller_agent_id`: Use the agent_id from your Agent Identity section
-- `caller_task_id`: Use your task id from the Agent Identity section
+- `caller_agent_id`: Use the agent_id from your Agent Identity section (`search` only)
+- `caller_task_id`: Use your task id from the Agent Identity section (`search` only)
 
-The two `caller_*` ids record WHO IS ASKING so a read can be attributed. They are NOT the
+The two `caller_*` ids record WHO IS ASKING so a search can be attributed. They are NOT the
 `agent_id` parameter, which is a FILTER restricting results to one authoring
 agent — passing your own id there would hide everyone else's memories from you.
 """
