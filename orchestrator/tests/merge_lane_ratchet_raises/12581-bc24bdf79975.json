@@ -1,0 +1,24 @@
+{
+  "task_id": "12581",
+  "reason": "net-additive guard, not a failed refactor: task 12581 makes warm-lane acquire contend on <lane_dir>.lock once a lane is selected and hold it until the route returns, so no route mutates a lane warm-lane-gc.sh is resetting. The existing routing body of _acquire_warm_lane_impl moved unchanged into GitOps._route_acquired_lane (cognitive 80, the body that was already inside the 104-scoring impl) so the hold and its release can wrap it in one place; _acquire_warm_lane_impl keeps lane selection plus the lock take/refuse/release. The +5 git_ops.py cognitive is that guard: the off-thread flock with its OSError-on-open and contended branches, the try/finally release, and _refuse_contended_lane releasing a fresh or stolen slot while a REUSE hit keeps its assignment.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/git_ops.py",
+      "baseline": 1574,
+      "current": 1579
+    },
+    {
+      "measure": "new_function_over_ceiling",
+      "key": "orchestrator/src/orchestrator/git_ops.py::GitOps::_route_acquired_lane",
+      "baseline": 15,
+      "current": 80
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5702,
+      "current": 5707
+    }
+  ]
+}
