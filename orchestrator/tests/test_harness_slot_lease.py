@@ -159,7 +159,7 @@ class _Rig:
         assert self.scheduler.lock_table.try_acquire(tid, list(assignment.modules))
         return assignment
 
-    async def holding_lease(self, tid: str) -> SlotLease:
+    async def claimed_lease(self, tid: str) -> SlotLease:
         sem = await self.slots.claim(DispatchScope.ANY, {'id': tid})
         return SlotLease(tid, self.scheduler, sem)
 
@@ -237,7 +237,7 @@ class TestSlotOnALease:
 
     async def test_a_slot_cancelled_before_its_first_step_releases_its_lease(self, rig: _Rig) -> None:
         assignment = rig.assignment('P')
-        slot = rig.launch(assignment, await rig.holding_lease('P'))
+        slot = rig.launch(assignment, await rig.claimed_lease('P'))
         slot.cancel()
         await asyncio.gather(slot, return_exceptions=True)
 
@@ -245,10 +245,10 @@ class TestSlotOnALease:
         assert await rig.exactly_one_permit_free()
         assert not rig.scheduler.lock_table.is_held('P')
 
-    async def test_a_holding_lease_slot_that_ends_returns_its_permit_and_frees_its_locks(
+    async def test_a_slot_that_ends_returns_its_permit_and_frees_its_locks(
         self, rig: _Rig,
     ) -> None:
-        slot = rig.launch(rig.assignment('P'), await rig.holding_lease('P'))
+        slot = rig.launch(rig.assignment('P'), await rig.claimed_lease('P'))
         await rig.wait_active('P')
         assert rig.slots.free_scope() is None
 
@@ -268,7 +268,7 @@ class TestSlotEndedSignal:
         self, rig: _Rig, exit_: _Exit,
     ) -> None:
         rig.exits['P'] = exit_
-        p_lease = await rig.holding_lease('P')
+        p_lease = await rig.claimed_lease('P')
         rig.launch(rig.assignment('P'), p_lease)
         await rig.wait_active('P')
         seen: list[tuple[bool, DispatchScope | None]] = []

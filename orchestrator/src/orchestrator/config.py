@@ -1451,9 +1451,9 @@ class EarlyStartConfig(BaseModel):
     enabled: bool = Field(
         default=False,
         description=(
-            'Gates new early starts only; a live pair and a branch with a ledger '
-            'record are handled whatever it says. Off in the code until T10 of '
-            'plans/start-on-queued-work-prd.md.'
+            'Gates new starts on queued work only; a task that already has edges '
+            'finishes under section 5.6 of plans/start-on-queued-work-prd.md '
+            'whatever it says. Off in the code until T10 of that plan.'
         ),
     )
     merge_entry_alert_secs: float = Field(
@@ -7503,7 +7503,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     # count that drifts reads as a checked claim and is not one — the check is
     # test_config.py::TestSessionResumeConfig::test_leaves_in_reloadable_fields.
     _submodel_leaf_paths('session_resume', SessionResumeConfig),
-    # Green tier: T4-T6 read every leaf at use.
+    # Green tier: every reader reads each leaf at use (plans/start-on-queued-work-prd.md
+    # section 7, "Configuration").
     _submodel_leaf_paths('early_start', EarlyStartConfig),
     # Dispatch-score sub-budgets (task 3819, PRD D8) — same whole-submodel
     # idiom.  Green-tier because a scoring retune used to cost a fleet restart,

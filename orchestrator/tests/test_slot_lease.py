@@ -67,7 +67,7 @@ def pool() -> asyncio.Semaphore:
     return asyncio.Semaphore(3)
 
 
-async def test_a_holding_lease_returns_one_permit_and_releases_its_locks_once(
+async def test_a_lease_returns_one_permit_and_releases_its_locks_once(
     scheduler: _RecordingScheduler, pool: asyncio.Semaphore,
 ) -> None:
     lease = await _claimed(TASK, scheduler, pool)
