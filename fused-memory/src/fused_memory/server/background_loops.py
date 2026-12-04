@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Protocol
@@ -17,15 +17,18 @@ from fused_memory.middleware.recurrence_mint import (
     REMINT_SWEEP_INTERVAL_SECS,
     run_remint_sweep_loop,
 )
+from fused_memory.models.scope import is_phantom_project_root
 from fused_memory.server.tools import _checkpoint_overrides_db_if_exists
 from fused_memory.server.wal_status import CHECKPOINT_STATUS
 from fused_memory.services.mem0_write_retry import run_periodic_mem0_retry
 from fused_memory.services.supersession_mark import mark_superseded_after_retry
+from fused_memory.utils.per_root_sweep import run_per_root_sweep
 
 if TYPE_CHECKING:
     from shared.cost_store import CostStore
 
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
+    from fused_memory.config.schema import FusedMemoryConfig
     from fused_memory.services.consolidation_ops import MemoryUpdater
     from fused_memory.services.journal_growth_alarm import JournalGrowthAlarm
     from fused_memory.services.mem0_retry_backlog_alarm import Mem0RetryBacklogChecker
@@ -39,6 +42,18 @@ if TYPE_CHECKING:
         async def recover_mem0_intents(
             self, *, on_landed: OnMem0Landed | None = None
         ) -> object: ...
+
+    class _FollowupHoldBackfiller(Protocol):
+        """What the startup follow-up hold backfill calls on the task interceptor."""
+
+        async def backfill_followup_holds(self, project_root: str, *, known_roots: Sequence[str]) -> int: ...
+
+    class _FollowupRepromoter(Protocol):
+        """What the follow-up repromote sweep calls on the task interceptor."""
+
+        async def repromote_followup_holds(
+            self, project_root: str, *, known_roots: Sequence[str],
+        ) -> tuple[int, ...]: ...
 
 
 logger = logging.getLogger(__name__)
@@ -507,3 +522,72 @@ def start_remint_sweep(
     return asyncio.create_task(
         run_remint_sweep_loop(remint, roots), name='recurrence_remint_sweep',
     )
+
+
+async def backfill_followup_holds_at_startup(
+    config: FusedMemoryConfig,
+    interceptor: _FollowupHoldBackfiller,
+    project_roots: Iterable[str],
+) -> None:
+    """Hold each known project's pending follow-up stock behind its holder, before serving.
+
+    One project's failure is logged and never blocks startup or the other
+    projects (plans/follow-up-filing-shape-prd.md §3 decision 12). Every
+    project's backfill reads every real root, since another project can wait
+    on its follow-ups.
+    """
+    if not config.followup_hold.backfill_enabled:
+        logger.info('  Follow-up hold backfill: disabled (followup_hold.backfill_enabled)')
+        return
+    real_roots = await _real_project_roots(project_roots)
+    for root in real_roots:
+        try:
+            held = await interceptor.backfill_followup_holds(root, known_roots=real_roots)
+        except Exception:
+            logger.exception('  Follow-up hold backfill failed for %s', root)
+            continue
+        logger.info('  Follow-up hold backfill: held %d task(s) in %s', held, root)
+
+
+def start_followup_repromote_sweep(
+    config: FusedMemoryConfig,
+    repromoter: _FollowupRepromoter,
+    project_roots: Iterable[str],
+) -> asyncio.Task[None] | None:
+    """Spawn the sweep that re-drives lost follow-up promotions, and RETURN its handle for teardown.
+
+    Each pass sweeps every real root, reading every real root, since a task in one project can
+    wait on a held task in another (plans/follow-up-filing-shape-prd.md §3 decision 14).
+    """
+    if not config.followup_hold.repromote_enabled:
+        logger.info('  Follow-up repromote sweep: disabled (followup_hold.repromote_enabled)')
+        return None
+    interval_secs = config.followup_hold.repromote_interval_seconds
+    roots = tuple(project_roots)
+
+    async def sweep_real_roots() -> None:
+        real_roots = await _real_project_roots(roots)
+        logger.info(
+            '  Follow-up repromote sweep: at startup, then every %.0fs, %d project root(s)',
+            interval_secs,
+            len(real_roots),
+        )
+        await run_per_root_sweep(
+            partial(repromoter.repromote_followup_holds, known_roots=real_roots),
+            real_roots,
+            interval_secs=interval_secs,
+            log=logger,
+            failure_label='followup_repromote_sweep_failed',
+        )
+
+    return asyncio.create_task(sweep_real_roots(), name='followup_repromote_sweep')
+
+
+async def _real_project_roots(project_roots: Iterable[str]) -> tuple[str, ...]:
+    real_roots: list[str] = []
+    for root in project_roots:
+        if await asyncio.to_thread(is_phantom_project_root, root):
+            logger.warning('  Follow-up hold: skipping %s, not a directory', root)
+        else:
+            real_roots.append(root)
+    return tuple(real_roots)

@@ -862,7 +862,7 @@ class FollowupHoldConfig(BaseModel):
         description=(
             'RESTART-ONLY: when True, each fused-memory start holds every pending '
             'follow-up the hold rule matches behind its project\'s holder, once per '
-            'known project, before the server serves (server/main.py::'
+            'known project, before the server serves (server/background_loops.py::'
             'backfill_followup_holds_at_startup). A second start adds nothing.'
         ),
     )
@@ -871,7 +871,8 @@ class FollowupHoldConfig(BaseModel):
         description=(
             'RESTART-ONLY: when True, fused-memory re-drives, in every known project, each '
             'follow-up promotion whose trigger\'s write landed without it, at startup and then '
-            'every repromote_interval_seconds (server/main.py::start_followup_repromote_sweep).'
+            'every repromote_interval_seconds '
+            '(server/background_loops.py::start_followup_repromote_sweep).'
         ),
     )
     repromote_interval_seconds: float = Field(
