@@ -5446,8 +5446,8 @@ The same write journal,
 `/home/leo/src/dark-factory/data/reconciliation/write_journal.db` (the server's
 `reconciliation.data_dir`), has a `rejected_writes` table. Each row is one
 add_memory write that a gate soft-blocked: the full submitted content and
-metadata, the project, agent and session, which gate refused it, and what the
-caller was told.
+metadata, the project and agent, the session where it is known, which gate
+refused it, and what the caller was told.
 
 - **`gate`** holds one of the nine
   `fused-memory/src/fused_memory/services/rejected_writes.py::RejectingGate`
@@ -5456,6 +5456,15 @@ caller was told.
 - **`refusal`** is the JSON block or guard payload the caller received, and
   **`error_type`** is its `error_type`. `near_duplicate` rows also fill
   `matched_memory_id` and `similarity` (the cosine the block reported).
+- **`mcp_markup`** rows are recorded at the dispatch boundary, before the
+  add_memory body runs. Their `category`, `project_id`, `agent_id`,
+  `session_id` and `metadata` are what the caller sent or, for a parameter the
+  leak swallowed into the content, the value the guard recovered into
+  `refusal`'s `repaired_call`. `content` is always the raw submission. Unlike
+  the eight tool-body gates they get no fallback from the MCP session: no
+  client-name `agent_id` and no `mcp-session-id` `session_id`
+  (`fused-memory/src/fused_memory/server/tools.py::_resolve_identity`), so a
+  markup row's `session_id` is usually empty.
 - The startup retention sweep never prunes the table
   (`fused-memory/src/fused_memory/services/journal_retention.py::TABLES_WITHOUT_RETENTION`).
 
