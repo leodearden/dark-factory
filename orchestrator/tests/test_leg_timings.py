@@ -9,9 +9,10 @@ from xml.sax.saxutils import quoteattr
 
 import pytest
 import pytest_timeout
-from orchestrator.leg_timings import JunitReportRef, LegCaseTimings, case_timings_of
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_ceiling_anchors import evidence_floor_secs, registered_anchors
+
+from orchestrator.leg_timings import JunitReportRef, LegCaseTimings, case_timings_of
 
 _TIMEOUT_MESSAGE = f'Failed: {pytest_timeout.PYTEST_FAILURE_MESSAGE % 1.0}'
 

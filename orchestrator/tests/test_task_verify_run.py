@@ -15,15 +15,16 @@ import pytest
 from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 from _task_verify_fixtures import (
     VERIFY_MODULE,
+    VERIFY_TASK_FILE,
     seed_task_branch_repo,
     seed_verify_repo,
     task_verify_spec,
 )
-from orchestrator.leg_timings import LegCaseTimings
 from shared.junit_cases import CaseOutcome
 
 from orchestrator.config import OrchestratorConfig, VerifyCacheConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.leg_timings import LegCaseTimings
 from orchestrator.task_verify_run import (
     prepare_task_verify_worktree,
     run_task_verify_on_worktree,
@@ -113,9 +114,9 @@ _HUNG_TEST = (
 )
 
 
-def _commit_pytest_module(repo: Path, text: str) -> str:
-    """Commit ``<module>/test_timing.py`` holding *text* onto the checked-out branch; return the new tip."""
-    (repo / VERIFY_MODULE / 'test_timing.py').write_text(text, encoding='utf-8')
+def _commit_task_file(repo: Path, text: str) -> str:
+    """Commit the spec's task file holding *text* onto the checked-out branch; return the new tip."""
+    (repo / VERIFY_TASK_FILE).write_text(text, encoding='utf-8')
     for args in (('add', '-A'), ('commit', '-q', '-m', 'a pytest module')):
         subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True)
     return subprocess.run(
@@ -138,7 +139,7 @@ async def test_a_runners_task_verify_ships_its_test_legs_timings(
 ) -> None:
     monkeypatch.delenv('PYTHONPATH', raising=False)
     repo, _base, _tip = seed_task_branch_repo(tmp_path)
-    head_sha = _commit_pytest_module(repo, _FAST_TEST + '\n\n' + _HUNG_TEST)
+    head_sha = _commit_task_file(repo, _FAST_TEST + '\n\n' + _HUNG_TEST)
     config = OrchestratorConfig(project_root=repo, verify_cold_preprovision_command='')
     git_ops = GitOps(config.git, repo)
     wt = await git_ops.create_ephemeral_verify_worktree(head_sha)
@@ -151,7 +152,7 @@ async def test_a_runners_task_verify_ships_its_test_legs_timings(
         assert isinstance(leg, LegCaseTimings)
         assert (leg.module_prefix, leg.segment_label) == (VERIFY_MODULE, None)
         assert [(case.classname, case.name, case.outcome) for case in leg.table.cases] == [
-            (f'{VERIFY_MODULE}.test_timing', 'test_hung', CaseOutcome.TIMED_OUT),
+            (VERIFY_TASK_FILE.removesuffix('.py').replace('/', '.'), 'test_hung', CaseOutcome.TIMED_OUT),
         ]
         assert leg.table.rows_below_floor == 1
         assert 'junit_reports' not in result_to_dict(result)
@@ -168,7 +169,7 @@ async def test_a_runners_green_task_verify_reports_its_test_legs_junit_count(
     and its admission is not refused as 'test counts unknown' (task 11656's defect)."""
     monkeypatch.delenv('PYTHONPATH', raising=False)
     repo, _base, _tip = seed_task_branch_repo(tmp_path)
-    head_sha = _commit_pytest_module(repo, _FAST_TEST)
+    head_sha = _commit_task_file(repo, _FAST_TEST)
     config = OrchestratorConfig(
         project_root=repo, verify_cold_preprovision_command='',
         verify_cache=VerifyCacheConfig(task_mode=CacheMode.LOG),
