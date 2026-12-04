@@ -188,6 +188,11 @@ sys.exit(int(code))
 '''
 
 
+def _nested_basetemp(root: Path) -> Path:
+    """The nested session's private basetemp: a sibling of its tree, outside the repo."""
+    return root.with_name(f'{root.name}.basetemp')
+
+
 def _nested_session_env(
     tmp_path: Path, name: str, start_env: dict[str, str | None],
 ) -> tuple[dict[str, str | None], dict[str, str | None]]:
@@ -286,4 +291,37 @@ def test_teardown_restores_a_preset_var_to_its_exact_prior_value(tmp_path: Path)
             f'{after[var]!r} after it. Teardown must restore the exact prior '
             "value; leaving the session's tmp path behind aims the caller at a "
             'directory pytest is about to delete.'
+        )
+
+
+def test_the_nested_session_leaves_the_temp_root_it_inherits_untouched(
+    tmp_path: Path,
+) -> None:
+    """The nested session must resolve its basetemp privately, not in its inherited root."""
+    inherited = tmp_path / 'inherited-temp-root'
+    inherited.mkdir()
+
+    during, _ = _nested_session_env(
+        tmp_path, 'private', {'PYTEST_DEBUG_TEMPROOT': str(inherited)},
+    )
+
+    assert sorted(str(p.relative_to(inherited)) for p in inherited.rglob('*')) == [], (
+        'the nested session created entries in the PYTEST_DEBUG_TEMPROOT it '
+        'inherited. A nested session that resolves its basetemp in that root '
+        "registers pytest's exit-time cleanup_numbered_dir over it. In a verify "
+        'or offline-lane leg, that root is shared by every nested session of the '
+        'suite, so the driver deletes their dead dirs on its own-time budget '
+        'after its test has passed: offline-lane passes 20261204T015327-e4be30 '
+        "and 20261204T065210-2ebd03 printed '1 passed' and then exceeded 50 s "
+        'of own time.'
+    )
+    basetemp = _nested_basetemp(tmp_path / 'private').resolve()
+    for var in _PROTECTED_ENV_VARS:
+        value = during[var]
+        assert value is not None and Path(value).resolve().is_relative_to(basetemp), (
+            f'{var} was {value!r} inside the nested session, not under its '
+            f'private basetemp {basetemp}. This is what keeps the empty-root '
+            'assertion above from passing vacuously: a nested session that '
+            'resolved no basetemp at all would also leave the inherited root '
+            'empty.'
         )
