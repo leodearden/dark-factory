@@ -2,8 +2,9 @@
 repository inputs or as an unkeyable access, recorded for the offline lane and
 enforced on the task role (plans/verify-result-cache-prd.md § Per-test tier).
 
-Why recording rides coverage started at interpreter startup, and what a
-recording keys a test by: OPERATIONS.md § "Per-test recordings".
+Why recording rides coverage started at interpreter startup, what a
+recording keys a test by (session inputs and shared-fixture setups among
+them), and its known residuals: OPERATIONS.md § "Per-test recordings".
 """
 from __future__ import annotations
 

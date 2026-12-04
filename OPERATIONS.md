@@ -5646,9 +5646,43 @@ Node ids are printed with `::` as `:`, so the lane lifts none of them.
 `orchestrator verify-cache status` prints `recordings: <total> (<module>=<n> …)`.
 A recording keys its test only while it is at most 30 days old and was
 recorded under the current interpreter and uv.lock blob
-(`orchestrator/src/orchestrator/verify_cache/recording.py::liveness`). The
-inputs come from the root plugin `df_verify_cache_plugin.py`, which every
-test-root conftest arms. Setting `DF_VERIFY_CACHE_ENFORCE_REPO_STATE: "1"` in
+(`orchestrator/src/orchestrator/verify_cache/recording.py::liveness`).
+
+`record-run` writes a coverage rc per module
+(`orchestrator/src/orchestrator/verify_cache/recording.py::coverage_rc`) and
+sets `COVERAGE_PROCESS_START` to it, so coverage's installed `a1_coverage.pth`
+starts ctrace coverage at interpreter startup, in pytest and in every xdist
+worker. The root plugin `df_verify_cache_plugin.py`, which every test-root
+conftest arms, records on that coverage and never starts coverage itself. A
+recording keys its test by:
+
+- its test file and conftest chain, by object id;
+- the files it covered, by object id, including the setup of every fixture
+  scoped wider than a test that is visible from it (defined in its file, or
+  in a conftest whose directory holds it);
+- its repository reads, by object id (a path absent when read keys as absent);
+- the session reads, by object id: the root plugins, the ini file, files read
+  at collection, and files a function body of which ran at import or
+  collection;
+- the import print
+  (`orchestrator/src/orchestrator/verify_cache/keys.py::import_print`) of every
+  other imported module that is not a collected test module. A body-only edit
+  to a function with no decorator therefore reruns only the tests that ran it.
+
+An unkeyable access at collection, or an import of an untracked repository
+file, refuses every test of that shard as unkeyable. The plugin hides
+`DF_VERIFY_CACHE_RECORD`, `DF_VERIFY_CACHE_RECORD_DIR`,
+`DF_VERIFY_CACHE_ENFORCE_REPO_STATE` and `COVERAGE_PROCESS_START` from each
+test, so a test's child processes neither record nor enforce.
+
+Known residuals:
+
+- Function bodies run during a lazy first import inside a test are attributed
+  to that test only.
+- A shared fixture's teardown is attributed to the test whose teardown ran it.
+- A test module's import-time side effects on other files' tests are not keyed.
+
+Setting `DF_VERIFY_CACHE_ENFORCE_REPO_STATE: "1"` in
 `verify_env` makes a **task-role** verify fail an unmarked test that reads
 outside the tracked tree, runs a subprocess in the repository or opens a
 network connection. It is OFF until the tests the record report flags carry

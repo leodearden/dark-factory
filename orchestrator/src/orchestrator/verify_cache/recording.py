@@ -4,6 +4,8 @@ registry's recordings, and this module decides when a recording is still live.
 The observations come from the root plugin ``df_verify_cache_plugin.py`` in
 record mode, one JSON shard per test process; a recording is what
 ``keys.test_unit_key`` keys a test by (plans/verify-result-cache-prd.md ζ1, A4).
+What a recording keys a test by, and its known residuals: OPERATIONS.md §
+"Per-test recordings".
 """
 
 from __future__ import annotations
