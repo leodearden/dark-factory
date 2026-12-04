@@ -1,6 +1,6 @@
 """config_role is total over the orchestrator's registered role objects.
 
-Those are ROLES, TRIAGE and the reviewers build_reviewer_role makes.
+Those are ROLES, TRIAGE, RESETTLED_ADJUDICATOR and the reviewers build_reviewer_role makes.
 
 shared may not import orchestrator, so this invariant is checked here, against
 the live role objects rather than a hand-kept list of names.
@@ -11,7 +11,8 @@ from __future__ import annotations
 import pytest
 from shared.roles import DISPATCHABLE_ROLES, REVIEWER_VARIANTS, RoleName, config_role
 
-from orchestrator.agents.roles import ROLES, build_reviewer_role
+from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
+from orchestrator.agents.roles import ROLES, AgentRole, build_reviewer_role
 from orchestrator.agents.triage import TRIAGE
 
 
@@ -27,8 +28,12 @@ def test_registered_roles_are_within_the_role_wire_contract() -> None:
     assert set(ROLES) <= {r.value for r in DISPATCHABLE_ROLES} | REVIEWER_VARIANTS
 
 
-def test_triage_has_its_own_config_role() -> None:
-    assert config_role(TRIAGE.name) is RoleName.TRIAGE
+@pytest.mark.parametrize(
+    'role', [TRIAGE, RESETTLED_ADJUDICATOR], ids=lambda role: role.name
+)
+def test_unregistered_dispatch_roles_have_their_own_config_role(role: AgentRole) -> None:
+    assert config_role(role.name) is RoleName(role.name)
+    assert config_role(role.name) in DISPATCHABLE_ROLES
 
 
 def test_built_reviewer_roles_collapse_to_reviewer() -> None:

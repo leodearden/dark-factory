@@ -21,6 +21,7 @@ from __future__ import annotations
 import pytest
 from shared.task_metadata import KNOWN_ROLE_NAMES, parse_metadata
 
+from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.roles import ROLES
 from orchestrator.config import ModelsConfig, OrchestratorConfig
 from orchestrator.routing import RoleDefaults, RouteInputs, resolve_route
@@ -58,6 +59,32 @@ class TestModelOverridesTypedFieldRoundTripsIntoResolver:
 
         # haiku is in the default allowlist (DEFAULT_ALLOWED_MODELS), so the
         # override is honored -- no fail-safe rejection.
+        assert decision.model == 'haiku'
+        assert decision.source_layer == 'metadata_override'
+        assert decision.rejected == ()
+
+    def test_resettled_adjudicator_pin_wins_at_resolve_time(self):
+        blob = {'model_overrides': {RESETTLED_ADJUDICATOR.name: 'haiku'}}
+        model, warnings = parse_metadata(blob, direction='write', enforce=True)
+        assert warnings == []
+
+        inputs = RouteInputs(
+            role_name=RESETTLED_ADJUDICATOR.name,
+            task_id='1',
+            task_metadata=model.model_dump(),
+            plan_shape=None,
+            routing_tier=0,
+            dispatch_count=0,
+            role_defaults=RoleDefaults(
+                model=RESETTLED_ADJUDICATOR.default_model,
+                effort='high',
+                budget_usd=RESETTLED_ADJUDICATOR.default_budget,
+                max_turns=RESETTLED_ADJUDICATOR.default_max_turns,
+            ),
+        )
+
+        decision = resolve_route(inputs, OrchestratorConfig())
+
         assert decision.model == 'haiku'
         assert decision.source_layer == 'metadata_override'
         assert decision.rejected == ()
