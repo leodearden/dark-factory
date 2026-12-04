@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from _review_parent_landing_scene import PARENT_BRANCH, ReviewParentScene
 from _review_parent_landing_scene import scene as scene
+from _scene_git import git
 from _workflow_helpers import _make_git_ops
 
 from orchestrator.git_ops import GitOps
@@ -138,6 +139,31 @@ class TestReviewParentAttribution:
         assert verdict.accepted is True
         assert verdict.reason == LandingReason.landed
         assert verdict.evidence_sha == scene.parent_amend
+
+    async def test_an_empty_commit_the_parent_relanded_is_attributed_then_refused_as_a_no_op(
+        self, scene: ReviewParentScene,
+    ) -> None:
+        """The no-op guard's reachable shape: files attribution reads the same
+        ``<sha>^1..<sha>`` diff, so only review-parent attribution can hand
+        the guard an empty change."""
+        scene.restore_branch(PARENT_BRANCH, scene.parent_amend)
+        git(scene.root, 'checkout', PARENT_BRANCH)
+        git(scene.root, 'commit', '--allow-empty', '-m', 'amend: nothing left to change')
+        empty = git(scene.root, 'rev-parse', 'HEAD')
+        git(scene.root, 'checkout', 'main')
+        git(scene.root, 'merge', '--no-ff', PARENT_BRANCH, '-m', f'Merge {PARENT_BRANCH} into main')
+        relanding = git(scene.root, 'rev-parse', 'HEAD')
+
+        verdict = await _report(
+            _make_git_ops(scene.root), empty, review_parent_branch=PARENT_BRANCH,
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason == LandingReason.no_op_landing
+        assert verdict.probe['attribution_basis'] == 'review_parent_landing'
+        assert verdict.probe['review_parent_landing_merge'] == relanding
+        assert verdict.probe['net_diff_is_empty'] is True
+        assert 'containment_by_ancestry' not in verdict.probe
 
     async def test_a_root_git_cannot_read_is_a_git_error_not_a_refusal(
         self, scene: ReviewParentScene, tmp_path: Path,

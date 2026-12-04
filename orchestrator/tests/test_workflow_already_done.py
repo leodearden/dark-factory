@@ -921,12 +921,13 @@ class TestHandleAlreadyDoneReportAttribution:
         assert 'survive' not in note
         assert queue.get_by_task('50') == []
 
-    async def test_a_files_attributed_claim_whose_lines_were_rewritten_stamps_without_a_rescue_note(
+    async def test_a_files_attributed_claim_runs_no_differential_and_stamps_without_a_rescue_note(
         self, tmp_path: Path,
     ):
-        """Declared files attribute the commit and its lines no longer survive at
-        main.  The patch-id check accepts it on its own, so no differential
-        rescued it and the done note says nothing of one."""
+        """Declared files attribute the commit, so its declared checks are never
+        run: the differential only attributes a checks-only claim, and the
+        patch-id check accepts this one on its own.  The mark-done gate is
+        stubbed, so any awaited check run would be the differential's."""
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
         f.wf.task['metadata'] = {
             'files': ['helpers/foo.py'], 'delivered_checks': [_AD_DC_CHECK],
@@ -934,20 +935,22 @@ class TestHandleAlreadyDoneReportAttribution:
         f.wf.config.delivered_checks = DeliveredChecksConfig(enabled=True)
         queue = _arm_queue(f, tmp_path)
         self._report(f)
+        run_check = AsyncMock(side_effect=_made_true_by_the_report)
 
         with (
-            patch(_RUN_CHECK_TARGET, _made_true_by_the_report),
+            patch(_RUN_CHECK_TARGET, run_check),
             patch(_AD_GATE_TARGET, AsyncMock(return_value=None)),
         ):
             outcome = await f.wf._handle_already_done_report()
 
         assert outcome == WorkflowOutcome.DONE
+        run_check.assert_not_awaited()
         mark_done = cast(AsyncMock, f.wf.scheduler.mark_done)
         mark_done.assert_awaited_once()
         assert mark_done.await_args is not None
         note = mark_done.await_args.kwargs['note']
         assert note.startswith('architect-reported task already on main')
-        assert 'accepted by the delivered-checks differential' not in note
+        assert 'delivered-checks differential' not in note
         assert queue.get_by_task('50') == []
 
     async def test_checks_only_claim_with_the_kill_switch_off_holds(
