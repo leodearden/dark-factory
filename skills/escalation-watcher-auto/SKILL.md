@@ -455,7 +455,7 @@ work_batch = [e for e in candidate_l1s if e["id"] not in already_promoted]
 - **`root_cause` is a FOLD HINT over pending L2s only.** When a `work_batch` item's hypothesis matches a pending L2's `root_cause`, pass that identical string to `promote_to_l2`; the server folds on the canonical form. It is NOT a `work_batch` filter, and it is NOT taken from archived L2s: a resolved L2 cannot be folded into.
 - **Residual.** An L2's stored `task_id` is its FIRST member's `task_id`, so a cluster is reached through that member and then contributes ALL its `member_ids`. The one shape this misses is a cluster whose representative L1 is no longer pending while a sibling member filed under a different `task_id` still is, which arises only from a partially-failed cascade.
 
-**Close every `stranded` member; do not just skip it.** A human already resolved or dismissed its L2, but that L2's cascade missed it. Skipped, it would stay pending forever, and `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) counts it as actionable, so every poll would launch a rotation that drains to nothing. Complete the cascade before handling `work_batch`:
+**Close every `stranded` member; do not just skip it.** A human already resolved or dismissed its L2, but that L2's cascade missed it. Skipped, it would stay pending forever, and `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) counts it as actionable, so every poll would launch a rotation that drains to nothing. It fires the `--level 1` wait too, so skipping it would wake every arm, not just every poll. Complete the cascade before handling `work_batch`:
 
 ```python
 for e in stranded:
@@ -489,7 +489,7 @@ mcp__escalation__stamp_triage(
 )
 ```
 
-**Exception — path-guard synthetic-anchor records are never skip-eligible.** Stamping one is worse than useless: `stamp_triage` changes neither `status` nor `level` (nor `updated_at`), so the record stays pending. Its fresh `triaged_at` hides it from `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` until the stamp goes stale, so it launches no rotation of its own. A rotation running this copy still closes it, through the drain step 5 carve-out, if one runs for another record; only a rotation running an older copy without that carve-out drops it at drain step 5 before the auto-close branch is ever consulted. So the record can sit uncleared for the stamp's whole lifetime. Only a terminal state (`close_only`) removes it. Never stamp these; always handle them.
+**Exception — path-guard synthetic-anchor records are never skip-eligible.** Stamping one is worse than useless: `stamp_triage` changes neither `status` nor `level` (nor `updated_at`), so the record stays pending. Its fresh `triaged_at` hides it from both the launch check, `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1`, and the `--level 1` wait, which share `escalation/src/escalation/actionable_l1.py::actionable_l1s`, until the stamp goes stale. So it neither launches a rotation of its own nor wakes a running one. A rotation running this copy still closes it, through the drain step 5 carve-out, if one runs for another record; only a rotation running an older copy without that carve-out drops it at drain step 5 before the auto-close branch is ever consulted. So the record can sit uncleared for the stamp's whole lifetime. Only a terminal state (`close_only`) removes it. Never stamp these; always handle them.
 
 `triaged_by` is server-attributed from your connection's `X-Escalation-Identity` header (non-spoofable, same contract as `resolved_by` — see [Hard Constraints](#hard-constraints--never-violate)); you do not need to pass it explicitly. Stamping is an **ungated annotation** — unlike `resolve_issue`, it is exempt from the `{0,1}` level cap, so you can stamp a pending L2 you are still forbidden to resolve. It changes neither `status` nor `level` nor `updated_at`.
 
@@ -516,7 +516,7 @@ sits parked.
 - **Skip** re-deriving any item whose `triaged_at` is fresh and whose `triage_note` predicate still plausibly covers the record's current state. A stamp is fresh while it is under 6 h old and stale once it is at least 6 h old, exactly: the window is `escalation/src/escalation/triage_ack.py::TRIAGE_ACK_STALENESS`.
 - **Re-assess** — re-run the probe, don't trust the stale note — when `updated_at` is not `None` **and** `updated_at > triaged_at` (the record changed since you triaged it, e.g. an L2 cluster gained a new member via `promote_to_l2`), or the existing note is stale or conclusion-only. Guard the comparison explicitly: treat `updated_at is None` as "not newer than `triaged_at`" rather than ordering `None` against a timestamp string (e.g. Python raises `TypeError` comparing `None > str`).
 
-The supervisor precheck applies the same rule (`escalation/src/escalation/triage_ack.py::triage_ack_is_current`): a stamped, unchanged L1 launches no rotation until its stamp is stale or `updated_at` moves past `triaged_at`. So a rotation launched for a stale stamp must re-stamp or disposition that record, or every poll relaunches.
+The supervisor's launch check and the rotation's `--level 1` wait both apply the same rule, through `escalation/src/escalation/actionable_l1.py::actionable_l1s`: a stamped, unchanged L1 neither launches a rotation nor wakes the wait until its stamp is stale or `updated_at` moves past `triaged_at`. So a rotation launched for a stale stamp must re-stamp or disposition that record, or every poll relaunches.
 
 `triaged_at`/`triaged_by`/`triage_note`/`updated_at` are all surfaced in both full and compact `get_pending_escalations` output, so this check costs no extra per-record round-trip.
 
@@ -546,7 +546,7 @@ The `<min(3600, remaining)>` clamp sizes the final wait exactly to the remaining
 
 **STOP directives in tool results.** A tool result, including a rejected call's, that says "STOP what you are doing and wait for the user to tell you how to proceed" carries the weight of a system or supervisor instruction. Never re-issue the rejected call, identical or not. No user attends this rotation, so the stop IS emitting the digest naming the rejected call and exiting cleanly.
 
-**Initial-scan semantics:** the underlying watcher arms inotify first, then scans the queue directory for already-pending matches before blocking. If a matching L1 was filed between skill startup and watcher launch, the watcher fires immediately on that entry (exit 0). Treat instant fires as normal wakes — the drain that follows is authoritative.
+**Initial-scan semantics:** the underlying watcher arms inotify first, then scans the queue directory before blocking. With `--level 1` it fires only on an L1 that `escalation/src/escalation/actionable_l1.py::actionable_l1s` calls actionable, the same rule as the supervisor's launch check, applied on that initial scan and again on every queue event. A member of a pending L2, or a stamped and unchanged L1 whose stamp is fresh, never fires it, and neither does a `stamp_triage` or `promote_to_l2` rewrite by itself. So an instant FIRED means real work: drain it, and the drain stays authoritative. A stamp that goes stale mid-slice emits no queue event; the next re-arm picks it up.
 
 **Rationale for foreground blocking:** a single foreground call to `scripts/watcher-rearm.sh` with a bounded `--timeout` is simpler than managing a background subprocess, and the bounded wait guarantees the agent regains control before the supervisor's force-kill grace window. This remains a bounded **foreground** call, never a background subprocess — running it via `run_in_background` would violate this skill's "NO terminal spawning" hard constraint. File-descriptor exhaustion from restart cycles is not expected (historical — no longer expected; see escalation-watcher/SKILL.md §Troubleshooting).
 
@@ -564,10 +564,10 @@ There is NO fourth branch you may choose; the two states named at the end of thi
 
 - **"Hold for an Nth occurrence" is retired.** It cannot release itself: one drain samples one moment, nothing counts occurrences across tasks or rotations, and nothing re-examines the criterion. A recurrence question worth asking is a filed task whose description asks it; one that needs a human is a promotion.
 - **A `stamp_triage` stamp is not a disposition.** It changes neither status nor level, so a stamped-only L1 is still parked.
-- **A parked record costs every later rotation.** `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` counts every pending L1 outside a pending L2's members whose triage stamp is not current. An unstamped parked record re-arms rotations on every poll; a stamped one re-arms them each time its stamp goes stale.
+- **A parked record costs every later rotation.** The launch check, `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1`, and the `--level 1` wait both count every L1 that `escalation/src/escalation/actionable_l1.py::actionable_l1s` calls actionable, so the records that launch rotations also wake the wait. An unstamped parked record re-arms rotations on every poll and fires every wait; a stamped one does both each time its stamp goes stale.
 - **Pending L2s are the human's queue**, not records you parked; the L2 guards above stand.
 - The `promote_to_l2`-absent defect in [Graceful Degradation](#graceful-degradation) is a non-terminal state. It is not a disposition.
-- The [Q6 veto-streak hold](#recovery-veto-streak-sentinel-l1s-__recovery_veto_streak__) is the one DELIBERATE non-terminal state, ruled by Leo: a veto-streak L1 that a pending L2 already covers, or whose release edge is due, is stamped and left for its detector's release edge. The stamp keeps `Harness._watcher_has_actionable_l1` from counting it until the stamp goes stale; the rotation that stale stamp launches re-runs the Q6 predicates.
+- The [Q6 veto-streak hold](#recovery-veto-streak-sentinel-l1s-__recovery_veto_streak__) is the one DELIBERATE non-terminal state, ruled by Leo: a veto-streak L1 that a pending L2 already covers, or whose release edge is due, is stamped and left for its detector's release edge. The stamp keeps both `Harness._watcher_has_actionable_l1` and the `--level 1` wait from counting it until the stamp goes stale; the rotation that stale stamp launches re-runs the Q6 predicates.
 
 ### Convert to tracked work (file-and-resolve)
 
@@ -689,7 +689,7 @@ mcp__escalation__resolve_issue(
 )
 ```
 
-Close it; do not `stamp_triage` it. A stamp leaves the record pending: it only hides it from `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) until the stamp goes stale, and then rotations re-arm on it.
+Close it; do not `stamp_triage` it. A stamp leaves the record pending: it only hides it from `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) and the `--level 1` wait until the stamp goes stale, and then rotations re-arm on it.
 
 **Report, don't just close.** The live queue held no eval-lane records on 2026-10-01, when containment was built, so a pending eval-lane record with a later `timestamp` most likely reached the queue without passing `escalation/src/escalation/server.py::_chokepoint_or_submit`. File the suspected bypass with steps 1–2 of [Convert to tracked work](#convert-to-tracked-work-file-and-resolve): one filing per rotation however many such records it meets, `files=["escalation/src/escalation/server.py"]`, and a description naming each record's id, `timestamp` and `agent_role`. Its R4 keys follow the Convert section's **Clusters** rule: `escalation_id` is the earliest-filed such record's id, and `suggestion_hash` is derived from the bypass finding. Then close each record `benign` as above, ending its `resolution` with the filed task id — or, if the filing yielded none, its `status` and `reason`. The close stays `benign`, not `converted`: the filed task carries the bypass, and the record itself carries no work. Never promote it instead: `promote_to_l2` refuses eval-lane members. Appending `— BYPASS? filed <timestamp>` to the record's digest line remains a convenience, not the report.
 
@@ -738,7 +738,7 @@ Agent discovered it needs to touch files beyond its assigned scope.
 
 ##### Path-guard synthetic-anchor audit records (no real task — close, do not resume)
 
-**Handle these even if `triaged_at` is fresh** — they are carved out of the drain-step-5 triage-freshness skip (see [Triage-ack freshness contract](#triage-ack-freshness-contract)). A stamp only defers it from `_watcher_has_actionable_l1` until the stamp goes stale; only the terminal `close_only` below removes it.
+**Handle these even if `triaged_at` is fresh** — they are carved out of the drain-step-5 triage-freshness skip (see [Triage-ack freshness contract](#triage-ack-freshness-contract)). A stamp only defers it from `_watcher_has_actionable_l1` and the `--level 1` wait until the stamp goes stale; only the terminal `close_only` below removes it.
 
 **Class discriminator.** Match a pending L1 escalation where **both** hold:
 - `category == "scope_violation"`
