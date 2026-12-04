@@ -18,6 +18,7 @@ import re
 import signal
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -161,12 +162,27 @@ class TestNegativeBounds:
     """
 
     @pytest.mark.parametrize(
-        'bound', ['startup_grace_secs', 'working_idle_secs', 'absolute_cap_secs'],
+        'build, bound',
+        [
+            pytest.param(
+                lambda: TranscriptWatch(startup_grace_secs=-450.0), 'startup_grace_secs',
+                id='startup_grace_secs',
+            ),
+            pytest.param(
+                lambda: TranscriptWatch(working_idle_secs=-450.0), 'working_idle_secs',
+                id='working_idle_secs',
+            ),
+            pytest.param(
+                lambda: TranscriptWatch(absolute_cap_secs=-450.0), 'absolute_cap_secs',
+                id='absolute_cap_secs',
+            ),
+        ],
     )
-    def test_transcript_watch_rejects_a_negative_bound(self, bound: str) -> None:
-        negative_bound: dict[str, Any] = {bound: -450.0}
+    def test_transcript_watch_rejects_a_negative_bound(
+        self, build: Callable[[], TranscriptWatch], bound: str,
+    ) -> None:
         with pytest.raises(ValueError, match=rf'{bound}.*-450\.0'):
-            TranscriptWatch(**negative_bound)
+            build()
 
     async def test_a_negative_timeout_raises_and_spawns_nothing(self, tmp_path: Path) -> None:
         fake = install_fake_claude_cli(tmp_path, ['out'])
