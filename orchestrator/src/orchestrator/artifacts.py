@@ -675,8 +675,17 @@ _REVIEW_ARCHIVE_PREFIX = 'reviews-'
 _REVIEW_ARCHIVE_FAMILY = f'{_REVIEW_ARCHIVE_PREFIX}<label>/'
 _RETIRED_LINEAGES_KEY = 'retired_lineages'
 _RETIRED_REVIEWS_DIR = 'retired-reviews'
-_ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE = 'zero_output_evidence-iter{}.json'
-_ZERO_OUTPUT_EVIDENCE_FAMILY = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format('<n>')
+
+
+class ZeroOutputEvidencePhase(StrEnum):
+    """Which workflow phase a zero-output timeout happened in; the value is its file-name token."""
+
+    EXECUTE = 'iter'
+    PLAN = 'plan'
+
+
+_ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE = 'zero_output_evidence-{phase}{n}.json'
+_ZERO_OUTPUT_EVIDENCE_FAMILY = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase='<phase>', n='<n>')
 
 ARTIFACT_ROOTS: Mapping[str, ArtifactRoot] = MappingProxyType({
     'metadata.json': ArtifactRoot.LANE,
@@ -935,12 +944,16 @@ class TaskArtifacts:
         """Where the round archives of the lineage parked as *parking_name* were retired to."""
         return self._root_for(_RETIRED_REVIEWS_DIR) / _RETIRED_REVIEWS_DIR / parking_name
 
-    def zero_output_evidence_path(self, iteration: int) -> Path:
-        return self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(iteration)
+    def zero_output_evidence_path(
+        self, iteration: int, *, phase: ZeroOutputEvidencePhase = ZeroOutputEvidencePhase.EXECUTE
+    ) -> Path:
+        name = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase=phase.value, n=iteration)
+        return self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / name
 
     def zero_output_evidence_glob(self) -> str:
-        """Every iteration's ``zero_output_evidence_path``, as one glob, for operator-facing text."""
-        return str(self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format('*'))
+        """Every phase's and iteration's ``zero_output_evidence_path``, as one glob, for operator-facing text."""
+        name = _ZERO_OUTPUT_EVIDENCE_NAME_TEMPLATE.format(phase='', n='*')
+        return str(self._root_for(_ZERO_OUTPUT_EVIDENCE_FAMILY) / name)
 
     def read_title(self) -> str | None:
         """metadata.json's title, else plan.json's; None unless a non-blank str."""
