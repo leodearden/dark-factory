@@ -56,23 +56,33 @@ _INSERT = (
     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
 )
 _WRITE_AMPLIFICATION_BOUND = 1.25
+_WAL_HEADER_VERSIONS = (2, 2)
 
 
 @dataclass(frozen=True)
 class _SeededStore:
-    """A restarted run's view of the seeded store, with the sizes B10's premise names and what seeding it wrote."""
+    """A restarted run's view of the seeded store, with the sizes B10's premise names, what seeding it wrote and the header the seed left behind."""
 
     store: EventStore
     events: int
     merge_finalized: int
     written_bytes: int
     store_bytes: int
+    header_versions_after_seed: tuple[int, int]
 
 
 def _bytes_this_process_wrote() -> int:
     """The ``write_bytes`` counter of ``/proc/self/io``: bytes this process has sent toward storage."""
     counters = dict(line.split(': ') for line in Path('/proc/self/io').read_text().splitlines())
     return int(counters['write_bytes'])
+
+
+def _header_versions(db: Path) -> tuple[int, int]:
+    """The SQLite header's file-format write and read version bytes (offsets 18, 19): (1, 1) is a rollback-journal file, (2, 2) a WAL file."""
+    with db.open('rb') as f:
+        f.seek(18)
+        write, read = f.read(2)
+    return (write, read)
 
 
 def _task_id(n: int) -> str:
@@ -164,10 +174,12 @@ def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededS
         f'seeded {events} and {merge_finalized}'
     )
     assert merge_finalized == _MERGE_FINALIZED_ROWS, (merge_finalized, _MERGE_FINALIZED_ROWS)
+    header_versions_after_seed = _header_versions(db)
     store = EventStore(db, 'run-current')
     return _SeededStore(
         store=store, events=events, merge_finalized=merge_finalized,
         written_bytes=_bytes_this_process_wrote() - before, store_bytes=db.stat().st_size,
+        header_versions_after_seed=header_versions_after_seed,
     )
 
 
@@ -177,6 +189,15 @@ def test_b10_seeding_writes_the_store_once(production_sized_store: _SeededStore)
     assert seeded.written_bytes <= _WRITE_AMPLIFICATION_BOUND * seeded.store_bytes, (
         f'seeding wrote {seeded.written_bytes} bytes for a {seeded.store_bytes}-byte store, '
         f'{ratio:.2f}x against a bound of {_WRITE_AMPLIFICATION_BOUND}x'
+    )
+
+
+def test_b10_seed_hands_over_a_wal_store(production_sized_store: _SeededStore) -> None:
+    versions = production_sized_store.header_versions_after_seed
+    assert versions == _WAL_HEADER_VERSIONS, (
+        f'the seed left runs.db with header versions {versions}, not {_WAL_HEADER_VERSIONS} (WAL); '
+        "EventStore(db, 'run-current') must then switch the store back to WAL, "
+        'which fsyncs the pages the unsynced seed left dirty'
     )
 
 
