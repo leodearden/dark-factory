@@ -11,6 +11,8 @@ import df_verify_cache_plugin as plugin
 import pytest
 from _verify_cache_plugin_fixture import RECORD_FIXTURE_FILES, PluginRepo, outcomes
 
+from orchestrator.verify_cache import recording
+
 ReadClass = plugin.ReadClass
 
 
@@ -322,6 +324,24 @@ class TestEnforcement:
 
 _T = 'tests/test_x.py::test_t'
 
+#: A test that re-runs its own node in a pytest child inheriting os.environ,
+#: as fused-memory/tests/test_worker_id_fixture.py does.
+_NESTED_TEST = '''\
+import os, subprocess, sys
+from pathlib import Path
+REPO = Path(__file__).resolve().parent.parent
+def test_nested():
+    if os.environ.get('NESTED') == '1':
+        return
+    subprocess.run([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', f'{__file__}::test_nested'],
+                   cwd=REPO, env={**os.environ, 'NESTED': '1'}, check=True)
+'''
+_NESTED = 'tests/test_nested.py::test_nested'
+
+
+def _record_env(record_dir: Path) -> dict[str, str]:
+    return {plugin.RECORD_ENV: '1', plugin.RECORD_DIR_ENV: str(record_dir), plugin.ROLE_ENV: 'merge'}
+
 
 class RecordRepo:
     def __init__(self, root: Path) -> None:
@@ -332,8 +352,7 @@ class RecordRepo:
     def run(self, name: str, *args: str) -> tuple[subprocess.CompletedProcess[str], Path]:
         if name not in self._runs:
             record_dir = self._scratch / f'record-{name}'
-            env = {plugin.RECORD_ENV: '1', plugin.RECORD_DIR_ENV: str(record_dir), plugin.ROLE_ENV: 'merge'}
-            self._runs[name] = (self.repo.run(env, *args), record_dir)
+            self._runs[name] = (self.repo.run(_record_env(record_dir), *args), record_dir)
         return self._runs[name]
 
     def shards(self, name: str, *args: str) -> list[tuple[str, dict]]:
@@ -412,3 +431,14 @@ class TestRecordMode:
 
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert plugin.RECORD_DIR_ENV in done.stderr
+
+    def test_a_nested_pytest_session_records_nothing_into_the_parents_record_dir(self, tmp_path):
+        repo = PluginRepo.create(tmp_path / 'repo', {**RECORD_FIXTURE_FILES, 'tests/test_nested.py': _NESTED_TEST})
+        record_dir = tmp_path / 'record'
+
+        done = repo.run(_record_env(record_dir), 'tests/test_nested.py', '-n', '0')
+
+        assert done.returncode == 0, done.stdout + done.stderr
+        observations = recording.read_shards(record_dir)
+        assert len(list(record_dir.glob('shard-*.json'))) == 1
+        assert [observation.nodeid for observation in observations] == [_NESTED]
