@@ -489,7 +489,7 @@ mcp__escalation__stamp_triage(
 )
 ```
 
-**Exception — path-guard synthetic-anchor records are never skip-eligible.** Stamping one is worse than useless: `stamp_triage` changes neither `status` nor `level` (nor `updated_at`), so the record stays pending. Its fresh `triaged_at` hides it from `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1` until the stamp goes stale, so it launches no rotation of its own. A rotation running this copy still closes it, through the drain step 5 carve-out, if one runs for another record; only a rotation running an older copy without that carve-out drops it at drain step 5 before the auto-close branch is ever consulted. So the record can sit uncleared for the stamp's whole lifetime. Only a terminal state (`close_only`) removes it. Never stamp these; always handle them.
+**Exception — path-guard synthetic-anchor records are never skip-eligible.** Stamping one is worse than useless: `stamp_triage` changes neither `status` nor `level` (nor `updated_at`), so the record stays pending. Its fresh `triaged_at` hides it from both the launch check, `orchestrator/src/orchestrator/harness.py::Harness._watcher_has_actionable_l1`, and the `--level 1` wait, which share `escalation/src/escalation/actionable_l1.py::actionable_l1s`, until the stamp goes stale. So it neither launches a rotation of its own nor wakes a running one. A rotation running this copy still closes it, through the drain step 5 carve-out, if one runs for another record; only a rotation running an older copy without that carve-out drops it at drain step 5 before the auto-close branch is ever consulted. So the record can sit uncleared for the stamp's whole lifetime. Only a terminal state (`close_only`) removes it. Never stamp these; always handle them.
 
 `triaged_by` is server-attributed from your connection's `X-Escalation-Identity` header (non-spoofable, same contract as `resolved_by` — see [Hard Constraints](#hard-constraints--never-violate)); you do not need to pass it explicitly. Stamping is an **ungated annotation** — unlike `resolve_issue`, it is exempt from the `{0,1}` level cap, so you can stamp a pending L2 you are still forbidden to resolve. It changes neither `status` nor `level` nor `updated_at`.
 
@@ -689,7 +689,7 @@ mcp__escalation__resolve_issue(
 )
 ```
 
-Close it; do not `stamp_triage` it. A stamp leaves the record pending: it only hides it from `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) until the stamp goes stale, and then rotations re-arm on it.
+Close it; do not `stamp_triage` it. A stamp leaves the record pending: it only hides it from `_watcher_has_actionable_l1` (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) and the `--level 1` wait until the stamp goes stale, and then rotations re-arm on it.
 
 **Report, don't just close.** The live queue held no eval-lane records on 2026-10-01, when containment was built, so a pending eval-lane record with a later `timestamp` most likely reached the queue without passing `escalation/src/escalation/server.py::_chokepoint_or_submit`. File the suspected bypass with steps 1–2 of [Convert to tracked work](#convert-to-tracked-work-file-and-resolve): one filing per rotation however many such records it meets, `files=["escalation/src/escalation/server.py"]`, and a description naming each record's id, `timestamp` and `agent_role`. Its R4 keys follow the Convert section's **Clusters** rule: `escalation_id` is the earliest-filed such record's id, and `suggestion_hash` is derived from the bypass finding. Then close each record `benign` as above, ending its `resolution` with the filed task id — or, if the filing yielded none, its `status` and `reason`. The close stays `benign`, not `converted`: the filed task carries the bypass, and the record itself carries no work. Never promote it instead: `promote_to_l2` refuses eval-lane members. Appending `— BYPASS? filed <timestamp>` to the record's digest line remains a convenience, not the report.
 
@@ -738,7 +738,7 @@ Agent discovered it needs to touch files beyond its assigned scope.
 
 ##### Path-guard synthetic-anchor audit records (no real task — close, do not resume)
 
-**Handle these even if `triaged_at` is fresh** — they are carved out of the drain-step-5 triage-freshness skip (see [Triage-ack freshness contract](#triage-ack-freshness-contract)). A stamp only defers it from `_watcher_has_actionable_l1` until the stamp goes stale; only the terminal `close_only` below removes it.
+**Handle these even if `triaged_at` is fresh** — they are carved out of the drain-step-5 triage-freshness skip (see [Triage-ack freshness contract](#triage-ack-freshness-contract)). A stamp only defers it from `_watcher_has_actionable_l1` and the `--level 1` wait until the stamp goes stale; only the terminal `close_only` below removes it.
 
 **Class discriminator.** Match a pending L1 escalation where **both** hold:
 - `category == "scope_violation"`
