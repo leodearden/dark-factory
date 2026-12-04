@@ -309,7 +309,9 @@ class ModuleLockTable:
             count = self._count_against(module, task_id, column=column, built_on=built_on)
             if count.refuses:
                 return False
-            if self._is_parked_blocks(module, task_id, ignore_owners=admitted_parks):
+            if self._is_parked_blocks(
+                module, task_id, built_on=built_on, ignore_owners=admitted_parks,
+            ):
                 return False
         return True
 
@@ -363,6 +365,7 @@ class ModuleLockTable:
         module: str,
         task_id: str,
         *,
+        built_on: frozenset[AttemptId],
         ignore_owners: frozenset[str] = frozenset(),
     ) -> Iterator[str]:
         """EVERY owner of an ACTIVE park that blocks *task_id* on *module*.
@@ -387,11 +390,13 @@ class ModuleLockTable:
 
         (a) the hold term — a park counts as its owner's hold, so the request
             is refused once *module* is at ``_limit_for(module)`` counting the
-            foreign writers (:meth:`_count_against`'s RESERVATION column) and
-            the blocking park owners, each task once;
+            foreign writers (:meth:`_count_against`'s RESERVATION column, with
+            the request's own *built_on*, the set the held gate counts with)
+            and the blocking park owners, each task once;
         (b) the owner's-slot term — a park keeps one slot of its own key, so
             the request is refused when granting it would fill K for the owner
-            (:meth:`_park_owner_slot_taken`).
+            (:meth:`_park_owner_slot_taken`, counted with the owner's recorded
+            edges).
 
         A limit of 1 on *module* makes the hold term always fire, and a limit
         of 1 on K makes the owner's-slot term fire for every requester not
@@ -413,7 +418,7 @@ class ModuleLockTable:
         park_owners = {owner for owner, _key in parks}
         limit = self._limit_for(module)
         if len(park_owners) >= limit or len(
-            park_owners | self._reserved_against(module, task_id)
+            park_owners | self._reserved_against(module, task_id, built_on)
         ) >= limit:
             yield from (owner for owner, _key in parks)
             return
@@ -434,15 +439,15 @@ class ModuleLockTable:
         """
         if requester in self._conflicting_holders(key):
             return False
-        return len(self._reserved_against(key, owner) | {owner}) >= self._limit_for(key)
+        reserved = self._reserved_against(key, owner, self._requester_built_on(owner))
+        return len(reserved | {owner}) >= self._limit_for(key)
 
-    def _reserved_against(self, module: str, task_id: str) -> frozenset[str]:
-        """The writers the reservation gate counts against *task_id* on *module* (the RESERVATION column)."""
+    def _reserved_against(
+        self, module: str, task_id: str, built_on: frozenset[AttemptId],
+    ) -> frozenset[str]:
+        """The writers the reservation gate counts against *task_id*, built on *built_on*, on *module* (the RESERVATION column)."""
         return self._count_against(
-            module,
-            task_id,
-            column=_CountColumn.RESERVATION,
-            built_on=self._requester_built_on(task_id),
+            module, task_id, column=_CountColumn.RESERVATION, built_on=built_on,
         ).writers
 
     def _blocking_park_owner(
@@ -450,6 +455,7 @@ class ModuleLockTable:
         module: str,
         task_id: str,
         *,
+        built_on: frozenset[AttemptId],
         ignore_owners: frozenset[str] = frozenset(),
     ) -> str | None:
         """The FIRST active park owner blocking *task_id* on *module*, or None.
@@ -461,7 +467,7 @@ class ModuleLockTable:
         """
         return next(
             self._iter_blocking_park_owners(
-                module, task_id, ignore_owners=ignore_owners
+                module, task_id, built_on=built_on, ignore_owners=ignore_owners
             ),
             None,
         )
@@ -490,9 +496,10 @@ class ModuleLockTable:
         """
         depth = self._config.lock_depth
         normalized = {normalize_lock(m, depth) for m in modules}
+        built_on = self._requester_built_on(task_id)
         owners: set[str] = set()
         for module in normalized:
-            owners.update(self._iter_blocking_park_owners(module, task_id))
+            owners.update(self._iter_blocking_park_owners(module, task_id, built_on=built_on))
         return sorted(owners)
 
     def blocking_holders(
@@ -531,10 +538,11 @@ class ModuleLockTable:
             for module, count in self._refusing_counts(task_id, modules).items()
             for blocker in count.blockers(module)
         }
+        built_on = self._requester_built_on(task_id)
         for module in {normalize_lock(m, depth) for m in modules}:
             found.update(
                 Blocker(module, owner, BlockerKind.PARKED)
-                for owner in self._iter_blocking_park_owners(module, task_id)
+                for owner in self._iter_blocking_park_owners(module, task_id, built_on=built_on)
             )
         return sorted(found)
 
@@ -543,6 +551,7 @@ class ModuleLockTable:
         module: str,
         task_id: str,
         *,
+        built_on: frozenset[AttemptId],
         ignore_owners: frozenset[str] = frozenset(),
     ) -> bool:
         """Return True iff any ACTIVE (top-of-stack) park conflicts with *module*,
@@ -557,7 +566,7 @@ class ModuleLockTable:
         gating view can never disagree (INV-5).
         """
         return self._blocking_park_owner(
-            module, task_id, ignore_owners=ignore_owners
+            module, task_id, built_on=built_on, ignore_owners=ignore_owners
         ) is not None
 
     def _owned_ranks(self, task_id: str) -> dict[str, int]:

@@ -479,6 +479,23 @@ class TestReservationColumn:
 
         assert rig.table.park_owners_blocking('T', ['lib']) == ['P']
 
+    def test_the_park_gate_counts_a_start_with_the_edges_it_names(self):
+        """N is built on W, now WORKING again on two.py and a dependent of the park owner Q; R names N.
+
+        The held gate and the park's hold term both leave W out for R, as one
+        built_on; the owner's-slot term leaves Q its slot, since W depends on Q.
+        """
+        rig = _Rig(depends={('W', 'Q')})
+        rig.sealed('W', 'w.py')
+        rig.sealed('N', 'n.py', built_on=('W',))
+        rig.attempts.work(rig.current('W'))
+        assert rig.table.try_acquire_additional('W', ['two.py'])
+        rig.table.install_parks('Q', ['two.py'], PIN)
+
+        assert rig.table.blockers('R', ['two.py']) == _blocker('two.py', 'Q', PARKED)
+        assert rig.built_on('R', 'two.py', on=('N',))
+        assert rig.table.held_modules('R') == {'two.py'}
+
 
 class _LimitReadFails(OrchestratorConfig):
     """Fails the holder-limit read for ``broken.py``, as a malformed module config would."""
