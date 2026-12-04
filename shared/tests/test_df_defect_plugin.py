@@ -31,6 +31,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Protocol
@@ -39,7 +40,7 @@ import pytest
 
 from shared.defect_plugin_location import DEFECT_PLUGIN_DIR
 from shared.defects import SideOutcome
-from shared.testing_own_time import run_on_own_time
+from shared.testing_own_time import WallLimitExceeded, run_on_own_time
 
 pytestmark = pytest.mark.timeout(300)
 
@@ -604,3 +605,39 @@ class TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor:
         result, _ = runs('serial')
         assert len(spawned) == 1
         assert result.returncode == 0
+
+
+class TestEveryRunEndsInsideItsItemsWallBudget:
+    @pytest.mark.timing(reason='a run fails at the wall time its pytest item has left')
+    def test_a_run_with_no_wall_time_left_fails_through_its_own_time_wait(self, tmp_path):
+        """The child's one test sleeps for an hour, so it cannot exit before the wait's first wall check.
+
+        Its own time can never exceed the wait's elapsed time, so only the wall check can trip.
+        """
+        project = _write_project(
+            tmp_path / 'late',
+            {'pytest.ini': '[pytest]\n', 'tests/test_u.py': 'import time\n\n\ndef test_u():\n    time.sleep(3600)\n'},
+        )
+        with pytest.raises(WallLimitExceeded) as raised:
+            _run_pytest(project, deadline=time.monotonic())
+        assert raised.value.wall_limit == 0
+        assert raised.value.reading.own <= _PYTEST_RUN_BUDGET_S
+        assert '_df_defect_plugin' in '\n'.join(raised.value.__notes__)
+
+    def test_each_builder_spawns_with_the_deadline_its_ask_carries(self, tmp_path, tmp_path_factory):
+        """The memo is keyed on what is run alone, so a later window reuses a run whatever its deadline."""
+        deadlines: list[float | None] = []
+
+        def spawn(project: Path, *args: str, deadline: float | None = None) -> subprocess.CompletedProcess[str]:
+            deadlines.append(deadline)
+            return subprocess.CompletedProcess(list(args), 0, '', '')
+
+        a_runs = _project_a_runs(tmp_path, tmp_path_factory, spawn=spawn)
+        a_runs('serial', deadline=1234.5)
+        assert deadlines == [1234.5]
+        a_runs('serial', deadline=99.0)
+        assert deadlines == [1234.5]
+
+        b_runs = _outcome_runs({'B': (tmp_path / 'b', ())}, tmp_path_factory, spawn=spawn)
+        b_runs('B', 'xdist', deadline=77.0)
+        assert deadlines == [1234.5, 77.0]
