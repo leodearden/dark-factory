@@ -284,9 +284,7 @@ from orchestrator.service_restart import (
     schedule_detached_systemd_restart,
 )
 from orchestrator.slot_lease import (
-    LendingRule,
     SlotLease,
-    SlotLendingError,
     SuspendedTask,
     culprit,
     suspended_slot_tasks,
@@ -15474,7 +15472,7 @@ class Harness:
     def _launch_slot(
         self, assignment, lease: SlotLease, task_reports: list[TaskReport],
     ) -> asyncio.Task:
-        """Start the slot task for *assignment*, running on *lease*, which holds its permit or borrows one."""
+        """Start the slot task for *assignment*, running on *lease*, which holds its permit."""
         self._task_modules[assignment.task_id] = list(assignment.modules)
         # Register escalation wake-event BEFORE create_task so Fix #1a
         # (_on_escalation_resolved orphan-flip gate) sees task_id in
@@ -15519,31 +15517,6 @@ class Harness:
         # its first step, or its finally raised first.  Otherwise a no-op.
         task.add_done_callback(lambda _t, lease=lease: lease.release(requeued=False))
         return task
-
-    def _launch_borrowing_slot(
-        self, assignment, lender_task_id: str, task_reports: list[TaskReport],
-    ) -> asyncio.Task:
-        """Start *assignment*'s slot on a permit borrowed from *lender_task_id*'s live slot.
-
-        Synchronous, so a caller can make it part of one uninterrupted claim
-        step.  Rules: ``plans/early-start-on-predecessor-branch-prd.md``
-        section 5.3 "Slot".
-        """
-        leases = self._slot_lease_registry()
-        lender = leases.get(lender_task_id)
-        if lender is None:
-            raise SlotLendingError(
-                LendingRule.NO_LIVE_SLOT, lender_task_id=lender_task_id, borrower_task_id=assignment.task_id,
-            )
-        if assignment.task_id in leases:
-            raise SlotLendingError(
-                LendingRule.BORROWER_HAS_SLOT, lender_task_id=lender_task_id, borrower_task_id=assignment.task_id,
-            )
-        slot = self._launch_slot(assignment, lender.lend(assignment.task_id), task_reports)
-        logger.info(
-            'task %s launched on a slot borrowed from task %s', assignment.task_id, lender_task_id,
-        )
-        return slot
 
     def _slot_lease_registry(self) -> dict[str, SlotLease]:
         """The slot-lease registry, lazily created when absent (``_cancel_causes``'s idiom)."""
