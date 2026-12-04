@@ -2,6 +2,7 @@
 
 import copy
 import errno
+import fnmatch
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ from orchestrator.artifacts import (
     ReviewAggregation,
     ReviewsRootMissing,
     TaskArtifacts,
+    ZeroOutputEvidencePhase,
     _normalize_plan,
     format_issue_section,
     iteration_entry_written_by_orchestrator,
@@ -3013,6 +3015,23 @@ class TestDualRootRouting(_DualRootLayout):
         assert arts.review_archives_root == task
         assert arts.zero_output_evidence_path(3) == task / 'zero_output_evidence-iter3.json'
 
+    def test_plan_phase_evidence_routes_to_task(self, arts, task):
+        assert (
+            arts.zero_output_evidence_path(2, phase=ZeroOutputEvidencePhase.PLAN)
+            == task / 'zero_output_evidence-plan2.json'
+        )
+
+    def test_execute_is_the_default_evidence_phase(self, arts):
+        assert arts.zero_output_evidence_path(
+            3, phase=ZeroOutputEvidencePhase.EXECUTE
+        ) == arts.zero_output_evidence_path(3)
+
+    def test_evidence_glob_matches_every_phase_under_the_task_root(self, arts):
+        glob = arts.zero_output_evidence_glob()
+        assert Path(glob).parent == arts.task_root
+        for phase in ZeroOutputEvidencePhase:
+            assert fnmatch.fnmatch(str(arts.zero_output_evidence_path(1, phase=phase)), glob)
+
     def test_root_properties(self, arts, lane, task):
         assert arts.lane_root == lane
         assert arts.task_root == task
@@ -3034,6 +3053,10 @@ class TestDualRootRouting(_DualRootLayout):
         assert arts.review_archive_dir('amend-1') == root / 'reviews-amend-1'
         assert arts.review_archives_root == root
         assert arts.zero_output_evidence_path(1) == root / 'zero_output_evidence-iter1.json'
+        assert (
+            arts.zero_output_evidence_path(1, phase=ZeroOutputEvidencePhase.PLAN)
+            == root / 'zero_output_evidence-plan1.json'
+        )
 
     def test_lane_plan_symlink_targets_the_task_plan(self, arts, wt, task):
         arts.ensure_lane_symlinks()
