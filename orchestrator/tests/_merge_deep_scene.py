@@ -35,6 +35,7 @@ the rest) are never patched, so they stay ordinary from-imports.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -712,13 +713,18 @@ async def picked_request(
     task_id: str,
     config: OrchestratorConfig,
     repo: Path,
+    *,
+    behind: Sequence[str] = (),
 ) -> MergeRequest:
     """A request through the real enqueue chokepoint, picked by the merger, so
-    the lane tracks it at MERGING as it does a request it is about to merge."""
+    the lane tracks it at MERGING as it does a request it is about to merge.
+    The *behind* requests are enqueued after it and stay buffered, as the
+    candidates a chain build reserves."""
     from orchestrator.merge_lane.intake import enqueue_merge_request
 
     req = _make_req(task_id, task_id, config, repo)
-    await enqueue_merge_request(queue, req, store)
+    for queued in (req, *(_make_req(tid, tid, config, repo) for tid in behind)):
+        await enqueue_merge_request(queue, queued, store)
     worker._drain_queue_into_lanes()
     assert worker._intake.pop_next_pickable() is req
     return req

@@ -36,9 +36,10 @@ from _merge_deep_scene import (
     _rev_parse,
     _spy_advance_main,
     picked_request,
+    place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
-from _merge_lane_fakes import FakeVerifier, passes
+from _merge_lane_fakes import FakeVerifier, VerifyScript, hangs_until, passes
 from _orch_helpers import DEEP_LANDING_SCENE_TEST_TIMEOUT
 from _poll_responsive import poll_responsive
 
@@ -71,16 +72,19 @@ class _Scene:
     adv: list[tuple]
 
 
-async def _scene(git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Scene:
+async def _scene(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *,
+    chain_cap: int = 0, scripts: dict[str, VerifyScript] | None = None,
+) -> _Scene:
     git_ops = _make_git_ops(git_repo, size=2)
     db_path = tmp_path / 'vouch-adoption.db'
     store = EventStore(db_path, 'run-vouch-adoption')
     queue: asyncio.Queue[Any] = asyncio.Queue()
-    verifier = FakeVerifier(default=passes())
+    verifier = FakeVerifier(default=passes(), scripts=scripts or {})
     worker = MergeLane(git_ops, queue, event_store=store, verifier=verifier)
     main_sha = await _rev_parse(git_repo, 'main')
     return _Scene(
-        repo=git_repo, git_ops=git_ops, config=_make_config(git_repo, chain_cap=0),
+        repo=git_repo, git_ops=git_ops, config=_make_config(git_repo, chain_cap=chain_cap),
         worker=worker, queue=queue, store=store, db_path=db_path, main_sha=main_sha,
         frontier=StackedFrontier(worker, main_sha), verifier=verifier,
         adv=_spy_advance_main(git_ops, monkeypatch),
@@ -337,6 +341,61 @@ class TestAStackedGreenAdoptsWhatItContains:
         assert _outcome(a).status == 'blocked'
         assert not x_worktree.exists(), "the cascade releases the adopted entry's worktree"
         assert s.adv == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
+class TestAnAdoptedChainOwnerKeepsWhatItLandsFrom:
+    """Defect 2: the cancelled run of an adopted entry that owns a chain keeps
+    the chain's reservation and the worktree its entry lands from."""
+
+    async def test_the_cancelled_run_leaves_the_reservation_the_tip_and_the_worktree(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        h_release, h_entered = asyncio.Event(), asyncio.Event()
+        s = await _scene(
+            git_repo, tmp_path, monkeypatch, chain_cap=6,
+            scripts={'341': hangs_until(h_release, entered=h_entered)},
+        )
+        for tid in ('341', '342', '343'):
+            await _create_branch_editing(s.repo, f'task/{tid}', f'{tid}.txt', f'edit-{tid}\n')
+        h_commit = await _merge_commit_off_main(s.repo, 'task/341', '341')
+        h_worktree = tmp_path / '_merge-341-verify'
+        await _add_worktree(s, h_worktree, h_commit)
+        h_req = await picked_request(
+            s.worker, s.queue, s.store, '341', s.config, s.repo, behind=('342', '343'),
+        )
+        h = _make_item(h_req, h_commit, h_worktree, speculative=False, base_sha=s.main_sha)
+        chain = (await place_and_build(s.worker, h, frontier_depth=0)).chain
+        assert chain is not None and [tid for tid, _ in chain.links] == ['342', '343']
+        h_lease = _local_lease()
+        h_slot = s.frontier.append(h, lease=h_lease, chain=chain)
+        h_entry = h_slot.entry
+        assert h_entry is not None
+        h_verify = asyncio.ensure_future(s.worker.verify_dispatch.run_inflight_verify(
+            h, h_lease, chain=chain, entry_slot=h_slot, verify_wt=h_entry.verify_wt,
+        ))
+        h_entry.verify_task = h_verify
+        await poll_responsive(h_entered.is_set, label="H's chain verify under way")
+        t = await _merged(s, '344', onto=chain.tip)
+        t_slot = s.frontier.append(t)
+
+        await _run_green_tip(s, t_slot)
+
+        assert h_verify.cancelled()
+        assert _cancel_causes(s) == [('341', 'tip_adopted')]
+        assert [r['owner_task_id'] for r in s.worker.snapshot()['chain_reservations']] == ['341']
+        assert s.worker.check_frozen_prefix_invariant(s.main_sha) == [], (
+            "H's chain tip must not be recorded dead: T is built on it"
+        )
+        assert h_entry.merge_wt is not None and h_entry.merge_wt.is_dir(), (
+            'the worktree H lands from must survive its cancelled run'
+        )
+
+        h_release.set()
+        await _external_main_bump(s.repo)
+        assert await s.frontier.finalize_in_order(heads=1) == [True]
+        assert _outcome(h).status == 'done', _outcome(h)
 
 
 @pytest.mark.asyncio
