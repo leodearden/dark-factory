@@ -9,8 +9,9 @@ under 50 ms: INV-8 (``docs/legibility/design-invariants.md``) bounds event-loop
 wall time, and merge_status's cross-run reads run synchronously inside its
 async resolver.  The PRD's B10 row records why these bounds replaced a p99
 bound.  Git is deliberately not touched: B10 is scoped to the cross-run read.
-The seed writes the store once, without fsync; every replayed read then runs
-on it reopened by EventStore in WAL mode with production pragmas.
+The seed writes the store once, without fsync, and hands it back in WAL mode
+itself, so EventStore's reopen switches no journal mode; every replayed read
+then runs on it with production pragmas.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp.tools.function_tool import FunctionTool
 from shared.merge_state import MergeState
+from shared.sqlite_durability import require_wal_journal_mode
 
 from orchestrator.event_store import EventStore, EventType
 
@@ -156,6 +158,11 @@ def _drop_durability(conn: sqlite3.Connection) -> None:
     assert synchronous == 0, f'seed connection read back synchronous={synchronous}, not 0 (OFF)'
 
 
+def _return_to_wal(conn: sqlite3.Connection) -> None:
+    """Hand the seeded store back in WAL mode, unsynced, so EventStore's reopen has no mode switch to fsync (test_b10_seed_hands_over_a_wal_store)."""
+    require_wal_journal_mode(conn.execute('PRAGMA journal_mode=WAL').fetchone())
+
+
 @pytest.fixture(scope='module')
 def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededStore:
     db = tmp_path_factory.mktemp('merge_status_boundary_b10') / 'runs.db'
@@ -165,6 +172,7 @@ def production_sized_store(tmp_path_factory: pytest.TempPathFactory) -> _SeededS
         _drop_durability(conn)
         with conn:
             conn.executemany(_INSERT, _rows(datetime(2026, 1, 1, tzinfo=UTC)))
+        _return_to_wal(conn)
         events, merge_finalized = conn.execute(
             'SELECT COUNT(*), SUM(event_type = ?) FROM events',
             (EventType.merge_finalized.value,),
