@@ -247,7 +247,7 @@ delete_memory(
 )
 ```
 
-For Graphiti: cascading delete — removes facts exclusive to the source episode.
+For Graphiti: removes that one edge (fact); its endpoint entities and source episode stay.
 For Mem0: direct vector deletion.
 
 
@@ -257,9 +257,15 @@ For Mem0: direct vector deletion.
 delete_episode(
   episode_id: str       # Graphiti episode UUID
   project_id: str       # required
-  cascade:    bool      # optional — also delete exclusive facts (default: true)
+  cascade:    bool      # optional — recorded as requested, NOT applied (default: true)
 )
 ```
+
+Removes the Episodic node and its MENTIONS links only. The entities and
+RELATES_TO edges extracted from it survive and keep citing its uuid in
+`r.episodes`. The response reports `cascade_requested` and
+`cascade_applied: false`; the cascade policy awaits a human ruling
+(`docs/dangling-episode-refs-sweep-2026-12/`).
 
 
 ### Management Operations

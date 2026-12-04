@@ -1,0 +1,125 @@
+{
+  "task_id": "4876",
+  "git_sha": "d0ef5116d5d6d34be05c321ae81604b99b6ff327",
+  "branch": "task/4876",
+  "swept_at": "2026-12-03T09:28:05.738039+00:00",
+  "started_at": "2026-12-03T09:28:04.947Z",
+  "finished_at": "2026-12-03T09:28:24.811Z",
+  "exit_code": 0,
+  "cwd": "/home/leo/src/dark-factory/.worktrees/4876/fused-memory",
+  "argv": [
+    "../.venv/bin/python",
+    "scripts/audit_dangling_episode_refs.py",
+    "--json",
+    "--out-dir",
+    "../docs/dangling-episode-refs-sweep-2026-12",
+    "--graph",
+    "mission_control",
+    "--graph",
+    "autotrade",
+    "--graph",
+    "scoping_intake",
+    "--graph",
+    "market_predictor",
+    "--graph",
+    "stream_touch",
+    "--graph",
+    "dark_factory",
+    "--graph",
+    "solar_challenge_platform",
+    "--graph",
+    "know_live",
+    "--graph",
+    "reify",
+    "--graph",
+    "solar_challenge",
+    "--graph",
+    "knowlive",
+    "--graph",
+    "pump_web_ui",
+    "--graph",
+    "autopilot_video"
+  ],
+  "graphs_excluded": {
+    "evalmem_lme_ref_incumbent_a": "evaluation graph (evalmem_*), not a project graph",
+    "_probe": "probe graph, not a project graph",
+    "default_db": "graphiti default database, not a project graph"
+  },
+  "graph_list_source": "docker exec docker-falkordb-1 redis-cli GRAPH.LIST, 2026-12-03 (16 graphs)",
+  "read_population": {
+    "mission_control": {
+      "live_relates_to_rows": 0,
+      "episodic_rows": 0,
+      "complete": true
+    },
+    "autotrade": {
+      "live_relates_to_rows": 0,
+      "episodic_rows": 0,
+      "complete": true
+    },
+    "scoping_intake": {
+      "live_relates_to_rows": 15527,
+      "episodic_rows": 4341,
+      "complete": true
+    },
+    "market_predictor": {
+      "live_relates_to_rows": 20,
+      "episodic_rows": 3,
+      "complete": true
+    },
+    "stream_touch": {
+      "live_relates_to_rows": 12111,
+      "episodic_rows": 2539,
+      "complete": true
+    },
+    "dark_factory": {
+      "live_relates_to_rows": 69703,
+      "episodic_rows": 16128,
+      "complete": true
+    },
+    "solar_challenge_platform": {
+      "live_relates_to_rows": 26387,
+      "episodic_rows": 6439,
+      "complete": true
+    },
+    "know_live": {
+      "live_relates_to_rows": 1668,
+      "episodic_rows": 668,
+      "complete": true
+    },
+    "reify": {
+      "live_relates_to_rows": 48102,
+      "episodic_rows": 11456,
+      "complete": true
+    },
+    "solar_challenge": {
+      "live_relates_to_rows": 22844,
+      "episodic_rows": 10421,
+      "complete": true
+    },
+    "knowlive": {
+      "live_relates_to_rows": 0,
+      "episodic_rows": 0,
+      "complete": true
+    },
+    "pump_web_ui": {
+      "live_relates_to_rows": 1945,
+      "episodic_rows": 330,
+      "complete": true
+    },
+    "autopilot_video": {
+      "live_relates_to_rows": 743,
+      "episodic_rows": 351,
+      "complete": true
+    },
+    "total_live_relates_to_rows": 199050,
+    "total_episodic_rows": 52676,
+    "measured_via": "report.json's read_population: all 26 paged reads (edges then episodes, per graph) reported complete=True; stderr was empty; 0 candidates raced the point-lookup confirm."
+  },
+  "notes": [
+    "report.json is byte-for-byte the script's stdout: cmp-verified against the captured stream for this run. It was not hand-edited.",
+    "The git_sha is the branch tip the script ran from; the script itself is unchanged since the step-8 commit (feat(fused-memory): the dangling-episode census's read seam, report and CLI).",
+    "mission_control, autotrade and knowlive returned 0 live edges and 0 episodes; they are swept and empty, not skipped.",
+    "INVARIANT HELD: this sweep invalidated, reassigned and deleted nothing. The script has no mutation path (pinned by tests/test_audit_dangling_episode_refs.py::TestReadOnlyByConstruction) and reads only over GRAPH.RO_QUERY."
+  ]
+}

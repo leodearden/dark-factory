@@ -10,7 +10,7 @@
 | Look up a specific entity | `get_entity` | name, project_id |
 | Review ingestion history | `get_episodes` | project_id, last_n |
 | Remove a memory | `delete_memory` | memory_id, store, project_id |
-| Remove an episode + its facts | `delete_episode` | episode_id, project_id |
+| Remove an episode node (its facts survive, citing it) | `delete_episode` | episode_id, project_id |
 | Check system health | `get_status` | project_id |
 
 ---

@@ -31,6 +31,7 @@ from fused_memory.backends.graphiti_client import (
     read_all_valid_edges_checked,
     read_entity_nodes_checked,
 )
+from fused_memory.backends.graphiti_entity_types import entity_types_for
 from fused_memory.backends.llm_token_usage import TokenMeasurement
 from fused_memory.backends.mem0_client import (
     _FUSED_MEMORY_OWNED_METADATA_KEYS,
@@ -5974,8 +5975,8 @@ class MemoryService:
         # and `ambiguous` reach leaf zeta's `_verify_episode_referents` (task
         # 3671) through `_reconcile_episode_identity` below, INSIDE the
         # identity-lock critical section, so no wrongly-attached state is ever
-        # externally visible between the write and its verification. Nothing
-        # the BACKEND sees changes.
+        # externally visible between the write and its verification. The
+        # backend sees only `entity_types_for(referents.refs)` (task 4876).
         referents = value.referents
         # INV-4 escape: EVERY Graphiti write is bucketed, so the absent and
         # degraded paths are counted rather than silently falling through. See
@@ -6031,6 +6032,7 @@ class MemoryService:
                     reference_time=reference_time,
                     unverified_claim=value.unverified_claim,
                     extraction_category=memory_category,
+                    entity_types=entity_types_for(referents.refs),
                 ),
                 # The only LLM-bearing graphiti path. Deletes and edge updates
                 # spend no LLM, so they stay unprobed rather than journaling a
@@ -10470,7 +10472,12 @@ class MemoryService:
         causation_id: str | None = None,
         _source: str = 'mcp_tool',
     ) -> dict:
-        """Delete a Graphiti episode."""
+        """Delete a Graphiti episode's node; no cascade is applied, whatever *cascade* asks.
+
+        The entities and RELATES_TO edges extracted from it survive and keep
+        citing its uuid in ``r.episodes``. The cascade policy is human-gated:
+        docs/dangling-episode-refs-sweep-2026-12/investigation.md.
+        """
         async with self._journaled_op(
             'delete_episode', {'episode_id': episode_id, 'cascade': cascade},
             source=_source, project_id=project_id, agent_id=agent_id,
@@ -10484,9 +10491,13 @@ class MemoryService:
                 payload={'episode_id': episode_id},
                 coro=self.graphiti.remove_episode(episode_id, group_id=project_id),
             )
-            op.result_summary = {'status': 'deleted'}
+            result = {
+                'status': 'deleted', 'episode_id': episode_id,
+                'cascade_requested': cascade, 'cascade_applied': False,
+            }
+            op.result_summary = result
 
-        return {'status': 'deleted', 'episode_id': episode_id, 'cascade': cascade}
+        return result
 
     async def redact_episode_content(
         self,
@@ -10502,10 +10513,8 @@ class MemoryService:
 
         The non-destructive counterpart to ``delete_episode`` for an episode
         whose text carries a leaked serialized tool-call fragment (task 3083).
-        ``delete_episode(cascade=True)`` would destroy the entities and edges
-        exclusively sourced from that episode — which for the known residual
-        ``d12b0eb4`` includes demonstrably-valid collateral — so the leak is
-        neutralised in the raw text and the extracted knowledge is left alone.
+        ``delete_episode`` would orphan its extracted edges' provenance, so the
+        leak is neutralised in the raw text and the extracted knowledge is left alone.
 
         See ``GraphitiBackend.redact_episode_content`` for the full rationale
         and for the loud refusals (blank replacement, or a replacement that

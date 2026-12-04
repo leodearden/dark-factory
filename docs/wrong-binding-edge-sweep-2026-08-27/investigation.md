@@ -663,6 +663,34 @@ it, and do not read this sweep as proposing it.**
    2110 (node-name canonicalisation, done) and 3335 (cross-project collapse,
    cancelled). None passes resolution levers into `add_episode`.
 
+   #### 2026-12-03: shipped by task 4876, through `entity_types`
+
+   Task 4876 shipped this complementary prevention, through a different lever
+   from the two named above. Neither `custom_extraction_instructions` nor
+   `excluded_entity_types` reaches
+   `graphiti_core/utils/maintenance/node_operations.py::resolve_extracted_nodes`
+   or its `dedupe_nodes.nodes` prompt, and that prompt is where the binding is
+   decided. `entity_types` does reach it: `_resolve_with_llm` renders each
+   extracted node's type docstring there as `entity_type_description`.
+
+   - `fused-memory/src/fused_memory/backends/graphiti_entity_types.py::TaskEntity`
+     is a fieldless Task type. Its docstring says that a task's number, and
+     its qualifier when it has one, are its whole identity. It has no fields,
+     so graphiti spends no attribute-extraction call per Task node.
+   - `::entity_types_for` gates it on a non-empty referent set, and
+     `fused-memory/src/fused_memory/services/memory_service.py::MemoryService._execute_graphiti_write`
+     passes the result. An episode naming no task reaches graphiti unchanged.
+   - Offline result, on graphiti_core 0.28.2, pinned by
+     `fused-memory/tests/test_graphiti_entity_types.py::TestCorpusRegression`:
+     graphiti's deterministic layer (`dedup_helpers.py::_resolve_with_similarity`)
+     decides none of the 228 (fact_referent, bound node) pairs in this sweep's
+     `report.json`. All 228 reach the dedupe LLM, and the Task description
+     reaches that prompt for each of them. Without `entity_types`, the prompt
+     carries no description for them.
+   - The live effect is unmeasured: whether the extraction LLM labels task
+     names `Task`, and whether the dedupe LLM then obeys the description. It
+     is owned by follow-up ticket `tkt_0RXPS3X6RA2NEE5XC0CCARS72H`.
+
 ### Remediation of the existing ~192 edges stays human-gated
 
 `reassign_edge` is the lossless remediation primitive for them, but
@@ -709,6 +737,10 @@ extent is **not** scoped by this sweep and is filed as **task 4779**
 4876**. 4779 records the measurement as taken on the 2026-08-27 run (7 of 116
 cited uuids, over the 181 findings that run produced); the *same seven* uuids
 are still the dangling set here, so only the denominator moved.
+
+*(2026-12-03: the corpus-wide census is
+`docs/dangling-episode-refs-sweep-2026-12/investigation.md`. All seven are
+relocated, not deleted: each exists in another project's graph.)*
 
 *(The `add_memory:*` census in §3.4 holds over the **113** cited episodes
 that still exist — 120 cited minus these 7, all 113 `add_memory:*`. The

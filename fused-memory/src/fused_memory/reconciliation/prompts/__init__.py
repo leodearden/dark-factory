@@ -52,8 +52,10 @@ whenever you pass `content`; the record payload goes in `metadata_patch` — `me
 the causation envelope and is never stored on the record.
 - `mcp__fused-memory__redact_episode_content` — in-place replacement of ONE episode's raw \
 content. NON-destructive: the episode's extracted edges are deliberately left untouched.
-- `mcp__fused-memory__delete_episode` — IRREVERSIBLE. `cascade=True` (the default) also \
-destroys entities and edges exclusively sourced from that episode.\
+- `mcp__fused-memory__delete_episode` — IRREVERSIBLE. Removes only the episode node: \
+every entity and edge extracted from it SURVIVES, still citing the deleted episode, so \
+its provenance is orphaned and can no longer be audited. No cascade is applied, whatever \
+`cascade` says.\
 """
 
 # ---------------------------------------------------------------------------
@@ -359,11 +361,12 @@ carries the fragment ("a redaction that re-introduces the leak is not a redactio
 verbatim copy with a prefix added is rejected every time. A refusal here does NOT mean \
 you should fall through to (c) — it means your replacement text is not yet leak-free; \
 excise the fragment and retry.
-(c) **Last resort**: `mcp__fused-memory__delete_episode` — see the tool listing above \
-for what `cascade=True` destroys. Use this only when (a) and (b) cannot resolve the \
-problem. A `redact_episode_content` REFUSAL is not such a case: `redact_episode_content` \
-exists precisely to avoid the cascade, so a rejected redaction means fix the \
-`new_content` and retry (b), never escalate to (c).
+(c) **Last resort**: `mcp__fused-memory__delete_episode` — see the tool listing above: \
+it orphans the provenance of every edge extracted from the episode and loses its text. \
+Use this only when (a) and (b) cannot resolve the problem. A `redact_episode_content` \
+REFUSAL is not such a case: `redact_episode_content` exists precisely to keep that \
+provenance, so a rejected redaction means fix the `new_content` and retry (b), never \
+escalate to (c).
 (d) **Mem0 duplicate clusters**: a MULTI-record duplicate cluster is consolidated by \
 code, never folded by hand — a hand-rolled write-then-delete sequence nets +1 entry per \
 failed pass. The amend-in-place-then-delete sequence is right only for superseding a \
