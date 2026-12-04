@@ -516,6 +516,16 @@ class TestDispatchAnchor:
         assert ledger.slot_available == 2
         assert ledger.live == frozenset()
 
+    async def test_an_item_on_a_chained_entrys_own_commit_restacks_on_its_chain_tip(
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+    ) -> None:
+        """Task 12567: once an entry has chained, a successor stacks on its chain tip."""
+        frontier = [
+            _entry(config, 'h', base=_MAIN, commit='sha-h', verify=verifies.pending(), chain=_CHAIN),
+        ]
+        chosen = _anchor(_dispatch_item(config, base='sha-h'), frontier, _ledger(2))
+        assert chosen == DispatchAnchor(RemergeBase('TIP', RemergeReason.LIVE_TIP), restack=True)
+
     async def test_an_exhausted_ledger_is_no_permit(
         self, config: OrchestratorConfig, verifies: VerifyTasks,
     ) -> None:

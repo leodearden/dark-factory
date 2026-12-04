@@ -482,25 +482,34 @@ class VerifyDispatcher:
     ) -> _DeadBase | _StaleMerge | None:
         """Why *item* must be re-merged before it is verified, if it must.
 
+        A dead base or a restack comes first. Mechanism 2 waits for an empty
+        verify frontier, since a speculative item stacked on an in-flight
+        predecessor is the head-failure cascade's to re-merge.
+        """
+        cause = self._dead_base_or_restack_cause(item, main_sha, stacking)
+        if cause is not None or in_verify:
+            return cause
+        reason = self._stale_merge_reason(item, main_sha)
+        return None if reason is None else _StaleMerge(reason, self._remerge)
+
+    def _dead_base_or_restack_cause(
+        self, item: RealMergeItem, main_sha: str, stacking: DispatchAnchor,
+    ) -> _DeadBase | _StaleMerge | None:
+        """INV-3, then the stacking rule: the causes a re-merge's replacement is re-checked against.
+
         INV-3 (plans/merge-verdict-integrity-prd.md §3.3) is checked
         regardless of in-flight verifies, and even when main could not be
         read: a straggler built on a commit already re-merged away would burn
         a whole verify (the 5260 gap).  Then the stacking rule: an item whose
         tree lacks the base policy's live tip is re-merged onto it
         (plans/merge-lane-policy-prd.md D1 as amended by task 11002).
-        Mechanism 2 waits for an empty verify frontier, since a speculative
-        item stacked on an in-flight predecessor is the head-failure
-        cascade's to re-merge.
         """
         dead_link = self._dead_bases.chain_dead_link(item, main_sha)
         if dead_link is not None:
             return _DeadBase(dead_link, self._dead_bases)
         if stacking.restack:
             return _StaleMerge('not_on_live_tip', self._remerge)
-        if in_verify:
-            return None
-        reason = self._stale_merge_reason(item, main_sha)
-        return None if reason is None else _StaleMerge(reason, self._remerge)
+        return None
 
     def _stale_merge_reason(self, item: RealMergeItem, main_sha: str) -> str | None:
         """Mechanism 2's reason, or None.
@@ -524,39 +533,65 @@ class VerifyDispatcher:
         """Discard *item*'s build and re-merge it onto its claimed base.
 
         The registry holds the request at MERGING for the re-merge window.
-        The discarded build's own commit is recorded dead, so a straggler
-        stacked on it is caught by this same dispatch-time check.
+        A head's planned chain can publish while the re-merge runs, so the
+        replacement is re-checked once against INV-3 and the stacking rule
+        before the window closes (task 12567).  A merger holding *item*'s
+        commit (D2) is re-pointed only at the final replacement, so it never
+        stacks on an intermediate one that the re-check discards.
         """
         req = item.request
         self._custody.note_transition(
             req.request_id, ItemLifecycleState.DISPATCHING, ItemLifecycleState.MERGING, req,
         )
-        await self._worktrees.cleanup_owned(item.merge_wt)
-        claim = self._remerge.claim_remerge_base(item, main_sha, item.permit)
-        cause.announce(item, claim.anchor)
-        self._dead_bases.record_item_commit_dead(item, cause.site, False)
-        replacement = await self._remerge_at_dispatch(item, claim)
+        replacement = await self._recheck_replacement(
+            await self._remerge_once(item, main_sha, cause, held_by_merger=item), main_sha,
+            held_by_merger=item,
+        )
+        self._merger.reanchor_merger_on(item, replacement)
         self._custody.note_transition(
             req.request_id, ItemLifecycleState.MERGING, ItemLifecycleState.DISPATCHING,
             replacement,
         )
         return replacement
 
-    async def _remerge_at_dispatch(
-        self, item: RealMergeItem, claim: RemergeClaim,
+    async def _recheck_replacement(
+        self, replacement: SpeculativeItem, main_sha: str, *, held_by_merger: RealMergeItem,
     ) -> SpeculativeItem:
-        """Re-merge *item* onto *claim* and tell the merger, which may hold
-        *item*'s commit (D2): it re-points at the replacement, or at the live
-        tip when the re-merge raises."""
+        """Re-merge *replacement* once more when its base died or its tree lost
+        the live tip while it was re-merged; what that returns is final."""
+        if not isinstance(replacement, RealMergeItem):
+            return replacement
+        stacking = self._remerge.dispatch_anchor(replacement, main_sha)
+        cause = self._dead_base_or_restack_cause(replacement, main_sha, stacking)
+        if cause is None:
+            return replacement
+        return await self._remerge_once(replacement, main_sha, cause, held_by_merger=held_by_merger)
+
+    async def _remerge_once(
+        self, item: RealMergeItem, main_sha: str, cause: _DeadBase | _StaleMerge, *,
+        held_by_merger: RealMergeItem,
+    ) -> SpeculativeItem:
+        """Free *item*'s build, claim its base, announce *cause* and re-merge it.
+
+        The discarded build's own commit is recorded dead, so a straggler
+        stacked on it is caught by this same dispatch-time check.
+        """
+        await self._worktrees.cleanup_owned(item.merge_wt)
+        claim = self._remerge.claim_remerge_base(item, main_sha, item.permit)
+        cause.announce(item, claim.anchor)
+        self._dead_bases.record_item_commit_dead(item, cause.site, False)
+        return await self._remerge_at_dispatch(item, claim, held_by_merger)
+
+    async def _remerge_at_dispatch(
+        self, item: RealMergeItem, claim: RemergeClaim, held_by_merger: RealMergeItem,
+    ) -> SpeculativeItem:
+        """Re-merge *item* onto *claim*; when that raises, a merger holding
+        *held_by_merger*'s commit (D2) re-points at the live tip."""
         try:
-            replacement = await self._remerge.remerge(
-                item.request, item.started_monotonic, claim,
-            )
+            return await self._remerge.remerge(item.request, item.started_monotonic, claim)
         except BaseException:
-            self._merger.notify_merger_of_dead((item.merge_result.merge_commit or '',))
+            self._merger.notify_merger_of_dead((held_by_merger.merge_result.merge_commit or '',))
             raise
-        self._merger.reanchor_merger_on(item, replacement)
-        return replacement
 
     async def _discard_unlaunched_replacement(self, replacement: RealMergeItem) -> None:
         """Free the permit and worktree of a re-merge's replacement no entry
