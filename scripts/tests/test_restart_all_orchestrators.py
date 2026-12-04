@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from script_virtual_clock import install_virtual_clock
+from script_virtual_clock import VirtualClock, install_virtual_clock
 from shared.testing_own_time import OwnTimeClock
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
@@ -329,8 +329,9 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     bin_dir is first on the script's PATH, so this delays every interpreter
     start the sweep makes: the fake systemctl (`#!/usr/bin/env python3`) and
     `python3 drain_check.py` alike. It delegates rather than replaces, so
-    drain_check.py still runs for real. The real interpreter is resolved here,
-    before bin_dir is ever on PATH, so the shim cannot find itself.
+    drain_check.py still runs for real. The real interpreter and the real
+    `sleep` are resolved here, before bin_dir is ever on PATH, so the shim
+    cannot find itself, nor a virtual-clock `sleep` installed beside it.
 
     Given *until_first_poll_in*, a gate's poll ledger, only the starts made
     while that ledger is still empty are delayed: those before the first poll.
@@ -338,7 +339,10 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     real = shutil.which("python3")
     if real is None:
         pytest.fail("no python3 on PATH to delegate the spawn-latency shim to")
-    delay = f"sleep {secs}"
+    real_sleep = shutil.which("sleep")
+    if real_sleep is None:
+        pytest.fail("no sleep on PATH for the spawn-latency shim to delay with")
+    delay = f"{shlex.quote(real_sleep)} {secs}"
     if until_first_poll_in is not None:
         delay = f"[ -s {shlex.quote(str(until_first_poll_in))} ] || {delay}"
     shim = bin_dir / "python3"
@@ -2413,9 +2417,9 @@ def _drain_observations(state):
     ]
 
 
-# drain_check.py judges heartbeat freshness on the wall clock, so the window sits
-# where no sweep's wall-clock length can turn an idle unit stale.
-_REQUEST_SWEEP_FRESH_WINDOW_SECS = 3600
+# drain_check.py judges heartbeat freshness and an in-flight verify's deadline on the
+# wall clock, so both sit where no sweep's wall-clock length can change a verdict.
+_WALL_CLOCK_HORIZON_SECS = 3600
 
 
 def _assert_each_unit_holds_only_its_own_request_at_its_restart(
@@ -2445,7 +2449,7 @@ def _assert_each_unit_holds_only_its_own_request_at_its_restart(
             "RESTART_VERIFY_TIMEOUT": "5",
             "ORCH_FLEET_LEASE": str(lease_path),
             "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
-            "ORCH_DRAIN_FRESH_WINDOW_SECS": str(_REQUEST_SWEEP_FRESH_WINDOW_SECS),
+            "ORCH_DRAIN_FRESH_WINDOW_SECS": str(_WALL_CLOCK_HORIZON_SECS),
         },
     )
 
@@ -2923,6 +2927,13 @@ def _ceiling_trips(stdout):
     return [m.groupdict() for m in _CEILING_TRIP_LINE.finditer(stdout)]
 
 
+def _put_drain_deadlines_on_virtual_clock(bin_dir, tmp_path, env) -> VirtualClock:
+    clock = install_virtual_clock(bin_dir, tmp_path / "virtual-clock")
+    env.update(clock.env)
+    env["ORCH_DRAIN_FRESH_WINDOW_SECS"] = str(_WALL_CLOCK_HORIZON_SECS)
+    return clock
+
+
 def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_rest(tmp_path):
     """Task 7297: one ceiling, counted from sweep start, bounds verify-awaiting
     across the whole sweep so it ends inside the fleet lease. UNIT_R spends
@@ -2940,20 +2951,17 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     a verdict."""
     ceiling_secs = 8
     unit_r_polls = ceiling_secs * 5 // 8
-    wall_clock_horizon_secs = 3600
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
         tmp_path,
         {
-            unit: _hb_drain([_verifying_entry(deadline_in=wall_clock_horizon_secs)])
+            unit: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)])
             for unit in (UNIT_R, UNIT_S, UNIT_SELF)
         },
     )
-    clock = install_virtual_clock(bin_dir, tmp_path / "virtual-clock")
+    clock = _put_drain_deadlines_on_virtual_clock(bin_dir, tmp_path, env)
     staged_dir = tmp_path / "staged"
     _write_heartbeat(staged_dir, UNIT_R, **_hb_drain([]))
     clock.replace_at(unit_r_polls, staged_dir / f"{UNIT_R}.json", fleet_dir / f"{UNIT_R}.json")
-    env.update(clock.env)
-    env["ORCH_DRAIN_FRESH_WINDOW_SECS"] = str(wall_clock_horizon_secs)
     env["ORCH_DRAIN_VERIFY_MAX_WAIT_SECS"] = "600"
     env["ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS"] = str(ceiling_secs)
 
@@ -2997,24 +3005,25 @@ def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
     tmp_path, *, spawn_latency_secs=None,
 ) -> tuple[float, list]:
     """Returns how long the sweep itself ran, in seconds, and its poll ledger."""
-    ceiling_secs = load_scaled_grace(3, cap_secs=WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS)
+    ceiling_secs = 2
     busy_grace_secs = ceiling_secs + 2
     bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
         tmp_path,
         {
             UNIT_R: {"merge_idle": False, "drain": None, "verifies_in_flight": []},
-            UNIT_S: _hb_drain([_verifying_entry(deadline_in=3600)]),
+            UNIT_S: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
             UNIT_SELF: _hb_drain([]),
         },
     )
+    _put_drain_deadlines_on_virtual_clock(bin_dir, tmp_path, env)
     if spawn_latency_secs is not None:
         _install_spawn_latency(bin_dir, spawn_latency_secs)
     env["ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS"] = str(ceiling_secs)
     env["ORCH_RESTART_FORCE_FIRE_AFTER_SECS"] = str(busy_grace_secs)
 
     started = time.monotonic()
-    result = _run_script(
-        bin_dir, state_path, fleet_dir, "--drain", env=env, timeout=busy_grace_secs + 30,
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
     )
     sweep_secs = time.monotonic() - started
 
@@ -3055,7 +3064,12 @@ def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_
     """The ceiling can expire while no verify is awaited: here during UNIT_R's
     busy defer (an unacknowledged request, whose busy grace the ceiling
     does not cut). UNIT_S then announces it on entry, still gets its request,
-    and is force-restarted at its first acknowledged poll."""
+    and is force-restarted at its first acknowledged poll.
+
+    Runs on the script's virtual clock (script_virtual_clock): the gate's
+    deadlines advance only through its own poll sleeps, so each poll is exactly
+    one second of the busy grace and of the ceiling. drain_check.py's wall-clock
+    inputs, heartbeat freshness and UNIT_S's verify deadline, are put an hour out."""
     _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path)
 
 
