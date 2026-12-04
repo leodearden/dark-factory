@@ -165,12 +165,13 @@ class StackBaseLedger:
         which :meth:`read` tells apart."""
         return (await self.read(full_branch)).base
 
-    async def forget(self, full_branch: str) -> None:
-        """Drop *full_branch*'s record, if any.  Never raises."""
-        rc, _, err = await self.run(
-            ['git', 'update-ref', '-d', self.ref_for(full_branch)],
-            cwd=self.repo_root,
-        )
+    async def forget(self, full_branch: str, *, expected: str | None = None) -> None:
+        """Drop *full_branch*'s record, if any; given *expected*, only while the
+        record names it, in one compare-and-delete.  Never raises."""
+        command = ['git', 'update-ref', '-d', self.ref_for(full_branch)]
+        if expected is not None:
+            command.append(expected)
+        rc, _, err = await self.run(command, cwd=self.repo_root)
         if rc != 0:
             logger.debug(
                 'Could not clear stack base of %s: %s', full_branch, err.strip(),
@@ -391,7 +392,7 @@ async def rebase_own_delta(
     rebased = await run_rebase_reporting_drops(run, worktree, onto=onto, upstream=cut)
     if rebased.ok:
         return OwnDeltaRebase(ok=True, conflicted_paths=(), stderr='')
-    conflicted = await _conflicted_paths(run, worktree)
+    conflicted = await conflicted_paths(run, worktree)
     abort_rc, _, _ = await guarded_abort('rebase', worktree, run)
     abort_failed = abort_rc != 0 and await asyncio.to_thread(
         operation_still_in_progress, worktree,
@@ -474,12 +475,17 @@ class RestackResult:
             clauses.append(f'conflicted paths: {", ".join(self.conflicted_paths)};')
         clauses.append(f'{self.detail}.' if self.detail else 'no further detail.')
         if self.outcome is RestackOutcome.ABORT_FAILED:
-            clauses.append(
-                'Recovery: python -m orchestrator.rebase_recovery preflight --worktree '
-                f'{self.worktree}, then git -C {self.worktree} {" ".join(RECOVERY_GIT[1:])} '
-                'rebase --abort',
-            )
+            clauses.append(abort_recovery_hint(self.worktree))
         return ' '.join(clauses)
+
+
+def abort_recovery_hint(worktree: Path) -> str:
+    """How an operator recovers *worktree* when a guarded rebase abort left it mid-rebase."""
+    return (
+        'Recovery: python -m orchestrator.rebase_recovery preflight --worktree '
+        f'{worktree}, then git -C {worktree} {" ".join(RECOVERY_GIT[1:])} '
+        'rebase --abort'
+    )
 
 
 class RestackFailed(Exception):
@@ -670,7 +676,7 @@ async def restack_trial(
     )
 
 
-async def _conflicted_paths(run: GitRunner, worktree: Path) -> tuple[str, ...]:
+async def conflicted_paths(run: GitRunner, worktree: Path) -> tuple[str, ...]:
     _, out, _ = await run(
         [
             'git', '-c', 'core.quotePath=false', 'diff', '--name-only', '-z',
