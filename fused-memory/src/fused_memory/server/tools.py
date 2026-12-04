@@ -3847,6 +3847,14 @@ def create_mcp_server(
             declaration_recorded=declaration_recorded,
         ):
             return err
+        submitted = SubmittedWrite(
+            content=content,
+            category=category,
+            metadata=metadata,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+        )
         # MCP-markup rejection no longer happens here: task 4458 retired this
         # tool body's in-line gate in favour of the ONE boundary guard
         # (fused_memory.server.markup_guard), which runs before this function is
@@ -3859,14 +3867,6 @@ def create_mcp_server(
         # UNCHANGED to a tool that declares `metadata`.
         # The uuid-prefix guard forwards allow_uuid_prefix the same way, so it
         # is stripped here too.
-        submitted = SubmittedWrite(
-            content=content,
-            category=category,
-            metadata=metadata,
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-        )
         metadata = strip_markup_override(metadata)
         metadata = strip_uuid_prefix_override(metadata)
         if (
