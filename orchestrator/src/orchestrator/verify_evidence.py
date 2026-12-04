@@ -132,6 +132,22 @@ def module_leg_name(module_prefix: str | None, leg: str) -> str:
     return f'module:{module_prefix or GLOBAL_MODULE}:{leg}'
 
 
+def red_module_legs(units: Iterable[VerifyUnit]) -> frozenset[str]:
+    """The unit names of *units*' ran_red module legs."""
+    return frozenset(
+        unit.unit for unit in units if unit.tier is UnitTier.MODULE and unit.outcome is UnitOutcome.RAN_RED
+    )
+
+
+def red_modules(units: Iterable[VerifyUnit], prefixes: Iterable[str]) -> frozenset[str] | None:
+    """The modules among *prefixes* with a ran_red module leg in *units*; None when none is red or a red module leg belongs to none of them."""
+    red = red_module_legs(units)
+    module_of = {module_leg_name(prefix, leg): prefix for prefix in prefixes for leg in Leg}
+    if not red or not red <= module_of.keys():
+        return None
+    return frozenset(module_of[name] for name in red)
+
+
 class LegCommands(Protocol):
     @property
     def test_command(self) -> str | None: ...

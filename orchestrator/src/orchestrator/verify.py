@@ -9682,6 +9682,34 @@ def _executed_module_configs_from_plan(
     return executed
 
 
+def _only_modules_kept(
+    executed: Sequence[ModuleConfig], only_modules: frozenset[str] | None,
+) -> frozenset[str] | None:
+    """The *executed* modules *only_modules* names; None, which keeps them all, when it names none of them."""
+    if only_modules is None:
+        return None
+    executed_prefixes = sorted(mc.prefix for mc in executed)
+    kept = only_modules.intersection(executed_prefixes)
+    if not kept:
+        logger.info(
+            'Verification scope: only_modules %s names none of the executed modules %s; running them all',
+            sorted(only_modules), executed_prefixes,
+        )
+        return None
+    logger.info(
+        'Verification scope: running only %s of the executed modules %s', sorted(kept), executed_prefixes,
+    )
+    return frozenset(kept)
+
+
+def _keep_only_modules(
+    executed: list[ModuleConfig], only_modules: frozenset[str] | None,
+) -> list[ModuleConfig]:
+    """*executed* restricted to :func:`_only_modules_kept`."""
+    kept = _only_modules_kept(executed, only_modules)
+    return executed if kept is None else [mc for mc in executed if mc.prefix in kept]
+
+
 # Maps a fallback PlannedRun's ModuleConfig attribute (as resolved by
 # _mc_attr_for_run, reused here) to the ToolKind its raw-wrapped executed
 # VerifyCmd should carry in _executed_fallback_plan. Fixed rather than
@@ -10150,10 +10178,16 @@ async def run_scoped_verification(
     admission_plan: AdmissionPlan | None = None,
     verify_cache: CacheAccess | None = None,
     narrow_gate: NarrowGateDecision | None = None,
+    only_modules: frozenset[str] | None = None,
 ) -> VerifyResult:
     """Run verification scoped to specific subprojects and optionally to task files.
 
     A narrow *narrow_gate* at role ``'merge'`` runs exactly its plan instead (docs/narrow-merge-gate.md).
+
+    *only_modules* (role ``'task'`` only) makes the module-config branch run only the
+    executed modules it names, each exactly as the full plan scopes it, and run them
+    all when it names none of them. Narrowing below a module is never offered: each
+    module is its own pytest invocation (task 4585).
 
     *verify_cache* joins the verify-result cache: dispatcher-side callers pass
     the harness's one ``CacheAccess.on_dispatcher``, keyed on its deployed sha;
@@ -10195,6 +10229,15 @@ async def run_scoped_verification(
     :func:`_is_verify_cold`.  Set this to ``True`` from the merge-queue
     call sites so post-merge verifies get the cold timeout.
     """
+    if only_modules is not None and not only_modules:
+        raise ValueError(
+            f'only_modules names the modules to run, so it is None or non-empty: got only_modules={only_modules!r}',
+        )
+    if only_modules is not None and role == 'merge':
+        raise ValueError(
+            f'only_modules is task-role only, since a merge verify runs its gate breadth: got role={role!r} '
+            f'with only_modules={sorted(only_modules)!r}',
+        )
     if admission_plan is None:
         admission_plan = begin_plan(role, task_id=task_id)
     elif (admission_plan.role, admission_plan.task_id) != (role, task_id):
@@ -10216,6 +10259,7 @@ async def run_scoped_verification(
         admission_plan=admission_plan,
         verify_cache=verify_cache,
         narrow_gate=narrow_gate,
+        only_modules=only_modules,
     )
     return await _recorded_admission_plan(config, event_store, admission_plan, scoped_verify)
 
@@ -10237,6 +10281,7 @@ async def _run_scoped_verification_body(
     admission_plan: AdmissionPlan | None,
     verify_cache: CacheAccess | None,
     narrow_gate: NarrowGateDecision | None = None,
+    only_modules: frozenset[str] | None = None,
 ) -> VerifyResult:
     """``run_scoped_verification``'s scoping and execution; every leg joins *admission_plan*,
     and every execution goes through the verify-result cache's funnel."""
@@ -10570,11 +10615,16 @@ async def _run_scoped_verification_body(
                                 return _trivial_pass(
                                     'No source files changed — verify trivially passes',
                                 )
+                    fanned_out = _keep_only_modules(module_configs, only_modules)
                     logger.info(
                         'Verification mode: per-subproject fan-out (%d subprojects)',
-                        len(module_configs),
+                        len(fanned_out),
                     )
-                    return await _execute(None, module_configs, _verify_module)
+                    return await _execute(None, fanned_out, _verify_module)
+                kept = _only_modules_kept(scoped, only_modules)
+                if kept is not None:
+                    plan = plan.restricted_to(kept)
+                    scoped = _executed_module_configs_from_plan(module_configs, plan)
                 # Rewrite cargo --workspace → cargo -p <crate> when all task files
                 # are .rs and map to known workspace crates.
                 scoped = [
@@ -10662,10 +10712,10 @@ async def _run_scoped_verification_body(
                     )
                     scoped = scoped + widened
             else:
-                scoped = module_configs
+                scoped = _keep_only_modules(module_configs, only_modules)
                 plan = None
                 plan_dict = None
-                logger.info('Verification mode: subproject-scoped (%d subprojects)', len(module_configs))
+                logger.info('Verification mode: subproject-scoped (%d subprojects)', len(scoped))
             aggregated = await _execute(plan, scoped, _verify_planned(plan))
             if plan_dict is not None:
                 aggregated.plan = plan_dict
@@ -11013,6 +11063,28 @@ async def _wholly_preexisting_after_flake_gate(
     return False, ''
 
 
+def _red_modules_to_probe(
+    failing_result: VerifyResult, config: 'OrchestratorConfig', module_configs: 'list[ModuleConfig]',
+) -> frozenset[str] | None:
+    """The modules *failing_result* is red in, among the task's and the registry's; None probes them all.
+
+    Reads units, not :func:`red_module_prefixes_of`'s junit ids, because the
+    probe must also attribute lint and type reds, which carry no test id.
+    """
+    if failing_result.units is None:
+        return None
+    candidates = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
+    red = verify_evidence.red_modules(failing_result.units, candidates)
+    if red is None:
+        legs = sorted(verify_evidence.red_module_legs(failing_result.units))
+        reason = (
+            f'its red module legs {legs} are not all legs of the candidate modules {sorted(candidates)}'
+            if legs else 'it has no red module leg'
+        )
+        logger.info('Main probe: probing the full scoped plan, since the failing verify cannot be narrowed: %s', reason)
+    return red
+
+
 async def verify_failure_is_preexisting_on_main(
     worktree: Path,
     config: 'OrchestratorConfig',
@@ -11109,6 +11181,10 @@ async def verify_failure_is_preexisting_on_main(
     avoids redundant probes from the same or sibling tasks against an unchanged main.
     Each *role* has its own (``_signature_probe_cache``): the role sets the
     probe's breadth, so a verdict measured at one role never answers the other.
+    A task-role signature probe re-runs only the modules red in the failing
+    verify (task 12047), and the cache key deliberately ignores that breadth:
+    the narrowed and full probes differ only when a module green in the
+    failing verify is red on main.
 
     The task worktree is NEVER mutated — all git ops target *config.project_root*
     (for worktree-level commands) and the detached probe path (for probe verify).
@@ -11237,15 +11313,19 @@ async def verify_failure_is_preexisting_on_main(
         async with git_ops.ephemeral_worktree(  # type: ignore[union-attr]
             WorktreeKind.MAIN_PROBE, main_sha, warm_seed=True,
         ) as tmp_path:
-            # Probe main with the same scoped commands, no retries. Under
-            # breadth='full' a merge-role caller's probe runs every registered
-            # module, the merge gate's own breadth.
+            # A task-role probe re-runs only the modules red in the failing
+            # verify, each scoped as the full plan scopes it: module level is
+            # sound per the task-4585 note above. Under breadth='full' a
+            # merge-role probe runs every registered module, the gate's breadth.
             try:
                 main_result = await run_scoped_verification(
                     tmp_path, config, module_configs,
                     task_files=task_files,
                     max_retries=0,
                     role=role,
+                    only_modules=(
+                        _red_modules_to_probe(failing_result, config, module_configs) if role == 'task' else None
+                    ),
                 )
             except Exception:
                 logger.debug(
