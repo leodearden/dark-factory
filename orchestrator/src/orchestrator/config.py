@@ -7199,7 +7199,7 @@ def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
         config_path = env_path
     config_path = Path(config_path)
 
-    if not config_path.exists():
+    if not config_path.is_file():
         raise ConfigRequiredError(
             f'Config file not found: {config_path}\n\n'
             f'Pass an explicit --config path or set ORCH_CONFIG_PATH to a valid '
