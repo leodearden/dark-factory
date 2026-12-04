@@ -3,7 +3,11 @@
 Every case runs a fixture project in a subprocess with ``-p _df_defect_plugin``
 and the plugin directory on ``PYTHONPATH``, which is how verify injects it
 (plans/defect-tests-prd.md decision 19). Nothing here imports the plugin: its
-contract is the files it writes and the markers it registers.
+contract is the files it writes and the markers it registers. Each child
+inherits no ``PYTEST_*`` setting but the private temp root verify gives each leg
+(orchestrator/src/orchestrator/pytest_temp_root.py), runs with plugin autoload
+off and loads only the plugin and xdist, so no other plugin in this venv runs in
+it; TestNoInstalledPluginButXdistLoads holds that.
 
 Decision 19 also requires the plugin to load in a target that has no ``shared``
 installed. The interpreter running these cases DOES have it, so every run puts a
@@ -117,11 +121,16 @@ def _unimportable_shared_beside(project: Path) -> Path:
     return root
 
 
+def _child_inherits(key: str) -> bool:
+    return key == 'PYTEST_DEBUG_TEMPROOT' or not (key.startswith('PYTEST_') or key == 'PYTHONPATH')
+
+
 def _run_pytest(project: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {k: v for k, v in os.environ.items() if k not in ('PYTEST_ADDOPTS', 'PYTHONPATH')}
+    env = {k: v for k, v in os.environ.items() if _child_inherits(k)}
     env['PYTHONPATH'] = os.pathsep.join([str(_unimportable_shared_beside(project)), str(DEFECT_PLUGIN_DIR)])
+    env['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     return run_on_own_time(
-        [sys.executable, '-m', 'pytest', '-p', '_df_defect_plugin', '-p', 'no:cacheprovider', *args],
+        [sys.executable, '-m', 'pytest', '-p', '_df_defect_plugin', '-p', 'xdist', '-p', 'no:cacheprovider', *args],
         budget=_PYTEST_RUN_BUDGET_S,
         cwd=project,
         env=env,
@@ -269,6 +278,41 @@ class TestTargetsWithoutShared:
         result = _run_pytest(project, *xdist)
         assert result.returncode == 0, result.stdout + result.stderr
         assert '4 passed' in result.stdout
+
+
+class TestNoInstalledPluginButXdistLoads:
+    """Each fixture-project child loads only pytest's own plugins, the plugin under test and xdist, in every process.
+
+    That holds even when the parent names another plugin in ``PYTEST_PLUGINS``.
+    """
+
+    @pytest.mark.parametrize('xdist', [(), ('-n', '2')], ids=['serial', 'xdist'])
+    def test_in_every_process_the_plugin_runs_in(self, tmp_path, monkeypatch, xdist):
+        project = _write_project(
+            tmp_path / 'census',
+            {
+                'pytest.ini': '[pytest]\n',
+                'named_in_parent_pytest_plugins.py': '',
+                'tests/test_census.py': """\
+                    import types
+
+                    import pytest
+
+
+                    @pytest.mark.parametrize('worker', range(4))
+                    def test_only_builtins_the_plugin_and_xdist_are_loaded(worker, pytestconfig):
+                        modules = [
+                            plugin.__name__
+                            for plugin in pytestconfig.pluginmanager.get_plugins()
+                            if isinstance(plugin, types.ModuleType)
+                        ]
+                        assert {name.partition('.')[0] for name in modules} == {'_pytest', '_df_defect_plugin', 'xdist'}
+                    """,
+            },
+        )
+        monkeypatch.setenv('PYTEST_PLUGINS', 'named_in_parent_pytest_plugins')
+        result = _run_pytest(project, *xdist)
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 _PROJECT_B_TESTS = """\
