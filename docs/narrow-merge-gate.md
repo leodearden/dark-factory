@@ -33,8 +33,9 @@ file.
   comments merge is debugged directly from the main-tip sweep's finding and
   the merge's `merge_gate_resolution` event.
 - **Amended 2026-11-20.** Three changes:
-  - Queue order belongs to the docs lane, task 10996. This gate adds no order
-    bypass.
+  - Queue order belongs to the docs lane, task 10996 (see
+    [The docs merge lane](#the-docs-merge-lane-task-10996)). This gate adds no
+    order bypass of its own.
   - The gate-delta re-verify, task 6661, reuses this gate's command set on a
     rebased tree (see
     [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661)).
@@ -206,10 +207,99 @@ formers take their ids from it:
   an anchor. A docs-only head therefore still lets the code singles behind it
   form a train.
 
-Queue order is unchanged: the docs lane is task 10996. That lane classifies a
-request before its verify with `narrow_gate_delta.py::classify_branch_change`
-and `narrow_gate_class.py::classify_docs_change`. The re-verify gate's use of
-this command set is described in
+Queue order is the docs lane's, described next.
+
+## The docs merge lane (task 10996)
+
+The queue, not the submitter, puts a docs-only request in the docs lane. That
+lane is picked after the high lane and before the normal lane:
+`orchestrator/src/orchestrator/merge_lane/types.py::MergeLaneName` declares the
+lanes in pick order, high, docs, normal.
+
+- **Assignment at intake.** Every request passes
+  `orchestrator/src/orchestrator/merge_lane/intake.py::enqueue_merge_request`.
+  There `orchestrator/src/orchestrator/merge_lane/lane_assignment.py::assign_queue_lane`
+  classifies the branch's own change, `merge-base(main, tip)..tip`, with
+  `narrow_gate_delta.py::classify_branch_docs_change`. That function applies
+  only `narrow_gate_class.py::classify_docs_change` and reads no blobs.
+  - A docs-only request submitted to the normal lane is placed in the docs lane.
+  - A high request stays high.
+  - A comments-only or code request stays where it was submitted.
+  - A classifier miss or a git fault reads as not docs-only.
+
+  `merge_queued` records `lane_assigned_by` (`queue` or `submitter`) and
+  `submitted_lane`.
+- **No submitter names it.**
+  - `merge_request(lane='docs')` is refused with code `queue_assigned_lane`.
+  - `metadata.merge_lane: docs` is refused with a WARNING and read as `normal`,
+    where intake classifies the request.
+  - `merge_relane` moves a docs-lane request to high or normal. It moves a
+    request into the docs lane only when intake found it docs-only and the lane
+    has not returned it; any other move into docs is refused as
+    `not_docs_only`.
+- **The landing.** A docs-lane request never joins the speculative chain:
+  nothing is stacked on it, and it is stacked on nothing.
+  `orchestrator/src/orchestrator/merge_lane/docs_landing.py::land_docs_request`
+  does four things:
+  - it leases the local verify host, waiting for it when a code verify holds it
+    (`orchestrator/src/orchestrator/verify_runner.py::HostAllocator.acquire_local_when_free`).
+    A narrow gate always runs on the local host, so this is the slot its checks
+    occupy: it never runs beside a local code verify, and no remote is held idle
+    while the checks run locally. A remote that frees during the wait stays free
+    for code verifies. While it waits, `get_merge_queue` shows the request as
+    `awaiting_host`;
+  - it merges onto the main tip;
+  - it decides the gate on that real merge with
+    `orchestrator/src/orchestrator/verify.py::narrow_merge_gate_decision`; a
+    docs decision runs the docs command set, recorded on the
+    `merge_gate_resolution` row with `decided_by='docs_lane'`;
+  - it lands through its own CAS loop. When main moves under it, the docs gate
+    is decided again on the rebased tree against the new main tip, as a fresh
+    docs-lane merge onto that tip would be, and a docs decision re-runs the docs
+    checks there.
+
+  A raise or a cancel after the merge still removes the merge worktree.
+- **The cost to the merger.** The whole landing runs on the merger coroutine,
+  as a train's does: the wait for the local host (up to one code verify), the
+  merge, the docs checks and the CAS. Until it ends the merger picks nothing
+  else, not even a high-lane request, and builds no code merge ahead, so a host
+  that frees meanwhile serves only merges already built. A run of docs requests
+  lands one at a time. This is accepted while docs requests are rare beside
+  code requests. Moving the host wait off the merger is follow-up work, for
+  when `merge_heartbeat` occupancy shows the idle slot time is material.
+- **Overtaking.** A docs-lane request may therefore land ahead of code requests
+  dispatched before it. To each of them the landing is one more move of main,
+  which their re-verify gate meets as it meets any other. Where that gate
+  would run the full gate, its docs-class arm below (task 6661) runs only the
+  docs checks. Code requests still advance main in dispatch order among
+  themselves.
+- **Failing closed.** A decision other than docs on the request's own change,
+  at the merge or on the rebased tree against the new main tip, returns the
+  request to the normal lane at its original age. A main moved by code does not
+  return it: the request is re-decided and re-verified with the docs checks on
+  the new tip. One
+  `merge_docs_lane_returned` event names its `request_id`, `branch`, the miss
+  `reason` and `path`. `merge_relane` will not move a returned request back
+  into the docs lane.
+- **Gate off.** While `narrow_merge_gate.enabled` is false, intake reads no git
+  and the docs lane stays empty. A journal-restored docs-lane request is placed
+  in the normal lane.
+- **Halts.** The operator halt and the restart drain's admission halt hold a
+  docs landing at three points: once its host slot is granted, before each
+  docs verify, and before each advance of main. A held request goes back to
+  the docs lane and main does not move. A docs verify already running is not
+  killed: its result is discarded at the next point. One window stays open.
+  In-process advances of main take turns
+  (`orchestrator/src/orchestrator/git_ops.py::GitOps.advance_main`), so the
+  last halt check can pass while the docs advance waits for a code request's
+  advance to finish. A halt that arrives in that wait does not stop the docs
+  advance, and neither does a WIP halt raised by the code request's advance.
+  The window is one advance of main long.
+- **Where the lane shows.** The lane is on `merge_queued`, `merge_finalized`,
+  the `merge_heartbeat` head of line, `get_merge_queue` entries and
+  `merge_status`'s live answer.
+
+The re-verify gate's use of this command set is described in
 [The re-verify gate's docs-class main delta](#the-re-verify-gates-docs-class-main-delta-task-6661).
 
 ## The re-verify gate's docs-class main delta (task 6661)

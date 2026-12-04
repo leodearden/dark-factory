@@ -128,6 +128,7 @@ class TestMergeStatusTier1EmitsLiveStates:
         [
             ('queued', MergeState.queued),
             ('merging', MergeState.verifying),
+            ('awaiting_host', MergeState.verifying),
             ('awaiting_verify', MergeState.verifying),
             ('verifying', MergeState.verifying),
             ('gate_reverify', MergeState.gate),

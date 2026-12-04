@@ -150,6 +150,8 @@ From the study (`evidence/REPORT.md`) and the measurements (`evidence/measure.md
   Derived once, not live: a live percentile would lengthen as the low tier waits longer.
 - **D10. The "high" lane remains**, strictly ahead of everything, ordered inside by `order_key` when the order is `priority`. It stays reserved
   for main repair; moving ordinary work into it by hand should stop being needed once pins reach the lane.
+  - 2026-12-03 (task 10996): the docs lane sits directly after the high lane in the pick order. `pool_order()` under `priority` must keep
+    it there (high, docs, the rest); task 9935 lands second, so it makes the two orders agree.
 - **D14. Each gate's new order sits behind its own switch, defaulting to today's.** `verify_admission_order` gains
   the value `priority` (per project, as today). `merge_pool.order` is `arrival` or `priority`. The merge pool's
   switch is flipped by a human gate that presents a readout of recorded picks (ι1, ι2), after task 8532's seven-day

@@ -15,10 +15,11 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol, get_args
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.lane_assignment import assign_queue_lane, lane_assigned_by
 from orchestrator.merge_lane.liveness import INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS
 from orchestrator.merge_lane.tip_relation import (
     C3SubmitAction,
@@ -30,8 +31,10 @@ from orchestrator.merge_lane.tip_relation import (
 from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeDispatchResult,
+    MergeLaneName,
     MergeOutcome,
     MergeRequest,
+    SubmitterLane,
     TerminalOutcomeRecord,
     TerminalOutcomeRetention,
     _InFlightEntry,
@@ -52,12 +55,15 @@ logger = logging.getLogger('orchestrator.merge_lane')
 # server's merge_request handler to build the {error, code, …} envelope.
 _C3_DUPLICATE_IN_VERIFY_CODE = 'duplicate_in_verify'
 
-MERGE_LANES: tuple[Literal['high', 'normal'], ...] = ('high', 'normal')
-"""Priority-ordered lane names (high first).  ``MergeIntake`` drains and picks
-requests in this order: the first non-halted non-empty lane wins."""
+MERGE_LANES: tuple[MergeLaneName, ...] = get_args(MergeLaneName)
+"""Priority-ordered lane names: high, docs, normal.  ``MergeIntake`` drains and
+picks requests in this order: the first non-halted non-empty lane wins."""
+
+SUBMITTER_LANES: tuple[SubmitterLane, ...] = get_args(SubmitterLane)
+"""The lanes a submitter may name, in pick order; the queue alone assigns the rest."""
 
 
-def normalize_lane(lane: str) -> Literal['high', 'normal']:
+def normalize_lane(lane: str) -> MergeLaneName:
     """Map an unrecognised lane value to 'normal' (defensive; prevents starvation)."""
     return lane if lane in MERGE_LANES else 'normal'
 
@@ -91,12 +97,17 @@ def _emit_merge_queued(
     consumers.  The keys of
     ``orchestrator/src/orchestrator/merge_pool_facts.py::queued_request_fields``
     are always present, null when unknown; *priority* supplies their tiers, pin and age anchor.
+    ``lane_assigned_by`` says whether the queue or the submitter chose ``lane``,
+    and ``submitted_lane`` is the lane the submitter asked for.
     """
     if event_store is None:
         return
+    assignment = req.lane_assignment
     data: dict = {
         'branch': req.branch.bare_id,
         **queued_request_fields(req, priority, now=datetime.now(UTC)),
+        'lane_assigned_by': lane_assigned_by(req.lane),
+        'submitted_lane': assignment.submitted if assignment is not None else req.lane,
     }
     if reason is not None:
         data['reason'] = reason
@@ -154,7 +165,12 @@ async def enqueue_merge_request(
     Its ``queue_to_land_secs`` is measured on the monotonic clock from this
     call's enqueue, which is the request's last ``merge_queued``: every call
     emits exactly one, queue_store's restart re-enqueue included.
+
+    First the queue assigns the request's lane
+    (``orchestrator/src/orchestrator/merge_lane/lane_assignment.py``), so a
+    resubmitted or restored request is classified again on its own tip.
     """
+    await _assign_lane(req)
     absorbing = (
         registry.primary_entry(req.branch.bare_id, req.result)
         if registry is not None
@@ -214,6 +230,14 @@ async def enqueue_merge_request(
     )
 
 
+async def _assign_lane(req: MergeRequest) -> None:
+    req.lane_assignment = await assign_queue_lane(req)
+    if req.lane_assignment is not None:
+        req.lane = req.lane_assignment.lane
+    elif req.lane == 'docs':
+        req.lane = 'normal'
+
+
 def _terminal_record(req: MergeRequest, fut: asyncio.Future) -> TerminalOutcomeRecord:
     """The terminal record of *req*'s settled future: resolved, cancelled or raised."""
     identity = {
@@ -222,6 +246,7 @@ def _terminal_record(req: MergeRequest, fut: asyncio.Future) -> TerminalOutcomeR
         'branch': req.branch.bare_id,
         'snapshot_tip': req.snapshot_tip,
         'generation': req.generation,
+        'lane': req.lane,
     }
     if fut.cancelled():
         return TerminalOutcomeRecord(state='abandoned', **identity)

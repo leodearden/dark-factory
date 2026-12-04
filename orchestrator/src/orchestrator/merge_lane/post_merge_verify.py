@@ -803,7 +803,7 @@ class _PostMergeVerify:
             'commands': None if ran_plan is None else list(planned_commands(ran_plan)),
             'passed': verify.passed,
             'base_sha': self.narrow_gate_base if self.decided_gate is None else self.decided_gate.base_sha,
-            'decided_by': 'merge_verify' if self.decided_gate is None else 'reverify_gate',
+            'decided_by': 'merge_verify' if self.decided_gate is None else self.decided_gate.decided_by,
             'merge_sha': self.merge_sha,
             'duration_ms': duration_ms,
         })

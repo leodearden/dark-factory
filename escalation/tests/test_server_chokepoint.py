@@ -648,9 +648,15 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
 
 def _make_orch_config(tmp_path: Path):
-    """Create a minimal OrchestratorConfig without a git remote."""
+    """Create a minimal OrchestratorConfig without a git remote.
+
+    The narrow merge gate is pinned off, so intake reads no git to classify a
+    request's lane, whatever gate the ambient ``ORCH_CONFIG_PATH`` enables.
+    """
     from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
-    return OrchestratorConfig(project_root=tmp_path)
+    config = OrchestratorConfig(project_root=tmp_path)
+    config.narrow_merge_gate = type(config.narrow_merge_gate)()
+    return config
 
 
 def _make_registry():

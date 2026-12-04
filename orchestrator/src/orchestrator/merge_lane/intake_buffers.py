@@ -11,6 +11,7 @@ import collections
 import dataclasses
 import logging
 from collections.abc import Callable, Collection, Iterable
+from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from escalation.models import Escalation
@@ -23,6 +24,7 @@ from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     ItemLifecycleState,
     MergeBounceRegistry,
+    MergeLaneName,
     MergeOutcome,
     MergeRequest,
     SpeculativeItem,
@@ -236,6 +238,38 @@ def answers_to(req: MergeRequest, request_id: str | None, task_id: str | None) -
     )
 
 
+def _insert_by_age(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
+    """Insert *req* into *buf* ahead of the first request younger than it by :func:`_aging_key`."""
+    key = _aging_key(req)
+    idx = next((i for i, queued in enumerate(buf) if _aging_key(queued) > key), len(buf))
+    buf.insert(idx, req)
+
+
+def _buffer_in_lane(buf: collections.deque[MergeRequest], req: MergeRequest) -> None:
+    """Append *req* to *buf*; one the docs lane returned keeps the age it first queued with."""
+    if req.lane_assignment is not None and req.lane_assignment.returned_from_docs is not None:
+        _insert_by_age(buf, req)
+    else:
+        buf.append(req)
+
+
+def _may_enter_lane(req: MergeRequest, lane: MergeLaneName) -> bool:
+    """Whether *req* may move into *lane*: the docs lane takes only a docs-lane-eligible request."""
+    return lane != 'docs' or (req.lane_assignment is not None and req.lane_assignment.docs_lane_eligible)
+
+
+@dataclass(frozen=True)
+class RelaneRefused:
+    """Why :meth:`MergeIntake.relane_waiting` left *request* in its lane.
+
+    ``'not_docs_only'``: only a docs-only request the docs lane has not returned
+    may move into the queue-assigned docs lane.
+    """
+
+    request: MergeRequest
+    refusal: Literal['not_docs_only']
+
+
 class MergeIntake:
     """The merger's per-lane buffers, the front-priority redispatch park and the
     two-layer suffix-conflict tracker over the buffered suffix.
@@ -362,6 +396,9 @@ class MergeIntake:
     def buffer_owned_request(self, item: MergeRequest) -> None:
         """Append *item* to its lane buffer and record it in the durable journal.
 
+        A request the docs lane returned to the normal lane is placed at its
+        aging position instead, so it keeps the age it first queued with.
+
         Registers a once-only done-callback on ``item.result`` so the journal
         entry is removed on ANY terminal outcome (done/error/abandoned/
         superseded).  The ``_journaled_request_ids`` set prevents duplicate
@@ -421,7 +458,7 @@ class MergeIntake:
         self._lifecycle.advance_if_at(
             rid, ItemLifecycleState.QUEUED, ItemLifecycleState.LANE_BUFFERED, live_obj=item,
         )
-        self._lane_buffers[lane].append(item)
+        _buffer_in_lane(self._lane_buffers[lane], item)
 
         if self._merge_store is not None:
             try:
@@ -583,8 +620,8 @@ class MergeIntake:
     def pop_next_pickable(self) -> MergeRequest | None:
         """Return the next pickable request using clique-scoped aging (ζ=1891).
 
-        Lane priority is unchanged: high beats normal; halted lanes are skipped.
-        Within the first non-empty non-halted lane, pick and remove the
+        Lanes are tried in ``MERGE_LANES`` order (high, docs, normal); halted
+        lanes are skipped.  Within the first non-empty non-halted lane, pick and remove the
         **clique-minimal** item: the FIFO-earliest buffered item *x* such that
         no footprint-neighbor of *x* (per :attr:`suffix_conflict_graph`) in
         the same lane has a strictly smaller :func:`_aging_key`.
@@ -625,7 +662,7 @@ class MergeIntake:
         if self._admission_halted():
             return None
         self._rebucket_relaned_requests()
-        for lane in self._lanes:  # high → normal
+        for lane in self._lanes:  # high → docs → normal
             if self._halt.is_lane_halted(lane):
                 continue
             picked = self._clique_minimal_visible(lane)
@@ -686,21 +723,18 @@ class MergeIntake:
             self._assert_merger_owns('_lane_buffers')
             for req in strays:
                 buf.remove(req)
-                target = self._lane_buffers[normalize_lane(req.lane)]
-                key = _aging_key(req)
-                idx = next(
-                    (i for i, queued in enumerate(target) if _aging_key(queued) > key),
-                    len(target),
-                )
-                target.insert(idx, req)
+                _insert_by_age(self._lane_buffers[normalize_lane(req.lane)], req)
 
     # ── lane-buffer requests from the other concerns ───────────────────────
 
     def relane_waiting(
-        self, lane: Literal['normal', 'high'], request_id: str | None, task_id: str | None,
-    ) -> tuple[MergeRequest, Literal['normal', 'high']] | None:
+        self, lane: MergeLaneName, request_id: str | None, task_id: str | None,
+    ) -> tuple[MergeRequest, MergeLaneName] | RelaneRefused | None:
         """Set *lane* on the undecided request still waiting for the merger that
         :func:`answers_to` (*request_id*, *task_id*); return it with its former lane.
+
+        The docs lane takes only a request whose ``lane_assignment`` is still
+        docs-lane eligible; any other is refused with :class:`RelaneRefused`.
 
         Searches the lane buffers, then the not-yet-drained arrivals.  Only
         ``req.lane`` changes here, plus a solo request's journal record so a
@@ -720,6 +754,8 @@ class MergeIntake:
         )
         if target is None:
             return None
+        if not _may_enter_lane(target, lane):
+            return RelaneRefused(target, 'not_docs_only')
         from_lane = target.lane
         target.lane = lane
         if self._merge_store is not None and target.request_id in self._journaled_request_ids:

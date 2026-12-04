@@ -35,6 +35,7 @@ rounding or numeric tolerance is involved.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import dataclasses
 import json
@@ -4582,6 +4583,14 @@ def _with_reason(lease: HostLease | None, reason: RunnerReason) -> HostLease | N
     return None if lease is None else dataclasses.replace(lease, reason=reason)
 
 
+@dataclass(eq=False)
+class _SlotClaim:
+    """A claimant parked in :meth:`HostAllocator.acquire_local_when_free`."""
+
+    local_factory: Any
+    lease: asyncio.Future[HostLease]
+
+
 class HostAllocator:
     """Worker-lifetime host allocator: one slot per host, config-selected order.
 
@@ -4655,6 +4664,8 @@ class HostAllocator:
         # Shared quarantine — by-reference so mutations are visible to the caller
         self._quarantine: set[str] = quarantine if quarantine is not None else set()
         self._park_epoch: dict[str, int] = {}
+        self._claimants: collections.deque[_SlotClaim] = collections.deque()
+        self._handed_over: dict[str, HostLease] = {}
 
     @property
     def host_names(self) -> list[str]:
@@ -4722,6 +4733,76 @@ class HostAllocator:
             case _:
                 assert_never(policy)
 
+    async def acquire_local_when_free(self, local_factory: Any) -> HostLease:
+        """Acquire the local slot, waiting for it to be released when it is held.
+
+        For a local-only caller, whose work runs on this host whatever slot it
+        held: leasing a remote would idle that remote and still run beside the
+        local slot's holder.  A released local slot is handed to the
+        longest-waiting claimant directly, so it never reads free in between and
+        no :meth:`acquire` can take it first.  Cancelling the wait withdraws the
+        claim, giving back a slot already handed over.
+        """
+        lease = _with_reason(self.acquire_local(local_factory), RunnerReason.LOCAL_ONLY_RULE)
+        if lease is not None:
+            return lease
+        claim = _SlotClaim(local_factory, asyncio.get_running_loop().create_future())
+        self._claimants.append(claim)
+        try:
+            return await claim.lease
+        except asyncio.CancelledError:
+            self._withdraw(claim)
+            raise
+
+    def _withdraw(self, claim: _SlotClaim) -> None:
+        if claim in self._claimants:
+            self._claimants.remove(claim)
+        elif claim.lease.done() and not claim.lease.cancelled() and claim.lease.exception() is None:
+            lease = claim.lease.result()
+            if self._admits(lease):
+                self._free(lease.name)
+
+    def _offer(self, name: str) -> None:
+        """Hand slot *name*, when it is the free local slot, to the longest-waiting live claimant."""
+        while name == self._local_name and self._claimants and self._is_acquirable(name):
+            claim = self._claimants.popleft()
+            if claim.lease.done():
+                continue
+            try:
+                lease = HostLease(
+                    name=name, runner=claim.local_factory(), is_local=True, reason=RunnerReason.LOCAL_ONLY_RULE,
+                )
+            except Exception as exc:
+                claim.lease.set_exception(exc)
+                continue
+            self._slots[name] = _SLOT_BUSY
+            self._handed_over[name] = lease
+            claim.lease.set_result(lease)
+
+    def _admits(self, lease: HostLease) -> bool:
+        """False for a superseded lease on a slot since handed to a claimant.
+
+        A hand-over follows its release with no await, so a repeated release
+        of the previous holder's lease would otherwise free the claimant's
+        slot.  The claimant's own lease is admitted, by identity.
+        """
+        holder = self._handed_over.get(lease.name)
+        if holder is None:
+            return True
+        if holder is lease:
+            del self._handed_over[lease.name]
+            return True
+        logger.warning(
+            'HostAllocator: ignoring a superseded lease on host %r, handed to a waiting claimant',
+            lease.name,
+        )
+        return False
+
+    def _free(self, name: str) -> None:
+        """Set slot *name* FREE, unless a waiting claimant takes it first."""
+        self._slots[name] = _SLOT_FREE
+        self._offer(name)
+
     def _local_fallback_reason(self) -> RunnerReason:
         """Why no remote was taken; read before local is, so slot state is current."""
         if not self._remote_runners:
@@ -4731,9 +4812,11 @@ class HostAllocator:
         return RunnerReason.REMOTE_QUARANTINED
 
     async def release(self, lease: HostLease) -> None:
-        """Release a held slot back to FREE.  Idempotent."""
+        """Release a held slot: to a waiting claimant, else back to FREE.  Idempotent."""
+        if not self._admits(lease):
+            return
         if self._slots.get(lease.name) == _SLOT_BUSY:
-            self._slots[lease.name] = _SLOT_FREE
+            self._free(lease.name)
         else:
             self._unpark(lease.name, expect_epoch=None, source='release')
 
@@ -4808,7 +4891,7 @@ class HostAllocator:
             )
             return False
         self._unpark(name, expect_epoch=expect_epoch, source='readmit')
-        self._quarantine.discard(name)
+        self.clear_quarantine(name)
         return True
 
     def is_quarantined(self, name: str) -> bool:
@@ -4955,8 +5038,8 @@ class HostAllocator:
                 name, expect_epoch, epoch,
             )
             return False
-        self._slots[name] = _SLOT_FREE
         logger.info('HostAllocator: host %r slot un-PARKED (source=%s)', name, source)
+        self._free(name)
         return True
 
     def remote_runner(self, name: str) -> Any | None:
@@ -5055,7 +5138,7 @@ class HostAllocator:
         :class:`TestHostAllocatorCancelFail`, and
         :class:`TestHostAllocatorCancelReleaseIdempotent` unit tests.
         """
-        if lease is None:
+        if lease is None or not self._admits(lease):
             return True
 
         if sleep is None:
