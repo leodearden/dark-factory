@@ -531,8 +531,10 @@ class DifferentialOutcome(enum.StrEnum):
     Absent from the probe when the differential never ran.
     """
 
-    #: A declared check was made true by the evidence commit: the reject is
-    #: rescued (:attr:`LandingVerdict.rescued_by_delivered_checks`).
+    #: A declared check was made true by the evidence commit.  In
+    #: :func:`validate_landing_evidence` that rescues a survival reject
+    #: (:attr:`LandingVerdict.rescued_by_delivered_checks`); in
+    #: :func:`validate_reported_landing` it attributes the reported commit.
     confirmed = 'confirmed'
     #: No check confirmed, or the differential failed: the reject stands.
     no_signal = 'no_signal'
@@ -950,18 +952,25 @@ class LandingVerdict:
     def rescued_by_delivered_checks(self) -> bool:
         """Accepted by the delivered-checks differential, NOT by effect survival.
 
-        The rescue discriminant for every reader in this package.  A rescued
-        accept's ``evidence_sha`` IS on main but its effect is ABSENT at main
-        HEAD — the shape FIX 1' guards — so ``accepted``/
-        ``evidence_sha`` alone cannot tell it from a fully-guarded accept (see
-        :func:`_delivered_checks_differential`).  Equality, not truthiness:
-        ``no_signal`` and ``disabled`` are truthy yet only reach a reject.
+        The rescue discriminant for every reader in this package.  A rescue
+        needs a survival rejection (``probe['survival_rejected']``) that the
+        differential then overturned: its ``evidence_sha`` IS on main but its
+        effect is ABSENT at main HEAD — the shape FIX 1' guards — so
+        ``accepted``/``evidence_sha`` alone cannot tell it from a
+        fully-guarded accept (see :func:`_delivered_checks_differential`).
+        A confirmed differential that ATTRIBUTED a reported commit
+        (:func:`validate_reported_landing`, attribution basis
+        ``delivered_checks``) rescued nothing, because the patch-id step never
+        measures survival.  Equality, not truthiness: ``no_signal`` and
+        ``disabled`` are truthy yet only reach a reject.
         ``escalation/src/escalation/git_authority.py::_evidence_verdict`` still
-        repeats the comparison inline; task 4500's call-site audit owns
-        repointing it here.
+        repeats the comparison inline, reading only
+        :func:`validate_landing_evidence` verdicts, where the two agree; task
+        4500's call-site audit owns repointing it here.
         """
         return (
             self.accepted
+            and self.probe.get('survival_rejected') is True
             and self.probe.get('delivered_checks_outcome') == DifferentialOutcome.confirmed
         )
 
@@ -1022,7 +1031,12 @@ async def _record_effect_divergence(
     On failure ``diverged_paths`` is set to None — "could not be determined",
     deliberately distinct from ``[]`` — so a formatter can never render an
     unprobeable stand-in as a clean no-divergence result.
+
+    It records the rejection itself (``survival_rejected``) as well as its
+    diagnostics, before the probe that can fail, so a rescue reads as one
+    even when the diagnostics are missing.
     """
+    probe['survival_rejected'] = True
     try:
         result = await git_ops.describe_commit_effect_in_main(effect_check_sha)
         probe['diverged_paths'] = list(result.diverged_paths)
@@ -2422,6 +2436,8 @@ async def validate_landing_evidence(
 
 #: ``probe['attribution_basis']`` of a reported commit its review parent's landing merge brought into main.
 _REVIEW_PARENT_BASIS = 'review_parent_landing'
+#: ``probe['attribution_basis']`` of a reported commit a declared check was made true by.
+_DELIVERED_CHECKS_BASIS = 'delivered_checks'
 
 
 async def _attribute_reported_commit(
@@ -2463,7 +2479,7 @@ async def _attribute_reported_commit(
     if delivered_checks and await _delivered_checks_differential(
         git_ops, reported_sha, delivered_checks, probe, enabled=checks_enabled,
     ):
-        probe['attribution_basis'] = 'delivered_checks'
+        probe['attribution_basis'] = _DELIVERED_CHECKS_BASIS
         return None
     probe['attribution_basis'] = 'delivered_checks_unconfirmed' if delivered_checks else 'nothing_declared'
     if review_parent_branch is None:
@@ -2837,26 +2853,32 @@ def format_unattributed_landing_detail(
 
 
 def found_on_main_note(note: str, verdict: LandingVerdict) -> str:
-    """*note* for a ``found_on_main`` provenance stamp, disclosing a rescue or a review-parent attribution.
+    """*note* for a ``found_on_main`` provenance stamp, disclosing a rescue or an attribution.
 
     Unchanged unless *verdict* was rescued by the delivered-checks
-    differential, or attributed to the landing of the task whose review
-    spawned this one.  A rescued accept must never reach provenance reading
-    as if its effect were verified at main HEAD (advisory esc-4887-6).
+    differential, attributed to the landing of the task whose review spawned
+    this one, or attributed by the delivered-checks differential.  The three
+    are mutually exclusive by construction: ``attribution_basis`` is
+    single-valued, and a reported claim never records ``survival_rejected``.
+    A rescued accept must never reach provenance reading as if its effect
+    were verified at main HEAD (advisory esc-4887-6).
     """
-    note += _review_parent_disclosure(verdict)
+    note += _review_parent_disclosure(verdict) + _checks_attribution_disclosure(verdict)
     if not verdict.rescued_by_delivered_checks:
         return note
-    confirmed = ', '.join(
-        str(leg.get('name'))
-        for leg in verdict.probe.get('delivered_checks_legs') or []
-        if leg.get('verdict') == _DIFFERENTIAL_CONFIRMED
-    ) or '<unnamed>'
     return (
         f'{note} [accepted by the delivered-checks differential, not by effect '
         f"survival: the evidence commit's added lines do not survive at main "
-        f'HEAD; confirmed check(s): {confirmed}]'
+        f'HEAD; confirmed check(s): {_confirmed_check_names(verdict.probe)}]'
     )
+
+
+def _confirmed_check_names(probe: dict[str, Any]) -> str:
+    return ', '.join(
+        str(leg.get('name'))
+        for leg in probe.get('delivered_checks_legs') or []
+        if leg.get('verdict') == _DIFFERENTIAL_CONFIRMED
+    ) or '<unnamed>'
 
 
 def _review_parent_disclosure(verdict: LandingVerdict) -> str:
@@ -2868,6 +2890,18 @@ def _review_parent_disclosure(verdict: LandingVerdict) -> str:
         f"{probe['review_parent_branch']}'s landing merge "
         f"{str(probe['review_parent_landing_merge'])[:12]} brought "
         f'{str(verdict.evidence_sha)[:12]} into main]'
+    )
+
+
+def _checks_attribution_disclosure(verdict: LandingVerdict) -> str:
+    probe = verdict.probe
+    if not verdict.accepted or probe.get('attribution_basis') != _DELIVERED_CHECKS_BASIS:
+        return ''
+    return (
+        f' [attributed by the delivered-checks differential: '
+        f'{str(verdict.evidence_sha)[:12]} made check(s) '
+        f'{_confirmed_check_names(probe)} true; the landing was judged by the '
+        f"patch-id check, a non-empty change in main's history]"
     )
 
 
