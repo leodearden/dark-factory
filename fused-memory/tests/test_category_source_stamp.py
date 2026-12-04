@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _queued_write_fixtures import mem0_fact
 
 from fused_memory.memory_metadata import classify_unknown_keys
 from fused_memory.models.enums import MemoryCategory
@@ -84,6 +85,19 @@ async def test_a_classified_category_is_stamped_auto(service, mem0):
 
     metadata = _only_metadata(mem0, 'add')
     assert metadata['category'] == 'preferences_and_norms'
+    assert metadata['category_source'] == 'auto'
+
+
+@pytest.mark.asyncio
+async def test_a_fact_extracted_from_an_episode_is_stamped_auto(service, mem0):
+    service.classifier.classify = AsyncMock(return_value=ClassificationResult(
+        primary=MemoryCategory.procedural_knowledge, confidence=0.9,
+    ))
+
+    await service._execute_durable_write(mem0_fact(fact_text='Run ruff check before committing.'))
+
+    metadata = _only_metadata(mem0, 'add')
+    assert metadata['source'] == 'episode_extraction'
     assert metadata['category_source'] == 'auto'
 
 

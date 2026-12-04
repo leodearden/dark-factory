@@ -641,10 +641,12 @@ KIND_REGISTRY: frozenset[str] = frozenset({
 #:                     DISCARD a caller-supplied value
 #:                     (``services/memory_service.py::_stamp_unverified_claim``),
 #:                     so a caller can neither forge the tag nor persist False.
-#: * ``category_source`` -- stamped beside ``category`` at both write seams
-#:                     (``services/memory_service.py::MemoryService.add_memory``
-#:                     and ``::MemoryService.add_system_record``), overwriting
-#:                     any caller value, like ``unverified_claim``.
+#: * ``category_source`` -- stamped beside ``category`` at every write seam
+#:                     that sets it
+#:                     (``services/memory_service.py::MemoryService.add_memory``,
+#:                     ``::MemoryService.add_system_record`` and
+#:                     ``::MemoryService._execute_mem0_classify_and_add``),
+#:                     overwriting any caller value, like ``unverified_claim``.
 #:
 #: DELIBERATELY ABSENT: ``run_id``.  It *is* server-stamped, by the same
 #: ``_apply_cycle_summary_metadata_tagging`` helper (``memory_service.py:389``)

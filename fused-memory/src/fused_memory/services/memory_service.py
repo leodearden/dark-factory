@@ -6187,6 +6187,7 @@ class MemoryService:
 
         metadata = {
             'category': classification.primary.value,
+            CATEGORY_SOURCE_METADATA_KEY: CategorySource.auto.value,
             'source': 'episode_extraction',
             'confidence': classification.confidence,
         }
