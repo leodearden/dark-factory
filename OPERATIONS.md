@@ -7724,20 +7724,31 @@ Which citations decide replace, add or unchanged is the authoring contract in
   `data/orchestrator/declared_files_remap.jsonl` in the main checkout: one
   `remapped` record per changed task (old and new files, and the moves that
   justified them), one `skipped` record per skipped task with its `reason`
-  (`running`, `holds_locks`, `write_refused` or `lock_state_unknown`), and one
-  `landing_processed` record per landing with its moves. A task whose files
-  would not change gets no record.
+  (`running`, `holds_locks`, `write_refused`, `write_failed` or
+  `lock_state_unknown`, a refused or failed write also carrying the reply's
+  `error` and `error_type`), and one `landing_processed` record per landing
+  with its moves. A task whose files would not change gets no record.
 - **The cursor.** A follow run starts after the newest follow-mode
   `landing_processed` or `cursor_initialized` record in the ledger. With no
   ledger it starts after the first-parent commit that added the script to
   main, so its first run covers every landing since. A `--range` run never
   moves the cursor.
 - **Exit status.** The script exits 0 when every landing was processed. It
-  exits 2 when an MCP tool call or a git call failed, or when a task needed a
-  write while `scheduler_state.json` was unreadable. That landing then stays
-  unprocessed and the next tick retries it. The wrapper always exits 0, for the
-  reason every §12 job shares, and narrates
-  `declared-files-remap: done (remap=<rc>)` in the journal.
+  exits 2 when an MCP tool call or a git call failed, or when a task needing a
+  write was skipped as `lock_state_unknown` (`scheduler_state.json`
+  unreadable) or `write_failed` (`update_task` answered an error that is not a
+  deliberate refusal). That landing then stays unprocessed and the next tick
+  retries it, so a write that keeps failing narrates `remap=2` every tick
+  until its cause is fixed. The wrapper always exits 0, for the reason every
+  §12 job shares, and narrates `declared-files-remap: done (remap=<rc>)` in
+  the journal.
+- **Skips that are not retried.** A task skipped as `running`, `holds_locks`
+  or `write_refused` (a deliberate refusal: `LockCharterViolation`, for a task
+  whose files already hold a directory entry) is not revisited: its landing
+  counts as processed and the cursor moves on. If such a task is later
+  requeued still declaring the old file, re-run its landing by hand with
+  `--range <landing>~1..<landing>`, taking `<landing>` from its `skipped`
+  record.
 - **Lock keys can lag.** Once a running orchestrator has scored a task, it
   serves that task's lock keys from memory
   (`orchestrator/src/orchestrator/scheduler.py::Scheduler._get_modules`). A

@@ -11,8 +11,10 @@ rewritten, as their own ``path::symbol`` citations decide
 
 Every outcome is appended to ``data/orchestrator/declared_files_remap.jsonl``;
 ``--dry-run`` writes nothing and prints what it would record. Exit 0 when
-every landing was processed, 2 when a tool call failed or lock state was
-unknown. Usage: ``docs/task-authoring.md`` §9; the timer: ``OPERATIONS.md`` §12.
+every landing was processed, 2 when a tool call failed, or a task was left
+because lock state was unknown or its write failed: that landing stays
+unprocessed for the next run. Usage: ``docs/task-authoring.md`` §9; the timer:
+``OPERATIONS.md`` §12.
 
     uv run --no-sync --project shared python scripts/remap_declared_files_after_move.py --range BASE..HEAD
 """
@@ -54,9 +56,15 @@ except ImportError as exc:
     )
     raise SystemExit(2) from exc
 
-from declared_files_remap import RemapDecision, RemapOutcome, decide_remap, declared_files
-from git_env import scrubbed_git_env
+from declared_files_remap import (
+    RemapDecision,
+    RemapOutcome,
+    SymbolsOf,
+    decide_remap,
+    declared_files,
+)
 from moved_symbols import LandingMoves, MovedSymbol, landing_moves, symbols_at
+from scrubbed_git import git_output
 
 AGENT_ID = 'declared-files-remap'
 LEDGER_NAME = 'declared_files_remap.jsonl'
@@ -64,8 +72,13 @@ MAIN_BRANCH = 'main'
 SCRIPT_PATH = f'scripts/{Path(__file__).name}'
 FUSED_MEMORY_URL_ENV = 'FUSED_MEMORY_MCP_URL'
 FUSED_MEMORY_TIMEOUT_SECS = 120
-_GIT_TIMEOUT_S = 60
 _TEXT_FIELDS = ('title', 'description', 'details')
+_DECLARER_FIELDS = ('status', 'metadata.files', *_TEXT_FIELDS)
+
+DELIBERATE_REFUSALS = frozenset({'LockCharterViolation'})
+"""update_task ``error_type``s that refuse this write on purpose, so a retry
+would be refused again: fused_memory/middleware/lock_charter_guard.py::lock_charter_error,
+for a task whose files already hold a directory entry."""
 
 ToolCall = Callable[[str, dict[str, object]], Mapping[str, object]]
 """One MCP tool call: tool name and arguments in, the tool's reply out."""
@@ -84,7 +97,12 @@ class SkipReason(StrEnum):
     RUNNING = 'running'
     HOLDS_LOCKS = 'holds_locks'
     WRITE_REFUSED = 'write_refused'
+    WRITE_FAILED = 'write_failed'
     LOCK_STATE_UNKNOWN = 'lock_state_unknown'
+
+
+RETRIED_REASONS = frozenset({SkipReason.LOCK_STATE_UNKNOWN, SkipReason.WRITE_FAILED})
+"""Skips that leave their landing unprocessed, so the next run decides the task again."""
 
 
 class RecordKind(StrEnum):
@@ -138,7 +156,8 @@ class Skipped:
     decision: RemapDecision
     reason: SkipReason
     at: datetime
-    detail: str | None = None
+    error: str | None = None
+    error_type: str | None = None
 
     def to_json(self) -> dict[str, object]:
         record = _header(self.kind, self.landing, self.mode, self.at) | {
@@ -146,7 +165,8 @@ class Skipped:
             'old_files': list(self.decision.old_files), 'new_files': list(self.decision.new_files),
             'moved': _moved_json(self.decision.justification),
         }
-        return record if self.detail is None else record | {'detail': self.detail}
+        refusal = {'error': self.error, 'error_type': self.error_type}
+        return record | {key: value for key, value in refusal.items() if value is not None}
 
 
 @dataclass(frozen=True)
@@ -223,9 +243,10 @@ def remap_landings(
 ) -> RunReport:
     """Decide and write the declared files of every open declarer of each landing's moves, oldest first.
 
-    A landing whose lock state was unknown is left unprocessed and ends the
-    run, so a follow cursor never passes it. A tool transport failure
-    propagates, as does ToolReplyError for a read that answered an error.
+    A landing where a task was skipped for a RETRIED_REASONS reason is left
+    unprocessed and ends the run, so a follow cursor never passes it. A tool
+    transport failure propagates, as does ToolReplyError for a read that
+    answered an error.
     """
     project_root = str(root)
     ledger = _Ledger(project_root, dry_run=dry_run)
@@ -246,7 +267,7 @@ class _Landing:
 
 def _remap_landing(landing: _Landing, tool_call: ToolCall, ledger: _Ledger) -> bool:
     """Record *landing*'s outcomes; whether it was fully processed, which it is
-    unless a task was left for want of lock state."""
+    unless a task was skipped for a RETRIED_REASONS reason."""
     processed = _remap_declarers(landing, tool_call, ledger) if landing.moves.sources else True
     if processed:
         ledger.record(LandingProcessed(landing.moves.landing, landing.mode, landing.moves, _now()))
@@ -254,21 +275,30 @@ def _remap_landing(landing: _Landing, tool_call: ToolCall, ledger: _Ledger) -> b
 
 
 def _remap_declarers(landing: _Landing, tool_call: ToolCall, ledger: _Ledger) -> bool:
+    """Decide each open declarer from the one listing, then re-read only a task
+    whose files would change, deciding again on that fresh read before writing."""
     moves = landing.moves
     lock_state = _read_lock_state(landing.root)
-    symbols_of = functools.cache(functools.partial(symbols_at, landing.root, moves.parent))
-    every_task_decided = True
-    for task_id in _open_declarers(landing.root, tool_call, moves.sources):
+    symbols_of: SymbolsOf = functools.cache(functools.partial(symbols_at, landing.root, moves.parent))
+    every_task_settled = True
+    for listed in _open_declarers(landing.root, tool_call, moves.sources):
+        if _decide(listed, moves, symbols_of).outcome is RemapOutcome.UNCHANGED:
+            continue
+        task_id = str(listed['id'])
         task = _get_task(landing.root, tool_call, task_id)
-        text = '\n'.join(str(task.get(field) or '') for field in _TEXT_FIELDS)
-        decision = decide_remap(declared_files(task.get('metadata')), text, moves, symbols_of)
+        decision = _decide(task, moves, symbols_of)
         if decision.outcome is RemapOutcome.UNCHANGED:
             continue
         outcome = _apply(landing, tool_call, task_id, task, decision, lock_state)
         ledger.record(outcome)
-        if isinstance(outcome, Skipped) and outcome.reason is SkipReason.LOCK_STATE_UNKNOWN:
-            every_task_decided = False
-    return every_task_decided
+        if isinstance(outcome, Skipped) and outcome.reason in RETRIED_REASONS:
+            every_task_settled = False
+    return every_task_settled
+
+
+def _decide(task: Mapping[str, object], moves: LandingMoves, symbols_of: SymbolsOf) -> RemapDecision:
+    text = '\n'.join(str(task.get(field) or '') for field in _TEXT_FIELDS)
+    return decide_remap(declared_files(task.get('metadata')), text, moves, symbols_of)
 
 
 def _apply(
@@ -286,7 +316,13 @@ def _apply(
     if not landing.dry_run:
         reply = tool_call('update_task', _update_arguments(landing.root, sha, task_id, decision))
         if 'error' in reply:
-            return Skipped(sha, mode, task_id, decision, SkipReason.WRITE_REFUSED, _now(), str(reply['error']))
+            error_type = reply.get('error_type')
+            refused = error_type in DELIBERATE_REFUSALS
+            return Skipped(
+                sha, mode, task_id, decision,
+                SkipReason.WRITE_REFUSED if refused else SkipReason.WRITE_FAILED, _now(),
+                error=str(reply['error']), error_type=None if error_type is None else str(error_type),
+            )
     return Remapped(sha, mode, task_id, decision, _now())
 
 
@@ -323,17 +359,18 @@ def _read_lock_state(root: str) -> SchedulerStateSnapshot | None:
         return None
 
 
-def _open_declarers(root: str, tool_call: ToolCall, sources: frozenset[str]) -> list[str]:
+def _open_declarers(root: str, tool_call: ToolCall, sources: frozenset[str]) -> list[Mapping[str, object]]:
+    """The open tasks declaring any of *sources*, each projected to its id, status, files and text."""
     reply = _read(tool_call, 'get_tasks', {
         'project_root': root,
         'statuses': sorted(str(status) for status in ACTIVE),
-        'fields': ['status', 'metadata.files'],
+        'fields': list(_DECLARER_FIELDS),
     })
     tasks = reply.get('tasks')
     if not isinstance(tasks, list):
         raise ToolReplyError(f'get_tasks answered no task list: {reply!r}')
     return [
-        str(task['id']) for task in tasks
+        task for task in tasks
         if isinstance(task, Mapping) and sources.intersection(declared_files(task.get('metadata')))
     ]
 
@@ -358,7 +395,7 @@ def _now() -> datetime:
 
 def range_landings(root: str, rev_range: str) -> tuple[str, ...]:
     """The first-parent commits of *rev_range* (``BASE..HEAD``), oldest first."""
-    return tuple(_git(root, 'rev-list', '--first-parent', '--reverse', rev_range).split())
+    return tuple(git_output(root, 'rev-list', '--first-parent', '--reverse', rev_range).split())
 
 
 def follow_cursor(root: str) -> str | None:
@@ -367,7 +404,7 @@ def follow_cursor(root: str) -> str | None:
     from_ledger = _ledger_follow_cursor(root)
     if from_ledger is not None:
         return from_ledger
-    script_landed = _git(
+    script_landed = git_output(
         root, 'log', '--first-parent', '--diff-filter=A', '--format=%H', '-1', MAIN_BRANCH, '--', SCRIPT_PATH,
     ).strip()
     return script_landed or None
@@ -393,14 +430,6 @@ def _parsed(line: str) -> dict[str, object]:
     except json.JSONDecodeError:
         return {}
     return record if isinstance(record, dict) else {}
-
-
-def _git(root: str, *args: str) -> str:
-    completed = subprocess.run(
-        ['git', '-C', root, *args], capture_output=True, text=True,
-        timeout=_GIT_TIMEOUT_S, env=scrubbed_git_env(os.environ), check=True,
-    )
-    return completed.stdout
 
 
 # ── The command line ──
@@ -432,7 +461,10 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog='remap_declared_files_after_move.py',
         description="Re-map open tasks' metadata.files after landings moved code out of a declared file.",
-        epilog='Exit 0: every landing processed. Exit 2: a tool call failed, or lock state was unknown.',
+        epilog=(
+            'Exit 0: every landing processed. Exit 2: a tool call failed, or a task was left '
+            'because lock state was unknown or its write failed.'
+        ),
     )
     parser.add_argument('--project-root', type=Path, default=None, help="the main checkout (default: this checkout's)")
     which = parser.add_mutually_exclusive_group(required=True)
@@ -451,7 +483,7 @@ def _run(args: argparse.Namespace, root: str, tool_call: ToolCall) -> RunReport:
         return remap_landings(root, range_landings(root, args.range), tool_call, mode=RunMode.RANGE, dry_run=args.dry_run)
     cursor = follow_cursor(root)
     if cursor is None:
-        initialized = CursorInitialized(_git(root, 'rev-parse', '--verify', MAIN_BRANCH).strip(), _now())
+        initialized = CursorInitialized(git_output(root, 'rev-parse', '--verify', MAIN_BRANCH).strip(), _now())
         if not args.dry_run:
             _append(ledger_path(root), initialized)
         return RunReport((initialized,), complete=True)
@@ -487,8 +519,12 @@ def main(argv: list[str] | None = None, *, tool_call: ToolCall | None = None) ->
         return 2
     _print_report(report, dry_run=args.dry_run)
     if not report.complete:
-        print('remap_declared_files_after_move.py: lock state unknown (no readable scheduler_state.json), '
-              'so a task was left and its landing stays unprocessed', file=sys.stderr)
+        held = sorted({
+            str(record.reason) for record in report.records
+            if isinstance(record, Skipped) and record.reason in RETRIED_REASONS
+        })
+        print(f'remap_declared_files_after_move.py: a task was left ({", ".join(held)}), '
+              'so its landing stays unprocessed for the next run', file=sys.stderr)
         return 2
     return 0
 

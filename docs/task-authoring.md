@@ -3062,9 +3062,11 @@ or by every file its code went to when none is cited. Only the `files` key is
 written (`update_task` with `metadata_mode='merge'`), so the task's text and
 fingerprint are untouched and no `amendment_advisory` fires. A running or
 lock-holding task is skipped, and every re-map and skip is recorded in
-`data/orchestrator/declared_files_remap.jsonl` in the main checkout. For a
-commit range by hand, such as landings from before the timer was armed, run
-this from the main checkout, adding `--dry-run` to preview:
+`data/orchestrator/declared_files_remap.jsonl` in the main checkout. A skipped
+task is not retried automatically: to re-map it later, re-run the `landing`
+of its `skipped` record as the range `<landing>~1..<landing>`. For a commit
+range by hand, such as landings from before the timer was armed, run this
+from the main checkout, adding `--dry-run` to preview:
 
 ```bash
 uv run --no-sync --project shared python scripts/remap_declared_files_after_move.py --range BASE..HEAD

@@ -11,8 +11,9 @@ from typing import Any
 
 import pytest
 from git_move_fixture import GitMoveRepo
+from git_move_fixture import function_defs as _defs
 from real_task_store import FixtureStore
-from remap_declared_files_after_move import RunMode, ledger_path, main, remap_landings
+from remap_declared_files_after_move import RunMode, ToolCall, ledger_path, main, remap_landings
 from shared.mcp_session import McpCallError, McpFailureKind
 from shared.project_layout import scheduler_state_json
 from shared.scheduler_state import SchedulerStateSnapshot
@@ -20,10 +21,6 @@ from shared.task_text_fingerprint import task_text_fingerprint
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
-
-
-def _defs(*names: str) -> str:
-    return ''.join(f'def {name}():\n    return {name!r}\n\n\n' for name in names)
 
 
 @pytest.fixture
@@ -186,7 +183,7 @@ def test_a_whole_file_rename_moves_every_open_declarer_to_the_new_path(store, f_
 SCRIPT_PATH = 'scripts/remap_declared_files_after_move.py'
 
 
-def run_main(store: FixtureStore, *args: str, tool_call: Any = None) -> int:
+def run_main(store: FixtureStore, *args: str, tool_call: ToolCall | None = None) -> int:
     return main(['--project-root', store.root, *args], tool_call=tool_call or store.call_tool)
 
 
@@ -285,3 +282,101 @@ def test_a_failing_tool_call_fails_the_run_and_leaves_the_landing_unprocessed(st
     assert run_main(store, '--range', just(f_and_g_moved.sha), tool_call=failing_writes) == 2
 
     assert of_kind(ledger(store.root), 'landing_processed') == []
+
+
+def answering_error_to(store: FixtureStore, tool: str, reply: Mapping[str, object]) -> ToolCall:
+    def tool_call(name: str, arguments: dict[str, object]) -> Mapping[str, object]:
+        return reply if name == tool else store.call_tool(name, arguments)
+    return tool_call
+
+
+def skips(root: str) -> dict[str, dict[str, Any]]:
+    return {record['task_id']: record for record in of_kind(ledger(root), 'skipped')}
+
+
+def test_a_failed_write_holds_the_landing_and_the_next_run_writes_it(store, f_and_g_moved, seeded):
+    failing = answering_error_to(store, 'update_task', {'error': 'database is locked', 'error_type': 'OperationalError'})
+
+    assert run_main(store, '--range', just(f_and_g_moved.sha), tool_call=failing) == 2
+
+    assert files_of(store, seeded.t1) == ['a.py']
+    failed = skips(store.root)[str(seeded.t1)]
+    assert (failed['reason'], failed['error'], failed['error_type']) == (
+        'write_failed', 'database is locked', 'OperationalError',
+    )
+    assert of_kind(ledger(store.root), 'landing_processed') == []
+
+    assert run_main(store, '--range', just(f_and_g_moved.sha)) == 0
+
+    assert files_of(store, seeded.t1) == ['b.py']
+    assert files_of(store, seeded.t2) == ['a.py', 'b.py']
+    assert processed(store.root) == [(f_and_g_moved.sha, 'range')]
+
+
+def test_a_deliberately_refused_write_is_skipped_for_good_and_the_landing_proceeds(store, f_and_g_moved):
+    with_directory = store.seed(description='Change `a.py::f`.', metadata={'files': ['a.py', 'scripts/']})
+    publish_lock_state(store.root)
+
+    assert run_main(store, '--range', just(f_and_g_moved.sha)) == 0
+
+    assert files_of(store, with_directory) == ['a.py', 'scripts/']
+    refused = skips(store.root)[str(with_directory)]
+    assert (refused['reason'], refused['error_type']) == ('write_refused', 'LockCharterViolation')
+    assert processed(store.root) == [(f_and_g_moved.sha, 'range')]
+
+
+def test_a_pending_task_with_a_live_claimant_is_skipped_as_running(store, f_and_g_moved):
+    claimed = store.seed(description='Change `a.py::f`.', metadata={'files': ['a.py']})
+    store.call_tool('set_task_claimant', {
+        'id': str(claimed), 'project_root': store.root,
+        'claimant_run_id': 'run-1', 'heartbeat_at': datetime.now(UTC).isoformat(),
+    })
+    publish_lock_state(store.root)
+
+    assert run_main(store, '--range', just(f_and_g_moved.sha)) == 0
+
+    assert files_of(store, claimed) == ['a.py']
+    assert skips(store.root)[str(claimed)]['reason'] == 'running'
+
+
+def test_a_landing_that_moved_nothing_is_still_processed_so_the_cursor_passes_it(store, f_and_g_moved, seeded):
+    f_and_g_moved.repo.write('notes.md', 'no python here\n')
+    moveless = f_and_g_moved.repo.commit('notes only')
+
+    assert run_main(store, '--range', just(moveless)) == 0
+
+    [record] = of_kind(ledger(store.root), 'landing_processed')
+    assert (record['landing'], record['moved']) == (moveless, [])
+    assert files_of(store, seeded.t1) == ['a.py']
+
+
+def test_unknown_lock_state_with_no_task_to_write_processes_the_landing(store, f_and_g_moved):
+    store.seed(description='Tidy `z.py::zed`.', metadata={'files': ['a.py']})
+
+    assert run_main(store, '--range', just(f_and_g_moved.sha)) == 0
+
+    assert processed(store.root) == [(f_and_g_moved.sha, 'range')]
+    assert of_kind(ledger(store.root), 'skipped') == []
+
+
+@pytest.mark.parametrize('tool', ['get_tasks', 'get_task'])
+def test_a_read_answering_an_error_fails_the_run(store, f_and_g_moved, seeded, tool):
+    failing = answering_error_to(store, tool, {'error': 'backend restarting', 'error_type': 'RuntimeError'})
+
+    assert run_main(store, '--range', just(f_and_g_moved.sha), tool_call=failing) == 2
+
+    assert files_of(store, seeded.t1) == ['a.py']
+    assert of_kind(ledger(store.root), 'landing_processed') == []
+
+
+def test_only_a_task_whose_files_would_change_is_read_again(store, f_and_g_moved, seeded):
+    read_again: list[str] = []
+
+    def recording(name: str, arguments: dict[str, object]) -> Mapping[str, object]:
+        if name == 'get_task':
+            read_again.append(str(arguments['id']))
+        return store.call_tool(name, arguments)
+
+    remap_landings(store.root, [f_and_g_moved.sha], recording, mode=RunMode.RANGE)
+
+    assert sorted(read_again) == sorted(str(task_id) for task_id in (seeded.t1, seeded.t2, seeded.t5, seeded.t6))
