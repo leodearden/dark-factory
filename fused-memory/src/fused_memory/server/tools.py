@@ -67,6 +67,7 @@ from fused_memory.memory_metadata import (
     SUPERSEDED_BY_METADATA_KEY,
     TRIAGE_CONTESTED_METADATA_KEY,
 )
+from fused_memory.middleware.agent_filing_routing_guard import route_agent_filing
 from fused_memory.middleware.deferral_gate import StatusWriteScope
 from fused_memory.middleware.deterministic_task_guard import (
     deterministic_task_error,
@@ -9778,7 +9779,12 @@ def create_mcp_server(
                 A ``task_kind='normal'`` submission whose declared ``files``
                 are ALL gitignored is flagged (or rejected under
                 FUSED_GITIGNORED_DELIVERABLE_ENFORCE): no commit can deliver
-                it, so it should likely be ``task_kind='deterministic'``.
+                it, so it should likely be ``task_kind='deterministic'``. A
+                filing from an agent filer (``metadata.source`` in
+                ``shared.agent_filing_sources.AgentFilingSource``) is
+                converted into a human pure gate instead (``pure_gate_from``
+                'gitignored_deliverable'), as is one carrying
+                ``human_curator_gate``.
 
                 allow_mcp_markup (optional): set to ``True`` to bypass the
                 MCP-markup boundary guard when the task text quotes envelope markup
@@ -10122,6 +10128,10 @@ def create_mcp_server(
             metadata=metadata,
             probe=make_gitignore_probe(project_root),
         )
+        # An agent filer's undeliverable filing becomes a pure gate and its
+        # finding is consumed — see agent_filing_routing_guard.py's docstring.
+        _routed = route_agent_filing(metadata, _gitignored_finding)
+        metadata, _gitignored_finding = _routed.metadata, _routed.lint_finding
         if _gitignored_finding is not None and gitignored_deliverable_enforced():
             return gitignored_deliverable_reject(_gitignored_finding)
 
