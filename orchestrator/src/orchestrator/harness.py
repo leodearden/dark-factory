@@ -9817,12 +9817,15 @@ class Harness:
         logger.info('T3 session sweep at startup: %s', verdict)
 
     async def _ensure_project_slice_weight(self, requested: bool) -> None:
-        """Give this project's slice its CPUWeight, only on the daemon's opt-in;
-        the module never raises for placement and logs its own outcome."""
+        """Give this project's slice and its service their config CPUWeights, only
+        on the daemon's opt-in; the module never raises for placement and logs
+        its own outcome."""
         if not requested:
             return
         await ensure_project_slice_weight(
             self.config.fused_memory.project_id, resolve_own_cgroup(None).path,
+            slice_cpu_weight=self.config.project_slice.cpu_weight,
+            service_cpu_weight=self.config.project_slice.service_cpu_weight,
         )
 
     async def _block_and_escalate_cross_repo(
