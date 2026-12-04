@@ -2337,6 +2337,23 @@ def _reset_for_fresh_retry(invoke_kwargs: dict[str, Any], original_prompt: str) 
         invoke_kwargs['session_id'] = str(uuid.uuid4())
 
 
+def _dispatched_session_id(invoke_kwargs: Mapping[str, Any]) -> str | None:
+    """The session the next attempt runs, or None when it carries no id.
+
+    Mirrors ``build_claude_argv``: ``--resume <resume_session_id>`` wins over
+    ``--session-id <session_id>``.
+    """
+    return invoke_kwargs.get('resume_session_id') or invoke_kwargs.get('session_id') or None
+
+
+def _announce_session_start(
+    on_session_start: Callable[[str], None] | None, invoke_kwargs: Mapping[str, Any],
+) -> None:
+    session_id = _dispatched_session_id(invoke_kwargs)
+    if on_session_start is not None and session_id is not None:
+        on_session_start(session_id)
+
+
 async def _consult_prompt_builder(
     build_prompt: PromptBuilder, invoke_kwargs: dict[str, Any], label: str,
 ) -> bool:
@@ -2516,6 +2533,7 @@ async def invoke_with_cap_retry(
     backend: str = 'claude',
     park_on_frozen_pool: bool = True,
     work_class: WorkClassSource | None = None,
+    on_session_start: Callable[[str], None] | None = None,
     **invoke_kwargs,
 ) -> AgentResult:
     """Invoke an agent, retrying on usage-cap hits with account failover.
@@ -2639,6 +2657,13 @@ async def invoke_with_cap_retry(
     governs only the loop's own cap-hit re-arm: the first dispatch still
     honours a preset ``resume_session_id`` (crash recovery); every cap-hit
     re-dispatch is fresh.
+
+    *on_session_start*, when given, is called synchronously immediately
+    before EVERY dispatched attempt, with the session that attempt runs
+    (``resume_session_id``, else ``session_id``, as read at dispatch).  It is
+    never called while the call waits in the gate, and it is skipped for an
+    attempt that carries no session id.  An exception from it propagates, and
+    that attempt is not dispatched.
 
     *label* identifies the caller in log messages (e.g. "Module tagging",
     "Task 7 [implementer]").
@@ -2885,6 +2910,7 @@ async def invoke_with_cap_retry(
                 if config_dir:
                     config_dir.recreate_if_missing()
                 await _write_owed_row()
+                _announce_session_start(on_session_start, invoke_kwargs)
                 started_at = datetime.now(UTC).isoformat()
                 result = await invoke(
                     **invoke_kwargs,
@@ -2973,8 +2999,9 @@ async def invoke_with_cap_retry(
                         config_dir.recreate_if_missing()
 
                     await _write_owed_row()
-                    started_at = datetime.now(UTC).isoformat()
                     logger.info(f'{label}: dispatching on account {account_name!r}')
+                    _announce_session_start(on_session_start, invoke_kwargs)
+                    started_at = datetime.now(UTC).isoformat()
                     result = await invoke(
                         **invoke_kwargs,
                         oauth_token=slot.token,
