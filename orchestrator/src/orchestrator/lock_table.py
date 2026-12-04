@@ -387,7 +387,8 @@ class ModuleLockTable:
 
         (a) the hold term — a park counts as its owner's hold, so the request
             is refused once *module* is at ``_limit_for(module)`` counting the
-            foreign holders and the blocking park owners, each task once;
+            foreign writers (:meth:`_count_against`'s RESERVATION column) and
+            the blocking park owners, each task once;
         (b) the owner's-slot term — a park keeps one slot of its own key, so
             the request is refused when granting it would fill K for the owner
             (:meth:`_park_owner_slot_taken`).
@@ -399,7 +400,7 @@ class ModuleLockTable:
         and scans holders only when the owners alone leave *module* room, so a
         limit-1 request pays no extra scan.  The rule is
         monotone in *ignore_owners*: ignoring an owner only removes hold-term
-        occupants, and the owner's-slot term reads holders only, never
+        occupants, and the owner's-slot term reads writers only, never
         *ignore_owners* — so once admission's named owners are ignored, no
         remaining park starts blocking.
 
@@ -412,7 +413,7 @@ class ModuleLockTable:
         park_owners = {owner for owner, _key in parks}
         limit = self._limit_for(module)
         if len(park_owners) >= limit or len(
-            park_owners | self._conflicting_holders(module, exclude_task=task_id)
+            park_owners | self._reserved_against(module, task_id)
         ) >= limit:
             yield from (owner for owner, _key in parks)
             return
@@ -425,15 +426,24 @@ class ModuleLockTable:
 
         True when the grant is what leaves the park owner's own later
         acquisition of *key* no room under the held gate: *requester* does not
-        already hold a key conflicting with *key*, and the holders conflicting
-        with *key* plus *owner* itself already reach ``_limit_for(key)``.  A
-        requester already counted on *key* — say, expanding to a sibling under
-        a parked parent — leaves the owner's room unchanged.
+        already hold a key conflicting with *key*, and the writers counted
+        against *owner* on *key* plus *owner* itself already reach
+        ``_limit_for(key)``.  A requester already holding on *key* — say,
+        expanding to a sibling under a parked parent — leaves the owner's room
+        unchanged.
         """
-        holders = self._conflicting_holders(key)
-        if requester in holders:
+        if requester in self._conflicting_holders(key):
             return False
-        return len(holders | {owner}) >= self._limit_for(key)
+        return len(self._reserved_against(key, owner) | {owner}) >= self._limit_for(key)
+
+    def _reserved_against(self, module: str, task_id: str) -> frozenset[str]:
+        """The writers the reservation gate counts against *task_id* on *module* (the RESERVATION column)."""
+        return self._count_against(
+            module,
+            task_id,
+            column=_CountColumn.RESERVATION,
+            built_on=self._requester_built_on(task_id),
+        ).writers
 
     def _blocking_park_owner(
         self,
