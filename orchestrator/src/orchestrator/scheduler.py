@@ -224,7 +224,7 @@ if TYPE_CHECKING:
     # (get_by_task) on an injected EscalationQueue instance (harness.py wires
     # the real one at startup) — no runtime import needed, avoiding a
     # scheduler<->escalation module-load coupling.
-    from escalation.models import Escalation
+    from escalation.models import Escalation, ParkStopTripFacts
     from escalation.queue import EscalationQueue
 
 # Geometric emission schedule for per-task diagnostics that can repeat every
@@ -877,9 +877,13 @@ class SchedulerCallbacks:
     ``allowance_reserve_refusal(work_class)`` is the usage gate's answer to
     "would a caller of this class be refused now" (task 10431); a task it
     refuses is not started (:meth:`Scheduler.reserve_hold`).
+
+    ``on_park_stop_trip(facts)`` is called synchronously with the trip's
+    facts when the park-stop window reaches its threshold, at most once per
+    window of evidence; it reports and never pauses (task 4688).
     """
 
-    on_park_stop_trip: Callable[[str, PauseClass], Any] | None = None
+    on_park_stop_trip: Callable[[ParkStopTripFacts], None] | None = None
     on_external_dep_block: Callable[..., Any] | None = None
     on_delivered_check_block: Callable[..., Any] | None = None
     on_starvation_warn: Callable[..., Any] | None = None
@@ -1928,10 +1932,11 @@ class Scheduler:
         # this — a runtime check for the "startup reconcile sweeps run
         # before the first dispatch tick" invariant (previously comment-only).
         self._started: bool = False
-        # --- Park-and-stop pause state (task 1322) ---
+        # --- Pause state (task 1322) ---
         self._paused: bool = False
         self._pause_reason: str | None = None
         self._pause_class: PauseClass | None = None
+        # --- Park-stop trip window (escalates, never pauses; task 4688) ---
         # Rolling deque of (task_id, monotonic_timestamp) pairs for each
         # successful blocked transition.  Entries older than
         # park_stop_parked_window_hours * 3600s are lazily evicted on each
@@ -1944,6 +1949,10 @@ class Scheduler:
         # entries currently in _blocked_transitions.  Kept in sync with the
         # deque — entries are added/removed together.
         self._blocked_task_ids_in_window: set[str] = set()
+        # Edge trigger for the park-stop trip: the timestamp of the newest
+        # transition the last trip counted, held until eviction has removed
+        # it; None means armed.
+        self._park_stop_trip_evidence_ts: float | None = None
         # --- Consecutive-tick streak counters (task 2124) ---
         # Backed by StreakCounter/StreakRegistry (orchestrator.streaks).  The
         # registry owns COUNTING + GC only; fire/escalate/block decisions stay
@@ -2129,7 +2138,7 @@ class Scheduler:
         # SINGLETON latch — one host-scoped warm-lane CoW seed base, so exactly
         # one signal/window/L2 (unlike the starvation watchdog's per-task dict/
         # set above).  True while the base is a definite ABSENT; also HALTS
-        # acquire_next (mirrors the _paused park-stop short-circuit) so no
+        # acquire_next (mirrors the _paused short-circuit) so no
         # task is dispatched into a base that cannot seed it.
         self._warm_base_hard_down: bool = False
         # Wall-clock timestamp (from _time_source) the latch was engaged —
@@ -2218,7 +2227,7 @@ class Scheduler:
         """The tasks the allowance reserve held back in the last :meth:`acquire_next` tick, or None."""
         return self._last_tick_reserve_hold
 
-    # --- Park-and-stop pause API (task 1322) ---
+    # --- Pause API (task 1322) ---
 
     @property
     def is_paused(self) -> bool:
@@ -2287,15 +2296,6 @@ class Scheduler:
         """Resume the scheduler.  Next acquire_next() tick will dispatch normally.
 
         Idempotent: if not paused, this is a no-op.
-
-        Clears the rolling ``_blocked_transitions`` deque so the operator's
-        resume establishes a clean baseline.  Without this, a still-full deque
-        (the window is a monotonic-clock 1h by default) would cause the next
-        blocked transition — e.g. an in-flight workflow finishing shortly after
-        resume — to immediately re-trip the park-stop pause, silently undoing
-        the operator's action.  Requiring fresh transitions post-resume keeps the
-        circuit breaker observable: trips correspond to bursts after resume,
-        not stale history from before it.
         """
         if not self._paused:
             logger.debug('Scheduler.resume() called while not paused — no-op')
@@ -2303,98 +2303,42 @@ class Scheduler:
         self._paused = False
         self._pause_reason = None
         self._pause_class = None
-        self._blocked_transitions.clear()
-        self._blocked_task_ids_in_window.clear()
         logger.info('Scheduler resumed')
 
     def _maybe_fire_park_stop_trip(self) -> None:
-        """Check if the park-stop trip threshold is met and fire the callback.
+        """Report a park-stop trip when the window reaches the threshold; never pause.
 
-        Guards (checked in order, earliest exit first):
-          1. Already paused — no re-trip.
-          2. park_stop_enabled=False — trip suppressed (but deque still records).
-          3. Callback not wired — no-op.
-          4. Count < threshold — not yet.
-
-        When all guards pass, this method:
-          a. SYNCHRONOUSLY calls self.pause(reason, PauseClass.PARK_STOP) —
-             the latch step.  This immediately sets _paused=True so any
-             concurrent coroutine that has
-             already appended its timestamp but hasn't yet called
-             _maybe_fire_park_stop_trip will see _paused=True and return at
-             guard 1 without scheduling a duplicate callback.  This prevents the
-             race where N concurrent set_task_status('blocked') calls each
-             observe _paused=False (the async callback hasn't run yet) and each
-             schedule their own ensure_future — resulting in N-threshold+1
-             duplicate callbacks and an equal number of duplicate
-             run_store.save_scheduler_pause / scheduler_paused event writes.
-          b. Formats a human-readable reason string and logs a WARNING.
-          c. Schedules the full callback (harness.pause_scheduler) via
-             asyncio.ensure_future() — fire-and-forget so the status write is
-             never delayed.  The callback receives (reason,
-             PauseClass.PARK_STOP); its own scheduler.pause call becomes a no-op because _paused is already True (idempotent).
-             Persistence (run_store) and event emission still fire exactly once.
-
-        The synchronous latch is the key invariant: pause() BEFORE ensure_future.
-
-        Crash semantics — at-most-once on disk: the in-memory ``_paused`` latch
-        is set synchronously, but the ``run_store.save_scheduler_pause`` write
-        and ``scheduler_paused`` event emission both live inside the scheduled
-        ``harness.pause_scheduler`` coroutine.  If the orchestrator crashes
-        (or the loop is shut down) AFTER the latch is set but BEFORE that
-        coroutine executes, the pause is observable in-memory and in the WARN
-        log but never reaches disk.  The next restart will therefore NOT
-        restore the pause — operators investigating a near-trip crash should
-        verify ``run_store.load_scheduler_pause`` reflects the expected state
-        before resuming dispatch.  This trade-off is intentional: keeping the
-        status write off the synchronous path avoids blocking the caller
-        (set_task_status) on a SQLite write.
+        Edge-triggered: a trip disarms the detector until every transition it
+        counted has aged out of the window (``_record_blocked_transition``
+        re-arms it), so a storm that never subsides reports once per window.
+        It fires whatever pause is held, and a raising callback never fails
+        the status write that already landed
+        (plans/scheduler-pause-halt-retirement-prd.md decision 3).
         """
-        if self._paused:
-            return
         if not self.config.park_stop_enabled:
             return
-        if self._callbacks.on_park_stop_trip is None:
+        callback = self._callbacks.on_park_stop_trip
+        if callback is None:
             return
         n = len(self._blocked_transitions)
         threshold = self.config.park_stop_parked_threshold
-        if n < threshold:
+        if n < threshold or self._park_stop_trip_evidence_ts is not None:
             return
-        window_hours = self.config.park_stop_parked_window_hours
-        reason = (
-            f'park-stop: {n} tasks transitioned to blocked within '
-            f'{window_hours}h (threshold={threshold})'
+        self._park_stop_trip_evidence_ts = self._blocked_transitions[-1][1]
+        facts: ParkStopTripFacts = {
+            'blocked_in_window': n,
+            'window_secs': self.config.park_stop_parked_window_hours * 3600,
+            'threshold': threshold,
+        }
+        logger.warning(
+            'Park-stop trip: %d tasks blocked within %gs (threshold %d) — '
+            'escalating; dispatch continues',
+            n, facts['window_secs'], threshold,
         )
-        # SYNCHRONOUS LATCH: set _paused=True immediately so concurrent
-        # coroutines see the paused state before the async callback runs.
-        # This must happen before asyncio.ensure_future to close the race
-        # window between "trip detected" and "callback sets _paused".
-        self.pause(reason, PauseClass.PARK_STOP)
-        logger.warning('Park-stop trip: %s — pausing scheduler', reason)
         try:
-            t = asyncio.ensure_future(
-                self._callbacks.on_park_stop_trip(reason, PauseClass.PARK_STOP)
-            )
-            # Attach a done-callback so exceptions inside harness.pause_scheduler
-            # (e.g. RunStore write failure, EventStore emit failure) are logged
-            # immediately rather than surfacing as GC-collected Task warnings
-            # with no context.  Without this the operator sees the scheduler is
-            # paused but has no diagnostic for why persistence failed.
-            t.add_done_callback(
-                lambda f: logger.error(
-                    'park-stop trip callback raised an exception',
-                    exc_info=f.exception(),
-                )
-                if not f.cancelled() and f.exception() is not None
-                else None
-            )
-        except RuntimeError:
-            # No running event loop — should not happen in production since
-            # set_task_status is always called from an async context.  Log and
-            # skip rather than crashing the caller.
-            logger.warning(
-                'park-stop trip: no running event loop; callback not scheduled'
-            )
+            callback(facts)
+        except Exception:
+            logger.exception('Park-stop trip callback raised; the status write stands')
 
     def _record_blocked_transition(self, task_id: str) -> None:
         """Record a successful blocked transition in the rolling deque.
@@ -2410,7 +2354,8 @@ class Scheduler:
         ``park_stop_parked_window_hours * 3600`` seconds from the left of
         the deque.  O(k) where k is the number of expired entries (typically
         tiny).  The companion ``_blocked_task_ids_in_window`` set is kept in
-        sync so de-dup checks remain O(1).
+        sync so de-dup checks remain O(1).  Re-arms the park-stop trip once
+        eviction has removed the last transition it counted.
         """
         now = self._park_stop_clock()
         cutoff = now - self.config.park_stop_parked_window_hours * 3600
@@ -2420,6 +2365,12 @@ class Scheduler:
         while self._blocked_transitions and self._blocked_transitions[0][1] <= cutoff:
             evicted_id, _ = self._blocked_transitions.popleft()
             self._blocked_task_ids_in_window.discard(evicted_id)
+
+        evidence_ts = self._park_stop_trip_evidence_ts
+        if evidence_ts is not None and not (
+            self._blocked_transitions and self._blocked_transitions[0][1] <= evidence_ts
+        ):
+            self._park_stop_trip_evidence_ts = None
 
         # De-dup: if this task is already counted in the window, skip.
         if task_id in self._blocked_task_ids_in_window:
@@ -8209,7 +8160,7 @@ class Scheduler:
         the scope admits (the harness passes MAIN_HEALTH_FIX when only the
         reserved run slot is free).
 
-        Returns ``None`` immediately when the scheduler is paused (park-stop).
+        Returns ``None`` immediately when the scheduler is paused.
         The only work while paused is the priority lookup's pin re-read, at
         most once a minute, into a map of its own (not the tick's override
         snapshot); everything else resumes on the first unpaused tick.

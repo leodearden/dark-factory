@@ -82,7 +82,15 @@ class TestPolicyTable:
                 live_recovery=LiveRecovery.NOT_APPLICABLE,
                 bound=Bound.NOT_APPLICABLE,
             ),
-            _policy(PauseClass.PARK_STOP, Retestability.NO),
+            _policy(
+                PauseClass.PARK_STOP,
+                Retestability.NO,
+                may_halt=False,
+                persisted=False,
+                rehydration=Rehydration.NOT_APPLICABLE,
+                live_recovery=LiveRecovery.NOT_APPLICABLE,
+                bound=Bound.NOT_APPLICABLE,
+            ),
             _policy(PauseClass.COST_CEILING, Retestability.YES),
             _policy(
                 PauseClass.NO_LANDINGS,
@@ -105,10 +113,7 @@ class TestPolicyTable:
             if policy_for(c).may_halt
             and policy_for(c).predicate_retestable is Retestability.NO
         }
-        assert blind_halters == {
-            PauseClass.PARK_STOP,
-            PauseClass.WATCHER_GUARD,
-        }
+        assert blind_halters == {PauseClass.WATCHER_GUARD}
 
 
 class TestRequireMayHalt:
@@ -128,6 +133,11 @@ class TestRequireMayHalt:
         """PRD §6 invariant 1 at the table: the EWA escalates and never halts (task 4687)."""
         with pytest.raises(HaltNotPermittedError, match='ewa_rate'):
             policy_for(PauseClass.EWA_RATE).require_may_halt()
+
+    def test_park_stop_may_not_halt(self):
+        """PRD §6 invariant 1 at the table: the park-stop escalates and never halts (task 4688)."""
+        with pytest.raises(HaltNotPermittedError, match='park_stop'):
+            policy_for(PauseClass.PARK_STOP).require_may_halt()
 
 
 class TestStoredPauseClass:

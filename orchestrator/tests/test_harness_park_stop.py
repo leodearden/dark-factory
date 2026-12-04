@@ -9,7 +9,6 @@ import asyncio
 import dataclasses
 import json
 import logging
-import re
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -95,7 +94,7 @@ class TestHarnessPauseScheduler:
         """Every pause class records the EWA — it is evidence, not a trip flag.
 
         The restore-time decision keys on the pause class, never on the
-        presence of a value.  So a park-stop pause records the EWA too: it is forensic context for the
+        presence of a value.  So a watcher-guard pause records the EWA too: it is forensic context for the
         operator reading the row, and recording it uniformly is what makes the
         evidence-vs-halt split structural to pause_scheduler rather than
         EWA-specific.
@@ -103,7 +102,7 @@ class TestHarnessPauseScheduler:
         harness, mock_run_store, _ = _make_harness_with_mocks(tmp_path)
         harness._ewa_value = 4.2
 
-        await harness.pause_scheduler('park-stop: 5 blocked', PauseClass.PARK_STOP)
+        await harness.pause_scheduler('watcher_crashloop: 5 restarts', PauseClass.WATCHER_GUARD)
 
         mock_run_store.save_scheduler_pause.assert_called_once()
         recorded = mock_run_store.save_scheduler_pause.call_args.kwargs.get('ewa_value')
@@ -169,15 +168,16 @@ class TestHarnessPauseScheduler:
         assert len(rows) == 1, f'Expected 1 scheduler_resumed event; got {len(rows)}'
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize('refused', [PauseClass.EWA_RATE, PauseClass.PARK_STOP])
     async def test_a_refused_halt_is_not_held_persisted_announced_or_escalated(
-        self, tmp_path: Path,
+        self, tmp_path: Path, refused: PauseClass,
     ) -> None:
         harness, mock_run_store, event_store = _make_harness_with_mocks(tmp_path)
         queue = EscalationQueue(tmp_path / 'esc')
         harness._escalation_queue = queue
 
         with pytest.raises(HaltNotPermittedError):
-            await harness.pause_scheduler('digest halt', PauseClass.EWA_RATE)
+            await harness.pause_scheduler('automatic halt', refused)
 
         assert harness.scheduler.is_paused is False
         mock_run_store.save_scheduler_pause.assert_not_called()
@@ -199,40 +199,6 @@ class TestHarnessPauseScheduler:
         await harness.resume_scheduler()
 
         assert harness._ewa_value == pytest.approx(73.59)
-
-class TestHarnessSchedulerParkStopWiring:
-    """Tests that Harness wires on_park_stop_trip → Harness.pause_scheduler via
-    the constructor-injected SchedulerCallbacks bundle (task 2235)."""
-
-    @pytest.mark.asyncio
-    async def test_harness_wires_scheduler_park_stop_callback(self, tmp_path: Path) -> None:
-        """After Harness construction, scheduler._callbacks.on_park_stop_trip must be set.
-
-        Calling the callback directly with a reason string must cause the
-        scheduler to become paused with that reason — proving that the callback
-        delegates to Harness.pause_scheduler and therefore to scheduler.pause().
-        """
-        config = OrchestratorConfig(project_root=tmp_path)
-        harness = Harness(config)
-
-        assert harness.scheduler._callbacks.on_park_stop_trip is not None, (
-            'Harness must wire on_park_stop_trip into the SchedulerCallbacks '
-            'bundle at Scheduler construction time'
-        )
-
-        # Call the callback directly (simulating a trip event fired by the scheduler).
-        await harness.scheduler._callbacks.on_park_stop_trip(
-            'integration-reason', PauseClass.PARK_STOP,
-        )
-
-        assert harness.scheduler.is_paused is True, (
-            'Scheduler must be paused after the trip callback is invoked'
-        )
-        assert harness.scheduler.pause_reason == 'integration-reason', (
-            f'Expected pause_reason "integration-reason"; got {harness.scheduler.pause_reason!r}'
-        )
-        assert harness.scheduler.pause_class is PauseClass.PARK_STOP
-
 
 class TestHarnessRestartPersistence:
     """Tests for restart-time rehydration of persisted scheduler pause state."""
@@ -304,40 +270,34 @@ class TestHarnessRestartPersistence:
         return cls._harness_over(tmp_path, seeder, threshold), seeder
 
     @pytest.mark.asyncio
-    async def test_park_stop_pause_is_reasserted_whatever_the_stored_ewa(
+    async def test_a_legacy_park_stop_hold_is_declined_and_cleared_on_restart(
         self, tmp_path: Path,
     ) -> None:
-        """A park-stop pause is restored blind even with a low stored EWA.
+        """A park_stop row written before the halt was retired is retired on restart.
 
-        Honours task 3328's 'Non-5xx park-stop pauses NEVER auto-resume': the
-        stored EWA is evidence, and no restart re-tests it (task 4687).
+        The real policy refuses a park-stop halt (task 4688), so the restore
+        declines the row and clears it instead of re-asserting it forever.
         """
         harness, seeder, _ = self._seed_and_load(
             tmp_path, reason='park-stop: 5 blocked', ewa_value=9.0,
-            pause_class=PauseClass.PARK_STOP, threshold=24.6,
+            pause_class=PauseClass.PARK_STOP,
         )
 
         await harness._load_persisted_scheduler_pause()
 
-        assert harness.scheduler.is_paused is True, (
-            'A park-stop halt must be restored blind regardless of the stored EWA'
-        )
-        assert harness.event_store is not None
+        assert harness.scheduler.is_paused is False
+        assert seeder.load_scheduler_pause('dark_factory') is None
+        assert harness._restored_pause_reason is None
+        assert harness.event_store is not None, 'The helper wires a real EventStore'
         [restored] = _query_events(harness.event_store, 'scheduler_pause_restored')
         payload = json.loads(restored['data'])
-        assert payload['reasserted'] is True
-        assert payload['disposition'] == 'class may halt — re-asserted'
-        assert seeder.load_scheduler_pause('dark_factory') is not None
-        assert harness._restored_pause_reason == 'park-stop: 5 blocked'
-        assert harness.scheduler.pause_class is PauseClass.PARK_STOP
-        assert harness._ewa_value == pytest.approx(0.0), (
-            'A non-ewa_rate row carries the EWA as forensic evidence only; it '
-            f'must never be seeded into live state. got {harness._ewa_value}'
-        )
+        assert payload['reasserted'] is False
+        assert payload['pause_class'] == 'park_stop'
+        assert 'may not halt' in payload['disposition']
 
     @pytest.mark.asyncio
     async def test_non_ewa_pause_does_not_seed_live_ewa_value(self, tmp_path: Path) -> None:
-        """A park-stop restore keeps the stored EWA as forensics, not live state.
+        """A watcher-guard restore keeps the stored EWA as forensics, not live state.
 
         The stored scalar is pause-time evidence for every class (task 4687);
         seeding it into ``_ewa_value`` would turn a restart into a head start
@@ -346,8 +306,8 @@ class TestHarnessRestartPersistence:
         event payload.
         """
         harness, _, _ = self._seed_and_load(
-            tmp_path, reason='park-stop: 5 blocked', ewa_value=22.0,
-            pause_class=PauseClass.PARK_STOP, threshold=24.6,
+            tmp_path, reason='watcher_crashloop: 5 restarts', ewa_value=22.0,
+            pause_class=PauseClass.WATCHER_GUARD, threshold=24.6,
         )
 
         await harness._load_persisted_scheduler_pause()
@@ -358,9 +318,9 @@ class TestHarnessRestartPersistence:
         )
         # The blind halt restore is unchanged for this pause class.
         assert harness.scheduler.is_paused is True, (
-            'A park-stop halt must still be restored blind'
+            'A watcher-guard halt must still be restored blind'
         )
-        assert harness._restored_pause_reason == 'park-stop: 5 blocked'
+        assert harness._restored_pause_reason == 'watcher_crashloop: 5 restarts'
         # ...and the forensics survive where the operator actually reads them.
         assert harness.event_store is not None, 'The helper wires a real EventStore'
         events = _query_events(harness.event_store, 'scheduler_pause_restored')
@@ -377,7 +337,7 @@ class TestHarnessRestartPersistence:
     async def test_resume_after_non_ewa_restore_leaves_ewa_at_zero(
         self, tmp_path: Path,
     ) -> None:
-        """The end-to-end carryover: a park-stop restore + resume leaves EWA at 0.
+        """The end-to-end carryover: a watcher-guard restore + resume leaves EWA at 0.
 
         ``resume_scheduler`` never touches ``_ewa_value`` (task 4687), so a
         value seeded from a stored row would survive an operator resume as a
@@ -385,8 +345,8 @@ class TestHarnessRestartPersistence:
         to never seed it.
         """
         harness, _, _ = self._seed_and_load(
-            tmp_path, reason='park-stop: 5 blocked', ewa_value=22.0,
-            pause_class=PauseClass.PARK_STOP, threshold=24.6,
+            tmp_path, reason='watcher_crashloop: 5 restarts', ewa_value=22.0,
+            pause_class=PauseClass.WATCHER_GUARD, threshold=24.6,
         )
 
         await harness._load_persisted_scheduler_pause()
@@ -410,8 +370,8 @@ class TestHarnessRestartPersistence:
         on every restart.
         """
         harness, seeder, _ = self._seed_and_load(
-            tmp_path, reason='park-stop: 5 blocked', ewa_value=None,
-            pause_class=PauseClass.PARK_STOP,
+            tmp_path, reason='watcher_crashloop: 5 restarts', ewa_value=None,
+            pause_class=PauseClass.WATCHER_GUARD,
         )
         harness.scheduler = Scheduler(
             harness.config, pause_policy_lookup=_refusing_every_halt,
@@ -430,7 +390,7 @@ class TestHarnessRestartPersistence:
         [event] = _query_events(harness.event_store, 'scheduler_pause_restored')
         payload = json.loads(event['data'])
         assert payload['reasserted'] is False
-        assert payload['pause_class'] == 'park_stop'
+        assert payload['pause_class'] == 'watcher_guard'
         assert 'may not halt' in payload['disposition']
 
     @pytest.mark.asyncio
@@ -447,10 +407,10 @@ class TestHarnessRestartPersistence:
         seeder = RunStore(db_path)
         seeder.save_scheduler_pause(
             project_id='dark_factory',
-            reason='pre-restart park-stop',
+            reason='pre-restart watcher guard',
             pause_at_iso='2026-05-13T22:00:00+00:00',
             set_by_run_id='prior-run-id',
-            pause_class=PauseClass.PARK_STOP,
+            pause_class=PauseClass.WATCHER_GUARD,
         )
 
         # Build a fresh Harness (without calling run()) and inject the real RunStore.
@@ -466,10 +426,10 @@ class TestHarnessRestartPersistence:
         assert harness.scheduler.is_paused is True, (
             'Scheduler must be paused after loading persisted pause state'
         )
-        assert harness.scheduler.pause_reason == 'pre-restart park-stop', (
-            f'Expected pause_reason "pre-restart park-stop"; got {harness.scheduler.pause_reason!r}'
+        assert harness.scheduler.pause_reason == 'pre-restart watcher guard', (
+            f'Expected pause_reason "pre-restart watcher guard"; got {harness.scheduler.pause_reason!r}'
         )
-        assert harness.scheduler.pause_class is PauseClass.PARK_STOP
+        assert harness.scheduler.pause_class is PauseClass.WATCHER_GUARD
 
         # Assert the persisted row was NOT re-written on restart: re-load from
         # disk and check every field still matches the seed values.  This is
@@ -478,12 +438,12 @@ class TestHarnessRestartPersistence:
         reloaded = RunStore(db_path).load_scheduler_pause('dark_factory')
         assert reloaded is not None, 'Seed row must still exist after load'
         assert reloaded == {
-            'reason': 'pre-restart park-stop',
+            'reason': 'pre-restart watcher guard',
             'pause_at': '2026-05-13T22:00:00+00:00',
             'set_by_run_id': 'prior-run-id',
             # Task 4559: the seed above omits ewa_value, so it reads back NULL.
             'ewa_value': None,
-            'pause_class': PauseClass.PARK_STOP,
+            'pause_class': PauseClass.WATCHER_GUARD,
             'hold_owner': None,
             'expires_at': None,
         }, (
@@ -508,10 +468,10 @@ class TestHarnessRestartPersistence:
         seeder = RunStore(db_path)
         seeder.save_scheduler_pause(
             project_id='dark_factory',
-            reason='pre-restart park-stop',
+            reason='pre-restart watcher guard',
             pause_at_iso='2026-05-13T22:00:00+00:00',
             set_by_run_id='prior-run-007',
-            pause_class=PauseClass.PARK_STOP,
+            pause_class=PauseClass.WATCHER_GUARD,
         )
 
         # Build a Harness with a real EventStore so we can query emitted events.
@@ -535,8 +495,8 @@ class TestHarnessRestartPersistence:
         )
         import json
         data = json.loads(rows[0]['data'])
-        assert data['reason'] == 'pre-restart park-stop', (
-            f'Expected reason "pre-restart park-stop"; got {data["reason"]!r}'
+        assert data['reason'] == 'pre-restart watcher guard', (
+            f'Expected reason "pre-restart watcher guard"; got {data["reason"]!r}'
         )
         assert data['pause_at'] == '2026-05-13T22:00:00+00:00', (
             f'Expected pause_at to match; got {data["pause_at"]!r}'
@@ -544,7 +504,7 @@ class TestHarnessRestartPersistence:
         assert data['restored_from_run_id'] == 'prior-run-007', (
             f'Expected restored_from_run_id "prior-run-007"; got {data["restored_from_run_id"]!r}'
         )
-        assert data['pause_class'] == 'park_stop'
+        assert data['pause_class'] == 'watcher_guard'
 
     @pytest.mark.asyncio
     async def test_legacy_null_class_row_reasserts_as_operator(self, tmp_path: Path) -> None:
@@ -596,104 +556,6 @@ class TestHarnessRestartPersistence:
         assert seeder.load_scheduler_pause('dark_factory') is not None
 
 
-class TestParkStopE2E:
-    """End-to-end integration tests for the park-stop trip → persist → restart lifecycle.
-
-    Mirrors the task description test plan verbatim:
-    "Mark 5 tasks blocked within 1h, assert scheduler.acquire_next() returns None,
-    pause_reason is set. Restart orchestrator, assert pause survives."
-    """
-
-    @pytest.mark.asyncio
-    async def test_park_stop_e2e_marks_blocked_pauses_and_survives_restart(
-        self, tmp_path: Path, monkeypatch
-    ) -> None:
-        """5 blocked transitions within 1h trip the scheduler; pause survives restart.
-
-        Step-by-step:
-        1. Harness1 — threshold=5, window=1h; mock mcp_call for set_task_status success.
-        2. Mark task-1..task-5 as blocked → trip fires via asyncio.ensure_future.
-        3. Yield the event loop so the trip callback executes.
-        4. Assert harness1.scheduler.is_paused is True and reason format matches.
-        5. Assert acquire_next() returns None.
-        6. Harness2 from same runs.db — simulates orchestrator restart.
-        7. Call _load_persisted_scheduler_pause() and assert pause is restored.
-        """
-        # Arrange: set up shared runs.db directory.
-        db_dir = tmp_path / 'data' / 'orchestrator'
-        db_dir.mkdir(parents=True)
-        db_path = db_dir / 'runs.db'
-
-        # Mock mcp_call so set_task_status returns a clean success response.
-        monkeypatch.setattr(
-            'orchestrator.scheduler.mcp_call',
-            AsyncMock(return_value={}),
-        )
-
-        # --- Harness1 ---
-        config1 = OrchestratorConfig(
-            project_root=tmp_path,
-            park_stop_parked_threshold=5,
-            park_stop_parked_window_hours=1.0,
-        )
-        harness1 = Harness(config1)
-        # Wire a real RunStore so persistence works.
-        run_store1 = RunStore(db_path)
-        harness1._run_store = run_store1
-        harness1._run_id = 'run-e2e-0001'
-        # on_park_stop_trip is already wired to harness1.pause_scheduler by __init__
-        # via the constructor-injected SchedulerCallbacks bundle (task 2235).
-        # This test drives acquire_next() directly (bypassing Harness.run()'s
-        # startup sweeps), so it must call finish_startup() itself.
-        harness1.scheduler.finish_startup()
-
-        # Act: mark 5 tasks blocked — trip fires on the 5th.
-        for i in range(1, 6):
-            await harness1.scheduler.set_task_status(f'task-{i}', 'blocked')
-
-        # Yield the event loop so the fire-and-forget asyncio.ensure_future task runs.
-        await asyncio.sleep(0)
-
-        # Assert harness1 is paused with a park-stop reason.
-        assert harness1.scheduler.is_paused is True, (
-            'Scheduler must be paused after 5 blocked transitions'
-        )
-        assert harness1.scheduler.pause_reason is not None
-        assert re.search(
-            r'park-stop.*5.*blocked.*1\.0h',
-            harness1.scheduler.pause_reason,
-        ), (
-            f'Expected park-stop reason format; got {harness1.scheduler.pause_reason!r}'
-        )
-
-        # Assert acquire_next() returns None when paused.
-        result = await harness1.scheduler.acquire_next()
-        assert result is None, (
-            f'acquire_next() must return None when scheduler is paused; got {result!r}'
-        )
-
-        # Capture the reason for comparison after restart.
-        persisted_reason = harness1.scheduler.pause_reason
-
-        # --- Harness2 (restart simulation) ---
-        config2 = OrchestratorConfig(project_root=tmp_path)
-        harness2 = Harness(config2)
-        run_store2 = RunStore(db_path)
-        harness2._run_store = run_store2
-        harness2._run_id = 'run-e2e-0002'
-
-        # Load persisted pause — simulates the call in Harness.run() startup.
-        await harness2._load_persisted_scheduler_pause()
-
-        assert harness2.scheduler.is_paused is True, (
-            'Scheduler pause must survive restart (persist → reload)'
-        )
-        assert harness2.scheduler.pause_reason == persisted_reason, (
-            f'Expected persisted reason {persisted_reason!r}; '
-            f'got {harness2.scheduler.pause_reason!r}'
-        )
-
-
 class TestSchedulerPauseEscalation:
     """A scheduler pause must file an L1 escalation so an AFK operator is notified.
 
@@ -711,8 +573,8 @@ class TestSchedulerPauseEscalation:
         harness._escalation_queue = queue
 
         await harness.pause_scheduler(
-            'park-stop: 15 tasks transitioned to blocked within 1.0h (threshold=15)',
-            PauseClass.PARK_STOP,
+            'watcher_crashloop: 5 restarts in 1h',
+            PauseClass.WATCHER_GUARD,
         )
 
         sentinel = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
@@ -760,10 +622,10 @@ class TestSchedulerPauseEscalation:
         seeder = RunStore(db_dir / 'runs.db')
         seeder.save_scheduler_pause(
             project_id='dark_factory',
-            reason='park-stop: 15 tasks transitioned to blocked within 1.0h (threshold=15)',
+            reason='watcher_crashloop: 5 restarts in 1h',
             pause_at_iso='2026-05-27T09:00:00+00:00',
             set_by_run_id='prior-run-xyz',
-            pause_class=PauseClass.PARK_STOP,
+            pause_class=PauseClass.WATCHER_GUARD,
         )
 
         harness, _, _ = _make_harness_with_mocks(tmp_path)
@@ -790,10 +652,10 @@ class TestSchedulerPauseEscalation:
         seeder = RunStore(db_dir / 'runs.db')
         seeder.save_scheduler_pause(
             project_id='dark_factory',
-            reason='park-stop: prior',
+            reason='watcher_crashloop: prior',
             pause_at_iso='2026-05-27T09:00:00+00:00',
             set_by_run_id='prior-run-xyz',
-            pause_class=PauseClass.PARK_STOP,
+            pause_class=PauseClass.WATCHER_GUARD,
         )
 
         harness, _, _ = _make_harness_with_mocks(tmp_path)
@@ -823,6 +685,68 @@ class TestSchedulerPauseEscalation:
         assert sentinel[0].id == pre.id, (
             'The surviving pre-seeded L1 must remain the single open escalation'
         )
+
+    @staticmethod
+    def _restart_over_a_park_stop_hold(
+        tmp_path: Path,
+    ) -> tuple[Harness, EscalationQueue, Escalation]:
+        """A legacy park_stop row plus the prior run's still-open pause L1."""
+        db_dir = tmp_path / 'data' / 'orchestrator'
+        db_dir.mkdir(parents=True)
+        seeder = RunStore(db_dir / 'runs.db')
+        seeder.save_scheduler_pause(
+            project_id='dark_factory',
+            reason='park-stop: 15 blocked',
+            pause_at_iso='2026-05-27T09:00:00+00:00',
+            set_by_run_id='prior-run-xyz',
+            pause_class=PauseClass.PARK_STOP,
+        )
+        harness, _, _ = _make_harness_with_mocks(tmp_path)
+        harness._run_store = seeder
+        queue = EscalationQueue(tmp_path / 'esc')
+        harness._escalation_queue = queue
+        stale = Escalation(
+            id=queue.make_id('__scheduler__'),
+            task_id='__scheduler__',
+            agent_role='orchestrator-scheduler',
+            severity='blocking',
+            category='scheduler_paused',
+            summary='Scheduler paused — dispatch halted: park-stop: 15 blocked',
+            level=1,
+        )
+        queue.submit(stale)
+        return harness, queue, stale
+
+    @pytest.mark.asyncio
+    async def test_a_declined_hold_dismisses_its_stale_l1(self, tmp_path: Path) -> None:
+        """Dismissed, not resolved, so nothing resumes; the next real halt is then announced."""
+        harness, queue, stale = self._restart_over_a_park_stop_hold(tmp_path)
+
+        await harness._load_persisted_scheduler_pause()
+        harness._file_restored_pause_escalation()
+
+        record = queue.get(stale.id)
+        assert record is not None
+        assert record.status == 'dismissed'
+        assert harness.scheduler.is_paused is False
+
+        await harness.pause_scheduler('watcher_crashloop: t', PauseClass.WATCHER_GUARD)
+
+        [announced] = [e for e in queue.get_pending() if e.task_id == '__scheduler__']
+        assert announced.id != stale.id
+
+    @pytest.mark.asyncio
+    async def test_a_declined_hold_keeps_the_l1_once_a_halt_is_held_again(
+        self, tmp_path: Path,
+    ) -> None:
+        """A halt taken before the queue came up deduped against that L1, so it stays."""
+        harness, queue, stale = self._restart_over_a_park_stop_hold(tmp_path)
+
+        await harness._load_persisted_scheduler_pause()
+        harness.scheduler.pause('watcher_crashloop: t', PauseClass.WATCHER_GUARD)
+        harness._file_restored_pause_escalation()
+
+        assert [e.id for e in queue.get_pending() if e.task_id == '__scheduler__'] == [stale.id]
 
 
 class TestHarnessIdleWhilePaused:

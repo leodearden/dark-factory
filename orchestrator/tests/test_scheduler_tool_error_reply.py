@@ -11,13 +11,12 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 
 import pytest
 from _orch_helpers import HermeticMcpSession
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import (
     DoneGateRejection,
     Scheduler,
@@ -109,10 +108,12 @@ def _scheduler(
     tmp_path: Path,
     session: _ScriptedReplySession,
     *,
-    on_park_stop_trip: AsyncMock | None = None,
+    on_park_stop_trip: MagicMock | None = None,
 ) -> Scheduler:
     return Scheduler(
-        OrchestratorConfig(project_root=tmp_path, park_stop_parked_threshold=1),
+        OrchestratorConfig(
+            project_root=tmp_path, park_stop_enabled=True, park_stop_parked_threshold=1,
+        ),
         mcp_session=session,
         callbacks=SchedulerCallbacks(on_park_stop_trip=on_park_stop_trip),
     )
@@ -212,7 +213,7 @@ async def test_is_error_blocked_write_raises_and_is_not_counted_as_parked(
     session = _ScriptedReplySession(
         {'set_task_status': [_is_error_text(VALIDATION_ERROR_TEXT)]},
     )
-    on_trip = AsyncMock()
+    on_trip = MagicMock()
     scheduler = _scheduler(tmp_path, session, on_park_stop_trip=on_trip)
 
     with pytest.raises(SetTaskStatusRejected) as excinfo:
@@ -231,7 +232,7 @@ async def test_json_rpc_error_blocked_write_raises_and_is_not_counted_as_parked(
     tmp_path: Path,
 ) -> None:
     session = _ScriptedReplySession({'set_task_status': [JSONRPC_ERROR_BODY]})
-    on_trip = AsyncMock()
+    on_trip = MagicMock()
     scheduler = _scheduler(tmp_path, session, on_park_stop_trip=on_trip)
 
     with pytest.raises(SetTaskStatusRejected) as excinfo:
@@ -245,17 +246,21 @@ async def test_json_rpc_error_blocked_write_raises_and_is_not_counted_as_parked(
 
 
 @pytest.mark.asyncio
-async def test_landed_blocked_write_is_counted_and_trips_park_stop(tmp_path: Path) -> None:
+async def test_landed_blocked_write_is_counted_and_reports_park_stop(tmp_path: Path) -> None:
     session = _ScriptedReplySession(
         {'set_task_status': [_clean({'id': '42', 'status': 'blocked'})]},
     )
-    scheduler = _scheduler(tmp_path, session, on_park_stop_trip=AsyncMock())
+    on_trip = MagicMock()
+    scheduler = _scheduler(tmp_path, session, on_park_stop_trip=on_trip)
 
     await scheduler.set_task_status('42', 'blocked')
 
     assert scheduler.parked_window_churn_count == 1
-    assert scheduler.is_paused is True
-    assert scheduler.pause_class is PauseClass.PARK_STOP
+    on_trip.assert_called_once_with(
+        {'blocked_in_window': 1, 'window_secs': 3600.0, 'threshold': 1},
+    )
+    assert scheduler.is_paused is False
+    assert scheduler.pause_class is None
 
 
 @pytest.mark.asyncio

@@ -81,6 +81,7 @@ class EscalationCategory(StrEnum):
     MILESTONE_GATE = 'milestone_gate'
     MISSING_PREMISE = 'missing_premise'
     OUT_OF_SCOPE = 'out_of_scope'
+    PARK_STOP_EXCEEDED = 'park_stop_exceeded'
     PLANNING_STALLED = 'planning_stalled'
     PLAN_DELIVERY_UNMEASURED = 'plan_delivery_unmeasured'
     PLAN_ROUTE_CAPPED = 'plan_route_capped'

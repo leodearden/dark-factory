@@ -33,6 +33,7 @@ from escalation.models import (
     DeliveredCheckOwner,
     Escalation,
     EwaRateTripFacts,
+    ParkStopTripFacts,
     cascade_parent_id,
 )
 from escalation.pins import classify_pins
@@ -211,6 +212,7 @@ from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
 from orchestrator.overrides import OverrideStore
 from orchestrator.park_eviction_requests import ParkEvictionRequestStore
+from orchestrator.park_stop_trip import PARK_STOP_TRIP_SPEC, park_stop_escalation
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
@@ -1780,10 +1782,11 @@ class Harness:
         # Harness↔Scheduler hooks are wired in ONE SchedulerCallbacks(...) at
         # construction time — no post-construction install window where the
         # Scheduler exists but a subset of its callbacks are still unset.
-        #   - on_park_stop_trip: Scheduler trips → Harness.pause_scheduler, the
-        #     full pause bundle (persistence + event + log).  The cost-ceiling
-        #     sibling (task 1323) calls pause_scheduler() directly; the EWA
-        #     digest (task 1327) escalates and never pauses (task 4687).
+        #   - on_park_stop_trip: Scheduler trips → Harness._escalate_park_stop_trip,
+        #     which files a park_stop_exceeded escalation and never pauses
+        #     (task 4688).  The cost-ceiling sibling (task 1323) calls
+        #     pause_scheduler() directly; the EWA digest (task 1327) escalates
+        #     and never pauses (task 4687).
         #   - on_external_dep_block: an external dep is cancelled or persistently
         #     unresolvable → Harness._block_and_escalate_external_dep (needs the
         #     harness's EscalationQueue and set_task_status).
@@ -1816,7 +1819,7 @@ class Harness:
         self.scheduler = Scheduler(
             config,
             callbacks=SchedulerCallbacks(
-                on_park_stop_trip=self.pause_scheduler,
+                on_park_stop_trip=self._escalate_park_stop_trip,
                 on_external_dep_block=self._block_and_escalate_external_dep,
                 on_delivered_check_block=self._block_and_escalate_delivered_check,
                 on_starvation_warn=self._file_starvation_info,
@@ -1926,6 +1929,8 @@ class Harness:
             streak_sentinel=self._EWA_RATE_STREAK_SENTINEL,
             category=self._EWA_RATE_CATEGORY,
         ))
+        # The park-stop trip's open-L1 dedup and streak cap (task 4688).
+        self._park_stop_trip_gate = TripEscalationGate(PARK_STOP_TRIP_SPEC)
         # In-memory hint gating the orphan-reaper's per-tick resolve scan
         # (task 2099 review-fix, efficiency). MUST default True ("maybe
         # pending") rather than False ("never filed") — a fresh process
@@ -2100,6 +2105,9 @@ class Harness:
         # Reason captured by _load_persisted_scheduler_pause() at run() startup,
         # filed as a (deduped) L1 escalation once the escalation queue exists.
         self._restored_pause_reason: str | None = None
+        # Class of a persisted hold that startup declined, whose prior run's
+        # pause L1 is dismissed once the escalation queue exists.
+        self._declined_pause_class: PauseClass | None = None
 
         # Digest + EWA trip counters (task 1327 AFK hardening).
         # Delegated to _init_digest_state() so test helpers can call the same
@@ -8722,9 +8730,10 @@ class Harness:
     def _file_scheduler_pause_escalation(self, reason: str) -> None:
         """File an L1 escalation when scheduler dispatch is paused.
 
-        Covers every pause path — park-stop, cost-ceiling (1323),
-        watcher-crashloop — because all route through
-        ``pause_scheduler``.  Deduped by ``has_open_l1`` so a restored pause
+        Covers every automatic halt — cost-ceiling (1323), watcher-crashloop —
+        because all route through ``pause_scheduler``.  The park-stop and EWA
+        trips never halt and file their own records through
+        ``_file_trip_escalation``.  Deduped by ``has_open_l1`` so a restored pause
         re-filing (or a second sibling trip) does not stack duplicate L1s: the
         operator sees exactly one open scheduler-pause escalation at a time.
 
@@ -8762,31 +8771,62 @@ class Harness:
         except Exception:
             logger.warning('Failed to file scheduler-pause escalation', exc_info=True)
 
-    def _escalate_ewa_rate_trip(self, facts: EwaRateTripFacts) -> None:
-        """File the EWA trip's level-1 record, or nothing when the gate suppresses it.
+    def _file_trip_escalation(
+        self,
+        gate: TripEscalationGate,
+        *,
+        label: str,
+        streak_threshold: int,
+        window_seconds: float,
+        build: Callable[[EscalationQueue, TripVerdict, str], Escalation],
+    ) -> None:
+        """File a non-halting trip's level-1 record, or nothing when *gate* suppresses it.
 
         Synchronous, with no await, so the gate's check and the submit are
-        atomic on the loop.  Best-effort like every digest consumer.
+        atomic on the loop.  Best-effort: a reporting failure is logged.
         """
         queue = self._escalation_queue
         if queue is None:
             return
         try:
-            verdict = self._ewa_rate_trip_gate.judge(
-                queue,
-                streak_threshold=self.config.digest_ewa_streak_threshold,
-                window_seconds=self.config.digest_ewa_streak_window_secs,
+            verdict = gate.judge(
+                queue, streak_threshold=streak_threshold, window_seconds=window_seconds,
             )
             task_id = verdict.task_id
             if task_id is None:
                 return
-            esc_id = queue.submit(self._ewa_rate_escalation(queue, verdict, task_id, facts))
+            esc_id = queue.submit(build(queue, verdict, task_id))
             logger.warning(
-                'Filed EWA rate %s escalation %s; dispatch continues',
-                verdict.filing, esc_id,
+                'Filed %s %s escalation %s; dispatch continues',
+                label, verdict.filing, esc_id,
             )
         except Exception:
-            logger.warning('Failed to file the EWA rate escalation', exc_info=True)
+            logger.warning('Failed to file the %s escalation', label, exc_info=True)
+
+    def _escalate_ewa_rate_trip(self, facts: EwaRateTripFacts) -> None:
+        self._file_trip_escalation(
+            self._ewa_rate_trip_gate,
+            label='EWA rate',
+            streak_threshold=self.config.digest_ewa_streak_threshold,
+            window_seconds=self.config.digest_ewa_streak_window_secs,
+            build=lambda queue, verdict, task_id: self._ewa_rate_escalation(
+                queue, verdict, task_id, facts,
+            ),
+        )
+
+    def _escalate_park_stop_trip(self, facts: ParkStopTripFacts) -> None:
+        self._file_trip_escalation(
+            self._park_stop_trip_gate,
+            label='park-stop',
+            streak_threshold=self.config.park_stop_streak_threshold,
+            window_seconds=self.config.park_stop_streak_window_secs,
+            build=lambda queue, verdict, task_id: park_stop_escalation(
+                escalation_id=queue.make_id(task_id),
+                verdict=verdict,
+                facts=facts,
+                filing_claimant_run_id=self._filing_claimant_run_id,
+            ),
+        )
 
     def _ewa_rate_escalation(
         self,
@@ -10233,13 +10273,59 @@ class Harness:
         exists, so it only captures ``_restored_pause_reason``; this helper is
         called once the queue is up.  ``has_open_l1`` makes it a no-op when the
         prior run's L1 survived the restart, so the operator sees a single
-        persistent L1 across the Restart=on-failure loop.
+        persistent L1 across the Restart=on-failure loop.  A hold startup
+        declined instead has its prior run's L1 dismissed
+        (``_dismiss_declined_pause_escalations``).
         """
+        if self._declined_pause_class is not None:
+            self._dismiss_declined_pause_escalations(self._declined_pause_class)
+            return
         if self._restored_pause_reason is None:
             return
         self._file_scheduler_pause_escalation(
             f'(restored from prior run) {self._restored_pause_reason}'
         )
+
+    def _dismiss_declined_pause_escalations(self, declined: PauseClass) -> None:
+        """Dismiss the pause L1 a declined hold left announcing a halt that is not held.
+
+        Left open, it would swallow the next real halt's L1 through the
+        uncategorised ``has_open_l1`` dedup, and resolving it would resume
+        that unrelated halt.  Dismissing resumes nothing.  When a halt is held
+        again by now, its filing already deduped against this L1, so the L1
+        stays.  Best-effort, like every other pause filing.
+        """
+        queue = self._escalation_queue
+        if queue is None or self.scheduler.is_paused:
+            return
+        try:
+            stale = [
+                esc
+                for esc in queue.get_by_task(
+                    self._SCHEDULER_PAUSE_SENTINEL, status='pending', level=1,
+                )
+                if esc.category == self._SCHEDULER_PAUSE_CATEGORY
+            ]
+            for esc in stale:
+                queue.resolve(
+                    esc.id,
+                    f'dismissed on restart: the {declined} hold this announced was '
+                    'declined because its class may no longer halt '
+                    '(plans/scheduler-pause-halt-retirement-prd.md §6 invariant 1); '
+                    'dispatch is not paused',
+                    dismiss=True,
+                    resolved_by='orchestrator-scheduler',
+                    resolution_class='benign',
+                )
+                logger.info(
+                    'Dismissed scheduler-pause escalation %s: its %s hold was declined',
+                    esc.id, declined,
+                )
+        except Exception:
+            logger.warning(
+                'Failed to dismiss the declined hold\'s scheduler-pause escalation',
+                exc_info=True,
+            )
 
     async def _file_dirty_tree_escalation(self, force_dirty_start: bool) -> None:
         """File (or refresh) the born-at-L2 escalation for a dirty project_root at startup.
@@ -19216,7 +19302,7 @@ class Harness:
         return report
 
     # ------------------------------------------------------------------ #
-    # Scheduler park-and-stop pause (task 1322)                           #
+    # Scheduler pause (task 1322)                                         #
     # ------------------------------------------------------------------ #
 
     async def pause_scheduler(
@@ -19240,26 +19326,13 @@ class Harness:
         6. Flushes scheduler_state.json (``_flush_scheduler_snapshot``) last,
            after the runs.db row, so steps 1-5 run without yielding.
 
-        ``file_escalation`` defaults True for every automatic trip (park-stop,
-        cost-ceiling, watcher) so an AFK operator is notified.  A *deliberate*
+        ``file_escalation`` defaults True for every automatic trip
+        (cost-ceiling, watcher) so an AFK operator is notified.  A *deliberate*
         operator halt (``force_halt_scheduler``) passes False: notifying the
         operator of their own action is noise, and worse — the auto-watcher /
         unblock-low-risk skill could resolve that L1 and silently undo the halt.
 
-        Called directly by sibling tasks (cost-ceiling 1323) and also wired as
-        the callback for Scheduler's park-stop trip detector.
-
-        Race note: when this is invoked as the park-stop trip callback, the
-        scheduler's synchronous latch has already set ``is_paused=True`` with
-        the trip reason, so a different external caller racing in between the
-        latch and this callback executing would briefly see is_paused=True
-        with the trip reason but no disk row yet.  After this callback runs,
-        disk and memory both reflect the trip reason — first-wins on memory,
-        last-write-wins on disk for the same reason value.  Sequential
-        external callers after a trip see no-op idempotent in-memory plus a
-        disk overwrite with the new reason; this divergence between memory
-        and disk for the in-flight pause is accepted as the cost of keeping
-        the trip's status write off the synchronous critical path.
+        Called directly by sibling tasks (cost-ceiling 1323).
         """
         policy = policy_for(pause_class)
         self.scheduler.pause(reason, pause_class)
@@ -19285,11 +19358,8 @@ class Harness:
             )
 
         # File an L1 so an AFK operator is actually notified (a WARNING log +
-        # timeline event are invisible otherwise).  Covers park-stop and the
-        # sibling cost-ceiling / watcher halts — all route through here.
-        # Deduped via has_open_l1.  Note: the park-stop latch (scheduler.py)
-        # sets is_paused=True *before* this callback runs, so a was-paused
-        # transition check would never fire — dedup must be queue-state based.
+        # timeline event are invisible otherwise).  Covers the cost-ceiling /
+        # watcher halts — all route through here.  Deduped via has_open_l1.
         # Skipped for a deliberate operator halt (force_halt_scheduler) — see
         # the file_escalation docstring above.
         if file_escalation:
@@ -19353,10 +19423,12 @@ class Harness:
         blocks startup.
 
         Each class's policy decides through ``_reassert_restored_pause``: a
-        class that may no longer halt, such as a legacy ewa_rate row, is
-        declined and its row cleared, and a NULL or unrecognised stored class
-        reads as operator and re-asserts (PRD open question 3).  The stored
-        ``ewa_value`` is evidence only, reported on the event, never seeded.
+        class that may no longer halt, such as a legacy ewa_rate or park_stop
+        row, is declined and its row cleared (its prior run's L1 is dismissed
+        once the queue exists, ``_file_restored_pause_escalation``), and a NULL
+        or unrecognised stored class reads as operator and re-asserts (PRD open
+        question 3).  The stored ``ewa_value`` is evidence only, reported on the
+        event, never seeded.
         """
         if not self._run_store:
             return
@@ -19393,6 +19465,7 @@ class Harness:
                 else:
                     # Do NOT set _restored_pause_reason — no L1 may be filed for
                     # a halt that is not being re-asserted.
+                    self._declined_pause_class = pause_class
                     try:
                         self._run_store.clear_scheduler_pause(
                             self.config.fused_memory.project_id,

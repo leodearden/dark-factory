@@ -75,7 +75,7 @@ class TestForceResumeScheduler:
     @pytest.mark.asyncio
     async def test_resume_when_paused_reports_and_clears(self, tmp_path: Path) -> None:
         harness, mock_run_store = _make_harness(tmp_path)
-        await harness.pause_scheduler('park-stop: test burst', PauseClass.PARK_STOP)
+        await harness.pause_scheduler('watcher_crashloop: test burst', PauseClass.WATCHER_GUARD)
 
         result = await harness.force_resume_scheduler('collision burst cleared')
 
@@ -83,8 +83,8 @@ class TestForceResumeScheduler:
         assert result == {
             'resumed': True,
             'was_paused': True,
-            'prior_reason': 'park-stop: test burst',
-            'prior_pause_class': 'park_stop',
+            'prior_reason': 'watcher_crashloop: test burst',
+            'prior_pause_class': 'watcher_guard',
             'reason': 'collision burst cleared',
         }
         # Persisted pause cleared so a restart won't resurrect it.
@@ -113,7 +113,7 @@ class TestAutoResumeOnEscalationResolve:
     @pytest.mark.asyncio
     async def test_resolve_sentinel_resumes_in_loop(self, tmp_path: Path) -> None:
         harness, _ = _make_harness(tmp_path)
-        await harness.pause_scheduler('park-stop: collision burst', PauseClass.PARK_STOP)
+        await harness.pause_scheduler('watcher_crashloop: collision burst', PauseClass.WATCHER_GUARD)
 
         # Called on the loop thread (like the watcher supervisor) → create_task.
         harness._on_escalation_resolved(_sentinel_esc())
@@ -139,7 +139,7 @@ class TestAutoResumeOnEscalationResolve:
     async def test_dismissed_sentinel_does_not_resume(self, tmp_path: Path) -> None:
         """Dismissing (not resolving) the pause L1 means abandon — stay paused."""
         harness, _ = _make_harness(tmp_path)
-        await harness.pause_scheduler('park-stop: abandoned', PauseClass.PARK_STOP)
+        await harness.pause_scheduler('watcher_crashloop: abandoned', PauseClass.WATCHER_GUARD)
 
         harness._on_escalation_resolved(_sentinel_esc(status='dismissed'))
         await asyncio.gather(*list(harness._background_tasks))
@@ -161,7 +161,7 @@ class TestAutoResumeOnEscalationResolve:
         harness, _ = _make_harness(tmp_path)
         # run() normally captures this; set it directly since we don't start run().
         harness._loop = asyncio.get_running_loop()
-        await harness.pause_scheduler('park-stop: off-loop burst', PauseClass.PARK_STOP)
+        await harness.pause_scheduler('watcher_crashloop: off-loop burst', PauseClass.WATCHER_GUARD)
 
         # Run the callback on a worker thread — no event loop in that thread.
         await asyncio.to_thread(harness._on_escalation_resolved, _sentinel_esc())

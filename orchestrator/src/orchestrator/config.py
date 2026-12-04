@@ -5675,13 +5675,13 @@ class OrchestratorConfig(BaseSettings):
     # blocked->pending flip safety net.
     stranded_blocked_redispatch_enabled: bool = Field(default=True)
 
-    # Scheduler park-and-stop (AFK hardening, task 1322).
-    # When park_stop_parked_threshold tasks transition to 'blocked' within
-    # park_stop_parked_window_hours, the scheduler is paused automatically.
-    # Pause persists across orchestrator restart via the scheduler_state table
-    # in runs.db.  Resume is human-driven (Harness.resume_scheduler()).
-    # Sibling tasks 1323 (cost ceiling) and 1327 (EWA digest) call
-    # Harness.pause_scheduler(reason) directly to use the same mechanism.
+    # Scheduler park-and-stop trip (AFK hardening, task 1322).
+    # When park_stop_parked_threshold distinct tasks transition to 'blocked'
+    # within park_stop_parked_window_hours, the trip files one level-1
+    # park_stop_exceeded escalation on __park_stop__ (facts on
+    # Escalation.park_stop_trip), deduped while it stays open, with a streak
+    # record on __park_stop_streak__.  It NEVER pauses dispatch
+    # (plans/scheduler-pause-halt-retirement-prd.md decision 3, task 4688).
     park_stop_enabled: bool = Field(
         default=True,
         description=(
@@ -5695,7 +5695,7 @@ class OrchestratorConfig(BaseSettings):
         ge=1,
         description=(
             'Number of tasks transitioned to blocked within '
-            'park_stop_parked_window_hours to trip the scheduler park-stop pause.'
+            'park_stop_parked_window_hours to file a park_stop_exceeded escalation.'
         ),
     )
     park_stop_parked_window_hours: float = Field(
@@ -5703,6 +5703,28 @@ class OrchestratorConfig(BaseSettings):
         gt=0,
         description=(
             'Rolling-window length (hours) for the park-stop parked-count threshold.'
+        ),
+    )
+    park_stop_streak_threshold: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            'How many park-stop trips the open-L1 dedup on __park_stop__ may '
+            'suppress inside park_stop_streak_window_secs before one distinct '
+            'park_stop_exceeded streak record files on __park_stop_streak__. '
+            'The cap bounds ALARM VOLUME and gates no halt. The default is '
+            'held, not derived: it mirrors digest_ewa_streak_threshold. '
+            'Task 4688.'
+        ),
+    )
+    park_stop_streak_window_secs: float = Field(
+        default=86400.0,
+        gt=0.0,
+        description=(
+            'The window over which park_stop_streak_threshold counts '
+            'suppressed park-stop trips. The cap bounds ALARM VOLUME and gates '
+            'no halt. The default is held, not derived: it mirrors '
+            'digest_ewa_streak_window_secs. Task 4688.'
         ),
     )
 
