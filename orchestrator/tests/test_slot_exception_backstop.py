@@ -63,8 +63,10 @@ async def _slot(harness: Harness, task_id: str) -> TaskReport | None:
 
 
 def _blocked_writes(harness: Harness, task_id: str) -> list:
+    status_writes = harness.scheduler.set_task_status
+    assert isinstance(status_writes, AsyncMock)
     return [
-        call for call in harness.scheduler.set_task_status.await_args_list
+        call for call in status_writes.await_args_list
         if call.args[:2] == (task_id, 'blocked')
     ]
 
