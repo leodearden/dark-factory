@@ -60,6 +60,12 @@ class LandedRow:
     same ``task_id`` replaces the LandedOutbox entry wholesale (WA-2) rather
     than mutating a field in place.
 
+    ``task_id`` is an opaque string key: the ``task_id`` the merge request
+    was submitted under. An orchestrated task's is its tasks.db id in
+    decimal, but ``merge_request`` accepts any label, so the journal also
+    holds synthetic and freeform keys such as ``main-sweep-<sha12>`` and
+    ``hotfix-e2e-metaroot``. Compare it as a string; never ``int()`` it.
+
     ``request_id`` and ``attribution`` say which request landed and how its
     landing counts, so startup recovery can finalize a landing cut off before
     its request resolved (task 7810). A row journaled before they existed
