@@ -345,3 +345,25 @@ def test_unreadable_timings_tables_are_counted_skips_beside_the_junits(tmp_path:
     assert [(run.runner, run.infix) for run in corpus.runs] == [('laptop', 'shared'), (None, 'shared')]
     assert {skip.path: bool(skip.reason) for skip in corpus.skipped} == {not_json: True, refused: True}
     assert len(corpus.runs) + len(corpus.skipped) == 4
+
+
+def test_an_invalid_floor_raises_rather_than_skipping_every_junit(tmp_path: Path) -> None:
+    _write_junit(tmp_path / '8000' / 'attempt-1.shared.junit-20261121T223337Z.xml.gz', _testcase('tests.test_a', 'test_slow', 5.0))
+
+    with pytest.raises(ValueError, match='floor_secs'):
+        _read(tmp_path, min_seconds=-1.0)
+
+
+def test_a_row_source_named_outside_the_grammar_is_a_counted_skip(tmp_path: Path) -> None:
+    task_dir = tmp_path / '8000'
+    _write_junit(task_dir / 'attempt-1.shared.junit-20261121T223337Z.xml.gz', _testcase('tests.test_a', 'test_slow', 5.0))
+    dotted_runner = _write_timings(
+        task_dir / 'attempt-1.remote-leo-laptop.lan.orchestrator.seg1.timings-20261121T223338Z.json', _REMOTE_TABLE
+    )
+    (task_dir / 'attempt-1.shared.junit-20261121T223337Z.xml.gz.tests.json').write_text('{}', encoding='utf-8')
+    (task_dir / 'attempt-1.orchestrator.seg1.extra.summary-20261121T223339Z.json').write_text('{}', encoding='utf-8')
+
+    corpus = _read(tmp_path)
+
+    assert [run.infix for run in corpus.runs] == ['shared']
+    assert [skip.path for skip in corpus.skipped] == [dotted_runner]

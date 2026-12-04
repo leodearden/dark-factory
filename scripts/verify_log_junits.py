@@ -16,8 +16,9 @@ attempt's first dispatch sidecar stamped at or after the junit, else that
 dispatch's ``base_sha``, else the caller's HEAD, recorded as a typed
 :class:`TreeSource`.
 
-An unreadable junit or table is a counted :class:`Skip`, never an exception,
-so ``runs`` plus ``skipped`` account for every one the archive holds.
+A junit or table that cannot be read, or whose name ends as one but is
+outside the grammar, is a counted :class:`Skip`, not an exception, so
+``runs`` plus ``skipped`` account for every one the archive holds.
 
 Stdlib plus ``shared``.
 """
@@ -29,7 +30,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 import zlib
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -47,9 +48,6 @@ __all__ = [
     'TreeSource',
     'read_runs',
 ]
-
-_UNREADABLE = (OSError, EOFError, zlib.error, ET.ParseError, ValueError, TypeError)
-
 
 class ArtefactKind(StrEnum):
     """The archived verify artefacts this module names."""
@@ -69,14 +67,17 @@ _SUFFIX = {
 _SEGMENTED = frozenset({ArtefactKind.JUNIT, ArtefactKind.TIMINGS})
 _NEVER_REMOTE = frozenset({ArtefactKind.JUNIT, ArtefactKind.DISPATCH})
 _ALWAYS_REMOTE = frozenset({ArtefactKind.TIMINGS})
-_NAME = re.compile(
-    r'^attempt-(?P<attempt>\d+)'
-    r'(?:\.remote-(?P<runner>[^.]+))?'
-    r'(?:\.(?P<infix>[^.]+))?(?:\.(?P<segment>[^.]+))?'
+_KIND_AND_STAMP = (
     r'\.(?P<kind>junit|summary|dispatch|timings)-'
     r'(?P<stamp>\d{8}T\d{6})(?:_(?P<micros>\d{1,6}))?Z'
     r'(?P<suffix>\.xml\.gz|\.json)$'
 )
+_NAME = re.compile(
+    r'^attempt-(?P<attempt>\d+)'
+    r'(?:\.remote-(?P<runner>[^.]+))?'
+    r'(?:\.(?P<infix>[^.]+))?(?:\.(?P<segment>[^.]+))?' + _KIND_AND_STAMP
+)
+_ENDS_AS_AN_ARTEFACT = re.compile(_KIND_AND_STAMP)
 
 
 @dataclass(frozen=True)
@@ -204,15 +205,17 @@ def read_runs(
     runs: list[JunitRun] = []
     skipped: list[Skip] = []
     for task_dir in sorted(path for path in archive_root.iterdir() if path.is_dir()):
-        artefacts = list(_artefacts(task_dir))
+        artefacts, misnamed = _artefacts(task_dir)
+        skipped.extend(misnamed)
         dispatches = sorted(
             (a for a in artefacts if a.name.kind is ArtefactKind.DISPATCH), key=lambda a: a.name.stamp
         )
         for source in sorted((a for a in artefacts if a.name.kind in _ROW_READERS), key=lambda a: a.path.name):
             tree = _tree_for(source.name, dispatches, commit_exists, head_sha)
+            reader = _ROW_READERS[source.name.kind]
             try:
-                rows = _ROW_READERS[source.name.kind](source.path, min_seconds)
-            except _UNREADABLE as exc:
+                rows = reader.read(source.path, min_seconds)
+            except reader.unreadable as exc:
                 skipped.append(Skip(source.path, f'{type(exc).__name__}: {exc}'))
                 continue
             runs.append(
@@ -233,11 +236,24 @@ def read_runs(
     return JunitCorpus(tuple(runs), tuple(skipped))
 
 
-def _artefacts(task_dir: Path) -> Iterator[_Artefact]:
+def _artefacts(task_dir: Path) -> tuple[list[_Artefact], list[Skip]]:
+    """*task_dir*'s named artefacts, and a Skip for each file that ends as a junit or timings table but is outside the grammar."""
+    artefacts: list[_Artefact] = []
+    misnamed: list[Skip] = []
     for path in task_dir.iterdir():
+        if not path.is_file():
+            continue
         name = ArchiveName.parse(path.name)
-        if name is not None and path.is_file():
-            yield _Artefact(path, name)
+        if name is not None:
+            artefacts.append(_Artefact(path, name))
+        elif _names_a_row_source(path.name):
+            misnamed.append(Skip(path, 'its name is outside the archive grammar'))
+    return artefacts, misnamed
+
+
+def _names_a_row_source(filename: str) -> bool:
+    ending = _ENDS_AS_AN_ARTEFACT.search(filename)
+    return ending is not None and ArtefactKind(ending['kind']) in _ROW_READERS
 
 
 def _tree_for(
@@ -289,7 +305,16 @@ def _timings_rows(path: Path, min_seconds: float) -> _Rows:
     return _Rows(kept, shipped.rows_below_floor + len(shipped.cases) - len(kept), shipped.floor_secs)
 
 
-_ROW_READERS: Mapping[ArtefactKind, Callable[[Path, float], _Rows]] = {
-    ArtefactKind.JUNIT: _junit_rows,
-    ArtefactKind.TIMINGS: _timings_rows,
+@dataclass(frozen=True)
+class _RowReader:
+    """How one kind of row source is read, and the exceptions that make one of them an unreadable Skip rather than an error."""
+
+    read: Callable[[Path, float], _Rows]
+    unreadable: tuple[type[Exception], ...]
+
+
+_ROW_READERS: Mapping[ArtefactKind, _RowReader] = {
+    ArtefactKind.JUNIT: _RowReader(_junit_rows, (OSError, EOFError, zlib.error, ET.ParseError)),
+    # json.JSONDecodeError is a ValueError; CaseTimingTable.from_wire refuses a malformed table with TypeError or ValueError.
+    ArtefactKind.TIMINGS: _RowReader(_timings_rows, (OSError, ValueError, TypeError)),
 }
