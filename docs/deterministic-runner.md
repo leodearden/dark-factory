@@ -518,10 +518,54 @@ discriminator is deliberate and load-bearing — but neither close is
 uncitable any more, and fused-memory now REFUSES a
 `kind='deterministic-gate'` blob that names no record. Ordering note for
 a fleet redeploy: a unit still carrying pre-5241 code has its pure-gate
-closes refused until it restarts. The failure is self-healing — the gate
-task simply stays blocked and re-resolves on the next dispatch — and no
-state is lost, which is why the PRD ratifies landing the two halves
-together.
+closes refused until it restarts. Until task 11685 this note said the gate
+"simply stays blocked and re-resolves", which was false: the runner raised
+on the refusal, the slot left the task `pending`, and it was re-dispatched
+every tick. Now the refused close leaves the gate `blocked` behind one
+`infra_issue` L2 naming `done_provenance_invalid` (decision B below).
+Once the unit has restarted, resolving that escalation with `resume`
+re-runs the close. No state is lost, which is why the PRD ratifies landing
+the two halves together.
+
+### A resolved gate's close and the phantom-done gate (task 11685)
+
+fused-memory's phantom-done gate refuses a `done` write while
+`metadata.files` names paths missing from the project root, unless the
+provenance vouches for the work another way. Before task 11685 a resolved
+operator gate whose work deleted or moved its declared files was refused
+that way, and was re-dispatched every tick, starving every candidate
+ranked below it.
+
+**Decision A.** The phantom-done gate does not check `metadata.files` for a
+`deterministic-gate` close. The evidence for that close is the resolved
+gate escalation it cites through `escalation_id`, not landed files, and an
+operator gate's declared files are often exactly what its work deletes or
+moves. Only orchestrator-allowlisted callers may record the kind, so the
+exemption opens nothing to an arbitrary caller. The rejected alternative
+was to clear the stale paths on resume: it needs an extra write that erases
+the record of what the task declared, and gains nothing. Which kinds are
+exempt has one home,
+`shared/src/shared/task_metadata.py::DoneProvenance`
+(`DECLARED_FILES_EXEMPT_KINDS`), which the interceptor reads beside
+`COMMIT_REQUIRED_KINDS`.
+
+**Decision B.** Any refused `done` write, on any runner path, leaves the
+task `blocked` behind one born-at-L2 `infra_issue` escalation, rendered by
+`orchestrator/src/orchestrator/done_refusal.py`. It names the refusal's
+error code and, for `done_gate_missing_files`, the missing files. The task
+never returns to `pending`. This holds on a dispatch slot and on the
+inline resume alike; the inline path still falls back to the re-pend only
+when the runner raises, as on connection loss. A refusal reporting the row
+already terminal lost a race, so it closes DONE with nothing filed. A
+deploy write-back no longer retries a refusal as if it were a severed
+connection.
+
+**Backstop C.** Three consecutive unhandled exceptions from one task's
+workflow slot set the task `blocked` behind one born-at-L2
+`slot_exception_repeated` escalation
+(`orchestrator/src/orchestrator/slot_exception_backstop.py`), instead of
+re-arming the flat requeue cooldown without end. Any other slot exit
+clears the count.
 
 ## Human-curator gate contract (task 3341)
 
