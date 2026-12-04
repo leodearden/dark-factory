@@ -326,11 +326,18 @@ def _thread_monitor_iteration(prev: int, threshold: int) -> int:
 
 
 async def thread_monitor_loop(threshold: int, interval: float = _THREAD_MONITOR_INTERVAL) -> None:
-    """Log the live thread count every *interval* s, warning above *threshold*, via :func:`_thread_monitor_iteration`."""
+    """Log the live thread count every *interval* s, warning above *threshold*, via :func:`_thread_monitor_iteration`.
+
+    A raising sample is logged and skipped, keeping the previous count, as
+    :func:`_loop_lag_monitor` does: a dead heartbeat looks like a quiet one.
+    """
     prev = 0
     while True:
         await asyncio.sleep(interval)
-        prev = _thread_monitor_iteration(prev, threshold)
+        try:
+            prev = _thread_monitor_iteration(prev, threshold)
+        except Exception:
+            logger.exception('thread_monitor: sample failed; continuing')
 
 
 def _loop_lag_iteration(overshoot_ms: float, threshold_ms: float) -> None:

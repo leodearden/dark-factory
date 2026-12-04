@@ -5,7 +5,7 @@ Covers:
   * ``_thread_monitor_iteration(prev, threshold) -> int`` — decides log level
     and calls _snapshot_threads when above threshold
   * ``thread_monitor_loop(threshold, interval)`` — feeds each iteration's
-    result into the next, starting from zero
+    result into the next, starting from zero, and outlives a raising sample
 
 Pattern mirrors tests/test_periodic_checkpoint.py (caplog-based logging tests).
 """
@@ -269,3 +269,41 @@ class TestThreadMonitorLoop:
         first, second = monitor_messages()[:2]
         assert 'threads=5 delta=+5' in first
         assert 'threads=9 delta=+4' in second
+
+    @pytest.mark.asyncio
+    async def test_a_raising_sample_does_not_kill_the_monitor(self, monkeypatch, caplog):
+        """A failed sample is logged, keeps the previous count, and the loop goes on."""
+        def samples():
+            yield 5
+            yield RuntimeError('active_count exploded')
+            while True:
+                yield 9
+
+        source = samples()
+
+        def active_count() -> int:
+            value = next(source)
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        monkeypatch.setattr(threading, 'active_count', active_count)
+
+        def monitor_records() -> list[logging.LogRecord]:
+            return [r for r in caplog.records if 'thread_monitor:' in r.getMessage()]
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.server.background_loops'):
+            task = asyncio.create_task(background_loops.thread_monitor_loop(60, interval=0.0))
+            try:
+                await poll_until(lambda: len(monitor_records()) >= 3)
+                assert not task.done(), 'thread monitor died on a raising sample'
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        first, failure, recovered = monitor_records()[:3]
+        assert 'threads=5 delta=+5' in first.getMessage()
+        assert failure.levelno == logging.ERROR
+        assert failure.exc_info is not None
+        assert 'threads=9 delta=+4' in recovered.getMessage()
