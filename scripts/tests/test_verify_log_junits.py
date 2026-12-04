@@ -337,8 +337,8 @@ def test_unreadable_timings_tables_are_counted_skips_beside_the_junits(tmp_path:
     not_json = task_dir / 'attempt-1.remote-laptop.scripts.timings-20261121T223339Z.json'
     not_json.write_text('{not json', encoding='utf-8')
     refused = task_dir / 'attempt-1.remote-laptop.orchestrator.timings-20261121T223340Z.json'
-    payload = _REMOTE_TABLE.to_wire()
-    refused.write_text(json.dumps({**payload, 'cases': [{**payload['cases'][0], 'outcome': 'exploded'}]}), encoding='utf-8')
+    exploded = {'classname': 'tests.test_a', 'name': 'test_slow', 'seconds': 60.0, 'outcome': 'exploded'}
+    refused.write_text(json.dumps({**_REMOTE_TABLE.to_wire(), 'cases': [exploded]}), encoding='utf-8')
 
     corpus = _read(tmp_path)
 
