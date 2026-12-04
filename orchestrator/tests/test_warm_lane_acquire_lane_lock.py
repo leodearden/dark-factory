@@ -266,7 +266,7 @@ async def test_reuse_refuses_a_held_lane_and_keeps_the_assignment(
     assert result is WarmLaneUnavailable.LANE_LOCK_CONTENDED
     assert before[1] == 'refs/heads/task/R'
     assert await _lane_snapshot(lane) == before
-    assert ' M r.txt' in await _git(['status', '--porcelain'], lane)
+    assert await _git(['diff', '--name-only'], lane) == 'r.txt'
     assert _pool(git_ops).assignment_for('R') == lane
 
     await _acquires_after_holder_leaves(git_ops, 'R', start_ref, lane, 'reuse', caplog)
