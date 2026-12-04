@@ -43,7 +43,7 @@ try:
 except ImportError:
     _ORCHESTRATOR_AVAILABLE = False
     MERGE_LANES: Any = None  # type: ignore[assignment,misc]
-    SUBMITTER_LANES: Any = None  # type: ignore[assignment,misc]
+    SUBMITTER_LANES = MERGE_LANES
 
 
 # MODULE-level, not per-class.  Both public functions do their

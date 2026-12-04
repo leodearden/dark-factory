@@ -654,10 +654,9 @@ def _make_orch_config(tmp_path: Path):
     request's lane, whatever gate the ambient ``ORCH_CONFIG_PATH`` enables.
     """
     from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
-    from orchestrator.narrow_gate_config import (  # type: ignore[reportMissingImports]
-        NarrowMergeGateConfig,
-    )
-    return OrchestratorConfig(project_root=tmp_path, narrow_merge_gate=NarrowMergeGateConfig())
+    config = OrchestratorConfig(project_root=tmp_path)
+    config.narrow_merge_gate = type(config.narrow_merge_gate)()
+    return config
 
 
 def _make_registry():
