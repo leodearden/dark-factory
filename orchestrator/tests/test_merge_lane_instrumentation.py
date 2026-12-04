@@ -199,6 +199,8 @@ async def _cascade(
 
     With *b_finishes_first* B's verify completes before A fails, so the
     cascade tears down a finished verify rather than cancelling a running one.
+    Main moves before B's verdict there, so B's green adopts nothing ahead of
+    it (task 10995) and A still fails on its own verdict.
     """
     a_release, a_entered = asyncio.Event(), asyncio.Event()
     verifier = FakeVerifier(sequence=[dataclasses.replace(
@@ -219,6 +221,7 @@ async def _cascade(
         await wait_responsive(a_entered.wait(), label=f'{prefix}-a to enter its verify')
         await wait_responsive(b_entered.wait(), label=f'{prefix}-b to enter its verify')
         if b_finishes_first:
+            await _land_foreign_commit(git_ops.project_root, f'{prefix} before B passes')
             b_release.set()
             await _until(
                 lambda: _lease_activity(lane, f'{prefix}-b') == 'verified_pending_landing',

@@ -73,7 +73,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_verify_run_cmd_reap.py': 7,
     'orchestrator/tests/test_info_l0_router_workflow.py': 6,
     'orchestrator/tests/test_merge_lane_fakes.py': 6,
-    'orchestrator/tests/test_merge_queue_dispatch_fill_redispatch.py': 6,
+    'orchestrator/tests/test_merge_queue_dispatch_fill_redispatch.py': 5,
     'orchestrator/tests/test_run_vllm_eval.py': 6,
     'orchestrator/tests/test_runner_matrix.py': 6,
     'orchestrator/tests/test_verify_admission_watch.py': 6,

@@ -94,18 +94,22 @@ async def _s_verifying_in_the_spec_lane(
 @dataclasses.dataclass(frozen=True)
 class _SFirstVerify:
     """S's first verify: still running at the teardown, or already answered
-    green and waiting behind H with its lane handed on."""
+    green and waiting behind H with its lane handed on. A green answer waits
+    for *hold* when one is given."""
 
     state: SState
     entered: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
     answered: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+    hold: asyncio.Event | None = None
 
     def script(self) -> VerifyScript:
         if self.state == 'running':
             return hangs_until(asyncio.Event(), entered=self.entered)
-        answered = self.answered
+        answered, hold = self.answered, self.hold
 
         async def _answer(*_args: Any, **_options: Any) -> VerifyResult:
+            if hold is not None:
+                await hold.wait()
             answered.set()
             return GREEN
         return VerifyScript(result=GREEN, entered=self.entered, delegate=_answer)
@@ -193,18 +197,25 @@ class TestShutdownDrainReturnsTheSuccessorsLane:
 
 @pytest.mark.asyncio
 class TestCascadeReturnsTheSuccessorsLane:
-    """H's FAIL cascades onto S, and S's ``_spec-0`` goes back to the pool."""
+    """H's FAIL cascades onto S, and S's ``_spec-0`` goes back to the pool.
+
+    Main moves before S answers green, so S's verdict adopts nothing ahead of
+    it (task 10995) and H still fails on its own."""
 
     @_S_STATES
     async def test_head_failure_cascade_releases_the_successors_spec_lane(
         self, git_repo: Path, caplog: pytest.LogCaptureFixture, s_state: SState,
     ) -> None:
         scene = spec_lane_scene(git_repo)
-        s_first = _SFirstVerify(s_state)
+        s_first = _SFirstVerify(s_state, hold=asyncio.Event())
         async with _s_verifying_in_the_spec_lane(
             scene, s_script=s_first.script(), s_entered=s_first.entered,
             head_verdict=_red_with_h,
         ) as round_:
+            await wait_responsive(s_first.entered.wait(), label="S's first verify to start")
+            await _land_foreign_commit(git_repo)
+            assert s_first.hold is not None
+            s_first.hold.set()
             await s_first.settle(round_.lane)
             round_.release_head.set()
 

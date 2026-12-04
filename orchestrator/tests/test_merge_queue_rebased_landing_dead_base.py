@@ -158,9 +158,11 @@ class _LocalSlotTakenOnceFreed(HostAllocator):
 class _MainMovesInsideEveryVerifyOf(_BaseRecordingVerifier):
     """Lands a foreign commit inside every verify of *task_id*, so each of its CAS attempts rebases.
 
-    The k-th such verify first waits until *remote* has been entered k times,
-    so the successor stacked on the previous head is verifying when this
-    head's gate dispatches it again.
+    The k-th such verify lands its commit first, so a successor green on this
+    head reads a main outside its tree and adopts nothing (task 10995). It
+    then waits until *remote* has been entered k times, so the successor
+    stacked on the previous head is verifying when this head's gate
+    dispatches it again.
     """
 
     def __init__(self, repo: Path, task_id: str, remote: Any) -> None:
@@ -177,11 +179,11 @@ class _MainMovesInsideEveryVerifyOf(_BaseRecordingVerifier):
         if options.get('task_id') == self._task_id:
             self.moves += 1
             moves = self.moves
+            await _land_foreign_commit(self._repo, f'move {moves}')
             await _until(
                 lambda: self._remote.run_merge_verify.await_count >= moves,
                 what=f'the successor to be verifying under {self._task_id} verify {moves}',
             )
-            await _land_foreign_commit(self._repo, f'move {moves}')
         return await super().run_scoped(
             worktree, config, module_configs, task_files, **options,
         )
