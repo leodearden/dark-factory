@@ -143,7 +143,10 @@ from fused_memory.middleware.followup_hold import (
     repromote,
     starts_waiting,
 )
-from fused_memory.middleware.followup_parent import with_unfinished_parent_edge
+from fused_memory.middleware.followup_parent import (
+    record_followup_on_parent,
+    with_unfinished_parent_edge,
+)
 from fused_memory.middleware.followup_promotion_escalation import file_followup_promotion_failure
 from fused_memory.middleware.host_half_successor import (
     HOST_HALF_SUCCESSOR_SOURCE,
@@ -4779,6 +4782,7 @@ class TaskInterceptor:
                 return {'error': str(exc), 'error_type': type(exc).__name__}
 
             task_id_str = str(add_result['id'])
+            await record_followup_on_parent(tm, project_root, held_metadata, task_id_str)
 
         event = self._make_event(
             EventType.task_created,
@@ -5498,6 +5502,7 @@ class TaskInterceptor:
             result_dict = dict(result)
             if birth_holder is not None:
                 result_dict[_HELD_BY_RESULT_KEY] = str(birth_holder)
+            await record_followup_on_parent(tm, project_root, metadata, task_id_str)
 
             if metadata_json and task_id_str and not atomic_metadata_written:
                 try:
