@@ -8730,9 +8730,10 @@ class Harness:
     def _file_scheduler_pause_escalation(self, reason: str) -> None:
         """File an L1 escalation when scheduler dispatch is paused.
 
-        Covers every pause path — park-stop, cost-ceiling (1323),
-        watcher-crashloop — because all route through
-        ``pause_scheduler``.  Deduped by ``has_open_l1`` so a restored pause
+        Covers every automatic halt — cost-ceiling (1323), watcher-crashloop —
+        because all route through ``pause_scheduler``.  The park-stop and EWA
+        trips never halt and file their own records through
+        ``_file_trip_escalation``.  Deduped by ``has_open_l1`` so a restored pause
         re-filing (or a second sibling trip) does not stack duplicate L1s: the
         operator sees exactly one open scheduler-pause escalation at a time.
 
@@ -19327,7 +19328,7 @@ class Harness:
         return report
 
     # ------------------------------------------------------------------ #
-    # Scheduler park-and-stop pause (task 1322)                           #
+    # Scheduler pause (task 1322)                                         #
     # ------------------------------------------------------------------ #
 
     async def pause_scheduler(
