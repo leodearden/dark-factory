@@ -42,7 +42,7 @@ def _recording(module: str, name: str) -> registry.TestRecording:
     test_file = f'{module}/tests/test_{module}.py'
     return registry.TestRecording(
         module=module, nodeid=f'{test_file}::{name}',
-        inputs=keys.RecordedInputs(test_file=(test_file, 'f' * 40), conftest_chain=(), reads=()),
+        inputs=keys.RecordedInputs(test_file=(test_file, 'f' * 40), conftest_chain=(), reads=(), import_time=()),
         interpreter=None, uv_lock_blob=None, sha='s' * 40, recorded_at=datetime.now(UTC),
     )
 

@@ -567,6 +567,7 @@ def _test_recording(row: tuple[Any, ...]) -> TestRecording:
             test_file=(str(test_file), str(test_file_oid)),
             conftest_chain=tuple((str(path), str(oid)) for path, oid in json.loads(conftest_chain)),
             reads=tuple(str(path) for path in json.loads(reads)),
+            import_time=(),
         ),
         interpreter=interpreter,
         uv_lock_blob=uv_lock_blob,

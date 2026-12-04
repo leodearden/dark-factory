@@ -259,6 +259,7 @@ def _recording(
             test_file=(observation.test_file, present[observation.test_file]),
             conftest_chain=tuple((path, present[path]) for path in observation.conftests),
             reads=tuple(sorted({*observation.covered, *observation.reads}.difference(pinned))),
+            import_time=(),
         ),
         interpreter=environment.interpreter,
         uv_lock_blob=environment.uv_lock_blob,

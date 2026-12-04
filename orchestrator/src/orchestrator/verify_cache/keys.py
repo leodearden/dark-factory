@@ -7,6 +7,7 @@ missed.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import itertools
@@ -179,38 +180,50 @@ def module_unit_keys(inputs: TreeInputs, plan: VerifyPlan, toolchain: ToolchainF
 @dataclass(frozen=True)
 class RecordedInputs:
     """What one test read when it last ran green: its file and conftest chain as
-    ``(path, oid)``, and every other path it read."""
+    ``(path, oid)``, every other path it read, and the modules imported before
+    it ran, keyed by their import prints rather than their oids."""
 
     test_file: tuple[str, str]
     conftest_chain: tuple[tuple[str, str], ...]
     reads: tuple[str, ...]
+    import_time: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        for path in self.paths:
+        for path in (*self.paths, *self.import_time):
             _require_tree_path(path)
-        for before, path in itertools.pairwise(self.reads):
-            if path <= before:
-                raise ValueError(f'recorded read {path!r} is not after {before!r}: reads are sorted and unique')
+        _require_sorted_unique('read', self.reads)
+        _require_sorted_unique('import_time path', self.import_time)
         pinned = {self.test_file[0], *(path for path, _oid in self.conftest_chain)}
         for path in self.reads:
             if path in pinned:
                 raise ValueError(f'recorded read {path!r} repeats the test file or a conftest')
+        oid_keyed = set(self.paths)
+        for path in self.import_time:
+            if path in oid_keyed:
+                raise ValueError(f'recorded import_time path {path!r} repeats the test file, a conftest or a read')
 
     @property
     def paths(self) -> tuple[str, ...]:
-        """The test file, then each conftest, then each read."""
+        """The paths keyed by oid: the test file, then each conftest, then each read."""
         return (self.test_file[0], *(path for path, _oid in self.conftest_chain), *self.reads)
+
+    @property
+    def import_paths(self) -> tuple[str, ...]:
+        """The paths keyed by import print."""
+        return self.import_time
 
 
 def test_unit_key(
     nodeid: str,
     recorded: RecordedInputs,
     current_oids: Mapping[str, str | None],
+    current_prints: Mapping[str, str | None],
     run: PlannedRun,
     toolchain: ToolchainFingerprint,
 ) -> UnitKey | None:
-    """The per-test key in a tree whose oids are *current_oids*; None when the
-    test file or a conftest moved since the recording (A4: re-record, never key).
+    """The per-test key in a tree whose oids are *current_oids* and whose import
+    prints are *current_prints*; None when the test file or a conftest moved
+    since the recording (A4: re-record, never key).
 
     Recordings come from verify_cache/recording.py.
     """
@@ -223,10 +236,60 @@ def test_unit_key(
         (
             *((f'tree:{path}', oid) for path, oid in pinned),
             *((f'read:{path}', current_oids[path] or ABSENT) for path in recorded.reads),
+            *((f'import:{path}', current_prints[path] or ABSENT) for path in recorded.import_paths),
             ('spec', spec_hash),
             *toolchain.as_inputs(),
         ),
     )
+
+
+def import_print(source: bytes) -> str:
+    """What a module's import executes, so an edit to code that runs only when
+    called does not move it: sha256 of the module's AST with every undecorated
+    module-level function dropped and every other function cut to its
+    signature, decorators and docstring. Source that does not parse prints as
+    its bytes."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return hashlib.sha256(b'unparsed\0' + source).hexdigest()
+    surface = _ImportSurface().visit(tree)
+    return hashlib.sha256(ast.dump(surface, annotate_fields=True, include_attributes=False).encode()).hexdigest()
+
+
+class _ImportSurface(ast.NodeTransformer):
+    """Cuts a module's AST down to what importing it executes."""
+
+    def visit_Module(self, node: ast.Module) -> ast.Module:
+        node.body = [statement for statement in node.body if not _undecorated_function(statement)]
+        self.generic_visit(node)
+        return node
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> ast.FunctionDef:
+        node.body = _signature_body(node.body)
+        return node
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> ast.AsyncFunctionDef:
+        node.body = _signature_body(node.body)
+        return node
+
+
+def _undecorated_function(statement: ast.stmt) -> bool:
+    return isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef) and not statement.decorator_list
+
+
+def _signature_body(body: list[ast.stmt]) -> list[ast.stmt]:
+    """A function body cut to its docstring, or to ``pass`` when it has none."""
+    first = body[0] if body else None
+    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+        return [first]
+    return [ast.Pass()]
+
+
+def _require_sorted_unique(label: str, paths: tuple[str, ...]) -> None:
+    for before, path in itertools.pairwise(paths):
+        if path <= before:
+            raise ValueError(f'recorded {label} {path!r} is not after {before!r}: they are sorted and unique')
 
 
 def _require_tree_path(path: str) -> None:

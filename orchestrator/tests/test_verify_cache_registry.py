@@ -385,6 +385,7 @@ def _recording(
             test_file=(test_file, 'f' * 40),
             conftest_chain=(('conftest.py', 'c' * 40), (f'{module}/tests/conftest.py', 'd' * 40)),
             reads=reads,
+            import_time=(),
         ),
         interpreter='/usr/bin/python3.13',
         uv_lock_blob='l' * 40,

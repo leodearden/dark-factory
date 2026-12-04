@@ -295,7 +295,7 @@ def _stored(recorded_at: datetime, **changed: Any) -> registry.TestRecording:
     base: dict[str, Any] = {
         'module': 'alpha',
         'nodeid': f'{_TEST_FILE}::test_a',
-        'inputs': keys.RecordedInputs((_TEST_FILE, 'f' * 40), (('conftest.py', 'c' * 40),), (_CODE,)),
+        'inputs': keys.RecordedInputs((_TEST_FILE, 'f' * 40), (('conftest.py', 'c' * 40),), (_CODE,), ()),
         'interpreter': _TOOLCHAIN.interpreter,
         'uv_lock_blob': _TOOLCHAIN.uv_lock_blob,
         'sha': _SHA,
@@ -378,7 +378,7 @@ async def _keys_at(round_trip: _RoundTrip, store: registry.Registry, tree_name: 
         live = recording.liveness(stored, _TOOLCHAIN, _NOW + timedelta(days=1))
         assert live.inputs is not None, live.reason
         oids = await tree_objects.object_ids(round_trip.repo, round_trip.trees[tree_name], live.inputs.paths)
-        unit = keys.test_unit_key(nodeid, live.inputs, oids, _RUN, _TOOLCHAIN)
+        unit = keys.test_unit_key(nodeid, live.inputs, oids, {}, _RUN, _TOOLCHAIN)
         keyed[nodeid] = None if unit is None else unit.key
     return keyed
 
