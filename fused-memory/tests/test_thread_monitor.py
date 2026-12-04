@@ -1,19 +1,26 @@
-"""Tests for thread monitor helpers in ``server/main.py``.
+"""Tests for the thread monitor in ``server/background_loops.py``.
 
 Covers:
   * ``_snapshot_threads()`` — categorises live threads by name prefix
   * ``_thread_monitor_iteration(prev, threshold) -> int`` — decides log level
     and calls _snapshot_threads when above threshold
+  * ``thread_monitor_loop(threshold, interval)`` — feeds each iteration's
+    result into the next, starting from zero
 
 Pattern mirrors tests/test_periodic_checkpoint.py (caplog-based logging tests).
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import threading
 
-from fused_memory.server import main as server_main
+import pytest
+from _fm_polling import poll_until
+
+from fused_memory.server import background_loops
 
 
 class TestSnapshotThreads:
@@ -21,21 +28,21 @@ class TestSnapshotThreads:
 
     def test_returns_total_key_matching_enumerate(self):
         """_total must equal len(threading.enumerate())."""
-        snapshot = server_main._snapshot_threads()
+        snapshot = background_loops._snapshot_threads()
         assert '_total' in snapshot
         # Allow ±1 for thread churn between enumerate() calls
         assert abs(snapshot['_total'] - len(threading.enumerate())) <= 1
 
     def test_bucket_counts_sum_to_total(self):
         """Sum of all non-_total buckets must equal _total."""
-        snapshot = server_main._snapshot_threads()
+        snapshot = background_loops._snapshot_threads()
         total = snapshot['_total']
         bucket_sum = sum(v for k, v in snapshot.items() if k != '_total')
         assert bucket_sum == total
 
     def test_main_thread_bucketed_under_main(self):
         """MainThread must land in the 'main' bucket."""
-        snapshot = server_main._snapshot_threads()
+        snapshot = background_loops._snapshot_threads()
         assert snapshot.get('main', 0) >= 1
 
     def test_named_asyncio_thread_bucketed(self):
@@ -62,7 +69,7 @@ class TestSnapshotThreads:
         t.start()
         barrier.wait()  # ensure the thread is alive before snapshotting
         try:
-            snapshot = server_main._snapshot_threads()
+            snapshot = background_loops._snapshot_threads()
             named = [th for th in threading.enumerate() if th.name == 'asyncio_test_snapshot_X']
             assert len(named) == 1, (
                 f"Expected exactly one live thread named 'asyncio_test_snapshot_X'; "
@@ -84,12 +91,12 @@ class TestSnapshotThreads:
             barrier.wait()
             stop_event.wait()
 
-        baseline = server_main._snapshot_threads()
+        baseline = background_loops._snapshot_threads()
         t = threading.Thread(target=worker, name='ThreadPoolExecutor-0_0', daemon=True)
         t.start()
         barrier.wait()
         try:
-            snapshot = server_main._snapshot_threads()
+            snapshot = background_loops._snapshot_threads()
             # executor bucket must grow by at least 1
             assert snapshot.get('executor', 0) >= baseline.get('executor', 0) + 1, (
                 f"Expected executor to grow; baseline={baseline}, snapshot={snapshot}"
@@ -110,8 +117,8 @@ class TestThreadMonitorIteration:
     def test_no_change_below_threshold_no_log(self, monkeypatch, caplog):
         """count==prev and count<=threshold → no log records emitted."""
         monkeypatch.setattr(threading, 'active_count', lambda: 10)
-        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.main'):
-            result = server_main._thread_monitor_iteration(prev=10, threshold=60)
+        with caplog.at_level(logging.DEBUG, logger='fused_memory.server.background_loops'):
+            result = background_loops._thread_monitor_iteration(prev=10, threshold=60)
         assert result == 10
         monitor_records = [r for r in caplog.records if 'thread_monitor' in r.getMessage()]
         assert len(monitor_records) == 0
@@ -119,8 +126,8 @@ class TestThreadMonitorIteration:
     def test_change_below_threshold_emits_info(self, monkeypatch, caplog):
         """count!=prev and count<=threshold → exactly one INFO record."""
         monkeypatch.setattr(threading, 'active_count', lambda: 15)
-        with caplog.at_level(logging.INFO, logger='fused_memory.server.main'):
-            result = server_main._thread_monitor_iteration(prev=10, threshold=60)
+        with caplog.at_level(logging.INFO, logger='fused_memory.server.background_loops'):
+            result = background_loops._thread_monitor_iteration(prev=10, threshold=60)
         assert result == 15
         monitor_records = [r for r in caplog.records if 'thread_monitor' in r.getMessage()]
         assert len(monitor_records) == 1
@@ -141,9 +148,9 @@ class TestThreadMonitorIteration:
             'aiosqlite': 3, 'timer': 0, 'other': 1,
         }
         monkeypatch.setattr(threading, 'active_count', lambda: 70)
-        monkeypatch.setattr(server_main, '_snapshot_threads', lambda: fake_snapshot)
-        with caplog.at_level(logging.WARNING, logger='fused_memory.server.main'):
-            result = server_main._thread_monitor_iteration(prev=70, threshold=60)
+        monkeypatch.setattr(background_loops, '_snapshot_threads', lambda: fake_snapshot)
+        with caplog.at_level(logging.WARNING, logger='fused_memory.server.background_loops'):
+            result = background_loops._thread_monitor_iteration(prev=70, threshold=60)
         assert result == 70
         warning_records = [
             r for r in caplog.records
@@ -165,9 +172,9 @@ class TestThreadMonitorIteration:
             'aiosqlite': 2, 'timer': 0, 'other': 0,
         }
         monkeypatch.setattr(threading, 'active_count', lambda: 70)
-        monkeypatch.setattr(server_main, '_snapshot_threads', lambda: fake_snapshot)
-        with caplog.at_level(logging.INFO, logger='fused_memory.server.main'):
-            result = server_main._thread_monitor_iteration(prev=55, threshold=60)
+        monkeypatch.setattr(background_loops, '_snapshot_threads', lambda: fake_snapshot)
+        with caplog.at_level(logging.INFO, logger='fused_memory.server.background_loops'):
+            result = background_loops._thread_monitor_iteration(prev=55, threshold=60)
         assert result == 55
         monitor_records = [r for r in caplog.records if 'thread_monitor' in r.getMessage()]
         transient_records = [r for r in monitor_records if 'transient=true' in r.getMessage()]
@@ -200,9 +207,9 @@ class TestThreadMonitorIteration:
             'aiosqlite': 2, 'timer': 0, 'other': 0,
         }
         monkeypatch.setattr(threading, 'active_count', lambda: 70)
-        monkeypatch.setattr(server_main, '_snapshot_threads', lambda: fake_snapshot)
-        with caplog.at_level(logging.INFO, logger='fused_memory.server.main'):
-            result = server_main._thread_monitor_iteration(prev=50, threshold=60)
+        monkeypatch.setattr(background_loops, '_snapshot_threads', lambda: fake_snapshot)
+        with caplog.at_level(logging.INFO, logger='fused_memory.server.background_loops'):
+            result = background_loops._thread_monitor_iteration(prev=50, threshold=60)
         assert result == 55
         monitor_records = [r for r in caplog.records if 'thread_monitor' in r.getMessage()]
         assert len(monitor_records) == 1, (
@@ -223,9 +230,9 @@ class TestThreadMonitorIteration:
             'aiosqlite': 3, 'timer': 0, 'other': 1,
         }
         monkeypatch.setattr(threading, 'active_count', lambda: 80)
-        monkeypatch.setattr(server_main, '_snapshot_threads', lambda: fake_snapshot)
-        with caplog.at_level(logging.INFO, logger='fused_memory.server.main'):
-            result = server_main._thread_monitor_iteration(prev=70, threshold=60)
+        monkeypatch.setattr(background_loops, '_snapshot_threads', lambda: fake_snapshot)
+        with caplog.at_level(logging.INFO, logger='fused_memory.server.background_loops'):
+            result = background_loops._thread_monitor_iteration(prev=70, threshold=60)
         assert result == 80
         primary_records = [
             r for r in caplog.records
@@ -233,3 +240,32 @@ class TestThreadMonitorIteration:
         ]
         assert len(primary_records) >= 1
         assert primary_records[0].levelno == logging.WARNING
+
+
+class TestThreadMonitorLoop:
+    """thread_monitor_loop(threshold, interval) runs the iteration forever."""
+
+    @pytest.mark.asyncio
+    async def test_feeds_each_iteration_result_into_the_next(self, monkeypatch, caplog):
+        """The loop starts from prev=0 and carries each returned count forward."""
+        counts = iter([5, 5])
+        monkeypatch.setattr(threading, 'active_count', lambda: next(counts, 9))
+
+        def monitor_messages() -> list[str]:
+            return [
+                r.getMessage() for r in caplog.records
+                if 'thread_monitor:' in r.getMessage()
+            ]
+
+        with caplog.at_level(logging.INFO, logger='fused_memory.server.background_loops'):
+            task = asyncio.create_task(background_loops.thread_monitor_loop(60, interval=0.0))
+            try:
+                await poll_until(lambda: len(monitor_messages()) >= 2)
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+        first, second = monitor_messages()[:2]
+        assert 'threads=5 delta=+5' in first
+        assert 'threads=9 delta=+4' in second
