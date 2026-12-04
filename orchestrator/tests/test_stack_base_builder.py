@@ -20,10 +20,10 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from _stacked_repo import commit_files, git, rev_parse
-from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 from shared.git_async import run_git
 
 from orchestrator.branch_stack import BaseEdge, EdgeKind, StackBaseLedger
+from orchestrator.stack_base_builder import BaseTip, BuiltBase, build_base
 
 EDGES_NAMESPACE = 'refs/dark-factory/stack-base-edges/'
 

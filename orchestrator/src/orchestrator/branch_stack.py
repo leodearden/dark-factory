@@ -878,10 +878,64 @@ async def _roll_back(
     )
 
 
+class TreeMergeOutcome(StrEnum):
+    CLEAN = 'clean'
+    CONFLICT = 'conflict'
+    UNKNOWN = 'unknown'
+
+
+@dataclass(frozen=True)
+class ObjectStoreMerge:
+    """A three-way merge written to the object store.  ``tree`` is set whenever
+    git wrote one; CONFLICT names its conflicted paths; ``detail`` says why an
+    UNKNOWN merge has no answer."""
+
+    outcome: TreeMergeOutcome
+    tree: str | None = None
+    conflicted_paths: tuple[str, ...] = ()
+    detail: str = ''
+
+    def __post_init__(self) -> None:
+        if self.outcome is not TreeMergeOutcome.UNKNOWN and self.tree is None:
+            raise ValueError(f'a {self.outcome} object-store merge needs the tree it wrote')
+
+
+async def merge_in_object_store(
+    run: GitRunner, repo_root: Path, *, ours: str, theirs: str, merge_base: str | None = None,
+) -> ObjectStoreMerge:
+    """Merge *theirs* into *ours* in the object store only: no ref, index or
+    worktree moves.  Without *merge_base*, git computes it.
+
+    git answers rc 1 both for a conflict and for an object it cannot merge, so
+    only an rc 1 that wrote a tree is a CONFLICT.
+    """
+    command = ['git', 'merge-tree', '--write-tree', '--name-only', '--no-messages', '-z']
+    if merge_base is not None:
+        command += ['--merge-base', merge_base]
+    rc, out, err = await run([*command, ours, theirs], cwd=repo_root)
+    first, *paths = out.split('\x00') if out else ('',)
+    tree = first if _FULL_SHA.fullmatch(first) else None
+    if rc == 0 and tree is not None:
+        return ObjectStoreMerge(TreeMergeOutcome.CLEAN, tree)
+    if rc == 1 and tree is not None:
+        conflicted = tuple(dict.fromkeys(path for path in paths if path))
+        return ObjectStoreMerge(TreeMergeOutcome.CONFLICT, tree, conflicted_paths=conflicted)
+    return ObjectStoreMerge(
+        TreeMergeOutcome.UNKNOWN, tree, detail=err.strip() or f'git merge-tree exited {rc}',
+    )
+
+
 class RestackTrialOutcome(StrEnum):
     CLEAN = 'clean'
     CONFLICT = 'conflict'
     UNKNOWN = 'unknown'
+
+
+_TRIAL_OUTCOME_OF_MERGE = {
+    TreeMergeOutcome.CLEAN: RestackTrialOutcome.CLEAN,
+    TreeMergeOutcome.CONFLICT: RestackTrialOutcome.CONFLICT,
+    TreeMergeOutcome.UNKNOWN: RestackTrialOutcome.UNKNOWN,
+}
 
 
 @dataclass(frozen=True)
@@ -896,26 +950,13 @@ async def restack_trial(
 ) -> RestackTrial:
     """Would moving *tip*'s commits after *base* onto *onto* conflict?
 
-    A three-way merge in the object store only: no ref, index or worktree
-    moves.  git answers rc 1 both for a conflict and for an object it cannot
-    merge, so only an rc 1 that wrote a tree is a CONFLICT.
+    A three-way merge in the object store only (:func:`merge_in_object_store`).
     """
-    rc, out, err = await run(
-        [
-            'git', 'merge-tree', '--write-tree', '--name-only', '--no-messages', '-z',
-            '--merge-base', base, onto, tip,
-        ],
-        cwd=repo_root,
-    )
-    tree, *paths = out.split('\x00') if out else ('',)
-    wrote_tree = _FULL_SHA.fullmatch(tree) is not None
-    if rc == 0 and wrote_tree:
-        return RestackTrial(RestackTrialOutcome.CLEAN)
-    if rc == 1 and wrote_tree:
-        conflicted = tuple(dict.fromkeys(path for path in paths if path))
-        return RestackTrial(RestackTrialOutcome.CONFLICT, conflicted_paths=conflicted)
+    merged = await merge_in_object_store(run, repo_root, ours=onto, theirs=tip, merge_base=base)
     return RestackTrial(
-        RestackTrialOutcome.UNKNOWN, detail=err.strip() or f'git merge-tree exited {rc}',
+        _TRIAL_OUTCOME_OF_MERGE[merged.outcome],
+        conflicted_paths=merged.conflicted_paths,
+        detail=merged.detail,
     )
 
 
