@@ -383,6 +383,18 @@ async def _external_main_bump(repo: Path) -> str:
     return new
 
 
+async def _land_outside_the_stack(repo: Path) -> None:
+    """Fast-forward main onto a commit no in-flight tree holds.
+
+    Unlike :func:`_external_main_bump` it changes main's tree, so a rebased
+    head's gate re-verifies the rebased commit as a dispatch rather than
+    taking the same-tree history leg, whose command is the operational yaml's.
+    """
+    await _create_branch_editing(repo, 'task/199', 'z.txt', 'edit-199\n')
+    await _merge_commit_off_main(repo, 'task/199', '199')
+    await _run(['git', 'merge', '--ff-only', 'task/199'], cwd=repo)
+
+
 def _abort_hook_at(call_no: int, *, outcome=None, raises=None, bump_repo=None):
     """Build an :func:`_spy_advance_main` hook that disrupts call *call_no*.
 

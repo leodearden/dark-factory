@@ -77,6 +77,7 @@ from _merge_deep_scene import (
     _drain_residue,
     _ephemeral_merge_wt,
     _events_for_task,
+    _land_outside_the_stack,
     _local_lease,
     _make_config,
     _make_git_ops,
@@ -2704,13 +2705,6 @@ async def _adopt_head_only(
     )
     await asyncio.sleep(0)
     return s
-
-
-async def _land_outside_the_stack(repo: Path) -> None:
-    """Fast-forward main onto a commit no in-flight tree holds."""
-    await _create_branch_editing(repo, 'task/199', 'z.txt', 'edit-199\n')
-    await _merge_commit_off_main(repo, 'task/199', '199')
-    await _run(['git', 'merge', '--ff-only', 'task/199'], cwd=repo)
 
 
 @pytest.mark.asyncio

@@ -27,6 +27,7 @@ from _merge_deep_scene import (
     _create_branch_editing,
     _ephemeral_merge_wt,
     _external_main_bump,
+    _land_outside_the_stack,
     _local_lease,
     _make_config,
     _make_git_ops,
@@ -393,7 +394,7 @@ class TestAnAdoptedChainOwnerKeepsWhatItLandsFrom:
         )
 
         h_release.set()
-        await _external_main_bump(s.repo)
+        await _land_outside_the_stack(s.repo)
         assert await s.frontier.finalize_in_order(heads=1) == [True]
         assert _outcome(h).status == 'done', _outcome(h)
 

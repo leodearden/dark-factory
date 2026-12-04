@@ -839,11 +839,13 @@ class InflightVerifyRun:
         has proved the inner verify dead. A round that will not adopt gives
         its reserved links back synchronously, before the await (task 7720),
         and drops the item's ephemeral worktree; the adopting exit hands that
-        worktree to finalize instead (task 3186)."""
-        if self._chain is not None and not self._chain_adopting:
+        worktree to finalize instead (task 3186), and an entry adopted by a
+        containing verify keeps both for its landing (task 10995)."""
+        lands = self._chain_adopting or (self._slot is not None and self._slot.lands_on_vouch)
+        if self._chain is not None and not lands:
             self._lane.chain_planning.end_chain_reservation(self._req.request_id)
         await self._release_chain_lane()
-        if not self._chain_adopting:
+        if not lands:
             await self._drop_chain_item_ephemeral_wt()
 
     async def _release_chain_lane(self) -> None:
