@@ -9,6 +9,7 @@ them), and its known residuals: OPERATIONS.md § "Per-test recordings".
 from __future__ import annotations
 
 import ast
+import asyncio
 import builtins
 import functools
 import glob
@@ -389,8 +390,15 @@ class _VerifyCachePlugin:
             self._recorder.finish(session.config, self._scope, self._collection)
 
     def note_read(self, frame: FrameType | None, path: Any, *, base: str | None = None) -> None:
-        if not self._watching(frame):
-            return
+        if self._watching(frame):
+            self._note_read(path, base)
+
+    def note_direct_read(self, frame: FrameType, path: Any, *, base: str | None = None) -> None:
+        """A read counted only when *frame*, its immediate caller, is the test's own code."""
+        if self._observation is not None and self._origins.own(frame):
+            self._note_read(path, base)
+
+    def _note_read(self, path: Any, base: str | None) -> None:
         cwd = base or os.getcwd()
         target = _absolute(os.fsdecode(path), cwd)
         self._pend(functools.partial(classify_read, target, existed=os.path.exists(target), cwd=Path(cwd)))
@@ -827,13 +835,22 @@ class _OriginIndex:
         self._origins: dict[str, _Origin] = {}
 
     def attributed(self, frame: FrameType | None) -> bool:
-        """Whether the first non-library frame outward from *frame* is the test's own."""
+        """Whether the first non-library frame outward from *frame* is the test's
+        own. An event-loop callback, and the bottom of a thread's stack, are
+        each met only by work the item handed to the loop or a thread, so
+        either one reached before any non-library frame attributes too."""
         while frame is not None:
+            if frame.f_code is _LOOP_CALLBACK:
+                return True
             origin = self._origin(frame.f_code.co_filename)
             if origin is not _Origin.LIBRARY:
                 return origin is _Origin.TEST
             frame = frame.f_back
-        return False
+        return True
+
+    def own(self, frame: FrameType) -> bool:
+        """Whether *frame* itself runs the test's own code."""
+        return self._origin(frame.f_code.co_filename) is _Origin.TEST
 
     def _origin(self, filename: str) -> _Origin:
         origin = self._origins.get(filename)
@@ -927,6 +944,29 @@ def _observed_probe(original: Callable[..., Any], plugin: _VerifyCachePlugin) ->
     return observed_probe
 
 
+def _observed_stat(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    """A stat-class probe of a path, as an existence probe; *dir_fd* anchors a relative one."""
+    @functools.wraps(original)
+    def observed_stat(path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> Any:
+        if isinstance(path, str | bytes | os.PathLike):
+            plugin.note_read(sys._getframe(1), path, base=_dir_fd_path(dir_fd))
+        return original(path, *args, dir_fd=dir_fd, **kwargs)
+    return observed_stat
+
+
+def _observed_direct_stat(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
+    """``os.stat``/``os.lstat`` are what the standard library itself stats with
+    (``realpath`` lstats every ancestor of the path it resolves), so only a
+    call the test's own code makes is a probe; the library's probing helpers
+    each carry their own patch."""
+    @functools.wraps(original)
+    def observed_direct_stat(path: Any, *args: Any, dir_fd: int | None = None, **kwargs: Any) -> Any:
+        if isinstance(path, str | bytes | os.PathLike):
+            plugin.note_direct_read(sys._getframe(1), path, base=_dir_fd_path(dir_fd))
+        return original(path, *args, dir_fd=dir_fd, **kwargs)
+    return observed_direct_stat
+
+
 def _observed_connect(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> Callable[..., Any]:
     @functools.wraps(original)
     def observed_connect(sock: socket.socket, address: Any) -> Any:
@@ -944,6 +984,14 @@ def _observed_bind(original: Callable[..., Any], plugin: _VerifyCachePlugin) -> 
 
 
 _GLOBBER: type = getattr(glob, '_StringGlobber', object)
+
+#: The frame every event-loop callback, a Task's step included, runs under.
+_LOOP_CALLBACK = asyncio.events.Handle._run.__code__
+
+#: The os capability sets a caller may test a function's identity against.
+_OS_CAPABILITY_SETS: tuple[set[Callable[..., Any]], ...] = (
+    os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks, os.supports_effective_ids,
+)
 
 #: Every patch the observer installs for one item: owner, attribute, wrapper factory.
 #: asyncio's Unix subprocess transport spawns through subprocess.Popen, so the
@@ -963,6 +1011,16 @@ _PATCHES: tuple[tuple[object, str, Callable[[Any, _VerifyCachePlugin], Callable[
     (pathlib.Path, 'exists', _observed_probe),
     (pathlib.Path, 'is_file', _observed_probe),
     (pathlib.Path, 'is_dir', _observed_probe),
+    (pathlib.Path, 'stat', _observed_probe),
+    (os.path, 'lexists', _observed_probe),
+    (os.path, 'islink', _observed_probe),
+    (os.path, 'getsize', _observed_probe),
+    (os.path, 'getmtime', _observed_probe),
+    (os.path, 'getatime', _observed_probe),
+    (os.path, 'getctime', _observed_probe),
+    (os, 'access', _observed_stat),
+    (os, 'stat', _observed_direct_stat),
+    (os, 'lstat', _observed_direct_stat),
     (subprocess.Popen, '__init__', _observed_popen_init),
     (socket.socket, 'connect', _observed_connect),
     (socket.socket, 'connect_ex', _observed_connect),
@@ -976,14 +1034,24 @@ _MISSING = object()
 
 
 def _install_patches(plugin: _VerifyCachePlugin) -> tuple[tuple[object, str, object], ...]:
+    """Install every patch; a wrapper joins each os capability set its original
+    is in, so ``os.stat in os.supports_follow_symlinks`` still answers True."""
     saved = tuple((owner, attribute, vars(owner).get(attribute, _MISSING)) for owner, attribute, _wrap in _PATCHES)
     for owner, attribute, wrap in _PATCHES:
-        setattr(owner, attribute, wrap(getattr(owner, attribute), plugin))
+        original = getattr(owner, attribute)
+        wrapper = wrap(original, plugin)
+        for capabilities in _OS_CAPABILITY_SETS:
+            if original in capabilities and owner is not _GLOBBER:
+                capabilities.add(wrapper)
+        setattr(owner, attribute, wrapper)
     return saved
 
 
 def _restore_patches(saved: tuple[tuple[object, str, object], ...]) -> None:
     for owner, attribute, original in saved:
+        wrapper = vars(owner)[attribute]
+        for capabilities in _OS_CAPABILITY_SETS:
+            capabilities.discard(wrapper)
         if original is _MISSING:
             delattr(owner, attribute)
         else:

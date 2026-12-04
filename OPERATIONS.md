@@ -5660,9 +5660,12 @@ recording keys its test by:
 - the files it covered, by object id, including the setup of every fixture
   scoped wider than a test that is visible from it (defined in its file, or
   in a conftest whose directory holds it);
-- its repository reads, by object id (a path absent when read keys as absent),
-  existence probes (`os.path.exists`/`isfile`/`isdir`, `Path.exists`/
-  `is_file`/`is_dir`) among them;
+- its repository reads, by object id (a path absent when read keys as absent;
+  an executable or a symlink's id is led by its git mode, so a mode-only change
+  moves it), existence and stat probes (`os.path.exists`/`isfile`/`isdir`/
+  `lexists`/`islink`/`getsize`/`getmtime`/`getatime`/`getctime`, `os.access`,
+  `Path.exists`/`is_file`/`is_dir`/`stat`/`lstat`/`is_symlink`, and `os.stat`/
+  `os.lstat` called by repository code) among them;
 - each tracked repository directory it listed (`os.scandir`, `os.listdir`,
   and through them `os.walk`, `glob` and `Path.glob`/`rglob`/`iterdir`), by
   tree object id, so a file added there moves the key;
@@ -5688,6 +5691,8 @@ test, so a test's child processes neither record nor enforce.
 An access a test makes through a helper in `df_pytest_isolation.py` or
 `df_pytest_child_env.py` (`run_in_new_session` and its siblings) is the test's;
 their guard fixtures and hooks, which pytest calls, are attributed to no test.
+Work a test hands to a thread or to the event loop (`asyncio.to_thread`, an
+executor, a gathered Task under pytest-asyncio) is the test's too.
 
 Known residuals:
 
@@ -5699,6 +5704,11 @@ Known residuals:
   ignored entries there (`__pycache__`, a stray untracked file) are not keyed.
 - A non-Python child that reads the repository without naming a repository
   path (a path it derives itself, or one passed on stdin) is not seen.
+- `os.stat`/`os.lstat` called by library code are not probes (`realpath`
+  lstats every ancestor of what it resolves), so a library helper without its
+  own patch that stats a repository path on a test's behalf is not seen.
+- A thread or loop callback still running work of an earlier test when the
+  next one starts is attributed to the later test.
 - Accesses made before the plugin is armed (modules imported by initial
   conftests, data files read in `pytest_configure` hooks) are not observed;
   startup coverage keys their code, but not a data file they read.

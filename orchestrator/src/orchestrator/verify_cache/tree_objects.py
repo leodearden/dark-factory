@@ -15,6 +15,7 @@ from shared.git_async import run_git
 GIT_READ_TIMEOUT_SECS = 60.0
 
 _STDERR_TAIL_CHARS = 500
+_PLAIN_FILE_MODE = '100644'
 _OBJECT_LINE = re.compile(r'([0-9a-f]{40}|[0-9a-f]{64}) (blob|tree|commit)')
 _BLOB_HEADER = re.compile(rb'(?:[0-9a-f]{40}|[0-9a-f]{64}) blob (\d+)')
 
@@ -48,7 +49,9 @@ async def directories(repo: Path, tree: str) -> tuple[str, ...]:
 
 async def object_ids(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, str | None]:
     """{path: object id} for each of *paths* in *tree*, None where the path is
-    absent. One ``git cat-file --batch-check`` whatever the path count."""
+    absent. One ``git cat-file --batch-check`` whatever the path count. The id
+    of a blob whose git mode is not a plain file's (an executable, a symlink)
+    is led by that mode, so a mode-only change moves it."""
     wanted = list(dict.fromkeys(paths))
     for path in wanted:
         if '\n' in path:
@@ -64,7 +67,28 @@ async def object_ids(repo: Path, tree: str, paths: Iterable[str]) -> dict[str, s
         raise TreeReadError(
             f'git cat-file --batch-check answered {len(lines)} lines for {len(wanted)} paths of {tree}',
         )
-    return {path: _object_id(tree, path, line) for path, line in zip(wanted, lines, strict=True)}
+    found = {path: _object_id(tree, path, line) for path, line in zip(wanted, lines, strict=True)}
+    has_blob = any(kind == 'blob' for _oid, kind in filter(None, found.values()))
+    modes = await _special_modes(repo, tree) if has_blob else {}
+    return {
+        path: None if entry is None else _mode_led(entry[0], modes.get(path))
+        for path, entry in found.items()
+    }
+
+
+async def _special_modes(repo: Path, tree: str) -> dict[str, str]:
+    """{path: git mode} for each blob of *tree* whose mode is not a plain file's."""
+    modes = {}
+    for record in filter(None, (await _git(repo, ['ls-tree', '-r', '-z', tree])).split('\0')):
+        meta, _tab, path = record.partition('\t')
+        mode = meta.split(' ', 1)[0]
+        if mode != _PLAIN_FILE_MODE:
+            modes[path] = mode
+    return modes
+
+
+def _mode_led(oid: str, mode: str | None) -> str:
+    return oid if mode is None else f'{mode} {oid}'
 
 
 async def blob_text(repo: Path, tree: str, path: str) -> str | None:
@@ -125,13 +149,14 @@ def _batch_blobs(tree: str, paths: Sequence[str], answer: bytes) -> dict[str, by
     return blobs
 
 
-def _object_id(tree: str, path: str, line: str) -> str | None:
+def _object_id(tree: str, path: str, line: str) -> tuple[str, str] | None:
+    """(object id, object type) from one ``--batch-check`` answer, None where absent."""
     if line == f'{tree}:{path} missing':
         return None
     match = _OBJECT_LINE.fullmatch(line)
     if match is None:
         raise TreeReadError(f'git cat-file --batch-check answered {line!r} for {path!r} in {tree}')
-    return match.group(1)
+    return match.group(1), match.group(2)
 
 
 async def _git(repo: Path, args: Sequence[str], *, input_text: str | None = None) -> str:

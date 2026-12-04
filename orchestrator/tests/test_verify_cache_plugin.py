@@ -661,6 +661,8 @@ _REACH_FIXTURE_FILES = {
     'pkg/a.py': 'X = 1\n',
     'scripts/tool.py': 'print("tool")\n',
     'scripts/tool.sh': 'echo tool\n',
+    'docs/thread.txt': 'thread\n',
+    'docs/stat.txt': 'stat\n',
     'df_pytest_isolation.py': '''\
 import subprocess
 
@@ -670,9 +672,14 @@ def run_in_new_session(cmd, *, cwd):
 ''',
     'tests/conftest.py': RECORD_FIXTURE_FILES['tests/conftest.py'],
     'tests/test_reach.py': '''\
+import asyncio
+import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+import pytest
 
 from df_pytest_isolation import run_in_new_session
 
@@ -706,6 +713,34 @@ def test_probes():
 
 def test_scratch_tool(tmp_path):
     subprocess.run(['git', 'init', '--quiet', str(tmp_path / 'r')], cwd=tmp_path, check=True)
+
+
+def test_stat_probes():
+    os.access(REPO / 'scripts' / 'tool.sh', os.X_OK)
+    os.stat(REPO / 'pkg' / 'a.py')
+    (REPO / 'docs' / 'stat.txt').lstat()
+    os.path.getsize(REPO / 'scripts' / 'tool.py')
+
+
+def test_resolve_only():
+    (REPO / 'pkg' / '__init__.py').resolve()
+
+
+def test_thread_read():
+    with ThreadPoolExecutor() as pool:
+        pool.submit((REPO / 'docs' / 'thread.txt').read_text).result()
+
+
+def test_to_thread_git_in_repo():
+    asyncio.run(asyncio.to_thread(subprocess.run, ['git', 'rev-parse', 'HEAD'], cwd=REPO, capture_output=True))
+
+
+@pytest.mark.asyncio
+async def test_gathered_spawn_in_repo():
+    (child,) = await asyncio.gather(
+        asyncio.create_subprocess_exec('git', 'rev-parse', 'HEAD', cwd=REPO, stdout=asyncio.subprocess.PIPE),
+    )
+    await child.communicate()
 ''',
 }
 _R = 'tests/test_reach.py::test_'
@@ -747,3 +782,35 @@ class TestRecordModeReach:
         record = reached.tests('serial')[f'{_R}probes']
 
         assert {'pkg/a.py', 'pkg/b.py'} <= set(record['reads'])
+
+    def test_stat_class_probes_record_their_paths(self, reached):
+        record = reached.tests('serial')[f'{_R}stat_probes']
+
+        assert {'scripts/tool.sh', 'pkg/a.py', 'docs/stat.txt', 'scripts/tool.py'} <= set(record['reads'])
+
+    def test_resolving_a_path_probes_neither_it_nor_its_ancestors(self, reached):
+        record = reached.tests('serial')[f'{_R}resolve_only']
+
+        assert record['unkeyable'] == []
+        assert 'pkg/__init__.py' not in record['reads']
+
+    def test_a_mode_only_change_of_a_tracked_file_moves_its_id(self, reached):
+        script = reached.repo.root / 'scripts' / 'tool.sh'
+        script.chmod(0o755)
+        executable = reached.repo.commit({})
+        script.chmod(0o644)
+
+        plain = reached.repo.commit({})
+
+        ids = [asyncio.run(tree_objects.object_ids(reached.repo.root, tree, ['scripts/tool.sh'])) for tree in (executable, plain)]
+        assert ids[0] != ids[1]
+
+    def test_a_read_on_a_worker_thread_is_the_tests(self, reached):
+        assert 'docs/thread.txt' in reached.tests('serial')[f'{_R}thread_read']['reads']
+
+    @pytest.mark.parametrize('name', ['to_thread_git_in_repo', 'gathered_spawn_in_repo'])
+    def test_a_spawn_in_the_repo_from_a_thread_or_a_loop_task_is_recorded_unkeyable(self, reached, name):
+        record = reached.tests('serial')[f'{_R}{name}']
+
+        assert record['outcome'] == 'passed', record
+        assert any('subprocess runs in the repository' in entry for entry in record['unkeyable']), record
