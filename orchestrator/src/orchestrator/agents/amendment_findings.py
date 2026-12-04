@@ -68,3 +68,9 @@ _WORDING = MappingProxyType({
         noun='blocking issue',
     ),
 })
+
+if _unworded := set(AmendmentFindings) - _WORDING.keys():
+    raise RuntimeError(
+        'every AmendmentFindings member needs a _Wording entry; missing: '
+        + ', '.join(sorted(m.name for m in _unworded))
+    )
