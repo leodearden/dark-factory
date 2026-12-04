@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
+from fused_memory.maintenance.rebuild_summaries import RebuildResult
 from fused_memory.middleware.recurrence_mint import (
     REMINT_SWEEP_INTERVAL_SECS,
     run_remint_sweep_loop,
@@ -591,3 +592,68 @@ async def _real_project_roots(project_roots: Iterable[str]) -> tuple[str, ...]:
         else:
             real_roots.append(root)
     return tuple(real_roots)
+
+
+async def _run_rebuild_summaries_cycle(memory_service, cfg) -> None:
+    """One pass of the entity-summary staleness backstop (fix (b), task 1958).
+
+    Follow-up to task 1949's fix (a) (best-effort post-ingestion refresh of
+    the edge endpoints returned by a single write): that leaves residual
+    drift for entities graphiti_core resolves against but that are not in
+    the returned edge list. This periodic sweep of
+    ``memory_service.rebuild_entity_summaries`` bounds that drift regardless
+    of cause. Extracted from :func:`periodic_rebuild_summaries_loop` so unit
+    tests can exercise the fan-out without waiting for
+    ``cfg.interval_seconds``.
+
+    Each project's result (``rebuilt``/``stale_entities``/``skipped``/
+    ``errors`` and the four read-completeness keys) is logged so an operator
+    can see whether the sweep is actually reducing staleness — at WARNING
+    when the project reported any per-entity errors OR its corpus is not
+    proven complete (either verdict not ``is True``), INFO otherwise.
+    """
+    if not cfg.enabled or not cfg.projects:
+        return
+    for project_id in cfg.projects:
+        try:
+            raw = await memory_service.rebuild_entity_summaries(
+                project_id=project_id,
+                force=cfg.force,
+                _source='periodic_maintenance',
+            )
+        except Exception:
+            logger.exception('rebuild_entity_summaries failed for project %s', project_id)
+            continue
+        result = RebuildResult.from_service_result(raw or {})
+        log_fn = (
+            logger.warning
+            if result.errors or not result.corpus_proven_complete
+            else logger.info
+        )
+        log_fn(
+            'summary rebuild project=%s rebuilt=%s stale=%s skipped=%s errors=%s %s',
+            project_id,
+            result.rebuilt,
+            result.stale_entities,
+            result.skipped,
+            result.errors,
+            result.completeness_summary,
+        )
+
+
+async def periodic_rebuild_summaries_loop(memory_service, cfg) -> None:
+    """Run ``_run_rebuild_summaries_cycle`` every ``cfg.interval_seconds``.
+
+    Mirrors :func:`periodic_checkpoint_loop`: sleeps first so a restart
+    doesn't immediately re-sweep, returns cleanly on cancellation, and bounds
+    entity-summary staleness (fix (b), esc-1949-18) regardless of cause.
+    """
+    while True:
+        try:
+            await asyncio.sleep(cfg.interval_seconds)
+        except asyncio.CancelledError:
+            return
+        logger.debug(
+            'summary rebuild loop: sweep starting over %d project(s)', len(cfg.projects)
+        )
+        await _run_rebuild_summaries_cycle(memory_service, cfg)

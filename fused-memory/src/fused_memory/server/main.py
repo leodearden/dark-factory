@@ -36,9 +36,6 @@ from fused_memory.config.schema import (  # noqa: E402
 from fused_memory.embedder.endpoint_probe import (  # noqa: E402  # debt: task 10130
     EmbedderEndpointProbe,
 )
-from fused_memory.maintenance.rebuild_summaries import (  # noqa: E402  # debt: ticket tkt_0RWT5KQG42DBD4GM4C51E2Y7NT
-    RebuildResult,
-)
 from fused_memory.models.invocation_ledger import (  # noqa: E402  # debt: task 10130
     invocations_ledger_path,
 )
@@ -53,6 +50,7 @@ from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 1
     backfill_followup_holds_at_startup,
     collect_checkpoint_targets,
     periodic_checkpoint_loop,
+    periodic_rebuild_summaries_loop,
     recover_mem0_intents_at_startup,
     start_followup_repromote_sweep,
     start_loop_lag_monitor,
@@ -1110,7 +1108,7 @@ async def run_server():
     rebuild_summaries_task: asyncio.Task[None] | None = None
     if config.summary_rebuild.enabled and config.summary_rebuild.projects:
         rebuild_summaries_task = asyncio.create_task(
-            _periodic_rebuild_summaries_loop(memory_service, config.summary_rebuild),
+            periodic_rebuild_summaries_loop(memory_service, config.summary_rebuild),
         )
         logger.info(
             '  Summary rebuild loop: enabled (interval=%.0fs projects=%s force=%s)',
@@ -1327,71 +1325,6 @@ async def run_server():
             curator_usage_gate=curator_usage_gate,
             recon_ledger=recon_ledger,
         )
-
-
-async def _run_rebuild_summaries_cycle(memory_service, cfg) -> None:
-    """One pass of the entity-summary staleness backstop (fix (b), task 1958).
-
-    Follow-up to task 1949's fix (a) (best-effort post-ingestion refresh of
-    the edge endpoints returned by a single write): that leaves residual
-    drift for entities graphiti_core resolves against but that are not in
-    the returned edge list. This periodic sweep of
-    ``memory_service.rebuild_entity_summaries`` bounds that drift regardless
-    of cause. Extracted from :func:`_periodic_rebuild_summaries_loop` so unit
-    tests can exercise the fan-out without waiting for
-    ``cfg.interval_seconds``.
-
-    Each project's result (``rebuilt``/``stale_entities``/``skipped``/
-    ``errors`` and the four read-completeness keys) is logged so an operator
-    can see whether the sweep is actually reducing staleness — at WARNING
-    when the project reported any per-entity errors OR its corpus is not
-    proven complete (either verdict not ``is True``), INFO otherwise.
-    """
-    if not cfg.enabled or not cfg.projects:
-        return
-    for project_id in cfg.projects:
-        try:
-            raw = await memory_service.rebuild_entity_summaries(
-                project_id=project_id,
-                force=cfg.force,
-                _source='periodic_maintenance',
-            )
-        except Exception:
-            logger.exception('rebuild_entity_summaries failed for project %s', project_id)
-            continue
-        result = RebuildResult.from_service_result(raw or {})
-        log_fn = (
-            logger.warning
-            if result.errors or not result.corpus_proven_complete
-            else logger.info
-        )
-        log_fn(
-            'summary rebuild project=%s rebuilt=%s stale=%s skipped=%s errors=%s %s',
-            project_id,
-            result.rebuilt,
-            result.stale_entities,
-            result.skipped,
-            result.errors,
-            result.completeness_summary,
-        )
-
-
-async def _periodic_rebuild_summaries_loop(memory_service, cfg) -> None:
-    """Run ``_run_rebuild_summaries_cycle`` every ``cfg.interval_seconds``.
-
-    Mirrors ``server/background_loops.py::periodic_checkpoint_loop``: sleeps first so a restart
-    doesn't immediately re-sweep, returns cleanly on cancellation, and bounds
-    entity-summary staleness (fix (b), esc-1949-18) regardless of cause.
-    """
-    while True:
-        try:
-            await asyncio.sleep(cfg.interval_seconds)
-        except asyncio.CancelledError:
-            return
-        logger.debug(
-            'summary rebuild loop: sweep starting over %d project(s)', len(cfg.projects)
-        )
-        await _run_rebuild_summaries_cycle(memory_service, cfg)
 
 
 async def _build_task_backend(taskmaster_config, task_metadata_config):
