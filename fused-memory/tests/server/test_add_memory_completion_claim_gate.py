@@ -29,6 +29,7 @@ from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
 
 from fused_memory.memory_metadata import MemoryMetadataValidationError, MetadataViolation
 from fused_memory.server.tools import create_mcp_server
+from server.pre_write_reads import reads_before
 
 # The shared write-triage harness (tests/server/write_triage_harness.py),
 # imported rather than re-derived: reaching add_memory's C1 fallback call site
@@ -405,9 +406,10 @@ class TestForeignQualifiedRefIsAdjudicatedInItsOwnProject:
             get_task_facts=get_task_facts,
         )
 
+        consulted = reads_before(mock_service.add_memory, get_task_facts)
+
         result = await _call(server, content=content, project_id='solar_challenge')
 
-        consulted = [call.kwargs for call in get_task_facts.await_args_list]
         assert {'project_root': str(df_root), 'ids': ['6141']} in consulted, consulted
         assert all(kw.get('project_root') != str(solar_root) for kw in consulted), consulted
         assert 'unverified_claim' not in mock_service.add_memory.call_args.kwargs

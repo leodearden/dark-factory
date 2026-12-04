@@ -46,6 +46,7 @@ from shared.toolcall_markup import (
     closer_for,
 )
 
+from fused_memory.middleware.task_facts import NO_TASK_STORE
 from fused_memory.server.boundary_guards import install_boundary_guards
 from fused_memory.server.markup_tripwire import (
     _MARKUP_STORM_THRESHOLD,
@@ -54,6 +55,8 @@ from fused_memory.server.markup_tripwire import (
 from fused_memory.server.tools import create_mcp_server
 
 _PROJECT_ID = 'dark_factory'
+# What add_memory's and add_episode's replies echo on a server built without a task store.
+_WRITE_PASS_THROUGH = {'id': 'ok', 'task_facts': {'unavailable': NO_TASK_STORE}}
 
 # One specimen per literal in the retired gate's pattern list. _CORPUS_TAIL is
 # the shape of the real corpus specimens (DF 3083 vector 1); the
@@ -280,7 +283,7 @@ class TestAddMemoryOnlyTheBoundaryRejects:
                 'project_id': _PROJECT_ID,
             },
         )
-        assert result == {'id': 'ok'}, f'expected the write to pass through, got: {result!r}'
+        assert result == _WRITE_PASS_THROUGH, f'expected the write to pass through, got: {result!r}'
         mock_service.add_memory.assert_called_once()
         assert mock_service.add_memory.call_args.kwargs['content'] == _CLEAN_CONTENT
 
@@ -308,7 +311,7 @@ class TestAddMemoryOnlyTheBoundaryRejects:
                 'metadata': {'allow_mcp_markup': True, 'source': 'doc'},
             },
         )
-        assert result == {'id': 'ok'}, f'expected the override to allow the write, got: {result!r}'
+        assert result == _WRITE_PASS_THROUGH, f'expected the override to allow the write, got: {result!r}'
         mock_service.add_memory.assert_called_once()
 
     @pytest.mark.asyncio
@@ -425,7 +428,7 @@ class TestAddEpisodeOnlyTheBoundaryRejects:
             'add_episode',
             {'content': _CLEAN_CONTENT, 'agent_id': 'a', 'project_id': _PROJECT_ID},
         )
-        assert result == {'id': 'ok'}, f'expected the write to pass through, got: {result!r}'
+        assert result == _WRITE_PASS_THROUGH, f'expected the write to pass through, got: {result!r}'
         mock_service.add_episode.assert_called_once()
         assert mock_service.add_episode.call_args.kwargs['content'] == _CLEAN_CONTENT
 
@@ -445,7 +448,7 @@ class TestAddEpisodeOnlyTheBoundaryRejects:
                 'metadata': {'allow_mcp_markup': True},
             },
         )
-        assert result == {'id': 'ok'}, f'expected the override to allow the write, got: {result!r}'
+        assert result == _WRITE_PASS_THROUGH, f'expected the override to allow the write, got: {result!r}'
         mock_service.add_episode.assert_called_once()
 
     @pytest.mark.asyncio
@@ -1141,7 +1144,7 @@ class TestBoundaryPortsTheNonRejectionBehaviours:
             },
         )
 
-        assert result == {'id': 'ok'}, f'expected pass-through, got: {result!r}'
+        assert result == _WRITE_PASS_THROUGH, f'expected pass-through, got: {result!r}'
         mock_service.add_memory.assert_called_once()
         assert mock_service.add_memory.call_args.kwargs['content'] == _LEAKED_INVOKE
 

@@ -91,7 +91,7 @@ _DECLARED_REFERENT_HINT = (
 
 
 def render_referent_declaration_guidance() -> str:
-    """Teach a writing agent to declare referents, in the shape this module enforces.
+    """Teach a writing agent what to record, and to declare its referents in the shape this module enforces.
 
     Composes :data:`_DECLARED_REFERENT_HINT` verbatim, so the shape sentence an
     agent is taught is the one its rejection would quote. Plain text built from
@@ -100,7 +100,12 @@ def render_referent_declaration_guidance() -> str:
     runs its worked example through the live gate.
     """
     return (
-        '## Declaring What a Write Is About\n'
+        '## Recording What Happened, and What It Is About\n'
+        'Record what happened, with its date, and declare the task it is about in '
+        "`entities`. Do not record a task's status as a standing fact: status words "
+        'go stale, and the task store answers what is true now. The replies of '
+        '`add_memory`, `add_episode` and `update_memory` carry `task_facts`, the live '
+        'facts of every task the text names or declares; read them.\n'
         '`add_memory` and `add_episode` take an optional `entities` argument naming '
         'the referents the write is about. It has three states: omitting it means you '
         'never considered them, and they are inferred from metadata or the content; '
@@ -110,7 +115,7 @@ def render_referent_declaration_guidance() -> str:
         'near-miss typo of a declared task number, or that number under another '
         'project. If the id is wrong, fix it; if it is right, write `task NNN` in '
         'the content so the scan can corroborate it. For example:\n'
-        '`add_memory(content="Task 3127\'s retry loop swallows the timeout", '
+        '`add_memory(content="On 2026-11-20 task 3127\'s retry loop swallowed the timeout", '
         "category=..., project_id=..., agent_id=..., entities=[{'kind': 'task', 'id': 3127}])`"
     )
 

@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
-import pytest_asyncio
-from _task_facts_store import TaskFactsStore, open_task_facts_store
+from _task_facts_store import TaskFactsStore
+from orchestrator.completion_record import completion_record_metadata
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.task_backend_types import TaskFactsRow
@@ -18,17 +18,14 @@ from fused_memory.middleware.recall_annotation import MAX_RESULTS_SCANNED
 from fused_memory.middleware.task_facts import TaskFactsReader
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.server.task_facts_reply import task_facts_field
+from fused_memory.server.task_facts_reply import task_facts_field, written_task_facts
+from server.task_facts_harness import NO_STORE, task_facts_store_fixture, without_read_at
 
 pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 PROJECT = 'dark_factory'
 
-
-@pytest_asyncio.fixture
-async def store(tmp_path: Path) -> AsyncIterator[TaskFactsStore]:
-    async with open_task_facts_store(tmp_path, PROJECT) as opened:
-        yield opened
+store = task_facts_store_fixture(PROJECT)
 
 
 async def _field(
@@ -91,7 +88,7 @@ async def test_structural_and_mentioned_tasks_carry_their_live_facts(store: Task
 async def test_no_reader_is_unavailable_whatever_the_results_say(store: TaskFactsStore, content: str):
     reply = await _field(store, [_note('m1', content)], None)
 
-    assert reply == {'unavailable': 'no task store configured'}
+    assert reply == NO_STORE
 
 
 @pytest.mark.asyncio
@@ -142,6 +139,114 @@ async def test_a_fault_inside_the_join_is_reported_not_raised(store: TaskFactsSt
 
     assert list(reply) == ['unavailable']
     assert reply['unavailable'].startswith('task facts join failed: ')
+
+
+
+async def _written(
+    store: TaskFactsStore,
+    content: str,
+    *,
+    written_ids: Sequence[str] = ('m1',),
+    declared: Any = None,
+    metadata: dict[str, Any] | None = None,
+    reader: TaskFactsReader | None,
+) -> dict[str, Any] | None:
+    return await written_task_facts(
+        content, written_ids=list(written_ids), declared=declared,
+        metadata=metadata, project_id=PROJECT, reader=reader, known_projects=store.known_projects,
+    )
+
+
+class TestWrittenTaskFacts:
+    """``written_task_facts``: the C3 field a write tool's reply echoes for the text it stored."""
+
+    @pytest.mark.asyncio
+    async def test_a_declared_task_is_structural_and_a_named_one_mentioned(self, store: TaskFactsStore):
+        declared_task = await store.add('Wire the reply')
+        named = await store.add('Ship the fix')
+        store.merge(named, 'abc123def')
+
+        reply = await _written(
+            store, f'Leo saw task {named} still pending while reviewing the wiring',
+            written_ids=('m1', 'm2'), declared=[{'kind': 'task', 'id': declared_task}],
+            reader=store.backend,
+        )
+
+        assert without_read_at(reply) == {
+            'tasks': [
+                {
+                    'ref': f'{PROJECT}:{declared_task}', 'binding': 'structural', 'result_ids': ['m1', 'm2'],
+                    'lookup': 'found', 'status': 'pending', 'title': 'Wire the reply',
+                    'waits_on': [], 'finished': None,
+                },
+                {
+                    'ref': f'{PROJECT}:{named}', 'binding': 'mentioned', 'result_ids': ['m1', 'm2'],
+                    'lookup': 'found', 'status': 'done', 'title': 'Ship the fix',
+                    'waits_on': [], 'finished': {'how': 'merged', 'commit': 'abc123def'},
+                },
+            ],
+            'ambiguous': [],
+            'omitted_tasks': 0,
+            'results_not_scanned': 0,
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_declared_task_of_an_unregistered_project_could_not_be_checked(self, store: TaskFactsStore):
+        reply = await _written(
+            store, 'Mirrors the upstream fix',
+            declared=[{'kind': 'task', 'id': 132, 'project_id': 'reify'}], reader=store.backend,
+        )
+
+        assert without_read_at(reply)['tasks'] == [
+            {
+                'ref': 'reify:132', 'binding': 'structural', 'result_ids': ['m1'],
+                'lookup': 'could_not_check', 'reason': 'project not registered',
+            },
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_completion_record_is_structural_though_the_text_never_names_it(self, store: TaskFactsStore):
+        recorded = await store.add('Ship the fix')
+
+        reply = await _written(
+            store, 'Merged the fix.', metadata=completion_record_metadata(recorded), reader=store.backend,
+        )
+
+        [entry] = without_read_at(reply)['tasks']
+        assert (entry['ref'], entry['binding'], entry['lookup']) == (f'{PROJECT}:{recorded}', 'structural', 'found')
+
+    @pytest.mark.asyncio
+    async def test_text_naming_no_task_gives_no_field(self, store: TaskFactsStore):
+        assert await _written(store, 'Leo prefers small commits', reader=store.backend) is None
+
+    @pytest.mark.asyncio
+    async def test_no_reader_is_unavailable_even_for_text_naming_no_task(self, store: TaskFactsStore):
+        reply = await _written(store, 'Leo prefers small commits', reader=None)
+
+        assert reply == NO_STORE
+
+    @pytest.mark.asyncio
+    async def test_an_ambiguous_number_alone_still_gives_the_field(self, store: TaskFactsStore):
+        reply = await _written(store, 'reify:3674 blocks task 3674', reader=store.backend)
+
+        field = without_read_at(reply)
+        assert (field['tasks'], field['ambiguous']) == ([], ['3674'])
+
+    @pytest.mark.asyncio
+    async def test_a_write_with_no_id_binds_to_the_empty_id(self, store: TaskFactsStore):
+        named = await store.add('Ship the fix')
+
+        reply = await _written(store, f'Task {named} still waits', written_ids=(), reader=store.backend)
+
+        [entry] = without_read_at(reply)['tasks']
+        assert entry['result_ids'] == ['']
+
+    @pytest.mark.asyncio
+    async def test_a_malformed_declaration_is_reported_not_raised(self, store: TaskFactsStore):
+        reply = await _written(store, 'Task 12 still waits', declared='Task 12', reader=store.backend)
+
+        assert reply is not None and list(reply) == ['unavailable']
+        assert reply['unavailable'].startswith('task facts join failed: ')
 
 
 _FIXTURE = Path(__file__).resolve().parents[3] / 'shared' / 'tests' / 'fixtures' / 'task_facts' / 'c3_field.json'

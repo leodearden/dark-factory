@@ -226,6 +226,7 @@ from fused_memory.server.task_facts_reply import (
     episode_task_facts,
     node_task_facts,
     task_facts_field,
+    written_task_facts,
 )
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.topic_cluster_store import TopicClusterStore, seed_topic_cluster
@@ -3340,6 +3341,9 @@ def create_mcp_server(
         :mod:`fused_memory.services.completion_claim_gate` for why the fail
         direction is inverted there.
 
+        A reply whose content names or declares a task carries ``task_facts``,
+        as add_memory's does; its ``result_ids`` name the ``episode_id``.
+
         Optionally DECLARE what the episode is about with `entities`. A
         declaration outranks the referents scanned out of the content, so it is
         how you correct prose that names a task ambiguously or not at all. A
@@ -3574,6 +3578,19 @@ def create_mcp_server(
             )
             if isinstance(payload, dict):
                 payload[UNVERIFIED_CLAIM_TAG] = unverified_flag
+        if isinstance(payload, dict):
+            episode_id = payload.get('episode_id')
+            task_facts = await written_task_facts(
+                content,
+                written_ids=[episode_id] if isinstance(episode_id, str) else [],
+                declared=entities,
+                metadata=None,
+                project_id=project_id,
+                reader=_task_facts_reader,
+                known_projects=_kp,
+            )
+            if task_facts is not None:
+                payload['task_facts'] = task_facts
         return payload
 
     @mcp.tool()
@@ -3727,6 +3744,14 @@ def create_mcp_server(
         what was claimed and what was actually OBSERVED is echoed back under an
         ``unverified_claim`` response key, with ``escalation_id`` when an
         operator escalation was filed.
+
+        A reply whose content names a task, or whose ``entities`` declares one,
+        carries ``task_facts``, the field ``search`` returns: each task's live
+        status, title, unfinished dependencies and how it finished, declared
+        tasks bound ``structural`` and the ones the text names ``mentioned``.
+        It is ``{'unavailable': <reason>}`` when no task store is configured.
+        The write is stored either way. Status words in your text are history;
+        ``task_facts`` is what the task store says now.
 
         Content carrying a raw MCP envelope fragment is REJECTED outright
         (error_type=mcp_markup_detected, or mcp_markup_unrepairable when the
@@ -4432,6 +4457,17 @@ def create_mcp_server(
                     # can find the filed record without grepping logs — the
                     # same convention add_episode uses for its own escalation.
                     ack[FAIL_OPEN_ESCALATION_ID_KEY] = esc_id
+        task_facts = await written_task_facts(
+            content,
+            written_ids=ack.get('memory_ids') or [],
+            declared=entities,
+            metadata=cleaned_meta,
+            project_id=project_id,
+            reader=_task_facts_reader,
+            known_projects=_kp,
+        )
+        if task_facts is not None:
+            ack['task_facts'] = task_facts
         return ack
 
     @mcp.tool()
@@ -6167,6 +6203,9 @@ def create_mcp_server(
         metadata is fixable by reshaping the patch, a canonical collision is
         not, and its message names the incumbent record to go look at.
 
+        A content amend that names a task carries add_memory's ``task_facts``
+        field.
+
         Args:
             memory_id: The memory ID (from search results)
             store: Must be "mem0"
@@ -6277,7 +6316,7 @@ def create_mcp_server(
             return err
 
         causation_id, source, _ = _extract_causation(metadata, agent_id)
-        return await memory_service.update_memory(
+        reply = await memory_service.update_memory(
             memory_id=memory_id,
             project_id=project_id,
             content=content,
@@ -6290,6 +6329,18 @@ def create_mcp_server(
             causation_id=causation_id,
             _source=source,
         )
+        if content is None or not isinstance(reply, dict) or 'error_type' in reply:
+            return reply
+        task_facts = await written_task_facts(
+            content,
+            written_ids=[memory_id],
+            declared=None,
+            metadata=None,
+            project_id=project_id,
+            reader=_task_facts_reader,
+            known_projects=_kp,
+        )
+        return reply if task_facts is None else {**reply, 'task_facts': task_facts}
 
     @mcp.tool()
     @mcp_tool_errors()
