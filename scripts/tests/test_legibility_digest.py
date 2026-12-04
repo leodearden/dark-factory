@@ -3050,6 +3050,23 @@ class TestScalarSignalExcerpts:
         assert f'- (record 0) [blocked:] ...{excerpt}...' in body.splitlines()
         assert yaml.safe_load(frontmatter_yaml)['truncated_items'] == 0
 
+    def test_trip_opening_a_long_line_is_clipped_only_at_the_end(self):
+        content = 'Blocked: the stated reason ' + 'y' * 5000
+        records = [_with_session_meta(_tool_result('tu-g', content))]
+
+        _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        excerpt = content[:len('blocked:') + mod.SIGNAL_EXCERPT_TAIL_CHARS]
+        assert f'- (record 0) [blocked:] {excerpt}...' in body.splitlines()
+
+    def test_trip_ending_a_window_wide_tail_is_clipped_only_at_the_start(self):
+        content = 'x' * (mod.SIGNAL_EXCERPT_LEAD_CHARS + 1) + 'blocked:' + 'y' * mod.SIGNAL_EXCERPT_TAIL_CHARS
+        records = [_with_session_meta(_tool_result('tu-g', content))]
+
+        _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        assert f'- (record 0) [blocked:] ...{content[1:]}' in body.splitlines()
+
     def test_not_found_line_names_what_was_missing(self):
         content = 'cat: /x/missing.md: No such file or directory'
         records = [_with_session_meta(_tool_result('tu-nf', content))]
