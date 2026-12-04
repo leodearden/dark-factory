@@ -884,12 +884,17 @@ class LandingVerdict:
     (below) and remains valid.
 
     Attributes:
-        accepted: Whether the evidence is attributable AND effect-present.
+        accepted: Whether the evidence is attributable AND landed by the
+            producing policy (see :class:`LandingMethod`): effect-present
+            for :func:`validate_landing_evidence`, patch-id for
+            :func:`branch_work_landed` and :func:`validate_reported_landing`.
         evidence_sha: The commit sha to anchor provenance on when
             ``accepted`` is True (the discovered citation, the citation-miss
-            fallback's patch-id twin, or ``candidate_sha`` in CANDIDATE mode);
-            ``None`` when rejected.
-        reason: Machine-readable code — ``'ok'`` when accepted, else one of
+            fallback's patch-id twin, ``candidate_sha`` in CANDIDATE mode, or
+            the reported commit); ``None`` when rejected.
+        reason: Machine-readable code; which :class:`LandingReason` members
+            each producer emits is listed there.  For
+            :func:`validate_landing_evidence`: ``'ok'`` when accepted, else
             ``'no_citation'`` (DISCOVERY only — no commit on main cites the
             task and the content-equivalence fallback declined, see
             ``probe['content_fallback']``) or ``'effect_absent'`` (FIX 1': the evidence sha's effect
@@ -898,14 +903,17 @@ class LandingVerdict:
             unreachable from the branch in both directions is now accepted;
             see :func:`validate_landing_evidence`.)
         probe: Structured facts about the check — ``task_id``, ``branch``,
-            ``branch_tip_sha``, ``citation`` (the discovered citation or the
-            candidate), ``effect_check_sha`` (the sha the effect-present
-            guard actually ran against), and ``reason`` — so a caller can
+            ``branch_tip_sha``, ``citation`` (the discovered citation, the
+            candidate or the reported commit), ``effect_check_sha`` (the sha
+            the final landing check judged), and ``reason`` — so a caller can
             build a structured-facts escalation without prose-parsing.
 
-            On an ``'effect_absent'`` REJECT ONLY, four further keys carry
-            the divergence diagnostics (task 3116; absent on every accept and
-            on a ``'no_citation'`` reject):
+            Wherever line survival rejected the evidence — an
+            ``'effect_absent'`` reject, or an accept the delivered-checks
+            differential rescued — ``survival_rejected`` is True and these
+            keys carry the divergence diagnostics beside the survival
+            measurements :func:`_record_effect_divergence` lists (task 3116;
+            absent wherever survival was not measured or held):
 
             - ``diverged_paths`` — the touched paths that no longer match
               main HEAD, as a list.  ``None`` means "could not be
@@ -2135,8 +2143,8 @@ async def _patch_id_commit_verdict(
 
     :func:`branch_work_landed`'s arms in their normative order, applied to
     *sha* itself rather than to a branch: the no-op guard asks rung 3 of
-    :func:`_no_op_question` of the commit (its own change to main as main
-    stood just before it), then containment asks whether it is in main's
+    :func:`_no_op_question` of the commit (its own change relative to its
+    first parent), then containment asks whether it is in main's
     history.  Neither question decays, and neither touches line survival or
     the delivered-checks differential.
     """

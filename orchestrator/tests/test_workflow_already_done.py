@@ -955,7 +955,7 @@ class TestHandleAlreadyDoneReportAttribution:
     ):
         """``delivered_checks.enabled=False`` leaves a checks-only task nothing
         to corroborate the report with, so it is held rather than stamped on
-        effect survival alone — and no declared check runs."""
+        the patch-id check alone — and no declared check runs."""
         f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
         self._checks_only(f, enabled=False)
         queue = _arm_queue(f, tmp_path)

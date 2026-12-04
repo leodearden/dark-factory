@@ -3060,7 +3060,7 @@ class TestValidateReportedLanding:
 
     async def test_disarmed_checks_never_attribute_and_never_run(self) -> None:
         """``delivered_checks.enabled=False``: the checks-only report is refused,
-        not stamped on effect survival alone, and no declared check executes.
+        not stamped on the patch-id check alone, and no declared check executes.
         """
         git_ops = self._ops()
         stub, calls = self._made_true_by_the_commit()
