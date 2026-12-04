@@ -879,8 +879,8 @@ class SchedulerCallbacks:
     refuses is not started (:meth:`Scheduler.reserve_hold`).
 
     ``on_park_stop_trip(facts)`` is called synchronously with the trip's
-    facts once per crossing of the park-stop threshold; it reports and never
-    pauses (task 4688).
+    facts when the park-stop window reaches its threshold, at most once per
+    window of evidence; it reports and never pauses (task 4688).
     """
 
     on_park_stop_trip: Callable[[ParkStopTripFacts], None] | None = None
@@ -1948,9 +1948,10 @@ class Scheduler:
         # entries currently in _blocked_transitions.  Kept in sync with the
         # deque — entries are added/removed together.
         self._blocked_task_ids_in_window: set[str] = set()
-        # Edge trigger for the park-stop trip: False from a trip until a
-        # recorded transition finds the window below threshold again.
-        self._park_stop_armed: bool = True
+        # Edge trigger for the park-stop trip: the timestamp of the newest
+        # transition the last trip counted, held until eviction has removed
+        # it; None means armed.
+        self._park_stop_trip_evidence_ts: float | None = None
         # --- Consecutive-tick streak counters (task 2124) ---
         # Backed by StreakCounter/StreakRegistry (orchestrator.streaks).  The
         # registry owns COUNTING + GC only; fire/escalate/block decisions stay
@@ -2304,13 +2305,13 @@ class Scheduler:
         logger.info('Scheduler resumed')
 
     def _maybe_fire_park_stop_trip(self) -> None:
-        """Report a park-stop trip once per crossing of the threshold; never pause.
+        """Report a park-stop trip when the window reaches the threshold; never pause.
 
-        Edge-triggered: the callback runs when a recorded blocked transition
-        brings the windowed count to the threshold while armed, which disarms
-        it; a later transition that finds the window below threshold re-arms
-        it.  It fires whatever pause is held, and a raising callback never
-        fails the status write that already landed
+        Edge-triggered: a trip disarms the detector until every transition it
+        counted has aged out of the window (``_record_blocked_transition``
+        re-arms it), so a storm that never subsides reports once per window.
+        It fires whatever pause is held, and a raising callback never fails
+        the status write that already landed
         (plans/scheduler-pause-halt-retirement-prd.md decision 3).
         """
         if not self.config.park_stop_enabled:
@@ -2320,12 +2321,9 @@ class Scheduler:
             return
         n = len(self._blocked_transitions)
         threshold = self.config.park_stop_parked_threshold
-        if n < threshold:
-            self._park_stop_armed = True
+        if n < threshold or self._park_stop_trip_evidence_ts is not None:
             return
-        if not self._park_stop_armed:
-            return
-        self._park_stop_armed = False
+        self._park_stop_trip_evidence_ts = self._blocked_transitions[-1][1]
         facts: ParkStopTripFacts = {
             'blocked_in_window': n,
             'window_secs': self.config.park_stop_parked_window_hours * 3600,
@@ -2355,7 +2353,8 @@ class Scheduler:
         ``park_stop_parked_window_hours * 3600`` seconds from the left of
         the deque.  O(k) where k is the number of expired entries (typically
         tiny).  The companion ``_blocked_task_ids_in_window`` set is kept in
-        sync so de-dup checks remain O(1).
+        sync so de-dup checks remain O(1).  Re-arms the park-stop trip once
+        eviction has removed the last transition it counted.
         """
         now = self._park_stop_clock()
         cutoff = now - self.config.park_stop_parked_window_hours * 3600
@@ -2365,6 +2364,12 @@ class Scheduler:
         while self._blocked_transitions and self._blocked_transitions[0][1] <= cutoff:
             evicted_id, _ = self._blocked_transitions.popleft()
             self._blocked_task_ids_in_window.discard(evicted_id)
+
+        evidence_ts = self._park_stop_trip_evidence_ts
+        if evidence_ts is not None and not (
+            self._blocked_transitions and self._blocked_transitions[0][1] <= evidence_ts
+        ):
+            self._park_stop_trip_evidence_ts = None
 
         # De-dup: if this task is already counted in the window, skip.
         if task_id in self._blocked_task_ids_in_window:

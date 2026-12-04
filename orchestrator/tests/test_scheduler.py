@@ -14,6 +14,7 @@ import pytest
 from _orch_helpers import HermeticMcpSession
 from _paging_statuses_session import PagingStatusesSession, numbered_statuses
 from _recording_event_store import _RecordingEventStore
+from escalation.models import ParkStopTripFacts
 from shared.locking import directory_locks
 from shared.mcp_envelope import resolver_failed
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
@@ -8691,20 +8692,23 @@ class TestSetTaskStatusBlockedRecording:
 def _park_stop_scheduler(
     *,
     enabled: bool = True,
+    threshold: int = 3,
     clock: Callable[[], float] | None = None,
-) -> tuple[Scheduler, list[dict]]:
+    on_trip: Callable[[ParkStopTripFacts], None] | None = None,
+) -> tuple[Scheduler, list[ParkStopTripFacts]]:
     config = OrchestratorConfig(
         park_stop_enabled=enabled,  # pin: the yaml must not disarm the control
         max_per_module=1,
-        park_stop_parked_threshold=3,
+        park_stop_parked_threshold=threshold,
         park_stop_parked_window_hours=1.0,
     )
-    scheduler = Scheduler(config, monotonic_clock_source=clock)
-    scheduler.finish_startup()
-    trips: list[dict] = []
-    scheduler._callbacks = dataclasses.replace(
-        scheduler._callbacks, on_park_stop_trip=trips.append,
+    trips: list[ParkStopTripFacts] = []
+    scheduler = Scheduler(
+        config,
+        callbacks=SchedulerCallbacks(on_park_stop_trip=on_trip or trips.append),
+        monotonic_clock_source=clock,
     )
+    scheduler.finish_startup()
     return scheduler, trips
 
 
@@ -8714,7 +8718,7 @@ async def _block(scheduler: Scheduler, *task_ids: str) -> None:
 
 
 class TestParkStopTrip:
-    """The park-stop trip reports its facts once per crossing and never pauses.
+    """The park-stop trip reports its facts once per window of evidence and never pauses.
 
     plans/scheduler-pause-halt-retirement-prd.md decision 3 (task 4688).
     """
@@ -8757,6 +8761,28 @@ class TestParkStopTrip:
         assert trips[1] == {'blocked_in_window': 3, 'window_secs': 3600.0, 'threshold': 3}
 
     @pytest.mark.asyncio
+    async def test_rearms_at_threshold_one_once_the_trip_evidence_ages_out(self):
+        clock = [1_000_000.0]
+        scheduler, trips = _park_stop_scheduler(threshold=1, clock=lambda: clock[0])
+
+        await _block(scheduler, '1')
+        clock[0] += 3601.0
+        await _block(scheduler, '2')
+
+        assert len(trips) == 2, f'each burst a window apart must trip; got {trips!r}'
+
+    @pytest.mark.asyncio
+    async def test_a_sustained_storm_trips_once_per_window(self):
+        clock = [1_000_000.0]
+        scheduler, trips = _park_stop_scheduler(clock=lambda: clock[0])
+
+        for task_id in range(12):
+            await _block(scheduler, str(task_id))
+            clock[0] += 1200.0
+
+        assert len(trips) == 4, f'a steady three-per-window stream: got {trips!r}'
+
+    @pytest.mark.asyncio
     async def test_trips_while_another_class_holds_and_leaves_the_hold_alone(self):
         scheduler, trips = _park_stop_scheduler()
         scheduler.pause('watcher', PauseClass.WATCHER_GUARD)
@@ -8777,12 +8803,10 @@ class TestParkStopTrip:
 
     @pytest.mark.asyncio
     async def test_a_raising_callback_never_fails_the_status_write(self, caplog):
-        scheduler, _ = _park_stop_scheduler()
-
-        def exploding(facts: dict) -> None:
+        def exploding(facts: ParkStopTripFacts) -> None:
             raise RuntimeError('reporting broke')
 
-        scheduler._callbacks = dataclasses.replace(scheduler._callbacks, on_park_stop_trip=exploding)
+        scheduler, _ = _park_stop_scheduler(on_trip=exploding)
 
         with caplog.at_level(logging.ERROR, logger='orchestrator.scheduler'):
             await _block(scheduler, '1', '2', '3')
