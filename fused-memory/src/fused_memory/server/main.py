@@ -48,6 +48,11 @@ from fused_memory.reconciliation.audit_trail_rotation import (  # noqa: E402
 from fused_memory.reconciliation.consolidation_gate import (  # noqa: E402
     closure_exists_probe,
 )
+from fused_memory.server.background_loops import (  # noqa: E402  # debt: task 10130
+    CHECKPOINT_INTERVAL,
+    collect_checkpoint_targets,
+    periodic_checkpoint_loop,
+)
 from fused_memory.server.boundary_guards import (  # noqa: E402  # debt: task 10130
     install_boundary_guards,
 )
@@ -55,12 +60,8 @@ from fused_memory.server.markup_residue_spool import (  # noqa: E402  # debt: ta
     MarkupResidueSpool,
 )
 from fused_memory.server.tools import (  # noqa: E402
-    _checkpoint_overrides_db_if_exists,
     create_mcp_server,
     per_use_prefix_resolver,
-)
-from fused_memory.server.wal_status import (  # noqa: E402
-    CHECKPOINT_STATUS as _CHECKPOINT_STATUS,
 )
 from fused_memory.services.memory_service import MemoryService  # noqa: E402
 
@@ -83,7 +84,6 @@ if TYPE_CHECKING:
     from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer
     from fused_memory.server.topic_cluster_store import TopicClusterStore
     from fused_memory.services.consolidation_ops import MemoryUpdater
-    from fused_memory.services.journal_growth_alarm import JournalGrowthAlarm
     from fused_memory.services.mem0_retry_backlog_alarm import Mem0RetryBacklogChecker
     from fused_memory.services.mem0_write_retry import Mem0RetryRunner, OnMem0Landed
     from fused_memory.services.write_journal import WriteJournal
@@ -174,22 +174,6 @@ _SYSTEMD_TIMEOUT_STOP_SECS = 90.0
 # WatchdogSec=120 in the committed unit template; this interval is
 # intentionally 12× smaller to give plenty of margin.
 _WATCHDOG_INTERVAL = 10.0
-
-# Periodic WAL TRUNCATE checkpoint interval. The 2026-05-13 incident
-# (see docs/task-recovery-2026-05-13/) was caused in part by SQLite's
-# default auto-checkpoint stalling for ~60 hours under reader pressure,
-# letting the WAL accumulate ~3 days of un-checkpointed writes. The
-# periodic loop below TRUNCATEs each store's WAL on a known cadence so
-# the on-disk main DB advances independent of reader-snapshot pinning.
-# 5 min is short enough to bound recovery work on crash to a small
-# WAL window, long enough to avoid I/O churn under steady load.
-_CHECKPOINT_INTERVAL = 300.0
-
-# Most recent per-store checkpoint result lives in
-# :mod:`fused_memory.server.wal_status` (imported at top of file as
-# ``_CHECKPOINT_STATUS``) so both this module (writer — periodic loop)
-# and ``tools.py`` (reader — the ``get_wal_status`` MCP tool) share
-# state without a circular import.
 
 # Event-loop lag heartbeat sampling interval (task 3778). Deliberately much
 # shorter than _thread_monitor's 60s: the signal is how late a timer actually
@@ -1114,11 +1098,11 @@ async def run_server():
     )
 
     # Periodic WAL checkpoint loop — runs PRAGMA wal_checkpoint(TRUNCATE) on
-    # every live SQLite store every _CHECKPOINT_INTERVAL seconds. Bounds the
+    # every live SQLite store every CHECKPOINT_INTERVAL seconds. Bounds the
     # un-flushed WAL window even if PASSIVE auto-checkpoints stall under
     # reader pressure (the failure mode of the 2026-05-13 incident).
     checkpoint_task: asyncio.Task[None] | None = None
-    _checkpoint_targets: list[tuple[str, object]] = _collect_checkpoint_targets(
+    _checkpoint_targets: list[tuple[str, object]] = collect_checkpoint_targets(
         taskmaster=taskmaster,
         recon_journal=recon_journal,
         event_buffer=event_buffer if 'event_buffer' in locals() else None,
@@ -1141,11 +1125,11 @@ async def run_server():
             project_root=_primary_root or None,
         )
         checkpoint_task = asyncio.create_task(
-            _periodic_checkpoint_loop(_checkpoint_targets, growth_alarm=growth_alarm),
+            periodic_checkpoint_loop(_checkpoint_targets, growth_alarm=growth_alarm),
         )
         logger.info(
             '  Checkpoint loop: enabled (interval=%.0fs, targets=%s)',
-            _CHECKPOINT_INTERVAL,
+            CHECKPOINT_INTERVAL,
             [name for name, _ in _checkpoint_targets],
         )
         logger.info(
@@ -1155,7 +1139,7 @@ async def run_server():
             config.write_journal_growth_alarm.max_file_bytes,
             config.write_journal_growth_alarm.max_rows_inserted_per_day,
             config.write_journal_growth_alarm.check_interval_seconds,
-            _CHECKPOINT_INTERVAL,
+            CHECKPOINT_INTERVAL,
         )
     else:
         logger.info('  Checkpoint loop: no SQLite targets — skipped')
@@ -1384,64 +1368,6 @@ async def run_server():
             curator_usage_gate=curator_usage_gate,
             recon_ledger=recon_ledger,
         )
-
-
-def _collect_checkpoint_targets(
-    *,
-    taskmaster,
-    recon_journal,
-    event_buffer,
-    ticket_store,
-    write_journal,
-    memory_service,
-    known_projects: dict[str, str] | None = None,
-    recon_ledger=None,
-    invocations_store: CostStore | None = None,
-) -> list[tuple[str, object]]:
-    """Gather every live SQLite store that exposes a ``checkpoint`` method.
-
-    Returns ``[(name, callable)]`` pairs. ``SqliteTaskBackend.checkpoint_all``
-    returns a per-project dict; the others return ``(busy, log, checkpointed)``.
-    The loop in :func:`_periodic_checkpoint_loop` normalises both.
-
-    When *known_projects* is provided (a ``{project_id: project_root}`` map),
-    one ``overrides:{project_id}`` target is appended per project.  Each target
-    calls :func:`~fused_memory.server.tools._checkpoint_overrides_db_if_exists`,
-    which is a no-op when the DB file is absent (preventing phantom DB creation
-    for projects that have never set an override).  Passing ``None`` (the
-    default) leaves existing callers unchanged.
-    """
-    targets: list[tuple[str, object]] = []
-    if taskmaster is not None and hasattr(taskmaster, 'checkpoint_all'):
-        targets.append(('task_backend', taskmaster.checkpoint_all))
-    if recon_journal is not None and hasattr(recon_journal, 'checkpoint'):
-        targets.append(('recon_journal', recon_journal.checkpoint))
-    if event_buffer is not None and hasattr(event_buffer, 'checkpoint'):
-        targets.append(('event_buffer', event_buffer.checkpoint))
-    if ticket_store is not None and hasattr(ticket_store, 'checkpoint'):
-        targets.append(('ticket_store', ticket_store.checkpoint))
-    if recon_ledger is not None and hasattr(recon_ledger, 'checkpoint'):
-        targets.append(('recon_ledger', recon_ledger.checkpoint))
-    if write_journal is not None and hasattr(write_journal, 'checkpoint'):
-        targets.append(('write_journal', write_journal.checkpoint))
-    dq = getattr(memory_service, 'durable_queue', None)
-    if dq is not None and hasattr(dq, 'checkpoint'):
-        targets.append(('durable_queue', dq.checkpoint))
-    pe = getattr(memory_service, 'planned_episode_registry', None)
-    if pe is not None and hasattr(pe, 'checkpoint'):
-        targets.append(('planned_episode_registry', pe.checkpoint))
-    shadow = getattr(memory_service, 'overreach_shadow', None)
-    if shadow is not None and hasattr(shadow, 'checkpoint'):
-        targets.append(('overreach_shadow', shadow.checkpoint))
-    if invocations_store is not None and hasattr(invocations_store, 'checkpoint'):
-        targets.append(('invocations_ledger', invocations_store.checkpoint))
-    if known_projects:
-        for project_id, root in known_projects.items():
-            targets.append((
-                f'overrides:{project_id}',
-                partial(_checkpoint_overrides_db_if_exists, root),
-            ))
-    return targets
 
 
 def _snapshot_threads() -> dict[str, int]:
@@ -1805,95 +1731,6 @@ async def _real_project_roots(project_roots: Iterable[str]) -> tuple[str, ...]:
     return tuple(real_roots)
 
 
-async def _run_checkpoint_cycle(targets: list[tuple[str, object]]) -> None:
-    """One pass of WAL TRUNCATE checkpoints over every target.
-
-    Updates :data:`_CHECKPOINT_STATUS` and logs WARN when busy>0. Extracted
-    from :func:`_periodic_checkpoint_loop` so unit tests can exercise the
-    bookkeeping without waiting for ``_CHECKPOINT_INTERVAL``.
-    """
-    now_iso = datetime.now(UTC).isoformat()
-    for name, fn in targets:
-        try:
-            result = await fn()  # type: ignore[misc]
-        except Exception as exc:
-            logger.exception('checkpoint %s failed', name)
-            _CHECKPOINT_STATUS[name] = {
-                'ts': now_iso,
-                'busy': -1,
-                'log': -1,
-                'checkpointed': -1,
-                'detail': f'error: {exc}',
-            }
-            continue
-        if isinstance(result, dict):
-            # SqliteTaskBackend.checkpoint_all returns per-project dict.
-            # Aggregate to a single triple for the dashboard and log
-            # per-project rows for diagnosis.
-            agg_busy = 0
-            agg_log = 0
-            agg_chk = 0
-            for proj, r in result.items():
-                agg_busy = max(agg_busy, int(r.get('busy', 0) or 0))
-                agg_log += int(r.get('log', 0) or 0)
-                agg_chk += int(r.get('checkpointed', 0) or 0)
-                if int(r.get('busy', 0) or 0) > 0:
-                    logger.warning(
-                        'checkpoint busy: %s project=%s busy=%s log=%s checkpointed=%s',
-                        name, proj, r.get('busy'), r.get('log'),
-                        r.get('checkpointed'),
-                    )
-            _CHECKPOINT_STATUS[name] = {
-                'ts': now_iso,
-                'busy': agg_busy,
-                'log': agg_log,
-                'checkpointed': agg_chk,
-                'detail': f'{len(result)} project(s)',
-            }
-        else:
-            busy, log_n, chk = result
-            _CHECKPOINT_STATUS[name] = {
-                'ts': now_iso,
-                'busy': busy,
-                'log': log_n,
-                'checkpointed': chk,
-                'detail': None,
-            }
-            if busy > 0:
-                logger.warning(
-                    'checkpoint busy: %s busy=%s log=%s checkpointed=%s',
-                    name, busy, log_n, chk,
-                )
-
-
-async def _periodic_checkpoint_loop(
-    targets: list[tuple[str, object]],
-    *,
-    growth_alarm: JournalGrowthAlarm | None = None,
-    interval: float = _CHECKPOINT_INTERVAL,
-) -> None:
-    """Run ``_run_checkpoint_cycle`` every *interval* s (:data:`_CHECKPOINT_INTERVAL`).
-
-    Bounds the un-flushed WAL window so a stalled PASSIVE auto-checkpoint
-    (the 2026-05-13 failure mode) can't accumulate indefinitely. The
-    cycle is independent of the per-project write lock — SQLite serialises
-    the checkpoint against writers internally. After each cycle the
-    write-journal *growth_alarm* gets its tick; its failure is logged and
-    never stops checkpointing.
-    """
-    while True:
-        try:
-            await asyncio.sleep(interval)
-        except asyncio.CancelledError:
-            return
-        await _run_checkpoint_cycle(targets)
-        if growth_alarm is not None:
-            try:
-                await growth_alarm.maybe_check()
-            except Exception:
-                logger.exception('write_journal growth alarm failed; checkpointing continues')
-
-
 async def _run_rebuild_summaries_cycle(memory_service, cfg) -> None:
     """One pass of the entity-summary staleness backstop (fix (b), task 1958).
 
@@ -1944,7 +1781,7 @@ async def _run_rebuild_summaries_cycle(memory_service, cfg) -> None:
 async def _periodic_rebuild_summaries_loop(memory_service, cfg) -> None:
     """Run ``_run_rebuild_summaries_cycle`` every ``cfg.interval_seconds``.
 
-    Mirrors :func:`_periodic_checkpoint_loop`: sleeps first so a restart
+    Mirrors ``server/background_loops.py::periodic_checkpoint_loop``: sleeps first so a restart
     doesn't immediately re-sweep, returns cleanly on cancellation, and bounds
     entity-summary staleness (fix (b), esc-1949-18) regardless of cause.
     """

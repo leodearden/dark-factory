@@ -107,7 +107,7 @@ async def test_a_cancelled_write_does_not_discard_a_concurrent_terminal_outcome(
 async def test_checkpoint_after_close_answers_unavailable(journal):
     """A checkpoint tick landing after ``close()`` answers the sentinel, never a raise.
 
-    ``server/main.py::_run_checkpoint_cycle`` runs on a timer against stores whose
+    ``server/background_loops.py::_run_checkpoint_cycle`` runs on a timer against stores whose
     shutdown it does not own, so this is an expected race.
     """
     await journal.close()

@@ -48,7 +48,7 @@ def _clear_checkpoint_status():
 
 @pytest.mark.asyncio
 async def test_cycle_records_tuple_results():
-    """Tuple ``(busy, log, checkpointed)`` returns land in _CHECKPOINT_STATUS."""
+    """Tuple ``(busy, log, checkpointed)`` returns land in CHECKPOINT_STATUS."""
 
     async def ok_checkpoint():
         return (0, 5, 5)
@@ -126,7 +126,7 @@ async def test_cycle_continues_past_raising_target(caplog):
 
 @pytest.mark.asyncio
 async def test_collect_targets_filters_to_those_with_checkpoint(monkeypatch):
-    """_collect_checkpoint_targets must skip objects that don't expose checkpoint()."""
+    """collect_checkpoint_targets must skip objects that don't expose checkpoint()."""
 
     class HasCheckpoint:
         async def checkpoint(self):
@@ -160,7 +160,7 @@ async def test_collect_targets_filters_to_those_with_checkpoint(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_collect_targets_includes_recon_ledger_when_present():
-    """_collect_checkpoint_targets appends a ('recon_ledger', checkpoint) target
+    """collect_checkpoint_targets appends a ('recon_ledger', checkpoint) target
     when recon_ledger exposes an async checkpoint() (task 2219, step-17)."""
 
     class HasCheckpoint:
@@ -420,7 +420,7 @@ async def test_checkpoint_overrides_db_if_exists_picks_up_db_created_after_first
 
 @pytest.mark.asyncio
 async def test_collect_targets_includes_override_dbs(tmp_path: Path) -> None:
-    """_collect_checkpoint_targets appends one overrides:{pid} target per known project."""
+    """collect_checkpoint_targets appends one overrides:{pid} target per known project."""
 
     class _NoAttr:
         """Fake object with no durable_queue / planned_episode_registry."""

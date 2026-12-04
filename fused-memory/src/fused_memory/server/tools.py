@@ -473,8 +473,8 @@ async def _checkpoint_overrides_db(project_root: str) -> CheckpointResult:
     Callers drive this helper to bound WAL growth on the override DB.  It is
     invoked from the periodic checkpoint loop via the existence-guarded wrapper
     :func:`_checkpoint_overrides_db_if_exists`, which is registered per known
-    project in ``server.main._collect_checkpoint_targets`` and driven by
-    ``_periodic_checkpoint_loop`` on the standard ``_CHECKPOINT_INTERVAL`` cadence.
+    project in ``server.background_loops.collect_checkpoint_targets`` and driven by
+    ``periodic_checkpoint_loop`` on the standard ``CHECKPOINT_INTERVAL`` cadence.
 
     Returns:
         ``CheckpointResult(busy, log, checkpointed)`` — same shape as
@@ -507,7 +507,7 @@ async def _checkpoint_overrides_db_if_exists(project_root: str) -> CheckpointRes
     :func:`_checkpoint_overrides_db`.
 
     The existence check is re-evaluated on every call (every
-    ``_CHECKPOINT_INTERVAL`` cycle) so a DB created after startup is picked up
+    ``CHECKPOINT_INTERVAL`` cycle) so a DB created after startup is picked up
     on the next tick.  The TOCTOU window between ``exists()`` and
     ``_connect_overrides_db`` is benign: a racing create yields a harmless
     empty-DB checkpoint.

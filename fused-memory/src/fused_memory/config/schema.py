@@ -802,7 +802,7 @@ class WriteJournalGrowthAlarmConfig(BaseModel):
     #: ``write_ops`` rows inserted in the trailing 24 h.
     max_rows_inserted_per_day: int = Field(default=75_000, gt=0)
     #: Minimum seconds between two checks. Checks ride the checkpoint loop's tick
-    #: (``server/main.py::_CHECKPOINT_INTERVAL``), so the effective interval is
+    #: (``server/background_loops.py::CHECKPOINT_INTERVAL``), so the effective interval is
     #: this value rounded UP to a whole number of ticks: below one tick, every tick.
     check_interval_seconds: float = Field(default=3600.0, gt=0)
 
