@@ -319,6 +319,9 @@ def _public_group_arg_methods() -> set[str]:
 #
 # `scan_episode_toolcall_leaks` (task 3233) joined because it resolves its
 # group's graph and filters episodes on $group_id, as redact_episode_content does.
+#
+# `identity_lock`, `identity_lock_held` and `identity_locks` (task 9194) joined
+# because they key the identity lock registry, as _identity_lock_for does.
 _ALL_GROUP_ARG_SWEEP_CASES = [
     ('get_episode_by_uuid', ('ep1',), {'group_id': _PATH_SHAPED}),
     ('remove_episode', ('ep1',), {'group_id': _PATH_SHAPED}),
@@ -381,6 +384,9 @@ _ALL_GROUP_ARG_SWEEP_CASES = [
     ),
     ('drop_vector_indices', (), {'group_id': _PATH_SHAPED}),
     ('retrieve_episodes', (), {'group_ids': [_PATH_SHAPED]}),
+    ('identity_lock', (), {'group_id': _PATH_SHAPED, 'timeout': None}),
+    ('identity_lock_held', (), {'group_id': _PATH_SHAPED}),
+    ('identity_locks', (), {'group_ids': [_PATH_SHAPED], 'timeout': None}),
 ]
 
 
