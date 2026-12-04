@@ -954,6 +954,32 @@ class TestFormatUnattributedLandingDetail:
         assert 'no delivered_checks' in none_declared
         assert 'cap-x' in evaluated
 
+    @pytest.mark.parametrize(
+        ('method', 'reason', 'checks_could_accept'),
+        [
+            (LandingMethod.merge_marker, LandingReason.effect_absent, True),
+            (LandingMethod.reported_claim, LandingReason.no_attribution, True),
+            (LandingMethod.reported_claim, LandingReason.no_op_landing, False),
+            (LandingMethod.reported_claim, LandingReason.not_landed, False),
+        ],
+    )
+    def test_none_declared_offers_checks_only_where_one_could_accept_the_landing(
+        self, method: LandingMethod, reason: LandingReason, checks_could_accept: bool,
+    ) -> None:
+        """A declared check rescues a survival reject and attributes a reported
+        commit; it cannot overturn a reported commit's empty change or its
+        absence from main, so the block must not promise that it would."""
+        detail = format_unattributed_landing_detail(
+            '42', 'task/42',
+            LandingVerdict(
+                accepted=False, evidence_sha=None, reason=reason, method=method,
+                probe={'task_id': '42', 'delivered_checks_state': 'none_declared'},
+            ),
+        )[1]
+
+        assert 'no delivered_checks' in detail
+        assert ('way to be accepted' in detail) is checks_could_accept
+
     @staticmethod
     def _differential_block(**probe_extra: object) -> str:
         """The rendered differential paragraph alone, without the raw ``probe:`` dump."""

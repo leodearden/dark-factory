@@ -8489,7 +8489,7 @@ class TaskWorkflow:
             )
         return await self._mark_blocked(
             f'Architect reported task already done at {commit[:12]} but the '
-            f'claim could not be attributed to this task ({verdict.reason})',
+            f'claim was not accepted ({verdict.reason})',
             detail=(
                 f'commit: {commit}\nreason: {verdict.reason}\n'
                 f'attribution_basis: {verdict.probe.get("attribution_basis")}\n'

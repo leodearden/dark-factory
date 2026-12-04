@@ -844,6 +844,25 @@ class TestHandleAlreadyDoneReportAttribution:
         esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
         assert 'no_op_landing' in esc.summary
 
+    async def test_an_attributed_claim_the_landing_check_refused_is_not_called_unattributed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Declared files attributed the commit; the patch-id check refused it."""
+        f = _make(
+            worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+            net_diff_empty=True,
+        )
+        mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+        monkeypatch.setattr(f.wf, '_mark_blocked', mark_blocked)
+        self._report(f)
+
+        await f.wf._handle_already_done_report()
+
+        assert mark_blocked.await_args is not None
+        block_reason = mark_blocked.await_args.args[0]
+        assert 'no_op_landing' in block_reason
+        assert 'attributed' not in block_reason
+
     async def test_a_reported_landing_whose_lines_were_rewritten_stamps_done_with_no_l1(
         self, tmp_path: Path, scene: RewrittenLandingScene,
     ):
@@ -1229,7 +1248,7 @@ _REFUSAL_ARMS = {
     'reachability_unanswered': _Refusal(
         _refusal_reachability_unanswered, 'could not answer',
     ),
-    'unattributed_hold': _Refusal(_refusal_unattributed_hold, 'could not be attributed'),
+    'unattributed_hold': _Refusal(_refusal_unattributed_hold, 'was not accepted'),
     'delivered_checks_block': _Refusal(
         _refusal_delivered_checks_block, 'delivered_checks are not present',
     ),

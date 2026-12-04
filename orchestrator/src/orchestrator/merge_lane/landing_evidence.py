@@ -3076,6 +3076,25 @@ def _differential_baseline_lines(probe: dict[str, Any]) -> list[str]:
     return [f'  pre-landing baseline (the parent leg): {parent_ref} ({baseline})']
 
 
+def _what_declaring_a_check_would_change(verdict: LandingVerdict) -> str:
+    """The ``none_declared`` block's closing sentence, true for *verdict*'s producer and reason.
+
+    A declared check rescues a survival reject and attributes a reported
+    commit.  It cannot overturn a reported commit's empty change or its
+    absence from main, which the patch-id check judges after attribution.
+    """
+    if (
+        verdict.method == LandingMethod.reported_claim
+        and verdict.reason != LandingReason.no_attribution
+    ):
+        return (
+            'Declaring one would not change this verdict: a declared check '
+            'only attributes a reported commit, and this one was refused '
+            'after attribution, by the patch-id check.'
+        )
+    return 'Declaring one would give this landing a second, independent way to be accepted.'
+
+
 def _render_delivered_checks_differential(
     verdict: LandingVerdict,
 ) -> str:
@@ -3106,8 +3125,7 @@ def _render_delivered_checks_differential(
         return (
             'delivered-checks differential: NOT RUN — this task declares '
             'no delivered_checks, so there is no capability to confirm it '
-            'delivered. Declaring one would give this landing a second, '
-            'independent way to be accepted.\n\n'
+            f'delivered. {_what_declaring_a_check_would_change(verdict)}\n\n'
         )
 
     outcome = verdict.probe.get('delivered_checks_outcome')
