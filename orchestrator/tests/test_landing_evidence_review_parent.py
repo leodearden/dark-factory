@@ -55,7 +55,7 @@ class TestReviewParentAttribution:
         )
 
         assert verdict.accepted is True
-        assert verdict.reason == LandingReason.ok
+        assert verdict.reason == LandingReason.landed
         assert verdict.method == LandingMethod.reported_claim
         assert verdict.evidence_sha == scene.parent_amend
         assert verdict.probe['attribution_basis'] == 'review_parent_landing'
@@ -125,16 +125,19 @@ class TestReviewParentAttribution:
         assert verdict.reason == LandingReason.no_attribution
         assert verdict.probe['attribution_basis'] == 'declared_files_untouched'
 
-    async def test_a_reverted_parent_amend_is_refused_by_the_effect_guard(
+    async def test_a_reverted_parent_amend_is_still_accepted(
         self, scene: ReviewParentScene,
     ) -> None:
+        """Revert-blind by the non-decay invariant: the amend's patch stays in main's history."""
         scene.revert_on_main(scene.parent_amend)
 
         verdict = await _report(
             _make_git_ops(scene.root), scene.parent_amend, review_parent_branch=PARENT_BRANCH,
         )
 
-        assert verdict.reason == LandingReason.effect_absent
+        assert verdict.accepted is True
+        assert verdict.reason == LandingReason.landed
+        assert verdict.evidence_sha == scene.parent_amend
 
     async def test_a_root_git_cannot_read_is_a_git_error_not_a_refusal(
         self, scene: ReviewParentScene, tmp_path: Path,
