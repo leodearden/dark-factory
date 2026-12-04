@@ -102,8 +102,9 @@ async def _git(args: list[str], cwd: Path) -> str:
 
 
 async def _build_repo(tmp_path: Path) -> Path:
+    """A repo whose ``.task/`` and seeded ``target/`` are ignored, as in reify."""
     repo = make_seed_test_repo(tmp_path)
-    (repo / '.gitignore').write_text('.task/\n')
+    (repo / '.gitignore').write_text('.task/\ntarget/\n')
     await _git(['add', '.gitignore'], repo)
     await _git(['commit', '-m', 'ignore .task'], repo)
     await commit_seed_script(repo, CURRENT_LOCKING_SEED_SCRIPT)
@@ -324,3 +325,32 @@ async def test_create_worktree_requeues_a_held_lane_as_lock_contention(
 
     with foreign_lane_lock(lane_lock_path(lane)), pytest.raises(WarmLaneLockContention):
         await git_ops.create_worktree('B')
+
+
+@pytest.mark.defect(DEFECT)
+@pytest.mark.asyncio
+async def test_a_stolen_lane_whose_lock_is_held_is_retried_on_another_lane(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    git_ops, repo, start_ref = await _scene(tmp_path, pool_size=2)
+    lanes = [await _acquired(git_ops, victim, start_ref) for victim in ('V0', 'V1')]
+
+    async def _every_candidate(candidates: list[str]) -> set[str]:
+        return set(candidates)
+
+    git_ops.warm_lane_reclaim_candidate_provider = _every_candidate
+    git_ops.warm_lane_dispatched_predicate = lambda _branch: False
+    heads = [(await _lane_snapshot(lane))[0] for lane in lanes]
+
+    with (
+        caplog.at_level(logging.WARNING, logger='orchestrator.git_ops'),
+        foreign_lane_lock(lane_lock_path(lanes[0])),
+        foreign_lane_lock(lane_lock_path(lanes[1])),
+    ):
+        result = await git_ops.acquire_warm_lane('Z', start_ref)
+
+    assert result is WarmLaneUnavailable.STEAL_FAILED
+    assert 'acquire_warm_lane: steal-retry' in caplog.text, caplog.text
+    assert 'lane_lock_contended' in caplog.text, caplog.text
+    assert [(await _lane_snapshot(lane))[0] for lane in lanes] == heads
+    assert await _branch_tip(repo, 'task/Z') is None
