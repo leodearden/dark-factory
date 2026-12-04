@@ -1121,11 +1121,19 @@ class TestMainBaselineRedModuleProbe:
         assert main_probe.baseline('B') is None
         assert main_probe.probed_prefixes() == ['B', 'B']
 
+    @pytest.mark.parametrize(
+        ('c_outcome', 'c_leg_categories'),
+        [
+            pytest.param(['c1'], ['test_failure', 'env_transient'], id='with-junit'),
+            pytest.param(None, ['env_transient'], id='no-junit'),
+        ],
+    )
     def test_a_host_failure_in_any_probed_module_leaves_the_whole_probe_uncached(
         self, main_probe: MainProbeHarness,
+        c_outcome: list[str] | None, c_leg_categories: list[str],
     ) -> None:
-        main_probe.main_ids = {'B': ['b1'], 'C': ['c1']}
-        main_probe.leg_categories = {'C': ['test_failure', 'env_transient']}
+        main_probe.main_ids = {'B': ['b1'], 'C': c_outcome}
+        main_probe.leg_categories = {'C': c_leg_categories}
 
         assert main_probe.baseline('B', 'C') is None
         assert verify_module.known_failing_ids_on_main(MAIN_SHA) == frozenset()
