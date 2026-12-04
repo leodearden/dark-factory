@@ -2991,7 +2991,7 @@ class TestItemRecordLabels:
         body_lines = body.splitlines()
 
         assert meta['n_user_turns'] == 0
-        assert '- (record 1) does not exist' in body_lines
+        assert '- (record 1) [does not exist] File does not exist.' in body_lines
         error_lines = body_lines[body_lines.index('## Error Neighborhoods') + 1:]
         assert error_lines[0].startswith('- (record 1) Read(')
 
@@ -3004,10 +3004,10 @@ class TestItemRecordLabels:
         for expected in (
             '- (record 0) Please redo this, it is wrong.',
             '- (record 3) [my mistake] My mistake, let me redo this.',
-            '- (record 9) request interrupted by user',
-            '- (record 8) done_gate_missing_files',
+            '- (record 9) [request interrupted by user] [Request interrupted by user for tool use]',
+            '- (record 8) [done_gate_missing_files] error: done_gate_missing_files -- cannot mark done',
             '- (record 2) Bash({"command": "false"}) -> [exit 1] Exit code 1',
-            '- (record 7) command not found',
+            '- (record 7) [command not found] bash: foo: command not found',
         ):
             assert expected in body_lines, expected
         assert '(turn ' not in digest
@@ -3026,6 +3026,37 @@ class TestItemRecordLabels:
             item_lines, ('- (record 1) ', '- (record 3) ', '- (record 5) '), strict=True,
         ):
             assert line.startswith(prefix), line
+
+
+class TestScalarSignalExcerpts:
+    """A not-found, guard-trip or interrupt item shows the text around its match, not only the pattern (task 12665)."""
+
+    def test_guard_trip_line_states_the_refusal_reason(self):
+        content = 'PreToolUse:Bash hook error: blocked: src/other_task/x.py is outside the task worktree'
+        records = [_with_session_meta(_tool_result('tu-g', content))]
+
+        _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        assert f'- (record 0) [blocked:] {content}' in body.splitlines()
+
+    def test_trip_deep_in_a_long_line_is_excerpted_around_the_match(self):
+        content = 'x' * 5000 + ' blocked: the stated reason ' + 'y' * 5000
+        col = content.lower().find('blocked:')
+        records = [_with_session_meta(_tool_result('tu-g', content))]
+
+        frontmatter_yaml, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        excerpt = content[col - mod.SIGNAL_EXCERPT_LEAD_CHARS:col + len('blocked:') + mod.SIGNAL_EXCERPT_TAIL_CHARS]
+        assert f'- (record 0) [blocked:] ...{excerpt}...' in body.splitlines()
+        assert yaml.safe_load(frontmatter_yaml)['truncated_items'] == 0
+
+    def test_not_found_line_names_what_was_missing(self):
+        content = 'cat: /x/missing.md: No such file or directory'
+        records = [_with_session_meta(_tool_result('tu-nf', content))]
+
+        _, body = _split_frontmatter(mod.render_digest(records, agent_class='interactive'))
+
+        assert f'- (record 0) [no such file or directory] {content}' in body.splitlines()
 
 
 # ---------------------------------------------------------------------------
@@ -3069,7 +3100,7 @@ class TestRenderDigestTruncation:
         assert len(digest.encode('utf-8')) <= mod.DEFAULT_MAX_BYTES
         assert USER_TURNS_HEADING in digest
         # truncation genuinely trimmed the low-signal section, not a no-op
-        assert digest.count('command not found') < 600
+        assert digest.count('[command not found]') < 600
 
     def test_max_bytes_override_is_honored(self):
         digest = mod.render_digest(
@@ -3089,7 +3120,7 @@ class TestRenderDigestTruncation:
         # Higher-priority not_found (only 3 hits, ~120 bytes) survives
         # completely untouched -- the trimmer never reaches it as long as
         # the lower-priority retry_loops section still has items to give.
-        assert digest.count('command not found') == 3
+        assert digest.count('[command not found]') == 3
         # Lowest-priority retry_loops (60 groups) is what absorbed the
         # truncation: fewer than all 60 groups survive.
         assert digest.count('Bash x3:') < 60
