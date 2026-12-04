@@ -16333,8 +16333,9 @@ class TaskWorkflow:
         forever while the steward re-handled the capped escalation at loop
         speed.
 
-        On expiry it FIRST stops the steward and clears the reference, and
-        only then logs loudly, emits an ``escalation_resolved`` event with
+        On expiry it FIRST re-reads the L0s holding the wait and gives up only
+        when they still hold it; a give-up then stops the steward and clears
+        the reference, and only then logs loudly, emits an ``escalation_resolved`` event with
         ``outcome='steward_wait_timeout'``, DISMISSES the orphan L0(s) — so
         the next ESCALATED entry cannot re-strand on the same records — and
         falls through to the unchanged tail below.  Stopping first is a safety
@@ -16435,19 +16436,19 @@ class TaskWorkflow:
         # steward waiting out cooldowns keeps refreshing instead of being
         # mistaken for a dead producer and killed mid-work.
         window = self.config.timeouts.steward + self.config.steward_completion_timeout
-        deadline = asyncio.get_event_loop().time() + window
         last_progress = self._steward_progress_counter()
+        deadline = asyncio.get_running_loop().time() + window
         while True:
-            pending_l0 = self._l0s_holding_the_wait()
-            if not pending_l0:
-                break
-            self._escalation_event.clear()
-            remaining = deadline - asyncio.get_event_loop().time()
             try:
-                if remaining <= 0:
-                    raise TimeoutError  # uniform expiry handling
-                await asyncio.wait_for(self._escalation_event.wait(), remaining)
+                # Armed once while still ahead: callbacks due before it run before an expiry is acted on.
+                async with asyncio.timeout_at(deadline):
+                    while self._l0s_holding_the_wait():
+                        self._escalation_event.clear()
+                        await self._escalation_event.wait()
+                break
             except TimeoutError:  # asyncio.TimeoutError is an alias since 3.11
+                if not self._l0s_holding_the_wait():
+                    break
                 # Before giving up: is the steward observably still working?
                 # A counter that ADVANCED means one more invocation legitimately
                 # completed inside this window, so extend rather than fire.  A
@@ -16468,7 +16469,7 @@ class TaskWorkflow:
                         self.task_id, last_progress, progress, window,
                     )
                     last_progress = progress
-                    deadline = asyncio.get_event_loop().time() + window
+                    deadline = asyncio.get_running_loop().time() + window
                     continue
                 # Give-up decided.  STOP THE STEWARD FIRST — before the event
                 # emit, before the orphan dismissal, before the break (review
