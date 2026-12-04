@@ -42,6 +42,9 @@ async def ensure_project_slice_weight(
     it, when *own_cgroup_path* (the process's raw leaf unified cgroup) is that
     service or its daemon subgroup.
 
+    The two ``set-property`` calls run concurrently, so a hung user manager
+    delays startup by one *set_property_timeout_secs*, not two.
+
     A placement or systemctl failure never raises: every outcome is logged and
     returned, and one unit's failure does not skip the other. Only an empty
     *project_id* raises, from the shared name rule."""
@@ -55,13 +58,17 @@ async def ensure_project_slice_weight(
             own_cgroup_path, slice_name, DAEMON_SUBGROUP,
         )
         return SliceWeightOutcome.UNIT_NOT_IN_SLICE
-    failed_units = []
-    for unit, weight in ((slice_name, slice_cpu_weight), (service_name, service_cpu_weight)):
-        failure = await _set_cpu_weight(unit, weight, set_property_timeout_secs)
+    unit_weights = ((slice_name, slice_cpu_weight), (service_name, service_cpu_weight))
+    failures = await asyncio.gather(*(
+        _set_cpu_weight(unit, weight, set_property_timeout_secs)
+        for unit, weight in unit_weights
+    ))
+    any_failed = False
+    for (unit, weight), failure in zip(unit_weights, failures, strict=True):
         if failure is not None:
             logger.warning('could not set CPUWeight=%d on %s: %s', weight, unit, failure)
-            failed_units.append(unit)
-    if failed_units:
+            any_failed = True
+    if any_failed:
         return SliceWeightOutcome.FAILED
     logger.info(
         'project slice %s has CPUWeight=%d; its service %s has CPUWeight=%d',

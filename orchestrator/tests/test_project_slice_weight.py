@@ -9,6 +9,10 @@ Driven through the public ``ensure_project_slice_weight``. The recording
 from __future__ import annotations
 
 import logging
+import os
+import shlex
+import shutil
+import stat
 
 import pytest
 from _fake_systemctl import fake_systemctl as fake_systemctl
@@ -36,6 +40,25 @@ _BOTH_WEIGHTS_SET = sorted([
 
 def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.fixture
+def systemctl_failing_on_services(fake_systemctl, tmp_path, monkeypatch):
+    """Put a wrapper ahead of the recording fake that makes it exit 1 for any
+    call naming a ``.service`` unit; return the fake's argv-record dir."""
+    recording_fake = shutil.which('systemctl')
+    assert recording_fake is not None
+    wrapper_dir = tmp_path / 'services-fail'
+    wrapper_dir.mkdir()
+    wrapper = wrapper_dir / 'systemctl'
+    wrapper.write_text(
+        '#!/bin/sh\n'
+        'for a in "$@"; do case "$a" in *.service) export FAKE_SYSTEMCTL_RC=1;; esac; done\n'
+        f'exec {shlex.quote(recording_fake)} "$@"\n'
+    )
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    monkeypatch.setenv('PATH', f'{wrapper_dir}{os.pathsep}' + os.environ['PATH'])
+    return fake_systemctl
 
 
 @pytest.mark.asyncio
@@ -110,6 +133,23 @@ async def test_failing_systemctl_is_reported_not_raised(fake_systemctl, monkeypa
     assert 'rc=1' in service_warning
 
 
+@pytest.mark.asyncio
+async def test_service_failure_alone_is_failed_and_still_sets_the_slice(
+    systemctl_failing_on_services, caplog,
+):
+    with caplog.at_level(logging.INFO, logger='orchestrator.project_slice_weight'):
+        outcome = await ensure_project_slice_weight('my-proj', _SERVICE_IN_SLICE, **_WEIGHTS)
+
+    assert outcome is SliceWeightOutcome.FAILED
+    assert sorted(recorded_calls(systemctl_failing_on_services)) == _BOTH_WEIGHTS_SET
+    (warning,) = _warnings(caplog)
+    assert 'orchestrator-x.service' in warning
+    assert 'df-my_proj.slice' not in warning
+    assert 'rc=1' in warning
+    assert not [r for r in caplog.records if r.levelno == logging.INFO]
+
+
+@pytest.mark.timing(reason='set-property timeout path: a hung systemctl is killed and reported')
 @pytest.mark.asyncio
 async def test_hanging_systemctl_is_killed_and_reported_not_raised(
     fake_systemctl, monkeypatch, caplog,
