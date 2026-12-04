@@ -11973,8 +11973,8 @@ class TaskWorkflow:
         ``REVIEWER_COMPREHENSIVE`` on purpose: the reviewer contract mandates a
         ``submit_review_verdict`` tool call and injects ``verdict_tools``, which
         would starve the ``StructuredOutput`` decisions payload this method
-        depends on and render suppression silently inert (see
-        ``orchestrator/agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR``).
+        depends on and render suppression silently inert (locked in by
+        ``orchestrator/tests/test_workflow_resettled_suppression.py::TestAdjudicateResettled::test_uses_dedicated_adjudicator_role_not_reviewer``).
 
         Fails SAFE toward ``NOT_SETTLED`` (emit) on ANY failure: a raised
         exception, a ``None`` / non-success / timed-out result, missing or

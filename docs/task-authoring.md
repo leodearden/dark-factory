@@ -1921,9 +1921,9 @@ effort/budget_usd/max_turns).
 `orchestrator.agents.roles.ROLES` (e.g. `implementer`,
 `reviewer_comprehensive`), not a collapsed config key.
 `resettled_adjudicator` is also a pinnable full dispatch name, though it is
-outside `ROLES`. `reviewer`,
-`triage`, and `module_tagger` are accepted by the shape guard
-(`KNOWN_ROLE_NAMES` is a superset covering both `ROLES` and
+outside `ROLES`. `reviewer`, `triage`, and `module_tagger` are accepted by
+the shape guard (`KNOWN_ROLE_NAMES` is a superset covering `ROLES`, the
+dispatch identities outside it such as `resettled_adjudicator`, and
 `ModelsConfig`'s collapsed keys) but are accepted-but-**inert** as
 override keys — the resolver's layer-1 reader keys strictly on the literal
 `role_name` it was invoked with, never the collapsed config key, so an
