@@ -49,3 +49,14 @@ async def test_a_worker_stall_before_the_gate_parks_still_records_the_wait(tmp_p
     reading = report.read_store(store_ref, report.config_rows_of(store_ref), RESERVE_ACCOUNT, now - timedelta(days=1))
     assert [(wait.task_id, wait.waited_secs > 0) for wait in reading.waits] == [('t1', True)]
     assert len(reading.wait_starts) == 1
+
+
+async def test_a_caller_the_gate_serves_fails_by_its_position_before_any_hold(tmp_path: Path):
+    now = real_now()
+    t1 = WorkClass(kind=WorkKind.TASK, project_id='eta', tier='low', task_id='t1', role='implementer')
+    async with attached_gate(
+        runs_db(tmp_path / 'eta'), tmp_path / 'gate-eta', now=now, block=protected_block(now), run_id='run-e1',
+        project_id='eta',
+    ) as (gate, store):
+        with pytest.raises(AssertionError, match=r'until all had parked; these ended, by position: \{0: '):
+            await record_reserve_waits(gate, store, [t1])

@@ -205,6 +205,20 @@ async def _call(gate: UsageGate, work_class: WorkClass, cost_usd: float) -> None
         slot.confirm(cost_usd)
 
 
+def _assert_none_ended(
+    work_classes: Sequence[WorkClassSource | None], waits: Sequence[asyncio.Task[object]], when: str
+) -> None:
+    ended = {
+        position: (work_classes[position], wait.exception() or wait.result())
+        for position, wait in enumerate(waits)
+        if wait.done()
+    }
+    if ended:
+        raise AssertionError(
+            f'every caller should have stayed parked on the reserve {when}; these ended, by position: {ended}'
+        )
+
+
 async def record_reserve_waits(
     gate: UsageGate,
     store: RecordingCostStore,
@@ -216,19 +230,24 @@ async def record_reserve_waits(
     started = store.recorded(ReserveEvent.WAIT_STARTED)
     ended = store.recorded(ReserveEvent.WAIT_ENDED)
     waits = [asyncio.create_task(gate.before_invoke(work_class=work_class)) for work_class in work_classes]
+    all_parked = asyncio.create_task(store.written(ReserveEvent.WAIT_STARTED, started + len(waits)))
     try:
-        await store.written(ReserveEvent.WAIT_STARTED, started + len(waits))
+        await asyncio.wait({all_parked, *waits}, return_when=asyncio.FIRST_COMPLETED)
+        _assert_none_ended(work_classes, waits, 'until all had parked')
+        try:
+            await all_parked
+        except TimeoutError:
+            parked = store.recorded(ReserveEvent.WAIT_STARTED) - started
+            raise AssertionError(
+                f'{parked} of {len(waits)} callers began a reserve wait within {WRITE_TIMEOUT_SECS}s'
+            ) from None
         await asyncio.sleep(held_for)
-        finished = {
-            repr(work_class): wait.exception() or wait.result()
-            for work_class, wait in zip(work_classes, waits, strict=True)
-            if wait.done()
-        }
-        if finished:
-            raise AssertionError(f'the reserve should have refused every caller for {held_for}s; these ended: {finished}')
+        _assert_none_ended(work_classes, waits, f'through the {held_for}s hold')
     finally:
+        all_parked.cancel()
         for wait in waits:
             wait.cancel()
+        await asyncio.gather(all_parked, return_exceptions=True)
         outcomes = await asyncio.gather(*waits, return_exceptions=True)
     assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes), outcomes
     await store.written(ReserveEvent.WAIT_ENDED, ended + len(waits))
