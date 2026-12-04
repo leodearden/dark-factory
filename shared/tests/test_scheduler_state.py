@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from shared.built_on_edge import EdgeKind
 from shared.project_layout import runs_db, scheduler_state_json
 from shared.scheduler_state import (
     BuiltOnRecord,
@@ -96,7 +97,7 @@ def _populated() -> SchedulerStateSnapshot:
         holder_limits={'mod/a': sys.maxsize},
         successor_of={'T7': 'T6'},
         holder_roles={'mod/a': HolderRoles(writers=('T7',), sealed=('T6',))},
-        built_on={'T7': (BuiltOnRecord(task_id='T6', kind='dependency'),)},
+        built_on={'T7': (BuiltOnRecord(task_id='T6', kind=EdgeKind.DEPENDENCY),)},
         lock_depth=3,
         is_paused=True,
         pause_reason='operator halt',
@@ -226,7 +227,7 @@ class TestHolderRolesAndBuiltOn:
     def _snapshot(self) -> SchedulerStateSnapshot:
         return SchedulerStateSnapshot(
             holder_roles={'a.py': HolderRoles(writers=('N',), sealed=('S',))},
-            built_on={'N': (BuiltOnRecord(task_id='S', kind='lock'),)},
+            built_on={'N': (BuiltOnRecord(task_id='S', kind=EdgeKind.LOCK),)},
         )
 
     def test_wire_form(self) -> None:
@@ -244,6 +245,12 @@ class TestHolderRolesAndBuiltOn:
         parsed = SchedulerStateSnapshot.from_json(wire)
         assert parsed.holder_roles == {}
         assert parsed.built_on == {}
+
+    def test_an_edge_kind_outside_the_vocabulary_is_malformed(self) -> None:
+        wire = self._snapshot().to_json()
+        wire['built_on'] = {'N': [{'task_id': 'S', 'kind': 'lokc'}]}
+        with pytest.raises(MalformedSnapshotError, match='lokc'):
+            SchedulerStateSnapshot.from_json(wire)
 
     def test_successor_of_keeps_one_task_per_task(self) -> None:
         assert SchedulerStateSnapshot.from_json({'successor_of': {'N': 'S'}}).successor_of == {'N': 'S'}

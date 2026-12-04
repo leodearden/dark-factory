@@ -38,6 +38,7 @@ from pydantic import (
     field_serializer,
 )
 
+from shared.built_on_edge import EdgeKind
 from shared.project_layout import StrPath, runs_db, scheduler_state_json
 
 __all__ = [
@@ -125,12 +126,12 @@ class HolderRoles(BaseModel):
 
 
 class BuiltOnRecord(BaseModel):
-    """One edge of a task: the task it is built on, and the edge kind's wire value ('lock' or 'dependency')."""
+    """One edge of a task: the task it is built on, and why."""
 
     model_config = _RECORD_CONFIG
 
     task_id: str
-    kind: str
+    kind: EdgeKind
 
 
 class SchedulerStateSnapshot(BaseModel):
