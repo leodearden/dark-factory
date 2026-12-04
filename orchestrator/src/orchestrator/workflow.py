@@ -246,7 +246,7 @@ from orchestrator.review_lineage import (
     retire_quarantined_lineages,
     retired_reviews_since,
 )
-from orchestrator.review_outcome import review_completed_payload
+from orchestrator.review_outcome import ReviewRoundCounts, review_completed_payload
 from orchestrator.review_payload import ReviewPayloadError, normalize_review
 from orchestrator.review_suggestions.amendment_scope import (
     partition_suggestions_by_delta,
@@ -1317,6 +1317,9 @@ class WorkflowMetrics:
     dispatched_routes: list[DispatchedRoute] = field(default_factory=list)
     bridge_settings: BridgeSettings | None = None
     failed_invocations: tuple[FailedInvocation, ...] = ()
+    # One entry per decided review, raw (before suggestion scoping); read by
+    # evals/runner.py::collect_metrics.
+    review_rounds: tuple[ReviewRoundCounts, ...] = ()
 
     def record_invocation(
         self, result: AgentResult, route: DispatchedRoute, *, backend: str,
@@ -9573,6 +9576,7 @@ class TaskWorkflow:
                         requeue_cause=RequeueCause.REVIEWER_TRANSIENT,
                     )
                 return await self._mark_blocked(triage.reason, detail=triage.detail)
+            self.metrics.review_rounds += (ReviewRoundCounts.of(reviews),)
             await self._apply_review_defect_rulings(reviews, verdict_cycle=review_cycle + 1)
             if not reviews.has_blocking_issues:
                 reviews = await self._scope_review_suggestions(
