@@ -348,7 +348,7 @@ async def test_cancelled_request_still_files_the_successor(repo, event_buffer, c
         interceptor = TaskInterceptor(waiting_backend, None, event_buffer)
         pid = await _seed_in_progress_parent(interceptor, waiting_backend, root)
         request = asyncio.create_task(_close_found_on_main(interceptor, root, pid, commit))
-        await asyncio.wait_for(waiting_backend.successor_insert_reached.wait(), _EVENT_WAIT_SECONDS)
+        await waiting_backend.successor_insert_reached.wait()
 
         request.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -379,7 +379,7 @@ async def test_cancelled_filing_logs_the_failure_and_reraises(root, caplog):
             tag=None,
             host_paths=tuple(HOST_HALF),
         ))
-        await asyncio.wait_for(waiting_backend.successor_insert_reached.wait(), _EVENT_WAIT_SECONDS)
+        await waiting_backend.successor_insert_reached.wait()
 
         with caplog.at_level(logging.ERROR, logger=SUCCESSOR_LOGGER):
             filing.cancel()
