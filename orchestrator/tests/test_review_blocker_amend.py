@@ -94,7 +94,8 @@ async def test_a_capped_blocker_after_the_allowance_is_spent_blocks(tmp_path: Pa
         review_aggregation([_B1], [_S1]),
         review_aggregation([_B2], [_S2]),
     ])
-    wf._mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
+    wf._mark_blocked = mark_blocked
 
     outcome = await wf._execute_verify_review_loop()
 
@@ -103,7 +104,8 @@ async def test_a_capped_blocker_after_the_allowance_is_spent_blocks(tmp_path: Pa
         [_B1], 1, findings=AmendmentFindings.BLOCKING_ISSUES,
     )
     assert _deferred_batches(wf) == [[_S1], [_S2]]
-    assert _B2['description'] in wf._mark_blocked.await_args.kwargs['detail']
+    assert mark_blocked.await_args is not None
+    assert _B2['description'] in mark_blocked.await_args.kwargs['detail']
     assert wf.artifacts is not None
     assert wf.artifacts.get_amendment_rounds_total() == 1
 
