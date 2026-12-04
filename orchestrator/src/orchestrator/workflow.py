@@ -16333,8 +16333,9 @@ class TaskWorkflow:
         forever while the steward re-handled the capped escalation at loop
         speed.
 
-        On expiry it FIRST stops the steward and clears the reference, and
-        only then logs loudly, emits an ``escalation_resolved`` event with
+        On expiry it FIRST re-reads the L0s holding the wait and gives up only
+        when they still hold it; a give-up then stops the steward and clears
+        the reference, and only then logs loudly, emits an ``escalation_resolved`` event with
         ``outcome='steward_wait_timeout'``, DISMISSES the orphan L0(s) — so
         the next ESCALATED entry cannot re-strand on the same records — and
         falls through to the unchanged tail below.  Stopping first is a safety
@@ -16448,6 +16449,8 @@ class TaskWorkflow:
                     raise TimeoutError  # uniform expiry handling
                 await asyncio.wait_for(self._escalation_event.wait(), remaining)
             except TimeoutError:  # asyncio.TimeoutError is an alias since 3.11
+                if not self._l0s_holding_the_wait():
+                    break
                 # Before giving up: is the steward observably still working?
                 # A counter that ADVANCED means one more invocation legitimately
                 # completed inside this window, so extend rather than fire.  A
