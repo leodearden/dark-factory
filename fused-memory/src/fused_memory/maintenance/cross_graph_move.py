@@ -30,10 +30,15 @@ rather than as new ``GraphitiBackend`` methods, to avoid file-lock
 contention with the γ/W6 normalization work landing in graphiti_client.py
 concurrently (PRD G4). Every budget's ``op`` names the public function that
 was running; a private helper takes it from its caller.
+
+Every public mutator holds ``GraphitiBackend.identity_locks`` over each graph
+it touches. The hold is in-process only: scripts run in their own processes,
+and the cross-process design is gate σ.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import types
 from collections.abc import Mapping, Sequence
@@ -44,6 +49,14 @@ from fused_memory.backends.graph_access import GraphHandle
 from fused_memory.backends.graphiti_client import NodeNotFoundError
 
 logger = logging.getLogger(__name__)
+
+
+def _identity_locks(graphiti: Any, *graphs: str) -> contextlib.AbstractAsyncContextManager[None]:
+    """``graphiti.identity_locks`` over *graphs*, bounded by the live config."""
+    return graphiti.identity_locks(
+        graphs, timeout=graphiti.config.identity_lock.acquire_timeout_seconds,
+    )
+
 
 # falkordb.query_result.ResultSetScalarTypes.VALUE_VECTORF32 -- the compact-
 # reply scalar-type tag for a vecf32 column (see _read_compact_vector).
@@ -488,16 +501,17 @@ async def create_moved_node(
             hitting this should route *uuid* through ``merge_foreign_duplicate``
             instead.
     """
-    outcome = await _create_entity_in_target(
-        graphiti, uuid, source_graph, target_graph,
-        op='create_moved_node', rewrite_group_id=rewrite_group_id,
-    )
-    return CreateResult(
-        uuid=uuid,
-        source_graph=source_graph,
-        target_graph=target_graph,
-        already_created=not outcome.created,
-    )
+    async with _identity_locks(graphiti, source_graph, target_graph):
+        outcome = await _create_entity_in_target(
+            graphiti, uuid, source_graph, target_graph,
+            op='create_moved_node', rewrite_group_id=rewrite_group_id,
+        )
+        return CreateResult(
+            uuid=uuid,
+            source_graph=source_graph,
+            target_graph=target_graph,
+            already_created=not outcome.created,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -744,128 +758,129 @@ async def move_entity_across_graphs(
             "Idempotency" section above. Callers hitting this should route
             *uuid* through ``merge_foreign_duplicate`` instead.
     """
-    outcome = await _create_entity_in_target(
-        graphiti, uuid, source_graph, target_graph,
-        op='move_entity_across_graphs', rewrite_group_id=rewrite_group_id,
-    )
-    if outcome.already_moved:
+    async with _identity_locks(graphiti, source_graph, target_graph):
+        outcome = await _create_entity_in_target(
+            graphiti, uuid, source_graph, target_graph,
+            op='move_entity_across_graphs', rewrite_group_id=rewrite_group_id,
+        )
+        if outcome.already_moved:
+            return MoveResult(
+                uuid=uuid,
+                source_graph=source_graph,
+                target_graph=target_graph,
+                already_moved=True,
+            )
+
+        source = outcome.source
+        target = outcome.target
+        node_uuid = outcome.node_uuid
+        new_group_id = outcome.new_group_id
+
+        # --- RELATES_TO edges (step-7/8) ---
+        edges_moved = 0
+        edges_skipped = 0
+        for edge in await _read_incident_edges(source, uuid, op='move_entity_across_graphs'):
+            edge_embedding_cypher = (
+                f'MATCH ()-[e:RELATES_TO {{uuid: {_quote_cypher_string(edge.uuid)}}}]-() '
+                'RETURN e.fact_embedding'
+            )
+            edge_embedding_reply = await _read_compact_vector(
+                source, cypher=edge_embedding_cypher, op='move_entity_across_graphs',
+            )
+
+            # The other endpoint must already exist in target_graph for the
+            # edge to be recreated -- otherwise it is silently skipped (left for
+            # the caller to move the other endpoint too, or accept the drop; see
+            # the docstring's "Residual hazard" note). relationships_created
+            # (FalkorDB's own CREATE stat) distinguishes the two outcomes --
+            # edges_moved only counts a genuine create, never a silent no-op MATCH.
+            edge_create_result = await _create_edge_copy(
+                target, edge, group_id=new_group_id,
+                embedding_clause=_embedding_set_clause('r.fact_embedding', edge_embedding_reply),
+                op='move_entity_across_graphs',
+            )
+            if edge_create_result.relationships_created:
+                edges_moved += 1
+            else:
+                edges_skipped += 1
+                logger.warning(
+                    'move_entity_across_graphs: RELATES_TO edge uuid=%s silently '
+                    'skipped -- other endpoint uuid=%s not present in '
+                    'target_graph=%s (uuid=%s source=%s)',
+                    edge.uuid, edge.dst_uuid, target_graph, uuid, source_graph,
+                )
+
+        # --- Episodic MENTIONS links (step-9/10) ---
+        # MENTIONS carries no embedding (graphiti_core's own save query, see
+        # models/edges/edge_db_queries.py EPISODIC_EDGE_SAVE, only ever sets
+        # uuid/group_id/created_at) -- no raw-transport read needed here.
+        mentions_result = await source.ro_query(
+            'MATCH (ep:Episodic)-[e:MENTIONS]->(n:Entity {uuid: $uuid}) '
+            'RETURN e.uuid, e.group_id, e.created_at, ep.uuid',
+            {'uuid': uuid},
+            op='move_entity_across_graphs',
+        )
+        mentions_moved = 0
+        mentions_skipped = 0
+        for row in mentions_result.result_set or []:
+            mention_uuid, _mention_group_id, mention_created_at, episode_uuid = row
+            # As with RELATES_TO's other endpoint: the Episodic node is not moved
+            # by this primitive and must already exist in target_graph, or this
+            # MATCH yields no rows and the mention is silently skipped --
+            # relationships_created distinguishes the two outcomes, same as the
+            # RELATES_TO loop above.
+            mention_create_result = await target.query(
+                'MATCH (ep:Episodic {uuid: $episode_uuid}), (n:Entity {uuid: $entity_uuid}) '
+                'CREATE (ep)-[e:MENTIONS]->(n) '
+                'SET e.uuid = $edge_uuid, '
+                '    e.group_id = $group_id, '
+                '    e.created_at = $created_at',
+                {
+                    'episode_uuid': episode_uuid,
+                    'entity_uuid': node_uuid,
+                    'edge_uuid': mention_uuid,
+                    'group_id': new_group_id,
+                    'created_at': mention_created_at,
+                },
+                op='move_entity_across_graphs',
+            )
+            if mention_create_result.relationships_created:
+                mentions_moved += 1
+            else:
+                mentions_skipped += 1
+                logger.warning(
+                    'move_entity_across_graphs: MENTIONS link uuid=%s silently '
+                    'skipped -- episode uuid=%s not present in target_graph=%s '
+                    '(uuid=%s source=%s)',
+                    mention_uuid, episode_uuid, target_graph, uuid, source_graph,
+                )
+
+        # --- source DETACH DELETE (step-11/12) ---
+        # Always the LAST mutation: every target CREATE (node, edges, mentions)
+        # above has already been awaited, so a crash here still leaves a
+        # recoverable duplicate in target_graph rather than losing the only
+        # copy. Never touches target_graph.
+        await source.query(
+            'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
+            {'uuid': uuid},
+            op='move_entity_across_graphs',
+        )
+
+        logger.info(
+            'move_entity_across_graphs: node moved uuid=%s source=%s target=%s '
+            'edges_moved=%d edges_skipped=%d mentions_moved=%d mentions_skipped=%d',
+            uuid, source_graph, target_graph, edges_moved, edges_skipped,
+            mentions_moved, mentions_skipped,
+        )
         return MoveResult(
             uuid=uuid,
             source_graph=source_graph,
             target_graph=target_graph,
-            already_moved=True,
+            edges_moved=edges_moved,
+            edges_skipped=edges_skipped,
+            mentions_moved=mentions_moved,
+            mentions_skipped=mentions_skipped,
         )
-
-    source = outcome.source
-    target = outcome.target
-    node_uuid = outcome.node_uuid
-    new_group_id = outcome.new_group_id
-
-    # --- RELATES_TO edges (step-7/8) ---
-    edges_moved = 0
-    edges_skipped = 0
-    for edge in await _read_incident_edges(source, uuid, op='move_entity_across_graphs'):
-        edge_embedding_cypher = (
-            f'MATCH ()-[e:RELATES_TO {{uuid: {_quote_cypher_string(edge.uuid)}}}]-() '
-            'RETURN e.fact_embedding'
-        )
-        edge_embedding_reply = await _read_compact_vector(
-            source, cypher=edge_embedding_cypher, op='move_entity_across_graphs',
-        )
-
-        # The other endpoint must already exist in target_graph for the
-        # edge to be recreated -- otherwise it is silently skipped (left for
-        # the caller to move the other endpoint too, or accept the drop; see
-        # the docstring's "Residual hazard" note). relationships_created
-        # (FalkorDB's own CREATE stat) distinguishes the two outcomes --
-        # edges_moved only counts a genuine create, never a silent no-op MATCH.
-        edge_create_result = await _create_edge_copy(
-            target, edge, group_id=new_group_id,
-            embedding_clause=_embedding_set_clause('r.fact_embedding', edge_embedding_reply),
-            op='move_entity_across_graphs',
-        )
-        if edge_create_result.relationships_created:
-            edges_moved += 1
-        else:
-            edges_skipped += 1
-            logger.warning(
-                'move_entity_across_graphs: RELATES_TO edge uuid=%s silently '
-                'skipped -- other endpoint uuid=%s not present in '
-                'target_graph=%s (uuid=%s source=%s)',
-                edge.uuid, edge.dst_uuid, target_graph, uuid, source_graph,
-            )
-
-    # --- Episodic MENTIONS links (step-9/10) ---
-    # MENTIONS carries no embedding (graphiti_core's own save query, see
-    # models/edges/edge_db_queries.py EPISODIC_EDGE_SAVE, only ever sets
-    # uuid/group_id/created_at) -- no raw-transport read needed here.
-    mentions_result = await source.ro_query(
-        'MATCH (ep:Episodic)-[e:MENTIONS]->(n:Entity {uuid: $uuid}) '
-        'RETURN e.uuid, e.group_id, e.created_at, ep.uuid',
-        {'uuid': uuid},
-        op='move_entity_across_graphs',
-    )
-    mentions_moved = 0
-    mentions_skipped = 0
-    for row in mentions_result.result_set or []:
-        mention_uuid, _mention_group_id, mention_created_at, episode_uuid = row
-        # As with RELATES_TO's other endpoint: the Episodic node is not moved
-        # by this primitive and must already exist in target_graph, or this
-        # MATCH yields no rows and the mention is silently skipped --
-        # relationships_created distinguishes the two outcomes, same as the
-        # RELATES_TO loop above.
-        mention_create_result = await target.query(
-            'MATCH (ep:Episodic {uuid: $episode_uuid}), (n:Entity {uuid: $entity_uuid}) '
-            'CREATE (ep)-[e:MENTIONS]->(n) '
-            'SET e.uuid = $edge_uuid, '
-            '    e.group_id = $group_id, '
-            '    e.created_at = $created_at',
-            {
-                'episode_uuid': episode_uuid,
-                'entity_uuid': node_uuid,
-                'edge_uuid': mention_uuid,
-                'group_id': new_group_id,
-                'created_at': mention_created_at,
-            },
-            op='move_entity_across_graphs',
-        )
-        if mention_create_result.relationships_created:
-            mentions_moved += 1
-        else:
-            mentions_skipped += 1
-            logger.warning(
-                'move_entity_across_graphs: MENTIONS link uuid=%s silently '
-                'skipped -- episode uuid=%s not present in target_graph=%s '
-                '(uuid=%s source=%s)',
-                mention_uuid, episode_uuid, target_graph, uuid, source_graph,
-            )
-
-    # --- source DETACH DELETE (step-11/12) ---
-    # Always the LAST mutation: every target CREATE (node, edges, mentions)
-    # above has already been awaited, so a crash here still leaves a
-    # recoverable duplicate in target_graph rather than losing the only
-    # copy. Never touches target_graph.
-    await source.query(
-        'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
-        {'uuid': uuid},
-        op='move_entity_across_graphs',
-    )
-
-    logger.info(
-        'move_entity_across_graphs: node moved uuid=%s source=%s target=%s '
-        'edges_moved=%d edges_skipped=%d mentions_moved=%d mentions_skipped=%d',
-        uuid, source_graph, target_graph, edges_moved, edges_skipped,
-        mentions_moved, mentions_skipped,
-    )
-    return MoveResult(
-        uuid=uuid,
-        source_graph=source_graph,
-        target_graph=target_graph,
-        edges_moved=edges_moved,
-        edges_skipped=edges_skipped,
-        mentions_moved=mentions_moved,
-        mentions_skipped=mentions_skipped,
-    )
 
 
 @dataclass
@@ -1170,10 +1185,12 @@ async def recreate_subgraph_relationships(graphiti: Any, specs: list[dict]) -> S
         amendment round 2).
     """
     result = SubgraphEdgeResult()
+    touched = [spec[end] for spec in specs for end in ('source_graph', 'target_graph')]
     try:
-        await _recreate_subgraph_relationships_batch(
-            graphiti, specs, result, op='recreate_subgraph_relationships',
-        )
+        async with _identity_locks(graphiti, *touched):
+            await _recreate_subgraph_relationships_batch(
+                graphiti, specs, result, op='recreate_subgraph_relationships',
+            )
     except Exception as exc:
         exc.partial_result = result  # type: ignore[attr-defined]
         raise
@@ -1573,15 +1590,16 @@ async def delete_source_node(graphiti: Any, uuid: str, source_graph: str) -> Non
     Returns:
         None.
     """
-    source = graphiti.graph_access.graph(source_graph)
-    await source.query(
-        'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
-        {'uuid': uuid},
-        op='delete_source_node',
-    )
-    logger.info(
-        'delete_source_node: deleted uuid=%s source=%s', uuid, source_graph,
-    )
+    async with _identity_locks(graphiti, source_graph):
+        source = graphiti.graph_access.graph(source_graph)
+        await source.query(
+            'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
+            {'uuid': uuid},
+            op='delete_source_node',
+        )
+        logger.info(
+            'delete_source_node: deleted uuid=%s source=%s', uuid, source_graph,
+        )
 
 
 @dataclass
@@ -1670,86 +1688,87 @@ async def create_moved_episode(
         NodeNotFoundError: if no Episodic node with *uuid* exists in
             *source_graph* (and it is also absent from *target_graph*).
     """
-    source = graphiti.graph_access.graph(source_graph)
-    target = graphiti.graph_access.graph(target_graph)
+    async with _identity_locks(graphiti, source_graph, target_graph):
+        source = graphiti.graph_access.graph(source_graph)
+        target = graphiti.graph_access.graph(target_graph)
 
-    node_result = await source.ro_query(
-        'MATCH (n:Episodic {uuid: $uuid}) '
-        'RETURN n.uuid, n.name, n.group_id, n.source_description, n.source, '
-        '       n.content, n.entity_edges, n.created_at, n.valid_at',
-        {'uuid': uuid},
-        op='create_moved_episode',
-    )
+        node_result = await source.ro_query(
+            'MATCH (n:Episodic {uuid: $uuid}) '
+            'RETURN n.uuid, n.name, n.group_id, n.source_description, n.source, '
+            '       n.content, n.entity_edges, n.created_at, n.valid_at',
+            {'uuid': uuid},
+            op='create_moved_episode',
+        )
 
-    # --- unconditional target-presence probe (mirrors create_moved_node) ---
-    target_probe = await target.ro_query(
-        'MATCH (n:Episodic {uuid: $uuid}) RETURN n.uuid',
-        {'uuid': uuid},
-        op='create_moved_episode',
-    )
-    episode_already_in_target = bool(target_probe.result_set)
+        # --- unconditional target-presence probe (mirrors create_moved_node) ---
+        target_probe = await target.ro_query(
+            'MATCH (n:Episodic {uuid: $uuid}) RETURN n.uuid',
+            {'uuid': uuid},
+            op='create_moved_episode',
+        )
+        episode_already_in_target = bool(target_probe.result_set)
 
-    if not node_result.result_set:
+        if not node_result.result_set:
+            if episode_already_in_target:
+                logger.info(
+                    'create_moved_episode: already moved, no-op uuid=%s '
+                    'source=%s target=%s',
+                    uuid, source_graph, target_graph,
+                )
+                return EpisodeCreateResult(
+                    uuid=uuid, source_graph=source_graph, target_graph=target_graph,
+                    already_created=True,
+                )
+            raise NodeNotFoundError(f'Episodic node not found in source_graph {source_graph!r}: {uuid}')
+
         if episode_already_in_target:
-            logger.info(
-                'create_moved_episode: already moved, no-op uuid=%s '
-                'source=%s target=%s',
+            # Resuming after a crash strictly between the episode CREATE and the
+            # source DETACH DELETE (Phase C): skip re-CREATE (no divergence
+            # guard here -- unlike create_moved_node, this module has no
+            # merge_foreign_duplicate analogue for Episodic nodes to route a
+            # genuine foreign-duplicate case to).
+            logger.warning(
+                'create_moved_episode: resuming partially-completed move (episode '
+                'already present in target, skipping CREATE) uuid=%s source=%s '
+                'target=%s',
                 uuid, source_graph, target_graph,
             )
             return EpisodeCreateResult(
                 uuid=uuid, source_graph=source_graph, target_graph=target_graph,
                 already_created=True,
             )
-        raise NodeNotFoundError(f'Episodic node not found in source_graph {source_graph!r}: {uuid}')
 
-    if episode_already_in_target:
-        # Resuming after a crash strictly between the episode CREATE and the
-        # source DETACH DELETE (Phase C): skip re-CREATE (no divergence
-        # guard here -- unlike create_moved_node, this module has no
-        # merge_foreign_duplicate analogue for Episodic nodes to route a
-        # genuine foreign-duplicate case to).
-        logger.warning(
-            'create_moved_episode: resuming partially-completed move (episode '
-            'already present in target, skipping CREATE) uuid=%s source=%s '
-            'target=%s',
-            uuid, source_graph, target_graph,
+        (node_uuid, name, group_id, source_description, episode_source, content,
+         entity_edges, created_at, valid_at) = node_result.result_set[0]
+        new_group_id = group_id if rewrite_group_id is None else rewrite_group_id
+
+        await target.query(
+            'CREATE (n:Episodic {uuid: $uuid}) '
+            'SET n.name = $name, '
+            '    n.group_id = $group_id, '
+            '    n.source_description = $source_description, '
+            '    n.source = $source, '
+            '    n.content = $content, '
+            '    n.entity_edges = $entity_edges, '
+            '    n.created_at = $created_at, '
+            '    n.valid_at = $valid_at',
+            {
+                'uuid': node_uuid,
+                'name': name,
+                'group_id': new_group_id,
+                'source_description': source_description,
+                'source': episode_source,
+                'content': content,
+                'entity_edges': entity_edges,
+                'created_at': created_at,
+                'valid_at': valid_at,
+            },
+            op='create_moved_episode',
         )
         return EpisodeCreateResult(
             uuid=uuid, source_graph=source_graph, target_graph=target_graph,
-            already_created=True,
+            already_created=False,
         )
-
-    (node_uuid, name, group_id, source_description, episode_source, content,
-     entity_edges, created_at, valid_at) = node_result.result_set[0]
-    new_group_id = group_id if rewrite_group_id is None else rewrite_group_id
-
-    await target.query(
-        'CREATE (n:Episodic {uuid: $uuid}) '
-        'SET n.name = $name, '
-        '    n.group_id = $group_id, '
-        '    n.source_description = $source_description, '
-        '    n.source = $source, '
-        '    n.content = $content, '
-        '    n.entity_edges = $entity_edges, '
-        '    n.created_at = $created_at, '
-        '    n.valid_at = $valid_at',
-        {
-            'uuid': node_uuid,
-            'name': name,
-            'group_id': new_group_id,
-            'source_description': source_description,
-            'source': episode_source,
-            'content': content,
-            'entity_edges': entity_edges,
-            'created_at': created_at,
-            'valid_at': valid_at,
-        },
-        op='create_moved_episode',
-    )
-    return EpisodeCreateResult(
-        uuid=uuid, source_graph=source_graph, target_graph=target_graph,
-        already_created=False,
-    )
 
 
 async def delete_source_episode(graphiti: Any, uuid: str, source_graph: str) -> None:
@@ -1780,15 +1799,16 @@ async def delete_source_episode(graphiti: Any, uuid: str, source_graph: str) -> 
     Returns:
         None.
     """
-    source = graphiti.graph_access.graph(source_graph)
-    await source.query(
-        'MATCH (n:Episodic {uuid: $uuid}) DETACH DELETE n',
-        {'uuid': uuid},
-        op='delete_source_episode',
-    )
-    logger.info(
-        'delete_source_episode: deleted uuid=%s source=%s', uuid, source_graph,
-    )
+    async with _identity_locks(graphiti, source_graph):
+        source = graphiti.graph_access.graph(source_graph)
+        await source.query(
+            'MATCH (n:Episodic {uuid: $uuid}) DETACH DELETE n',
+            {'uuid': uuid},
+            op='delete_source_episode',
+        )
+        logger.info(
+            'delete_source_episode: deleted uuid=%s source=%s', uuid, source_graph,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1898,74 +1918,75 @@ async def merge_foreign_duplicate(
         recreate silently matched nothing -- see
         ``_read_relates_to_edge_uuids``) rather than a tautology.
     """
-    wrong = graphiti.graph_access.graph(wrong_graph)
-    home = graphiti.graph_access.graph(home_graph)
+    async with _identity_locks(graphiti, wrong_graph, home_graph):
+        wrong = graphiti.graph_access.graph(wrong_graph)
+        home = graphiti.graph_access.graph(home_graph)
 
-    wrong_edges_by_uuid = {
-        edge.uuid: edge
-        for edge in await _read_incident_edges(wrong, uuid, op='merge_foreign_duplicate')
-    }
+        wrong_edges_by_uuid = {
+            edge.uuid: edge
+            for edge in await _read_incident_edges(wrong, uuid, op='merge_foreign_duplicate')
+        }
 
-    home_edge_uuids = await _read_relates_to_edge_uuids(home, uuid, op='merge_foreign_duplicate')
+        home_edge_uuids = await _read_relates_to_edge_uuids(home, uuid, op='merge_foreign_duplicate')
 
-    unique_wrong_edge_uuids = classify_unique_wrong_edges(
-        home_edge_uuids, set(wrong_edges_by_uuid),
-    )
-
-    edges_recreated = 0
-    for edge_uuid in unique_wrong_edge_uuids:
-        edge = wrong_edges_by_uuid[edge_uuid]
-
-        edge_embedding_cypher = (
-            f'MATCH ()-[e:RELATES_TO {{uuid: {_quote_cypher_string(edge_uuid)}}}]-() '
-            'RETURN e.fact_embedding'
-        )
-        edge_embedding_reply = await _read_compact_vector(
-            wrong, cypher=edge_embedding_cypher, op='merge_foreign_duplicate',
+        unique_wrong_edge_uuids = classify_unique_wrong_edges(
+            home_edge_uuids, set(wrong_edges_by_uuid),
         )
 
-        # The home copy of the moved-duplicate's node and the edge's other
-        # endpoint must already exist in home_graph, or the edge is
-        # silently skipped (same convention as move_entity_across_graphs).
-        await _create_edge_copy(
-            home, edge, group_id=edge.group_id,
-            embedding_clause=_embedding_set_clause('r.fact_embedding', edge_embedding_reply),
+        edges_recreated = 0
+        for edge_uuid in unique_wrong_edge_uuids:
+            edge = wrong_edges_by_uuid[edge_uuid]
+
+            edge_embedding_cypher = (
+                f'MATCH ()-[e:RELATES_TO {{uuid: {_quote_cypher_string(edge_uuid)}}}]-() '
+                'RETURN e.fact_embedding'
+            )
+            edge_embedding_reply = await _read_compact_vector(
+                wrong, cypher=edge_embedding_cypher, op='merge_foreign_duplicate',
+            )
+
+            # The home copy of the moved-duplicate's node and the edge's other
+            # endpoint must already exist in home_graph, or the edge is
+            # silently skipped (same convention as move_entity_across_graphs).
+            await _create_edge_copy(
+                home, edge, group_id=edge.group_id,
+                embedding_clause=_embedding_set_clause('r.fact_embedding', edge_embedding_reply),
+                op='merge_foreign_duplicate',
+            )
+            edges_recreated += 1
+
+        # --- independent re-read (step-21/22) ---
+        # home_edge_count_after is a genuine re-read of home's RELATES_TO edge
+        # set, taken after the recreate loop above -- NOT derived arithmetically
+        # from home_edge_count_before + edges_recreated. A recreate whose CREATE
+        # silently matched no endpoint (the documented silent-skip when the
+        # edge's other endpoint is absent from home) would leave home's actual
+        # edge count unchanged; only an independent re-read surfaces that
+        # mismatch instead of masking it behind arithmetic.
+        home_edge_uuids_after = await _read_relates_to_edge_uuids(
+            home, uuid, op='merge_foreign_duplicate',
+        )
+
+        # --- wrong-graph-copy DETACH DELETE (step-19/20) ---
+        # Always the LAST mutation: every home-copy recreate above has already
+        # been awaited. Never touches home_graph.
+        await wrong.query(
+            'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
+            {'uuid': uuid},
             op='merge_foreign_duplicate',
         )
-        edges_recreated += 1
 
-    # --- independent re-read (step-21/22) ---
-    # home_edge_count_after is a genuine re-read of home's RELATES_TO edge
-    # set, taken after the recreate loop above -- NOT derived arithmetically
-    # from home_edge_count_before + edges_recreated. A recreate whose CREATE
-    # silently matched no endpoint (the documented silent-skip when the
-    # edge's other endpoint is absent from home) would leave home's actual
-    # edge count unchanged; only an independent re-read surfaces that
-    # mismatch instead of masking it behind arithmetic.
-    home_edge_uuids_after = await _read_relates_to_edge_uuids(
-        home, uuid, op='merge_foreign_duplicate',
-    )
-
-    # --- wrong-graph-copy DETACH DELETE (step-19/20) ---
-    # Always the LAST mutation: every home-copy recreate above has already
-    # been awaited. Never touches home_graph.
-    await wrong.query(
-        'MATCH (n:Entity {uuid: $uuid}) DETACH DELETE n',
-        {'uuid': uuid},
-        op='merge_foreign_duplicate',
-    )
-
-    logger.info(
-        'merge_foreign_duplicate: merged uuid=%s wrong=%s home=%s '
-        'edges_recreated=%d',
-        uuid, wrong_graph, home_graph, edges_recreated,
-    )
-    return MergeResult(
-        uuid=uuid,
-        wrong_graph=wrong_graph,
-        home_graph=home_graph,
-        unique_wrong_edge_uuids=frozenset(unique_wrong_edge_uuids),
-        edges_recreated=edges_recreated,
-        home_edge_count_before=len(home_edge_uuids),
-        home_edge_count_after=len(home_edge_uuids_after),
-    )
+        logger.info(
+            'merge_foreign_duplicate: merged uuid=%s wrong=%s home=%s '
+            'edges_recreated=%d',
+            uuid, wrong_graph, home_graph, edges_recreated,
+        )
+        return MergeResult(
+            uuid=uuid,
+            wrong_graph=wrong_graph,
+            home_graph=home_graph,
+            unique_wrong_edge_uuids=frozenset(unique_wrong_edge_uuids),
+            edges_recreated=edges_recreated,
+            home_edge_count_before=len(home_edge_uuids),
+            home_edge_count_after=len(home_edge_uuids_after),
+        )
