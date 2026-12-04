@@ -2177,6 +2177,8 @@ async def main_baseline_failing_ids(
     probe itself errored), the answer is ``None`` and that part is
     deliberately **not** cached, so the next caller retries rather than
     being stuck with a falsely-empty baseline for the life of the SHA.
+    A probe whose run hit an ``INFRA_TRANSIENT_CATEGORIES`` leg likewise
+    answers ``None`` and is not cached.
 
     Does not alter deferred-probe scheduling/transport (G4, task 2564).
     """
@@ -2200,6 +2202,17 @@ def red_module_prefixes_of(result: 'VerifyResult') -> frozenset[str] | None:
 
 
 _ProbeOutcome = TypeVar('_ProbeOutcome')
+
+
+def _host_failure_categories(result: 'VerifyResult') -> list[str]:
+    """The infra-transient categories a main probe's run or failing legs hit; any makes it evidence about the host, not main.
+
+    It takes the union with the run-wide category on purpose: ``category`` is the
+    severity-worst leg, and ranks env_transient below test_failure.
+    """
+    return sorted(
+        {result.category, *(result.failing_leg_categories or ())} & INFRA_TRANSIENT_CATEGORIES
+    )
 
 
 async def _on_main_probe_worktree(
@@ -2266,6 +2279,13 @@ async def _whole_tree_main_baseline(
             '(main_sha=%.8s) — degrading to None (B3)', main_sha,
         )
         return None
+    host_categories = _host_failure_categories(probe_result)
+    if host_categories:
+        logger.warning(
+            'main_baseline_failing_ids: probe hit a host failure %s (main_sha=%.8s) '
+            '— unconfirmable, not cached', host_categories, main_sha,
+        )
+        return None
     ids = frozenset(probe_result.failing_test_ids)
     seed_main_baseline(main_sha, ids, skipped=probe_result.skipped_test_ids)
     return ids
@@ -2320,7 +2340,8 @@ async def _probe_modules_on_main(
     """Each module's failing ids on bare *main_sha*, keyed by prefix.
 
     A module whose run collected no junit is absent from the result; the
-    whole answer is ``None`` when the worktree or any run raised.
+    whole answer is ``None`` when the worktree or any run raised, or any run
+    hit an ``INFRA_TRANSIENT_CATEGORIES`` leg.
     """
     sem = _module_fanout_semaphore(config, 'merge')
 
@@ -2346,6 +2367,14 @@ async def _probe_modules_on_main(
             logger.warning(
                 'main_baseline_failing_ids: probe of module %s raised', mc.prefix,
                 exc_info=result,
+            )
+            return None
+        host_categories = _host_failure_categories(result)
+        if host_categories:
+            logger.warning(
+                'main_baseline_failing_ids: probe of module %s hit a host failure %s '
+                '(main_sha=%.8s) — the whole probe is unconfirmable, not cached',
+                mc.prefix, host_categories, main_sha,
             )
             return None
         if result.failing_test_ids is not None:
@@ -2377,7 +2406,8 @@ def known_failing_ids_on_main(main_sha: str) -> frozenset[str]:
     run, so a flaky red withholds config-only trivial passes at this SHA until
     main moves past it (a trivial pass cannot move it) or the entry is evicted.
     That is the accepted price of the gate staying armed for as long as a
-    genuinely red SHA stays main's tip.
+    genuinely red SHA stays main's tip. A probe that hit a host failure never
+    seeds it.
     """
     _cached = _recall_main_baseline(main_sha, touch=False)
     return _cached.known_failing() if _cached is not None else frozenset()
