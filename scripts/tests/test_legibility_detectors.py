@@ -101,7 +101,33 @@ class TestRecordHitsPerClass:
         [hit] = hits.patterns[SignalClass.SELF_CORRECT]
         assert hit == detectors.PatternHit(
             pattern="that's wrong", carrier=CarrierKind.ASSISTANT_TEXT, line="Hmm, that's wrong.",
+            column=5,
         )
+
+    def test_column_is_the_match_offset_within_the_stripped_line(self):
+        hits = detectors.record_hits(
+            tool_result_record('tu-1', 'header line\n    see: Blocked: refused because X'),
+        )
+
+        [hit] = hits.patterns[SignalClass.DF_GUARD]
+        assert hit.line == 'see: Blocked: refused because X'
+        assert hit.column == 5
+        assert hit.line[hit.column:hit.column + len(hit.pattern)].lower() == hit.pattern
+
+    def test_column_survives_a_carrier_that_lowercasing_lengthens(self):
+        # U+0130 lowercases to two code points, once per occurrence.
+        text = 'İ' * 100 + ' x\n' + 'İİİ ' + 'a' * 300 + ' Blocked: the stated reason ' + 'b' * 300
+
+        [hit] = detectors.record_hits(tool_result_record('tu-1', text)).patterns[SignalClass.DF_GUARD]
+
+        assert hit.column == 4 + 300 + 1
+        assert hit.line[hit.column:hit.column + len(hit.pattern)].lower() == hit.pattern
+
+    def test_a_column_that_does_not_index_the_pattern_is_rejected(self):
+        with pytest.raises(ValueError, match="'blocked:'"):
+            detectors.PatternHit(
+                pattern='blocked:', carrier=CarrierKind.TOOL_RESULT, line='x blocked: y', column=0,
+            )
 
     def test_not_found_in_a_tool_result(self):
         hits = detectors.record_hits(
@@ -255,9 +281,9 @@ class TestCarrierScoping:
 
         hits = detectors.record_hits(record).patterns[SignalClass.DF_GUARD]
 
-        assert [(h.pattern, h.line) for h in hits] == [
-            ('blocked:', 'step 1: BLOCKED: gate a'),
-            ('done_gate_missing_files', 'step 3: done_gate_missing_files'),
+        assert [(h.pattern, h.line, h.column) for h in hits] == [
+            ('blocked:', 'step 1: BLOCKED: gate a', 8),
+            ('done_gate_missing_files', 'step 3: done_gate_missing_files', 8),
         ]
 
     def test_each_block_of_a_record_is_its_own_carrier(self):

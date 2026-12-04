@@ -254,7 +254,7 @@ _CARRIER_ORDER = {kind: rank for rank, kind in enumerate(CarrierKind)}
 
 
 def _signal_items(hits: Sequence[RecordHits], signal: SignalClass) -> list[dict[str, Any]]:
-    """One text class's hits as digest items ``{index, pattern, context}``.
+    """One text class's hits as digest items ``{index, pattern, context, column}``.
 
     Record-major, then a STABLE sort on carrier kind, so a class read in
     several carrier kinds lists every tool_result hit, then every assistant
@@ -262,7 +262,7 @@ def _signal_items(hits: Sequence[RecordHits], signal: SignalClass) -> list[dict[
     items, so this order decides which items survive the byte cap.
     """
     items = [
-        (hit.carrier, {'index': index, 'pattern': hit.pattern, 'context': hit.line})
+        (hit.carrier, {'index': index, 'pattern': hit.pattern, 'context': hit.line, 'column': hit.column})
         for index, record in enumerate(hits)
         for hit in record.patterns[signal]
     ]
@@ -858,8 +858,22 @@ def _render_retry_loops(items: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _signal_excerpt(line: str, column: int, match_length: int) -> str:
+    """The window of *line* around the match at *column*, with '...' at
+    each end where the line was clipped."""
+    start = max(0, column - SIGNAL_EXCERPT_LEAD_CHARS)
+    end = column + match_length + SIGNAL_EXCERPT_TAIL_CHARS
+    lead = '...' if start > 0 else ''
+    tail = '...' if end < len(line) else ''
+    return f'{lead}{line[start:end]}{tail}'
+
+
 def _render_scalar_signal(items: list[dict[str, Any]]) -> list[str]:
-    return [f"- {_record_label(item['index'])} {item['pattern']}" for item in items]
+    return [
+        f"- {_record_label(item['index'])} [{item['pattern']}] "
+        f"{_signal_excerpt(item['context'], item['column'], len(item['pattern']))}"
+        for item in items
+    ]
 
 
 @dataclass(frozen=True)
@@ -948,6 +962,17 @@ value, or a very small injected cap) renders LARGER than the cap."""
 MAX_ITEM_BYTES = 2048
 """Hard ceiling on a single rendered item's UTF-8 byte length, regardless
 of how large *max_bytes* is."""
+
+SIGNAL_EXCERPT_LEAD_CHARS = 80
+"""Characters of a scalar-signal item's matched line kept before the match.
+A guard trip's matched line is often several KB with the match deep inside,
+so rendering it whole would let the head-keeping byte cap cut off the very
+text that explains it."""
+
+SIGNAL_EXCERPT_TAIL_CHARS = 200
+"""Characters of a scalar-signal item's matched line kept after the end of
+the match, which is where a refusal usually states its reason; see
+SIGNAL_EXCERPT_LEAD_CHARS."""
 
 MIN_ITEM_BYTES = 256
 """Floor on a single rendered item's cap, even for a very small
