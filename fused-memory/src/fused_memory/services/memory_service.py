@@ -2640,6 +2640,12 @@ class MemoryService:
         """
         return functools.partial(journaled_op, self._write_journal)
 
+    def _bounded_identity_lock(self, group_id: str):
+        """``identity_lock`` with the MCP/reconciliation bound, read live per call."""
+        return self.graphiti.identity_lock(
+            group_id, timeout=self.config.identity_lock.acquire_timeout_seconds,
+        )
+
     async def _journaled_backend_call(
         self,
         write_op_id: str | None,
@@ -5990,8 +5996,8 @@ class MemoryService:
         # group_id fully serialize, not just add_episode (intended per B1;
         # distinct group_ids/projects still proceed concurrently).
         # Graphiti-only critical section — _execute_mem0_write never acquires
-        # this lock (B3).
-        async with self.graphiti._identity_lock_for(group_id):
+        # this lock (B3). This is the ONE unbounded holder (D8).
+        async with self.graphiti.identity_lock(group_id, timeout=None):
             result = await self._journaled_backend_call(
                 write_op_id=envelope.write_op_id,
                 causation_id=envelope.causation_id,
@@ -10162,9 +10168,10 @@ class MemoryService:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            result = await self.graphiti.reassign_edge(
-                edge_uuid, new_endpoint_uuid, which_end=which_end, group_id=project_id,
-            )
+            async with self._bounded_identity_lock(project_id):
+                result = await self.graphiti.reassign_edge(
+                    edge_uuid, new_endpoint_uuid, which_end=which_end, group_id=project_id,
+                )
             op.result_summary = result
 
         # Reached only on a SUCCESSFUL reassign (a backend failure re-raises
@@ -10200,26 +10207,15 @@ class MemoryService:
         """Resolve an Entity node by exact name, MINTING one if none exists.
 
         Composes three ``backends/graphiti_client.py::GraphitiBackend``
-        primitives — ``_identity_lock_for``, ``get_nodes_by_exact_name`` and
+        primitives — ``identity_lock``, ``get_nodes_by_exact_name`` and
         ``_mint_entity_node`` — under the two guards an MCP-reachable mint needs
         and the backend deliberately does not carry.
 
-        GUARD 1 — BOUNDED IDENTITY-LOCK ACQUIRE. ``_mint_entity_node``'s
-        docstring states the LOCK CONTRACT: callers MUST hold
-        ``_identity_lock_for(group_id)``; it performs no locking of its own.
-        This is the SECOND acquisition site in
-        all of ``fused-memory/src/`` — the first is
-        ``memory_service.py::MemoryService._execute_graphiti_write``, which holds
-        the same lock across a full LLM extraction plus the entire
-        ``_reconcile_episode_identity`` chain. That is precisely why the acquire
-        here is ``asyncio.wait_for(lock.acquire(), timeout)`` rather than
-        ``async with lock:``: ``async with`` cannot be bounded, and an unbounded
-        wait behind that holder would block an MCP request for tens of seconds.
-        Deadlock is NOT reachable from an MCP handler (``add_memory`` /
-        ``add_episode`` enqueue and return; the queue worker runs on the same
-        loop and the handler arrives holding nothing), so the bound is about
-        LATENCY, not safety. Note the mint itself makes an embedding round trip
-        INSIDE the lock, which is the other reason the hold time matters.
+        GUARD 1 — BOUNDED IDENTITY LOCK. The pre-read and the mint run under
+        ``identity_lock`` with the ``identity_lock.acquire_timeout_seconds``
+        bound. On expiry ``IdentityLockBusy`` propagates, journaled as a failed
+        op, and the MCP layer renders it as a refusal. The mint makes an
+        embedding round trip inside the lock, so its hold time matters too.
 
         GUARD 2 — EXACT-NAME PRE-READ under that lock, via the read-only
         ``get_nodes_by_exact_name``. It is the mint's ONLY identity read: on 0
@@ -10229,9 +10225,8 @@ class MemoryService:
         would mint duplicates. 1 match short-circuits to a pure resolve with no
         backend write, and >=2 returns a structured refusal that merges NOTHING.
 
-        Refusals are VALUES, never raises, so an MCP caller gets machine-readable
-        data — an ambiguous-name refusal must hand back the conflicting uuids so
-        an operator can adjudicate them, which an exception string cannot carry.
+        The ambiguity refusal is a VALUE, not a raise, so an MCP caller gets the
+        conflicting uuids an operator needs to adjudicate them.
 
         Args:
             name: The node name to resolve or mint. Callers are expected to have
@@ -10249,37 +10244,16 @@ class MemoryService:
             'minted': bool, 'name': str}`` on success, or
             ``{'status': 'refused', 'error': str, 'error_type': str, ...}`` on a
             refusal.
+
+        Raises:
+            IdentityLockBusy: the identity lock stayed held past the bound.
         """
-        timeout = self.config.identity_lock.acquire_timeout_seconds
-        lock = self.graphiti._identity_lock_for(project_id)
         async with self._journaled_op(
             'ensure_entity_node', {'name': name, 'summary': summary},
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            try:
-                await asyncio.wait_for(lock.acquire(), timeout)
-            except TimeoutError:
-                # A VALUE, not a raise: the caller can retry, and the operator can
-                # see from the journal that the mint was refused rather than lost.
-                result = {
-                    'status': 'refused',
-                    'error_type': 'EntityMintLockBusy',
-                    'error': (
-                        f'Could not acquire the write-time-identity lock for '
-                        f'project {project_id!r} within {timeout}s, so '
-                        f'{name!r} was NOT minted. Another write is holding it '
-                        '(the episode-ingest path holds it across a full LLM '
-                        'extraction). Retry, or raise '
-                        'identity_lock.acquire_timeout_seconds.'
-                    ),
-                    'name': name,
-                }
-                op.result_summary = result
-                op.fail(result['error_type'])
-                return result
-
-            try:
+            async with self._bounded_identity_lock(project_id):
                 existing = await self.graphiti.get_nodes_by_exact_name(
                     name, group_id=project_id,
                 )
@@ -10320,13 +10294,10 @@ class MemoryService:
                         'minted': True,
                         'name': name,
                     }
-            finally:
-                lock.release()
             op.result_summary = result
 
-        # GUARD 7, the MINT branch only, and only once the lock is released
-        # (the `finally` above ran on every path that reaches here). A resolve
-        # created nothing and the two refusals wrote nothing, so neither is
+        # GUARD 7, the MINT branch only, and only once the lock is released. A
+        # resolve created nothing and a refusal wrote nothing, so neither is
         # evidence of a mint storm.
         if result.get('minted'):
             await self._record_entity_mint(project_id, agent_id)
@@ -10723,7 +10694,10 @@ class MemoryService:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            result = await self.graphiti.rename_entity_node(entity_uuid, new_name, group_id=project_id)
+            async with self._bounded_identity_lock(project_id):
+                result = await self.graphiti.rename_entity_node(
+                    entity_uuid, new_name, group_id=project_id,
+                )
             op.result_summary = result
 
         return result
@@ -10997,7 +10971,10 @@ class MemoryService:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            result = await self.graphiti.merge_entities(deprecated_uuid, surviving_uuid, group_id=project_id)
+            async with self._bounded_identity_lock(project_id):
+                result = await self.graphiti.merge_entities(
+                    deprecated_uuid, surviving_uuid, group_id=project_id,
+                )
             op.result_summary = result
 
         # ζ (task 2899) — best-effort standing-decision invalidation. Reached
@@ -11124,7 +11101,10 @@ class MemoryService:
             source=_source, project_id=project_id, agent_id=agent_id,
             session_id=session_id, causation_id=causation_id,
         ) as op:
-            result = await self.graphiti.delete_entity(entity_uuid, group_id=project_id, force=force)
+            async with self._bounded_identity_lock(project_id):
+                result = await self.graphiti.delete_entity(
+                    entity_uuid, group_id=project_id, force=force,
+                )
             op.result_summary = result
 
         return result
