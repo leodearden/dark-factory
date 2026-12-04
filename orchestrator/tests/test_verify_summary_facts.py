@@ -12,9 +12,11 @@ recorded in test_verify_load_stamp.py).
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import threading
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -301,6 +303,13 @@ def _entry(summary, label):
     return next(c for c in summary['commands'] if c['label'] == label)
 
 
+def _assert_the_queue_is_not_command_time(test: dict) -> None:
+    assert test['slot_wait_secs'] >= _HELD_SECS - 0.05
+    assert test['duration_secs'] < test['slot_wait_secs'], (
+        'queueing for a slot is not command time'
+    )
+
+
 @pytest.mark.real_verify_admission
 class TestTheSlotWaitIsRecorded:
     """How long a leg queued for an admission slot, beside how long it ran.
@@ -320,11 +329,39 @@ class TestTheSlotWaitIsRecorded:
         with _another_verify_holds_the_slot(tmp_path):
             await _run_task_verification(tmp_path, config_overrides=_admitting(tmp_path))
 
-        test = _entry(_read_worktree_summary(tmp_path), 'test')
-        assert test['slot_wait_secs'] >= _HELD_SECS - 0.05
-        assert test['duration_secs'] < test['slot_wait_secs'], (
-            'queueing for a slot is not command time'
+        _assert_the_queue_is_not_command_time(
+            _entry(_read_worktree_summary(tmp_path), 'test'),
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.timing(
+        reason=(
+            'the command runtime is the scenario: a gated leg that runs longer '
+            'than it queued; every assertion is an interval relation, so a slow '
+            'host cannot flip it'
+        ),
+    )
+    async def test_a_command_that_runs_longer_than_it_queued_is_timed_inside_its_slot(
+        self, tmp_path,
+    ):
+        command_secs: list[float] = []
+
+        async def slow_pytest(cmd, cwd, timeout, env=None, log_path=None, **_kw):
+            if 'pytest' in cmd:
+                began = time.monotonic()
+                await asyncio.sleep(3 * _HELD_SECS)
+                command_secs.append(time.monotonic() - began)
+            return 0, 'ok', False
+
+        with _another_verify_holds_the_slot(tmp_path):
+            await _run_task_verification(
+                tmp_path, run_cmd=slow_pytest, config_overrides=_admitting(tmp_path),
+            )
+
+        test = _entry(_read_worktree_summary(tmp_path), 'test')
+        (ran,) = command_secs
+        assert test['duration_secs'] >= ran
+        _assert_the_queue_is_not_command_time(test)
 
     @pytest.mark.asyncio
     async def test_the_lint_leg_competes_for_no_slot(self, tmp_path):
