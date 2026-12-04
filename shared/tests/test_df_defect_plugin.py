@@ -271,6 +271,30 @@ class TestTargetsWithoutShared:
         assert '4 passed' in result.stdout
 
 
+class TestNoInstalledPluginButXdistLoads:
+    """Each fixture-project child loads only the plugin under test and xdist, in every process."""
+
+    @pytest.mark.parametrize('xdist', [(), ('-n', '2')], ids=['serial', 'xdist'])
+    def test_in_every_process_the_plugin_runs_in(self, tmp_path, xdist):
+        project = _write_project(
+            tmp_path / 'census',
+            {
+                'pytest.ini': '[pytest]\n',
+                'tests/test_census.py': """\
+                    import pytest
+
+
+                    @pytest.mark.parametrize('worker', range(4))
+                    def test_only_xdist_is_installed_and_loaded(worker, pytestconfig):
+                        distinfo = pytestconfig.pluginmanager.list_plugin_distinfo()
+                        assert {dist.project_name for _, dist in distinfo} == {'pytest-xdist'}
+                    """,
+            },
+        )
+        result = _run_pytest(project, *xdist)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
 _PROJECT_B_TESTS = """\
 import json
 
