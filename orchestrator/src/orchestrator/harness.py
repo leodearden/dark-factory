@@ -8797,11 +8797,11 @@ class Harness:
                 return
             esc_id = queue.submit(build(queue, verdict, task_id))
             logger.warning(
-                f'Filed {label} %s escalation %s; dispatch continues',
-                verdict.filing, esc_id,
+                'Filed %s %s escalation %s; dispatch continues',
+                label, verdict.filing, esc_id,
             )
         except Exception:
-            logger.warning(f'Failed to file the {label} escalation', exc_info=True)
+            logger.warning('Failed to file the %s escalation', label, exc_info=True)
 
     def _escalate_ewa_rate_trip(self, facts: EwaRateTripFacts) -> None:
         self._file_trip_escalation(
