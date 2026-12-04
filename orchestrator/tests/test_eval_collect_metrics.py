@@ -475,6 +475,17 @@ class TestFailedCollectionKeepsItsReviewRounds:
         assert m.review_rounds is None
         assert m.amendment_rounds is None
 
+    async def test_an_unreadable_amendment_count_is_not_recorded(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        persisted = await _failed_collection_cell(
+            tmp_path, monkeypatch, review_rounds=(ReviewRoundCounts(1, 2),), amendment_rounds=object(),
+        )
+
+        m = EvalMetrics.from_dict(persisted.metrics)
+        assert m.review_rounds is None
+        assert m.amendment_rounds is None
+
 
 @pytest.mark.asyncio
 class TestBridgeConfoundIsRecorded:

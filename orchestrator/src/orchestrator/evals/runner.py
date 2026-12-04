@@ -80,6 +80,7 @@ from .metrics import (
     DispatchRecord,
     EndpointKind,
     EvalMetrics,
+    ReviewRoundStamps,
     RoleUnderTest,
     TaintStamps,
     bridge_stamps,
@@ -92,6 +93,7 @@ from .metrics import (
     reached_done,
     resolve_cost_usd,
     review_round_records,
+    review_round_stamps,
     workflow_taint_stamps,
 )
 from .profile import apply_eval_profile
@@ -840,13 +842,10 @@ def _taint_stamps_or_unrecorded(workflow: TaskWorkflow) -> TaintStamps | dict[st
         return {}
 
 
-def _review_rounds_or_unrecorded(workflow: TaskWorkflow) -> dict[str, Any]:
+def _review_rounds_or_unrecorded(workflow: TaskWorkflow) -> ReviewRoundStamps | dict[str, Any]:
     """The workflow's review rounds and amendment count, or neither (not recorded) when reading them raised."""
     try:
-        return {
-            'review_rounds': review_round_records(workflow.metrics.review_rounds),
-            'amendment_rounds': workflow.metrics.amendment_rounds,
-        }
+        return review_round_stamps(workflow.metrics.review_rounds, workflow.metrics.amendment_rounds)
     except Exception as e:
         logger.warning(f'Review-round record unreadable: {e}')
         return {}

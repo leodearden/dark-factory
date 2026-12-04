@@ -438,6 +438,29 @@ def review_round_records(rounds: Iterable[ReviewRoundCounts]) -> list[ReviewRoun
     ]
 
 
+class ReviewRoundStamps(TypedDict):
+    """The :class:`EvalMetrics` fields that record a workflow cell's review rounds and amendments."""
+
+    review_rounds: list[ReviewRoundRecord]
+    amendment_rounds: int
+
+
+def review_round_stamps(
+    rounds: tuple[ReviewRoundCounts, ...], amendment_rounds: int,
+) -> ReviewRoundStamps:
+    """The review-round fields of a workflow cell with these decided *rounds* and *amendment_rounds*.
+
+    Raises TypeError unless *rounds* is a tuple and *amendment_rounds* an int.
+    """
+    if not isinstance(rounds, tuple):
+        raise TypeError(f'not a tuple of review rounds: {rounds!r}')
+    if not isinstance(amendment_rounds, int):
+        raise TypeError(f'not an amendment count: {amendment_rounds!r}')
+    return ReviewRoundStamps(
+        review_rounds=review_round_records(rounds), amendment_rounds=amendment_rounds,
+    )
+
+
 def off_pin_roles(dispatched: Mapping[str, list[DispatchRecord]] | None) -> list[str] | None:
     """THE consumer accessor for :attr:`EvalMetrics.dispatched_models`.
 
