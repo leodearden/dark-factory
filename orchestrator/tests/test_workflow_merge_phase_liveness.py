@@ -33,6 +33,8 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 
 @dataclass
 class _Fixture:

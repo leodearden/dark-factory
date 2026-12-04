@@ -36,6 +36,8 @@ from orchestrator.git_ops import ConflictProbe
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import StewardResolved
 
+pytestmark = pytest.mark.medium
+
 
 @dataclass
 class _Fixture:
