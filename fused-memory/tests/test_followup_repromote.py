@@ -230,21 +230,26 @@ async def test_an_unreadable_home_store_promotes_nothing_and_escalates_naming_it
 
 
 @pytest.mark.asyncio
-async def test_an_unreadable_other_store_is_escalated_by_name_and_the_local_seeds_still_promote(
+@pytest.mark.defect('explore:20261201T051006:1')
+async def test_an_unreadable_other_store_is_escalated_in_its_own_queue_only_and_the_local_seeds_still_promote(
     two_projects: TwoProjects, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home = await _project(two_projects.home)
     held = await home.held('The retry loop swallows the timeout')
     dependent = await home.plain('Ship the retry budget', dependencies=[held])
+    other = _Project(stack=two_projects.other, holder=home.holder)
     unreadable = two_projects.other.root
     monkeypatch.setattr(two_projects.home.backend, 'get_tasks', _FailingReads(two_projects.home, unreadable))
 
     assert await home.sweep(unreadable) == (held,)
+    assert await other.sweep(home.stack.root) == ()
 
     await home.assert_promoted(held, by='dependent', ref=str(dependent))
-    [escalation] = pending_promotion_escalations(home.stack.root)
-    assert 'stage=repromote_sweep' in escalation.detail
-    assert f'cannot read {unreadable}: RuntimeError: store locked' in escalation.detail
+    assert pending_promotion_escalations(home.stack.root) == []
+    [escalation] = pending_promotion_escalations(unreadable)
+    assert escalation.summary == f'Follow-up repromote sweep failed in {unreadable}'
+    assert f'project_root={unreadable!r}' in escalation.detail
+    assert 'store locked' in escalation.detail
 
 
 @pytest.mark.asyncio
