@@ -1,21 +1,48 @@
 #!/usr/bin/env python3
-"""Re-map open tasks' declared files after landings on main moved code out of them."""
+"""Re-map open tasks' declared files after landings on main moved code out of them.
+
+For each first-parent landing, oldest first, the open tasks declaring a file
+the landing moved top-level definitions out of get ``metadata.files``
+rewritten, as their own ``path::symbol`` citations decide
+(scripts/declared_files_remap.py). Running and lock-holding tasks are skipped.
+
+    --range BASE..HEAD   a manual or retroactive run over that range
+    --follow             the timer's run: from the ledger's follow cursor to main
+
+Every outcome is appended to ``data/orchestrator/declared_files_remap.jsonl``;
+``--dry-run`` writes nothing and prints what it would record. Exit 0 when
+every landing was processed, 2 when a tool call failed or lock state was
+unknown. Usage: ``docs/task-authoring.md`` §9; the timer: ``OPERATIONS.md`` §12.
+
+    uv run --no-sync --project shared python scripts/remap_declared_files_after_move.py --range BASE..HEAD
+"""
 
 from __future__ import annotations
 
+import argparse
+import contextlib
 import functools
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from typing import ClassVar
 
 try:
-    from shared.project_layout import orchestrator_data_dir, scheduler_state_json
+    from dashboard.config import DEFAULT_FUSED_MEMORY_URLS
+    from shared.mcp_post import mcp_server_base
+    from shared.mcp_session import McpCallError, SyncMcpSession
+    from shared.project_layout import (
+        default_project_root,
+        orchestrator_data_dir,
+        scheduler_state_json,
+    )
     from shared.scheduler_state import MalformedSnapshotError, SchedulerStateSnapshot
     from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, has_live_claimant
     from shared.task_statuses import ACTIVE, TaskStatus
@@ -28,10 +55,16 @@ except ImportError as exc:
     raise SystemExit(2) from exc
 
 from declared_files_remap import RemapDecision, RemapOutcome, decide_remap, declared_files
+from git_env import scrubbed_git_env
 from moved_symbols import LandingMoves, MovedSymbol, landing_moves, symbols_at
 
 AGENT_ID = 'declared-files-remap'
 LEDGER_NAME = 'declared_files_remap.jsonl'
+MAIN_BRANCH = 'main'
+SCRIPT_PATH = f'scripts/{Path(__file__).name}'
+FUSED_MEMORY_URL_ENV = 'FUSED_MEMORY_MCP_URL'
+FUSED_MEMORY_TIMEOUT_SECS = 120
+_GIT_TIMEOUT_S = 60
 _TEXT_FIELDS = ('title', 'description', 'details')
 
 ToolCall = Callable[[str, dict[str, object]], Mapping[str, object]]
@@ -54,6 +87,16 @@ class SkipReason(StrEnum):
     LOCK_STATE_UNKNOWN = 'lock_state_unknown'
 
 
+class RecordKind(StrEnum):
+    REMAPPED = 'remapped'
+    SKIPPED = 'skipped'
+    LANDING_PROCESSED = 'landing_processed'
+    CURSOR_INITIALIZED = 'cursor_initialized'
+
+
+_CURSOR_KINDS = frozenset({RecordKind.LANDING_PROCESSED, RecordKind.CURSOR_INITIALIZED})
+
+
 def _moved_json(moves: Iterable[MovedSymbol]) -> list[dict[str, str]]:
     return [
         {'old_path': moved.old_path, 'symbol': moved.symbol, 'new_path': moved.new_path}
@@ -61,10 +104,15 @@ def _moved_json(moves: Iterable[MovedSymbol]) -> list[dict[str, str]]:
     ]
 
 
+def _header(kind: RecordKind, landing: str, mode: RunMode, at: datetime) -> dict[str, object]:
+    return {'kind': str(kind), 'landing': landing, 'mode': str(mode), 'at': at.isoformat()}
+
+
 @dataclass(frozen=True)
 class Remapped:
     """*task_id*'s declared files were rewritten for *landing*."""
 
+    kind: ClassVar[RecordKind] = RecordKind.REMAPPED
     landing: str
     mode: RunMode
     task_id: str
@@ -72,11 +120,10 @@ class Remapped:
     at: datetime
 
     def to_json(self) -> dict[str, object]:
-        return {
-            'kind': 'remapped', 'landing': self.landing, 'mode': str(self.mode),
+        return _header(self.kind, self.landing, self.mode, self.at) | {
             'task_id': self.task_id, 'outcome': str(self.decision.outcome),
             'old_files': list(self.decision.old_files), 'new_files': list(self.decision.new_files),
-            'moved': _moved_json(self.decision.justification), 'at': self.at.isoformat(),
+            'moved': _moved_json(self.decision.justification),
         }
 
 
@@ -84,6 +131,7 @@ class Remapped:
 class Skipped:
     """*task_id*'s declared files would change for *landing*, but were left for *reason*."""
 
+    kind: ClassVar[RecordKind] = RecordKind.SKIPPED
     landing: str
     mode: RunMode
     task_id: str
@@ -93,42 +141,51 @@ class Skipped:
     detail: str | None = None
 
     def to_json(self) -> dict[str, object]:
-        record: dict[str, object] = {
-            'kind': 'skipped', 'landing': self.landing, 'mode': str(self.mode),
+        record = _header(self.kind, self.landing, self.mode, self.at) | {
             'task_id': self.task_id, 'reason': str(self.reason),
             'old_files': list(self.decision.old_files), 'new_files': list(self.decision.new_files),
-            'moved': _moved_json(self.decision.justification), 'at': self.at.isoformat(),
+            'moved': _moved_json(self.decision.justification),
         }
-        if self.detail is not None:
-            record['detail'] = self.detail
-        return record
+        return record if self.detail is None else record | {'detail': self.detail}
 
 
 @dataclass(frozen=True)
 class LandingProcessed:
     """Every open declarer of *landing*'s moved-from paths was decided."""
 
+    kind: ClassVar[RecordKind] = RecordKind.LANDING_PROCESSED
     landing: str
     mode: RunMode
     moves: LandingMoves
     at: datetime
 
     def to_json(self) -> dict[str, object]:
-        return {
-            'kind': 'landing_processed', 'landing': self.landing, 'mode': str(self.mode),
+        return _header(self.kind, self.landing, self.mode, self.at) | {
             'moved': _moved_json(self.moves.symbols), 'renames': dict(self.moves.renames),
-            'at': self.at.isoformat(),
         }
 
 
-Record = Remapped | Skipped | LandingProcessed
+@dataclass(frozen=True)
+class CursorInitialized:
+    """The first follow run found no cursor: it starts after *landing*, main's head then."""
+
+    kind: ClassVar[RecordKind] = RecordKind.CURSOR_INITIALIZED
+    landing: str
+    at: datetime
+
+    def to_json(self) -> dict[str, object]:
+        return _header(self.kind, self.landing, RunMode.FOLLOW, self.at)
+
+
+Record = Remapped | Skipped | LandingProcessed | CursorInitialized
 
 
 @dataclass(frozen=True)
 class RunReport:
-    """Every record a run wrote, or in a dry run would have written."""
+    """Every record a run wrote (or in a dry run would have), and whether it processed every landing."""
 
     records: tuple[Record, ...]
+    complete: bool
 
 
 def ledger_path(root: str | os.PathLike[str]) -> Path:
@@ -166,14 +223,17 @@ def remap_landings(
 ) -> RunReport:
     """Decide and write the declared files of every open declarer of each landing's moves, oldest first.
 
-    A tool transport failure propagates, as does ToolReplyError for a read
-    that answered an error.
+    A landing whose lock state was unknown is left unprocessed and ends the
+    run, so a follow cursor never passes it. A tool transport failure
+    propagates, as does ToolReplyError for a read that answered an error.
     """
     project_root = str(root)
     ledger = _Ledger(project_root, dry_run=dry_run)
     for landing in landings:
-        _remap_landing(_Landing(project_root, landing_moves(project_root, landing), mode, dry_run), tool_call, ledger)
-    return RunReport(tuple(ledger.records))
+        moves = landing_moves(project_root, landing)
+        if not _remap_landing(_Landing(project_root, moves, mode, dry_run), tool_call, ledger):
+            return RunReport(tuple(ledger.records), complete=False)
+    return RunReport(tuple(ledger.records), complete=True)
 
 
 @dataclass(frozen=True)
@@ -184,18 +244,31 @@ class _Landing:
     dry_run: bool
 
 
-def _remap_landing(landing: _Landing, tool_call: ToolCall, ledger: _Ledger) -> None:
+def _remap_landing(landing: _Landing, tool_call: ToolCall, ledger: _Ledger) -> bool:
+    """Record *landing*'s outcomes; whether it was fully processed, which it is
+    unless a task was left for want of lock state."""
+    processed = _remap_declarers(landing, tool_call, ledger) if landing.moves.sources else True
+    if processed:
+        ledger.record(LandingProcessed(landing.moves.landing, landing.mode, landing.moves, _now()))
+    return processed
+
+
+def _remap_declarers(landing: _Landing, tool_call: ToolCall, ledger: _Ledger) -> bool:
     moves = landing.moves
-    if moves.sources:
-        lock_state = _read_lock_state(landing.root)
-        symbols_of = functools.cache(functools.partial(symbols_at, landing.root, moves.parent))
-        for task_id in _open_declarers(landing.root, tool_call, moves.sources):
-            task = _get_task(landing.root, tool_call, task_id)
-            text = '\n'.join(str(task.get(field) or '') for field in _TEXT_FIELDS)
-            decision = decide_remap(declared_files(task.get('metadata')), text, moves, symbols_of)
-            if decision.outcome is not RemapOutcome.UNCHANGED:
-                ledger.record(_apply(landing, tool_call, task_id, task, decision, lock_state))
-    ledger.record(LandingProcessed(moves.landing, landing.mode, moves, _now()))
+    lock_state = _read_lock_state(landing.root)
+    symbols_of = functools.cache(functools.partial(symbols_at, landing.root, moves.parent))
+    every_task_decided = True
+    for task_id in _open_declarers(landing.root, tool_call, moves.sources):
+        task = _get_task(landing.root, tool_call, task_id)
+        text = '\n'.join(str(task.get(field) or '') for field in _TEXT_FIELDS)
+        decision = decide_remap(declared_files(task.get('metadata')), text, moves, symbols_of)
+        if decision.outcome is RemapOutcome.UNCHANGED:
+            continue
+        outcome = _apply(landing, tool_call, task_id, task, decision, lock_state)
+        ledger.record(outcome)
+        if isinstance(outcome, Skipped) and outcome.reason is SkipReason.LOCK_STATE_UNKNOWN:
+            every_task_decided = False
+    return every_task_decided
 
 
 def _apply(
@@ -278,3 +351,147 @@ def _read(tool_call: ToolCall, tool: str, arguments: dict[str, object]) -> Mappi
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+# ── Which landings a run covers ──
+
+
+def range_landings(root: str, rev_range: str) -> tuple[str, ...]:
+    """The first-parent commits of *rev_range* (``BASE..HEAD``), oldest first."""
+    return tuple(_git(root, 'rev-list', '--first-parent', '--reverse', rev_range).split())
+
+
+def follow_cursor(root: str) -> str | None:
+    """Where a follow run starts: the ledger's newest follow record, else the
+    first-parent commit on main that added this script; None when neither exists."""
+    from_ledger = _ledger_follow_cursor(root)
+    if from_ledger is not None:
+        return from_ledger
+    script_landed = _git(
+        root, 'log', '--first-parent', '--diff-filter=A', '--format=%H', '-1', MAIN_BRANCH, '--', SCRIPT_PATH,
+    ).strip()
+    return script_landed or None
+
+
+def _ledger_follow_cursor(root: str) -> str | None:
+    try:
+        lines = ledger_path(root).read_text(encoding='utf-8').splitlines()
+    except FileNotFoundError:
+        return None
+    for line in reversed(lines):
+        record = _parsed(line)
+        landing = record.get('landing')
+        if record.get('mode') == RunMode.FOLLOW and record.get('kind') in _CURSOR_KINDS and isinstance(landing, str):
+            return landing
+    return None
+
+
+def _parsed(line: str) -> dict[str, object]:
+    """One ledger line's record; {} for a line a crash tore."""
+    try:
+        record = json.loads(line)
+    except json.JSONDecodeError:
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _git(root: str, *args: str) -> str:
+    completed = subprocess.run(
+        ['git', '-C', root, *args], capture_output=True, text=True,
+        timeout=_GIT_TIMEOUT_S, env=scrubbed_git_env(os.environ), check=True,
+    )
+    return completed.stdout
+
+
+# ── The command line ──
+
+
+class _LazySession:
+    """A ToolCall over one SyncMcpSession, opened at the first call and closed with *stack*."""
+
+    def __init__(self, url: str, stack: contextlib.ExitStack) -> None:
+        self._url = url
+        self._stack = stack
+        self._session: SyncMcpSession | None = None
+
+    def __call__(self, tool: str, arguments: dict[str, object]) -> Mapping[str, object]:
+        if self._session is None:
+            self._session = self._stack.enter_context(SyncMcpSession(
+                mcp_server_base(self._url), client_name=AGENT_ID, timeout=FUSED_MEMORY_TIMEOUT_SECS,
+            ))
+        return self._session.call_tool(tool, arguments)
+
+
+def _rev_range(value: str) -> str:
+    if '..' not in value or value.startswith('-'):
+        raise argparse.ArgumentTypeError(f'{value!r} is not a BASE..HEAD range')
+    return value
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog='remap_declared_files_after_move.py',
+        description="Re-map open tasks' metadata.files after landings moved code out of a declared file.",
+        epilog='Exit 0: every landing processed. Exit 2: a tool call failed, or lock state was unknown.',
+    )
+    parser.add_argument('--project-root', type=Path, default=None, help="the main checkout (default: this checkout's)")
+    which = parser.add_mutually_exclusive_group(required=True)
+    which.add_argument('--range', type=_rev_range, help='process the first-parent landings of BASE..HEAD')
+    which.add_argument('--follow', action='store_true', help="process main's landings after the ledger cursor")
+    parser.add_argument('--dry-run', action='store_true', help='write no task and no ledger; print the would-be records')
+    parser.add_argument(
+        '--fused-memory-url', default=None,
+        help=f'fused-memory base URL (default: ${FUSED_MEMORY_URL_ENV} or {DEFAULT_FUSED_MEMORY_URLS[0]})',
+    )
+    return parser
+
+
+def _run(args: argparse.Namespace, root: str, tool_call: ToolCall) -> RunReport:
+    if args.range is not None:
+        return remap_landings(root, range_landings(root, args.range), tool_call, mode=RunMode.RANGE, dry_run=args.dry_run)
+    cursor = follow_cursor(root)
+    if cursor is None:
+        initialized = CursorInitialized(_git(root, 'rev-parse', '--verify', MAIN_BRANCH).strip(), _now())
+        if not args.dry_run:
+            _append(ledger_path(root), initialized)
+        return RunReport((initialized,), complete=True)
+    landings = range_landings(root, f'{cursor}..{MAIN_BRANCH}')
+    return remap_landings(root, landings, tool_call, mode=RunMode.FOLLOW, dry_run=args.dry_run)
+
+
+def _print_report(report: RunReport, *, dry_run: bool) -> None:
+    """The records themselves in a dry run (and a cursor initialisation always), then one summary per landing."""
+    kinds_by_landing: dict[str, list[RecordKind]] = {}
+    for record in report.records:
+        if dry_run or isinstance(record, CursorInitialized):
+            print(json.dumps(record.to_json(), sort_keys=True))
+        if not isinstance(record, CursorInitialized):
+            kinds_by_landing.setdefault(record.landing, []).append(record.kind)
+    for landing, kinds in kinds_by_landing.items():
+        print(json.dumps({
+            'kind': 'landing_summary', 'landing': landing, 'dry_run': dry_run,
+            'remapped': kinds.count(RecordKind.REMAPPED), 'skipped': kinds.count(RecordKind.SKIPPED),
+            'processed': RecordKind.LANDING_PROCESSED in kinds,
+        }, sort_keys=True))
+
+
+def main(argv: list[str] | None = None, *, tool_call: ToolCall | None = None) -> int:
+    args = _parser().parse_args(argv)
+    root = str(args.project_root or default_project_root())
+    url = args.fused_memory_url or os.environ.get(FUSED_MEMORY_URL_ENV, DEFAULT_FUSED_MEMORY_URLS[0])
+    try:
+        with contextlib.ExitStack() as stack:
+            report = _run(args, root, tool_call or _LazySession(url, stack))
+    except (McpCallError, ToolReplyError, subprocess.SubprocessError, OSError) as exc:
+        print(f'remap_declared_files_after_move.py: run failed: {type(exc).__name__}: {exc}', file=sys.stderr)
+        return 2
+    _print_report(report, dry_run=args.dry_run)
+    if not report.complete:
+        print('remap_declared_files_after_move.py: lock state unknown (no readable scheduler_state.json), '
+              'so a task was left and its landing stays unprocessed', file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
