@@ -92,11 +92,11 @@ class FixtureStore:
         return _git_root(self._tmp_path / name)
 
     def call_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        answer = self._run(self._server.call_tool(name, dict(arguments)))
-        assert isinstance(answer, tuple) and len(answer) == 2
-        structured = answer[1]
-        assert isinstance(structured, dict)
-        return structured
+        """The tool's reply. Called through the tool manager, which passes no request
+        context: a tool taking ``ctx`` (``update_task``) cannot read one outside a request."""
+        answer = self._run(self._server._tool_manager.call_tool(name, dict(arguments)))
+        assert isinstance(answer, dict)
+        return answer
 
     async def _shutdown(self) -> None:
         await self._interceptor.close()
