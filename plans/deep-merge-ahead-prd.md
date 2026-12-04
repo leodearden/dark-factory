@@ -268,7 +268,7 @@ Phase 3 — observability + rollout:
 | Tip fail leaves queue intact | chain built, tip verify red | zero landings via chain, items still queued; no member is chained again before it has verified alone |
 | Red chain isolates bad item | item 3 of 6 genuinely red | one red chain; then each member verifies alone: item 3 blocks, the others land; deep resumes after bad item blocks |
 | Chain conflict truncates silently | item 2 conflicts with item 1 textually | chain = [item 1], no conflict outcome for item 2, item 2 handled sequentially later |
-| Head-fail + tip-pass | head verify red (flake), tip green | full prefix lands (tip authoritative), head verify cancelled |
+| Head-fail + tip-pass | an in-flight entry's verify red (flake) and undelivered, a later verify green whose tree contains it (chained or not) | while the stack's root, or a landed member of it, is still main, every in-flight entry that tree contains lands on its verdict with its own verify cancelled; a delivered outcome is never retracted (task 10995, `orchestrator/src/orchestrator/merge_lane/contained_entries.py`) |
 | Stale CAS aborts walk | main advanced externally mid-verify | walk aborts at first CAS failure; unlanded items requeue; next round rebuilds |
 | Kill switch byte-identity | cap=0 | dispatch/behavior identical to pre-PRD golden transcript |
 | Deep fails never feed thrash guard | 2 consecutive tip fails (disjoint members) | zero blocked MergeOutcomes, `consecutive_merge_thrash` untouched (3003's signature class cannot recur via chains) |

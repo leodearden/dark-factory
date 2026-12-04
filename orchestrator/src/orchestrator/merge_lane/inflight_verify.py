@@ -382,7 +382,7 @@ class InflightVerifyRun:
         The attempt is counted only once the acquire has succeeded, and the
         safety valve still receives the 1-based count it documents. The swap
         is published on the handle, the one place the verify's worktree
-        changes, so an adopted head lands from the live lane (task 3186) and
+        changes, so an adopted entry lands from the live lane (task 3186) and
         every releaser gives back the lane actually held (task 11485).
         """
         lane, req, item = self._lane, self._req, self._item

@@ -2006,10 +2006,10 @@ async def build_chain(
     here count ADDITIONAL LINKS BEYOND ``head_merge_commit``, so the gate
     passes ``d - 1`` for both.
 
-    Building a chain still LANDS nothing here.  A green tip is adopted one
+    Building a chain still LANDS nothing here.  A green tip's links land one
     layer up, by :meth:`SpeculativeMergeWorker._land_chain_prefix` (task 3186,
     PRD δ) — the in-order CAS walk that reads ``links`` out of the
-    ``InflightEntry`` — and that walk is the ONLY place adoption exists.  A
+    ``InflightEntry`` — and that walk is the ONLY place links land.  A
     red or errored tip still requeues on both of
     :meth:`VerifyDispatcher.run_inflight_verify`'s remaining
     non-adopting arms.
@@ -6783,7 +6783,7 @@ class SpeculativeMergeWorker:
         Passthroughs (verify_task=None: conflict/already_merged/skip) are NOT
         frozen — they carry no merge_commit and are not part of the verify
         frontier.  A head parked on its gate re-verify is, even one adopted
-        on tip authority, whose verify_task is None (task 6155).
+        on a containing verify's vouch, whose verify_task is None (task 6155).
 
         Pure/synchronous — mirrors MergeIntake.pop_next_pickable.
 
@@ -13978,9 +13978,9 @@ class SpeculativeMergeWorker:
         """Land ``entry.chain.links`` on main, in order, by CAS (task 3186, PRD δ).
         Each link lands on the green tip's *verdict* and names it (task 7810).
 
-        THE adoption site.  γ (task 3185) built the chain, verified its TIP and
-        recorded the verdict, but landed nothing; this is the walk that adopts a
-        green tip, and it runs only from :meth:`_finalize_inflight`'s PASS arm,
+        THE link-landing site.  γ (task 3185) built the chain, verified its TIP
+        and recorded the verdict, but landed nothing; this is the walk that lands
+        a green tip's links, and it runs only from :meth:`_finalize_inflight`'s PASS arm,
         only after chain item #1 is confirmed on main at *head_sha*.
 
         SOUNDNESS.  ``links`` is a CONTIGUOUS PREFIX in land order
@@ -15226,10 +15226,11 @@ class SpeculativeMergeWorker:
         # (never the chain size k, never a position) — the unit is
         # pinned by the committed consumer, see
         # MergeOutcome.landed_via_chain's docstring.  Chain item #1
-        # and a head adopted on a green tip both count: the adopted
-        # head's own verify was torn down or declined, so the tip's
-        # is the only verify it landed on.  An ordinary sequential
-        # landing keeps the field absent and falls out of the
+        # and an entry adopted on a green chain tip both count: the
+        # adopted entry's own verify was torn down or declined, so the
+        # tip's is the only verify it landed on.  An entry adopted on
+        # a non-chain verify (task 10995), like an ordinary sequential
+        # landing, keeps the field absent and falls out of the
         # canary's filter.
         outcome = outcome.attributed(attribution)
         self._resolve_or_drop_abandoned(req, outcome)

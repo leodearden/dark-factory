@@ -233,8 +233,8 @@ class TerminalOutcomeRecord:
     """MergeOutcome.reason for failure outcomes (empty string normalized to None)."""
     landed_via_chain: int | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.landed_via_chain` (task 3186 δ) — ``1`` when
-    a deep merge-ahead chain walk landed this item, or it was a head adopted on
-    a green chain tip (task 7810), else None.
+    a deep merge-ahead chain walk landed this item, or it was an entry adopted
+    on a green chain tip (tasks 7810, 10995), else None.
 
     Carried here because this ring and the ``merge_finalized`` row are two
     tiers of ONE record: the ring is documented as lossless on eviction
@@ -1296,9 +1296,10 @@ class MergeOutcome:
     it."""
     landed_via_chain: int | None = None
     """``1`` on an item landed by a deep merge-ahead chain walk (task 3186 δ),
-    and on a head adopted on a green chain tip, which landed on that tip's
-    verdict and so is part of its yield (task 7810); ``None`` for every
-    ordinary sequential landing — the "iff landed by a chain walk" half of the
+    and on an entry adopted on a green chain tip, which landed on that tip's
+    verdict and so is part of its yield (tasks 7810, 10995); ``None`` for every
+    ordinary sequential landing, and for an entry adopted on a non-chain
+    verify's verdict — the "iff landed by a chain walk" half of the
     PRD contract.  Each of the k items a walk lands carries its own ``1``, so
     a walk contributes exactly k.
 
@@ -1331,8 +1332,8 @@ class MergeOutcome:
 
         The ONE write site of :attr:`vouched_by`: every path that lands a
         request on another verify's green reaches it through
-        :meth:`attributed` (the adopted head, the chain link, the startup
-        recovery, and any later adoption path).
+        :meth:`attributed` (an entry adopted on a containing verify, the chain
+        link, the startup recovery, and any later adoption path).
         """
         if verdict is None:
             return self
@@ -1903,8 +1904,8 @@ class VerifyWorktreeHandle:
     it under that verify.
 
     Every releaser goes through ``take()`` except finalize: the verify's own
-    disposal and its ``finally``, the head adopted on a green tip's authority
-    (TIP_ADOPTED), and the teardowns of the cascade, the gate re-anchor and
+    disposal and its ``finally``, an entry adopted on a containing verify's
+    vouch (TIP_ADOPTED), and the teardowns of the cascade, the gate re-anchor and
     the shutdown drain.  A verdict or RunnerUnavailable exit hands the
     worktree on WITHOUT taking it: the verify's result carries the same path,
     and finalize releases that copy and leaves the handle naming it.  The
@@ -2320,7 +2321,7 @@ class InflightEntry:
     def in_verify_frontier(self) -> bool:
         """True while finalize has a verify or a gate re-verify to wait on.
 
-        A head adopted on tip authority has no verify task, yet stays in the
+        An entry adopted on a vouch has no verify task, yet stays in the
         frontier while its gate runs (task 6155).  A passthrough has neither.
         """
         return self.pending_task is not None
