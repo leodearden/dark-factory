@@ -1441,44 +1441,25 @@ class SessionResumeConfig(BaseModel):
 
 
 class EarlyStartConfig(BaseModel):
-    """Starting a dependent early on its predecessor's branch while the predecessor waits for its merge.
+    """Starting a task on top of finished work that is waiting to merge.
 
-    ``plans/early-start-on-predecessor-branch-prd.md`` section 7, Config.  The
-    defaults live here only, not in ``defaults.yaml``.  Every leaf is green
-    tier.
+    ``plans/start-on-queued-work-prd.md`` section 7, "Configuration", is the
+    group's home.  The defaults live here only, not in ``defaults.yaml``.
+    Every leaf is green tier.
     """
 
     enabled: bool = Field(
         default=False,
         description=(
             'Gates new early starts only; a live pair and a branch with a ledger '
-            'record are handled whatever it says. Off in the code until T7.'
+            'record are handled whatever it says. Off in the code until T10 of '
+            'plans/start-on-queued-work-prd.md.'
         ),
-    )
-    pass_interval_secs: float = Field(
-        default=60,
-        gt=0,
-        description='Seconds between timer-driven early-start selection passes (a pass also runs after a merge request).',
-    )
-    picture_max_age_secs: float = Field(
-        default=600,
-        gt=0,
-        description='Seconds the early-start selection keeps its task picture before building a new one.',
     )
     merge_entry_alert_secs: float = Field(
         default=43200,
         gt=0,
         description="Seconds a dependent may wait at its merge phase for its predecessor's slot to end before one escalation; the wait stays.",
-    )
-    stop_streak_pause: int = Field(
-        default=5,
-        ge=1,
-        description='Early starts in a row ending in a stop after which the feature pauses itself and escalates once.',
-    )
-    stop_hard_cancel_secs: float = Field(
-        default=300,
-        gt=0,
-        description='Seconds a stopped dependent has to exit after its soft cancel before it is hard-cancelled.',
     )
     unknown_streak_alert: int = Field(
         default=3,
@@ -6207,7 +6188,7 @@ class OrchestratorConfig(BaseSettings):
     # The docs-only and comments-only merge gate (task 5411, docs/narrow-merge-gate.md). Off by default.
     narrow_merge_gate: NarrowMergeGateConfig = Field(default_factory=NarrowMergeGateConfig)
 
-    # Early start on a predecessor's branch (plans/early-start-on-predecessor-branch-prd.md).
+    # Starting on queued work (plans/start-on-queued-work-prd.md).
     # The defaults live in EarlyStartConfig only, not in defaults.yaml.
     early_start: EarlyStartConfig = Field(default_factory=EarlyStartConfig)
 
