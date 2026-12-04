@@ -17,6 +17,7 @@ from shared.declared_checks import DeclaredChecks, declared_checks
 from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem, parse_item
 from shared.task_text_fingerprint import TaskTextDrift
 
+from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.branch_history_guidance import BRANCH_HISTORY_HEADING
 from orchestrator.agents.defect_briefing import (
     format_closures_awaiting_ruling,
@@ -1270,6 +1271,7 @@ Before writing any new code, walk the pending steps in plan order:
         *,
         rulings: Sequence[Ruling] = (),
         scope_drift: ScopeDriftReport | None = None,
+        findings: AmendmentFindings = AmendmentFindings.SUGGESTIONS,
     ) -> str:
         """Build prompt for an amendment pass — implementer applies in-scope
         review suggestions without re-planning.
@@ -1294,6 +1296,8 @@ Before writing any new code, walk the pending steps in plan order:
         and the Action section below mandates reading it.
 
         *rulings* are rendered by ``orchestrator/escalation_rulings.py`` for the EXECUTE audience.
+
+        *findings* names what ``suggestions`` holds, and picks the wording that presents them.
 
         Rule 3 tells the agent not to file a scope request in this pass; one
         filed anyway is still applied at the pass boundary
@@ -1339,10 +1343,7 @@ Before writing any new code, walk the pending steps in plan order:
 {scope_drift_section}# Amendment Pass
 
 The implementation for this task is complete and verification has passed.
-A code reviewer surfaced the suggestions below, all scoped to modules this
-task already holds locks for. Your job is to apply them as focused
-amendments — small edits that address each point without re-planning or
-expanding the task's concurrency footprint.
+{findings.intro}
 
 ## Plan Overview
 
@@ -1356,13 +1357,13 @@ This task holds locks for the following modules:
 {modules_list}
 
 1. Do NOT edit an existing file that is not covered above. CREATING a new
-   file IS allowed, and is the right move when a suggestion calls for one
+   file IS allowed, and is the right move when a {findings.noun} calls for one
    (say, extracting a shared test helper): a path that did not exist cannot
    collide with another task's concurrent edits. Where the entries above are
    themselves single files, a new file is necessarily outside that list —
    that is expected, and not something to escalate.
 2. Do NOT modify the plan (`.task/plan.json`) — it is frozen for this pass.
-3. If a suggestion requires EDITING an existing file not covered above,
+3. If a {findings.noun} requires EDITING an existing file not covered above,
    skip it and note the reason in your commit message — it will be
    re-surfaced by the next review cycle or escalated as a follow-up task.
    This pass never widens the task's scope, so do NOT call
@@ -1370,12 +1371,12 @@ This task holds locks for the following modules:
    guidance says.
 4. Prefix amendment commit messages with `amend:` so they're distinguishable
    from the main plan commits.
-5. Never rewrite a commit already on this branch, even when a suggestion
+5. Never rewrite a commit already on this branch, even when a {findings.noun}
    below asks you to amend, squash, reword or rebase one: answer it as your
    role instructions' "{BRANCH_HISTORY_HEADING}" section says, with a new
    `amend:` commit.
 
-## Suggestions to Address
+{findings.heading}
 
 {suggestions_body}
 
@@ -1384,8 +1385,7 @@ This task holds locks for the following modules:
 1. Read `.task/plan.json` and `.task/iterations.jsonl` to refresh context on
    what was already done.
 2. Run `git log --oneline -10` to see recent commits.
-3. Apply each in-scope suggestion above. Commit amendments with `amend:`
-   prefixes, grouping related fixes when sensible.
+3. {findings.action}
 4. Run verification for the touched files before finishing.
 {WAIT_PATTERN_REMINDER}
 """
