@@ -13,10 +13,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _rewritten_landing_scene import CAPABILITY_FILE, RewrittenLandingScene
+from _rewritten_landing_scene import scene as scene
+from _workflow_helpers import _make_git_ops
 from escalation.queue import EscalationQueue
 from shared.task_transitions import outcome_allows_status
 
@@ -48,14 +51,16 @@ def _make(
     main_sha: str = 'mainsha123',
     declared_files: tuple[str, ...] = ('helpers/foo.py',),
     commit_files: tuple[str, ...] = ('helpers/foo.py',),
-    effect_present: bool = True,
+    net_diff_empty: bool | None = False,
 ) -> _Fixture:
     """A workflow whose architect report will be judged against git stubs.
 
     ``declared_files`` is the task's ``metadata.files``; ``commit_files`` is
-    what the reported commit's own diff touches; ``effect_present`` is the
-    effect-present guard's answer.  The defaults describe a corroborated
-    claim — the commit touches the one file the task declares.
+    what the reported commit's own diff touches; ``net_diff_empty`` is the
+    patch-id no-op guard's answer for the reported commit's own change.  The
+    defaults describe a corroborated claim — the commit touches the one file
+    the task declares and changes something.  Line survival is stubbed to
+    reject, so a test that still reached it would hold rather than pass.
     """
     assignment = MagicMock()
     assignment.task_id = task_id
@@ -105,7 +110,8 @@ def _make(
     git_ops.get_merge_commit_diff_files = AsyncMock(
         return_value=(list(commit_files), None),
     )
-    git_ops.commit_effect_present_in_main = AsyncMock(return_value=effect_present)
+    git_ops.net_diff_is_empty = AsyncMock(return_value=net_diff_empty)
+    git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)
 
     wf = TaskWorkflow(
         assignment=assignment,
@@ -159,8 +165,9 @@ async def test_valid_commit_sets_done_with_provenance(tmp_path: Path):
     assert 'helpers.foo on main at task 42' in provenance['note']
     # Artifact cleared so a re-run doesn't see a stale report.
     assert f.artifacts.read_already_done() is None
-    # is_ancestor_checked called with (commit, main_sha) — strictly main-membership check.
-    f.is_ancestor_checked.assert_awaited_once_with(_AD_COMMIT, 'mainsha123')
+    # The first is_ancestor_checked await is the workflow's (commit, main_sha)
+    # main-membership check; the producer then re-checks against the main ref.
+    assert f.is_ancestor_checked.await_args_list[0] == call(_AD_COMMIT, 'mainsha123')
 
 
 @pytest.mark.asyncio
@@ -824,10 +831,10 @@ class TestHandleAlreadyDoneReportAttribution:
         assert ('50', 'done') not in _status_writes(f)
         assert ('50', 'blocked') in _status_writes(f)
 
-    async def test_attributed_claim_whose_effect_is_gone_holds(self, tmp_path: Path):
+    async def test_attributed_claim_that_is_a_no_op_holds(self, tmp_path: Path):
         f = _make(
             worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
-            effect_present=False,
+            net_diff_empty=True,
         )
         queue = _arm_queue(f, tmp_path)
         self._report(f)
@@ -835,7 +842,34 @@ class TestHandleAlreadyDoneReportAttribution:
         outcome = await f.wf._handle_already_done_report()
 
         esc = _assert_held_behind_one_provenance_l1(f, queue, outcome)
-        assert 'effect_absent' in esc.summary
+        assert 'no_op_landing' in esc.summary
+
+    async def test_a_reported_landing_whose_lines_were_rewritten_stamps_done_with_no_l1(
+        self, tmp_path: Path, scene: RewrittenLandingScene,
+    ):
+        """Real git: main later rewrote 6 of the reported commit's 30 lines."""
+        f = _make(worktree=tmp_path / 'wt', project_root=scene.root)
+        git_ops = _make_git_ops(scene.root)
+        f.wf.git_ops = git_ops
+        f.wf.config.project_root = scene.root
+        f.wf.task['metadata'] = {'files': [CAPABILITY_FILE]}
+        queue = _arm_queue(f, tmp_path)
+        f.artifacts.write_already_done(
+            commit=scene.work, evidence='pkg/cap.py on main since the task/42 merge',
+        )
+        survival = await git_ops.describe_commit_effect_in_main(scene.work)
+        assert survival.aggregate_survival is not None
+        assert survival.aggregate_survival < 0.98
+
+        outcome = await f.wf._handle_already_done_report()
+
+        assert outcome == WorkflowOutcome.DONE
+        mark_done = cast(AsyncMock, f.wf.scheduler.mark_done)
+        mark_done.assert_awaited_once()
+        assert mark_done.await_args is not None
+        assert mark_done.await_args.kwargs['kind'] == 'found_on_main'
+        assert mark_done.await_args.kwargs['sha'] == scene.work
+        assert queue.get_by_task('50') == []
 
     def _checks_only(self, f: _Fixture, *, enabled: bool) -> None:
         f.wf.task['metadata'] = {'delivered_checks': [_AD_DC_CHECK]}
@@ -862,16 +896,13 @@ class TestHandleAlreadyDoneReportAttribution:
         assert mark_done.await_args.kwargs['sha'] == _AD_COMMIT
         assert queue.get_by_task('50') == []
 
-    async def test_a_rescued_accept_discloses_the_differential_in_its_note(
+    async def test_a_files_attributed_claim_whose_lines_were_rewritten_stamps_without_a_rescue_note(
         self, tmp_path: Path,
     ):
         """Declared files attribute the commit and its lines no longer survive at
-        main, but a declared check it made true rescues it: the done note must
-        say so rather than read as effect-verified (advisory esc-4887-6)."""
-        f = _make(
-            worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
-            effect_present=False,
-        )
+        main.  The patch-id check accepts it on its own, so no differential
+        rescued it and the done note says nothing of one."""
+        f = _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj')
         f.wf.task['metadata'] = {
             'files': ['helpers/foo.py'], 'delivered_checks': [_AD_DC_CHECK],
         }
@@ -891,8 +922,7 @@ class TestHandleAlreadyDoneReportAttribution:
         assert mark_done.await_args is not None
         note = mark_done.await_args.kwargs['note']
         assert note.startswith('architect-reported task already on main')
-        assert 'accepted by the delivered-checks differential' in note
-        assert 'cap-x' in note
+        assert 'accepted by the delivered-checks differential' not in note
         assert queue.get_by_task('50') == []
 
     async def test_checks_only_claim_with_the_kill_switch_off_holds(
