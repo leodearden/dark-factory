@@ -23,6 +23,8 @@ from _curator_helpers import (
     candidates_in,
     empty_corpus,
     escalator_double,
+    exhaustible_embedder,
+    in_memory_corpus_curator,
     invoke_by_role,
     must_not_invoke,
     tripwire,
@@ -939,7 +941,7 @@ class TestCurateIdempotency:
     @pytest.mark.asyncio
     async def test_same_payload_reuses_cached_decision(self):
         config = _make_config()
-        curator = TaskCurator(config=config, taskmaster=None)
+        curator = in_memory_corpus_curator(exhaustible_embedder(), config)
         candidate = CandidateTask(title='Fix x', description='y')
 
         # Seed cache with a synthetic decision
@@ -950,6 +952,7 @@ class TestCurateIdempotency:
         assert result.action == 'drop'
         assert result.target_id == '42'
         assert result.justification == 'cached'
+        await curator.close()
 
 
 async def _reported_failure(
@@ -2418,7 +2421,7 @@ class TestModelJudged:
 
     @staticmethod
     def _curator(invoke: AsyncMock) -> TaskCurator:
-        return TaskCurator(config=_make_config(), taskmaster=None, invoke=invoke)
+        return in_memory_corpus_curator(exhaustible_embedder(), invoke=invoke)
 
     @staticmethod
     def _answering_single(verdict: dict[str, Any]) -> AsyncMock:
@@ -2478,6 +2481,7 @@ class TestModelJudged:
         decision = await curator.curate(CandidateTask(title='New work'), 'p', '/x')
 
         assert (decision.action, decision.model_judged) == ('create', True)
+        await curator.close()
 
     @pytest.mark.asyncio
     async def test_an_llm_drop_onto_a_pooled_task_is_model_judged(self):
@@ -2490,6 +2494,7 @@ class TestModelJudged:
         )
 
         assert (decision.action, decision.target_id, decision.model_judged) == ('drop', '7', True)
+        await curator.close()
 
     @pytest.mark.asyncio
     async def test_a_cache_replay_is_not_model_judged(self):
@@ -2503,6 +2508,7 @@ class TestModelJudged:
         assert invoke.await_count == 1
         assert first.model_judged is True
         assert (replayed.action, replayed.model_judged) == (first.action, False)
+        await curator.close()
 
     @pytest.mark.asyncio
     async def test_a_pre_llm_exact_match_is_not_model_judged(self):
@@ -2513,6 +2519,7 @@ class TestModelJudged:
         decision = await curator.curate(CandidateTask(title='Landed moments ago'), 'p', '/x')
 
         assert (decision.action, decision.target_id, decision.model_judged) == ('drop', '101', False)
+        await curator.close()
 
     @pytest.mark.asyncio
     async def test_a_batch_answer_marks_both_its_create_and_its_sibling_drop(self):
@@ -2533,6 +2540,7 @@ class TestModelJudged:
         assert (second.action, second.batch_target_index, second.model_judged) == (
             'drop', 0, True,
         )
+        await curator.close()
 
     @pytest.mark.asyncio
     async def test_a_pre_batch_dedup_drop_is_not_model_judged(self):
@@ -2546,6 +2554,7 @@ class TestModelJudged:
         assert (duplicate.action, duplicate.batch_target_index, duplicate.model_judged) == (
             'drop', 0, False,
         )
+        await curator.close()
 
 
 class TestZeroOutputBreakerCurate:
@@ -6620,7 +6629,7 @@ class TestCuratorBlocklistShortCircuit:
             desc_subs=["fixc_flags_deleted_not_found"],
         )
         config = _make_config_with_blocklist(str(blocklist))
-        curator = TaskCurator(config=config, taskmaster=None)
+        curator = in_memory_corpus_curator(exhaustible_embedder(), config)
 
         candidate = CandidateTask(
             title="Convert FIX C relay-flag deletion: search-then-delete",
@@ -6634,6 +6643,7 @@ class TestCuratorBlocklistShortCircuit:
         cached_dec, _ = curator._decision_cache[payload_hash]
         assert cached_dec.action == "refuse"
         assert cached_dec.justification == decision.justification
+        await curator.close()
 
     async def test_blocklist_non_matching_candidate_falls_through(self, tmp_path):
         """Non-matching candidate still reaches corpus/LLM (no false-positive blocking)."""
@@ -7677,7 +7687,7 @@ class TestCuratorPremiseRefutedDrop:
             ],
         )
         config = _make_config_with_premise_registry(str(registry))
-        curator = TaskCurator(config=config, taskmaster=None, cwd=source_root)
+        curator = in_memory_corpus_curator(exhaustible_embedder(), config, cwd=source_root)
 
         candidate = CandidateTask(
             title="Fix entity-summary rebuild missing invalid_at filter",
@@ -7689,6 +7699,7 @@ class TestCuratorPremiseRefutedDrop:
         assert decision.action == "refuse"
         assert decision.justification.startswith("recon-premise-refuted:")
         assert candidate.payload_hash() not in curator._decision_cache
+        await curator.close()
 
     async def test_premise_drop_self_corrects_after_source_change(self, tmp_path):
         """The guard is self-correcting across calls: once the fixture source is

@@ -290,17 +290,20 @@ def in_memory_corpus_curator(
     taskmaster: TaskBackendProtocol | None = None,
     qdrant_client: AsyncQdrantClient | None = None,
     invoke: AsyncMock | None = None,
+    cwd: Path | None = None,
 ) -> TaskCurator:
     """A real TaskCurator over an in-memory Qdrant corpus embedded by *embedder*.
 
     Its corpus also reads *taskmaster*'s store when one is given. *invoke* is
     its LLM boundary, :func:`must_not_invoke` by default. *qdrant_client*
     replaces the fresh in-memory client, for a test that records or refuses
-    corpus writes. The caller awaits ``curator.close()``.
+    corpus writes. *cwd* is the root its guard registries and premise probes
+    resolve against. The caller awaits ``curator.close()``.
     """
     return TaskCurator(
         config=config or make_config(),
         taskmaster=taskmaster,
+        cwd=cwd,
         invoke=must_not_invoke() if invoke is None else invoke,
         embedder=embedder,
         qdrant_client=(
