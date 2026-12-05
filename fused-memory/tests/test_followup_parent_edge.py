@@ -12,8 +12,9 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from _submit_stack import Stack, TwoProjects
+from _submit_stack import CuratorScript, Stack, TwoProjects
 from _submit_stack import curator_creates as curator_creates
+from _submit_stack import curator_script as curator_script
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from _submit_stack import two_projects as two_projects
@@ -22,7 +23,7 @@ from shared.task_statuses import ACTIVE, TERMINAL
 
 from fused_memory.backends.task_backend_errors import TASKMASTER_UNAVAILABLE, TaskmasterError
 from fused_memory.backends.task_backend_types import UpdateTaskResult
-from fused_memory.middleware.curator_types import PreparedCandidate
+from fused_memory.middleware.curator_types import CuratorDecision, PreparedCandidate, RewrittenTask
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
 
@@ -436,6 +437,60 @@ async def test_a_followup_filed_from_another_project_is_not_recorded_on_a_same_n
     )
 
     assert _FOLLOWUPS_KEY not in await target.metadata(colliding)
+
+
+@pytest.mark.asyncio
+async def test_a_followup_whose_spawned_from_names_the_followup_holder_is_not_recorded_on_it(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    await _file(stack, 'The retry loop swallows the timeout', _followup(_NO_SUCH_TASK), priority='low')
+    [holder] = await stack.holder_ids()
+
+    await _file(stack, 'The tenant leaks into the log', _followup(holder))
+
+    assert _FOLLOWUPS_KEY not in await stack.metadata(holder)
+
+
+@pytest.mark.asyncio
+async def test_a_followup_the_curator_combines_into_an_existing_task_is_not_recorded_on_its_parent(
+    stack: Stack, curator_script: CuratorScript,
+) -> None:
+    parent = await _seed_task(stack, 'done')
+    target_title = 'Harden the retry loop'
+    target = await _seed_task(stack, 'pending', title=target_title)
+    curator_script.decisions.append(CuratorDecision(
+        action='combine', target_id=target, target_fingerprint=target_title,
+        rewritten_task=RewrittenTask(
+            title=target_title, description='Fold the retry follow-ups into one task.',
+            details='- retry timeout', files_to_modify=[_FILE], priority='medium',
+        ),
+        justification='the same retry loop',
+    ))
+
+    _ticket, resolved = await stack.submit(
+        title='The retry loop swallows the timeout', description='One observation.',
+        priority='medium', metadata=_followup(parent),
+    )
+
+    assert {key: resolved.get(key) for key in ('status', 'task_id')} == {'status': 'combined', 'task_id': target}
+    assert _FOLLOWUPS_KEY not in await stack.metadata(parent)
+
+
+@pytest.mark.asyncio
+async def test_a_followup_that_collides_on_an_existing_candidate_key_is_not_recorded_on_its_parent(
+    stack: Stack, curator_creates: list[PreparedCandidate],
+) -> None:
+    first_parent = await _seed_task(stack, 'done')
+    second_parent = await _seed_task(stack, 'done', title='Ship the tenant scoping')
+    first = await _file(stack, 'The retry loop swallows the timeout', _followup(first_parent))
+
+    _ticket, resolved = await stack.submit(
+        title='The retry loop swallows the timeout', description='The same observation, again.',
+        priority='medium', metadata=_followup(second_parent),
+    )
+
+    assert {key: resolved.get(key) for key in ('status', 'task_id')} == {'status': 'combined', 'task_id': first}
+    assert _FOLLOWUPS_KEY not in await stack.metadata(second_parent)
 
 
 @pytest.mark.asyncio
