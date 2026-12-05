@@ -3979,7 +3979,7 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
             logger.warning(
                 'Module config %s sets no overridable field (keys %s; recognised %s); '
                 'module %r is not registered',
-                yaml_path, sorted(raw), sorted(_OVERRIDABLE_FIELDS), prefix,
+                yaml_path, sorted(raw, key=str), sorted(_OVERRIDABLE_FIELDS), prefix,
             )
             continue
         configs[prefix] = ModuleConfig(prefix=prefix, **_never_cache_if_unknown(prefix, kwargs))
