@@ -6,11 +6,12 @@ A plain module rather than conftest.py, for the reason ``_fm_helpers.py`` gives.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import re
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NoReturn
@@ -298,7 +299,8 @@ def in_memory_corpus_curator(
     its LLM boundary, :func:`must_not_invoke` by default. *qdrant_client*
     replaces the fresh in-memory client, for a test that records or refuses
     corpus writes. *cwd* is the root its guard registries and premise probes
-    resolve against. The caller awaits ``curator.close()``.
+    resolve against. The caller awaits ``curator.close()``, or enters
+    :func:`closing_curator`.
     """
     return TaskCurator(
         config=config or make_config(),
@@ -310,6 +312,15 @@ def in_memory_corpus_curator(
             AsyncQdrantClient(location=':memory:') if qdrant_client is None else qdrant_client
         ),
     )
+
+
+@contextlib.asynccontextmanager
+async def closing_curator(curator: TaskCurator) -> AsyncIterator[TaskCurator]:
+    """Yield *curator*, then await its ``close()`` whether or not the body raised."""
+    try:
+        yield curator
+    finally:
+        await curator.close()
 
 
 def zot_agent_result() -> AgentResult:
