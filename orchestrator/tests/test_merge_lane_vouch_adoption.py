@@ -64,6 +64,8 @@ from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostLease
 
+pytestmark = pytest.mark.medium
+
 
 @dataclass
 class _Scene:

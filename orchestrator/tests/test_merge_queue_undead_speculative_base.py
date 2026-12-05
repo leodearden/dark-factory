@@ -463,12 +463,19 @@ def _lease_activity(run: _Run, name: str) -> str | None:
 _VERDICT_TAKEN = frozenset({'verified_pending_landing', 'finished'})
 
 
-async def _t_verified_on_s_behind_it(run: _Run) -> None:
-    """H lands and frees 'head-host'; T dispatches there on S's still-live
-    commit while S verifies on local, its verify passes, and the lane has
-    taken that verdict, so whatever T's green adopts is already decided."""
+async def _t_verifying_on_s_behind_it(run: _Run) -> None:
+    """H lands and frees 'head-host'; T's first verify there runs on S's
+    still-live commit while S verifies on local."""
     run.release_h.set()
     assert await run.outcome_status('H') == 'done'
+    await _until(lambda: bool(run.remote_trees_of('T')), label="T's verify on head-host")
+    assert run.remote_trees_of('T')[0] == _ON_S_LIVE_COMMIT
+
+
+async def _t_verified_on_s_behind_it(run: _Run) -> None:
+    """T verifies on S's still-live commit, its verify passes, and the lane has
+    taken that verdict, so whatever T's green adopts is already decided."""
+    await _t_verifying_on_s_behind_it(run)
     await _until(
         lambda: _lease_activity(run, 'T') in _VERDICT_TAKEN,
         label="the lane took T's passing verdict from head-host",
@@ -550,7 +557,7 @@ class TestAVerdictTakenOnALivePredecessorIsNotAdoptedOnceItLeaves:
 
             run.head_host.before_verdict = _s_waiter_leaves_under_t
             await _stage_behind_a_local_verify(run, 'S', s_entered, ('T',))
-            await _t_verified_on_s_behind_it(run)
+            await _t_verifying_on_s_behind_it(run)
 
             assert await run.outcome_status('T') == 'done'
             assert not _s_tip_adopted(run), "T's green must not adopt an abandoned S"
