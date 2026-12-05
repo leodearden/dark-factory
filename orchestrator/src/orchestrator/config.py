@@ -4583,8 +4583,11 @@ class OrchestratorConfig(BaseSettings):
     #   classified-infra-transient failure signature (category, normalised
     #   cause_hint), the tuple max_failure_signature_repeat keys on, must be
     #   identical before the transient hypothesis is falsified.  The failure
-    #   then falls through to normal category routing instead of using up the
-    #   rest of max_attempts.  A value above max_attempts disables the guard.
+    #   then falls through to the debugfix loop instead of using up the rest
+    #   of max_attempts.  No repeat falsifies a verdict-indeterminate label
+    #   or a hint that is the host's own report of the labelled condition
+    #   (verify_repeat_guard.py::repeat_falsifies_transient_label).  A value
+    #   above max_attempts disables the guard.
     verify_infra_retry_max_attempts: int = Field(default=5, ge=1)
     verify_infra_retry_backoff_secs: float = Field(default=2.0, gt=0)
     verify_infra_retry_max_backoff_secs: float = Field(default=60.0, gt=0)

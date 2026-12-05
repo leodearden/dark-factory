@@ -343,13 +343,13 @@ from orchestrator.verify import (
 from orchestrator.verify_cache.recorder import VerifyEvidenceRef, record_greens
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_categories import (
-    INDETERMINATE_VERDICT_CATEGORIES,
     INFRA_TRANSIENT_CATEGORIES,
     PREEXISTING_BREAK_SKIP_CATEGORIES,
     FailureCategory,
 )
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.verify_evidence import TipUnresolved, VerifySite, workflow_verify_event_data
+from orchestrator.verify_repeat_guard import failure_signature, repeat_falsifies_transient_label
 from orchestrator.workflow_types import (  # noqa: F401  re-export shim
     BlockDisposition,
     CancellationScope,
@@ -942,11 +942,6 @@ def _normalize_cause_hint(hint: str | None) -> str:
     this wrapper preserves every existing importer's behaviour byte-for-byte.
     """
     return RetryLedger.normalize_cause_hint(hint)
-
-
-def _verify_failure_signature(result: VerifyResult) -> tuple[str, str]:
-    """The (category, normalised cause_hint) tuple verify-repeat guards key on."""
-    return (result.category or '', _normalize_cause_hint(result.cause_hint))
 
 
 def _declared_entries(metadata: Mapping[str, Any], key: str) -> list[Any]:
@@ -11563,8 +11558,11 @@ class TaskWorkflow:
         VerifyResult
             On a successful run (no infra error, or infra error cleared within
             the retry window), or a classified-infra failure whose transient
-            hypothesis a repeated identical normalised signature falsified
-            (task 3678).
+            label a run of identical signatures falsified (task 3678,
+            :func:`orchestrator.verify_repeat_guard.repeat_falsifies_transient_label`).
+            The result keeps its infra category, so the caller's routing
+            still follows that category's policy row (no preexisting-main
+            probe).
         None
             When the retry window is exhausted.  The caller
             (:meth:`_verify_debugfix_loop`) interprets ``None`` as the cue to
@@ -11655,39 +11653,15 @@ class TaskWorkflow:
             # pytest_internalerror, env_transient) is retried within this
             # SAME bounded window exactly like a caught VerifyInfraError, so
             # it consumes no verify_attempt and never reaches the debugger —
-            # unless a repeat falsifies the transient label (below).
+            # unless a repeat falsifies the transient label (task 3678).
             if not result.passed and (result.category or '') in INFRA_TRANSIENT_CATEGORIES:
-                # A genuine transient essentially never repeats an identical
-                # normalised signature, so a repeat falsifies the transient
-                # label: hand the result to _verify_debugfix_loop's normal
-                # routing.  Verdict-indeterminate labels are structural
-                # (verify_categories.py::CategoryPolicy).
-                sig = _verify_failure_signature(result)
-                infra_sig_run.append(sig)
+                infra_sig_run.append(failure_signature(result))
                 repeat = self.config.verify_infra_retry_max_signature_repeat
-                if (
-                    (result.category or '') not in INDETERMINATE_VERDICT_CATEGORIES
-                    and len(infra_sig_run) >= repeat
-                    and all(s == sig for s in infra_sig_run[-repeat:])
-                ):
-                    logger.warning(
-                        'Task %s: %d consecutive identical infra-transient verify failures '
-                        '(sig=%r); transient hypothesis falsified at attempt %d/%d, '
-                        'routing to normal category handling',
-                        self.task_id, repeat, sig, infra_attempt + 1, max_attempts,
+                if repeat_falsifies_transient_label(infra_sig_run, result, repeat):
+                    self._note_infra_transient_falsified(
+                        result, repeat=repeat,
+                        attempts_used=infra_attempt + 1, max_attempts=max_attempts,
                     )
-                    if self.event_store:
-                        self.event_store.emit(
-                            EventType.waste_detected,
-                            task_id=self.task_id, phase='verify',
-                            data={
-                                'waste_type': 'infra_transient_falsified',
-                                'category': str(result.category or ''),
-                                'signature_repeat': repeat,
-                                'attempts_used': infra_attempt + 1,
-                                'attempts_saved': max_attempts - (infra_attempt + 1),
-                            },
-                        )
                     return result
                 last_infra_exc = None
                 last_infra_result = result
@@ -11749,6 +11723,29 @@ class TaskWorkflow:
         # orchestrator.task_status.is_infra_held, the single source of truth
         # the harness HOLD guard and RESUME cascade key on (PRD C7/D3).
         return None
+
+    def _note_infra_transient_falsified(
+        self, result: VerifyResult, *, repeat: int, attempts_used: int, max_attempts: int,
+    ) -> None:
+        """Log and count (runs.db ``waste_detected``) a falsified infra-transient label."""
+        logger.warning(
+            'Task %s: %d consecutive identical infra-transient verify failures '
+            '(sig=%r); transient hypothesis falsified at attempt %d/%d, '
+            'routing to normal category handling',
+            self.task_id, repeat, failure_signature(result), attempts_used, max_attempts,
+        )
+        if self.event_store:
+            self.event_store.emit(
+                EventType.waste_detected,
+                task_id=self.task_id, phase='verify',
+                data={
+                    'waste_type': 'infra_transient_falsified',
+                    'category': str(result.category or ''),
+                    'signature_repeat': repeat,
+                    'attempts_used': attempts_used,
+                    'attempts_saved': max_attempts - attempts_used,
+                },
+            )
 
     async def _maybe_file_chronic_flakes(self, verify_result: VerifyResult) -> None:
         """Best-effort chronic pool-infra flake auto-file after a verify
@@ -11912,7 +11909,7 @@ class TaskWorkflow:
             # trigger the guard intentionally: if the verifier repeatedly
             # returns opaque output with no category or cause_hint, escalating
             # to L1 is still the right response.
-            _sig = _verify_failure_signature(result)
+            _sig = failure_signature(result)
             self._failure_signature_history.append(_sig)
             _N = self.config.max_failure_signature_repeat
             if (

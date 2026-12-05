@@ -1,5 +1,6 @@
 """Builders for the TaskWorkflow and the classified-infra VerifyResults that
-drive ``TaskWorkflow._run_scoped_verification_with_infra_retry``.
+drive ``TaskWorkflow._run_scoped_verification_with_infra_retry``, and the
+host-report cause hints those results carry when the infra condition is real.
 
 The workflow's config mock is ``spec_set``, so every ``verify_infra_retry_*``
 field the wrapper reads must be assigned in ``make_infra_retry_workflow``: an
@@ -17,7 +18,30 @@ from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_categories import FailureCategory
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+# Lines a host emits verbatim on every attempt while the condition persists:
+# the slot-acquire emitters and sentinel verify_classify.py's SEMAPHORE_TIMEOUT
+# arm is grounded on, and the OS's ENOSPC rendering.
+HOST_REPORT_HINTS: tuple[tuple[FailureCategory, str], ...] = (
+    (
+        FailureCategory.SEMAPHORE_TIMEOUT,
+        'lib_test_semaphore.sh: failed to acquire test slot within 1800s '
+        '(LOCK=/run/reify/test-slots.lock, N=8)',
+    ),
+    (
+        FailureCategory.SEMAPHORE_TIMEOUT,
+        'ERROR: cargo-test-occt-gated.sh: failed to acquire OCCT slot within 1800s '
+        '(LOCK=/run/reify/occt-slots.lock, N=1)',
+    ),
+    (
+        FailureCategory.SEMAPHORE_TIMEOUT,
+        '@@REIFY_SLOT_TIMEOUT@@ reason=deadline slots=8 waited=1800 '
+        'disposition=fatal lock=/run/reify/test-slots.lock',
+    ),
+    (FailureCategory.DISK_FULL, 'OSError: [Errno 28] No space left on device'),
+)
 
 
 def make_infra_retry_workflow(

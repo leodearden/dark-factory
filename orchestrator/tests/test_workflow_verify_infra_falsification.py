@@ -2,12 +2,14 @@
 
 ``TaskWorkflow._run_scoped_verification_with_infra_retry`` retries a RETURNED
 classified-infra-transient ``VerifyResult`` inside a bounded window (task ν).
-A genuine transient essentially never repeats, so once
-``verify_infra_retry_max_signature_repeat`` consecutive attempts return an
-identical normalised ``(category, cause_hint)`` signature the wrapper hands the result to
-``_verify_debugfix_loop``'s normal routing instead of burning the rest of the
-window into an infra-hold nobody can act on (task 3678). Verdict-indeterminate
-categories keep the full window: their label is structural, not text-derived.
+Once ``verify_infra_retry_max_signature_repeat`` consecutive attempts return
+an identical normalised ``(category, cause_hint)`` signature whose hint is a
+branch diagnostic, the wrapper hands the result to ``_verify_debugfix_loop``
+instead of burning the rest of the window into an infra-hold nobody can act on
+(task 3678). Two kinds of repeat keep the full window and the loud hold: a
+verdict-indeterminate label, which is structural, and a hint that is the
+host's own report of the labelled condition, which a persistent condition
+repeats verbatim.
 """
 
 from __future__ import annotations
@@ -16,7 +18,11 @@ import errno
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _verify_infra_retry_helpers import infra_category_verify_result, make_infra_retry_workflow
+from _verify_infra_retry_helpers import (
+    HOST_REPORT_HINTS,
+    infra_category_verify_result,
+    make_infra_retry_workflow,
+)
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.event_store import EventStore, EventType
@@ -128,6 +134,26 @@ class TestInfraTransientSameSignatureFalsification:
         assert verify.await_count == 5
         _assert_loud_infra_hold(wf)
         mock_invoke.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('category', 'hint'), HOST_REPORT_HINTS)
+    async def test_repeated_host_report_keeps_full_window_and_loud_hold(self, category, hint):
+        wf = make_infra_retry_workflow(
+            verify_infra_retry_max_attempts=5,
+            verify_infra_retry_max_signature_repeat=2,
+        )
+        store = MagicMock(spec_set=EventStore)
+        wf.event_store = store
+        verify = AsyncMock(return_value=infra_category_verify_result(
+            category=category, cause_hint=hint,
+        ))
+
+        result = await _run_wrapper(wf, verify)
+
+        assert result is None
+        assert verify.await_count == 5
+        _assert_loud_infra_hold(wf)
+        assert _waste_emissions(store) == []
 
     @pytest.mark.asyncio
     async def test_differing_signatures_keep_the_full_window(self):
