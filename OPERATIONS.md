@@ -457,7 +457,11 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
   option. If the child creates a basetemp (`tmp_path`, `-n N`, or a
   df_pytest_isolation-armed conftest), its exit sweeps the leg's retained
   trees, so such a launcher must give its child a private `--basetemp`, cf.
-  `tests/scripts/nested_pytest_session.py::run_nested_pytest`.
+  `tests/scripts/nested_pytest_session.py::run_nested_pytest`. Pin it by
+  pointing the child's `PYTEST_DEBUG_TEMPROOT` at a root seeded with
+  `shared/src/shared/testing_pytest_temp_root.py::seed_dead_session_dirs` and
+  asserting its `listing` is unchanged after the child exits. Nothing yet
+  catches a new such launcher mechanically: task 12756 owns that guard.
 - **Leaks.** A cancelled leg does not leak: it ends only once its directory
   is gone. A directory leaks only when its process dies without unwinding: a
   SIGKILL from cancel-verify's tree kill, the stdin watchdog's `os._exit`, or
