@@ -23,13 +23,13 @@ from _fm_helpers import (
     identity_lock_held_by_another_task,
 )
 from _queued_write_fixtures import queued
+
 from fused_memory.services.episode_identity import (
     EpisodeWriteResult,
     IdentityLockNotHeld,
     ReferentRepair,
     RepairOutcome,
 )
-
 from fused_memory.utils.referent_resolution import REFERENT_SOURCES
 from fused_memory.utils.referent_verification import REFERENT_CHECKS, REFERENT_FINDING_AXES
 

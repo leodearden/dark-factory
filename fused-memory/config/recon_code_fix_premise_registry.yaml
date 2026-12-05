@@ -69,7 +69,7 @@
     (cite task 3673's 2026-08-29 retraction block and this task 4984.) A recurring
     claim asks the valid-edge queries to also filter `AND e.expired_at IS NULL`.
     REFUTED: `invalid_at` is the field the restore hooks CLEAR
-    (MemoryService._restore_superseded_dependency_edges and
+    (EpisodeIdentityReconciler._restore_superseded_dependency_edges and
     _restore_falsely_superseded_sibling_edges both call clear_invalid_at=True), so an
     expired_at condition would re-hide exactly the edges those hooks restore. Anchored
     on the expired_at token plus the two specific query surfaces, so a legitimate
@@ -98,7 +98,7 @@
         - "WHERE e.invalid_at IS NULL"
       must_not_contain:
         - "e.expired_at IS NULL"
-    - file: fused-memory/src/fused_memory/services/memory_service.py
+    - file: fused-memory/src/fused_memory/services/episode_identity.py
       must_contain:
         - "_restore_falsely_superseded_sibling_edges"
         - "clear_invalid_at=True"

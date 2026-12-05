@@ -7,8 +7,8 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from _fm_helpers import install_identity_mocks
-from fused_memory.services.episode_identity import EpisodeIdentityReconciler, ReconcileStats
 
+from fused_memory.services.episode_identity import EpisodeIdentityReconciler, ReconcileStats
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.referent_resolution import ReferentSet
 
