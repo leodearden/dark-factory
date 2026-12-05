@@ -34,9 +34,12 @@ from orchestrator.flake_health import (
 )
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
+    DebtContext,
+    DebtTrigger,
     DueItem,
     FlakeCallSite,
     FlakeVerdict,
+    build_deflake_task_arguments,
     enqueue_debt,
     ensure_schema,
     read_debt,
@@ -437,11 +440,17 @@ class TestSystemic:
 
 A = 'orchestrator/tests/test_x.py::test_a'
 B = 'orchestrator/tests/test_x.py::test_b'
-_ORIGIN = {
-    'flake_debt_call_site': 'offline_lane',
-    'flake_debt_trigger': 'cleared',
-    'flake_debt_command': 'verify-x',
-}
+
+
+def _writer_metadata(db_path: Path, test_id: str) -> dict:
+    """The metadata the ledger's own writer stamps on *test_id*'s de-flake owner, so the
+    sweep's origin read is checked against the real keys, not a copy of them."""
+    row = read_debt(db_path, test_id)
+    assert row is not None
+    context = DebtContext(
+        call_site=FlakeCallSite.offline_lane, trigger=DebtTrigger.cleared, command='verify-x',
+    )
+    return build_deflake_task_arguments(row, context)['metadata']
 
 
 def _days_ago(days: float) -> str:
@@ -474,7 +483,7 @@ def _reopen_as_cycle(db_path: Path, test_id: str, open_count: int) -> None:
 class TestNonConvergence:
     async def test_an_over_age_row_files_one_record_naming_its_origin(self, fx):
         seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
-        fx.tasks.tasks['9001'] = {'status': 'pending', 'metadata': _ORIGIN}
+        fx.tasks.tasks['9001'] = {'status': 'pending', 'metadata': _writer_metadata(fx.db_path, A)}
         pending_at_reread: list[int] = []
         fx.tasks.on_call = lambda method: (
             pending_at_reread.append(len(_pending(fx.queue))) if method == 'get_task' else None
