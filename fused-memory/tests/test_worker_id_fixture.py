@@ -16,6 +16,7 @@ A developer typing `pytest -p no:xdist` locally hits the identical wall, so
 this is a genuine latent defect in the suite rather than a lane quirk.
 """
 
+import getpass
 import os
 import subprocess
 import sys
@@ -80,7 +81,22 @@ def test_worker_id_matches_xdist_semantics(worker_id, pytestconfig):
     assert worker_id == expected
 
 
-def test_worker_id_survives_the_lanes_serial_confirm_rerun():
+def _seed_dead_session_dirs(root: Path) -> None:
+    """A finished session's ``pytest-0..3`` under *root*: a child that adds
+    ``pytest-4`` and sweeps at exit deletes ``pytest-0`` and ``pytest-1``."""
+    user_root = root / f'pytest-of-{getpass.getuser()}'
+    for n in range(4):
+        (user_root / f'pytest-{n}').mkdir(parents=True)
+    (user_root / 'pytest-0' / 'leftover').write_text('x')
+
+
+def _listing(root: Path) -> list[str]:
+    return sorted(str(path.relative_to(root)) for path in root.rglob('*'))
+
+
+def test_worker_id_survives_the_lanes_serial_confirm_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
     """A nested pytest under the lane's exact confirm-re-run flags must succeed.
 
     This is the test that actually catches the defect.  The unit tests above
@@ -95,6 +111,10 @@ def test_worker_id_survives_the_lanes_serial_confirm_rerun():
     marked `integration`: it needs no external service and must run on the
     ordinary verify hot path, which is where it guards the lane.
     """
+    inherited_root = tmp_path / 'inherited-root'
+    _seed_dead_session_dirs(inherited_root)
+    before = _listing(inherited_root)
+    monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(inherited_root))
     # Scrub PYTEST_ADDOPTS/PYTEST_CURRENT_TEST so the outer pytest run's
     # options/state do not leak into the child invocation.
     env = {
@@ -121,4 +141,9 @@ def test_worker_id_survives_the_lanes_serial_confirm_rerun():
     )
     assert '1 passed' in proc.stdout, (
         f'Expected exactly the contract test to run and pass.\n{proc.stdout}\n{proc.stderr}'
+    )
+    after = _listing(inherited_root)
+    assert after == before, (
+        'The serial confirm re-run swept the temp root it inherited (task 11079).\n'
+        f'before: {before}\nafter:  {after}'
     )
