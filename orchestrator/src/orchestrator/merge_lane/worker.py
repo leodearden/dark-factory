@@ -274,12 +274,12 @@ from orchestrator.merge_lane.types import (
     VerifyInFlight,
     VerifyInFlightKind,
     VerifyWorktreeHandle,
+    chain_links_vouch,
     fell_to_main,
     item_merge_wt,
     landing_typecheck_coverage,
     lease_activity,
     own_verify_passed,
-    tip_vouch_of,
 )
 from orchestrator.merge_lane.verify_base_detector import (
     alarm_verify_base_divergence,
@@ -13976,7 +13976,8 @@ class SpeculativeMergeWorker:
         tip_coverage: TypecheckCoverage | None = None,
     ) -> None:
         """Land ``entry.chain.links`` on main, in order, by CAS (task 3186, PRD δ).
-        Each link lands on the green tip's *verdict* and names it (task 7810).
+        Each link lands on *verdict*, the green tip's or, for an adopted entry,
+        the adopting verify's, and names it (tasks 7810, 10995).
 
         THE link-landing site.  γ (task 3185) built the chain, verified its TIP
         and recorded the verdict, but landed nothing; this is the walk that lands
@@ -15023,7 +15024,7 @@ class SpeculativeMergeWorker:
                 spec_warm=_vr_spec_warm, warm_results=_warm_results,
                 verified_commit=merge_commit,
                 own_verify_passed=own_verify_passed(vr, lands_on_vouch=entry.lands_on_vouch),
-                chain_vouch=tip_vouch_of(vr),
+                chain_vouch=chain_links_vouch(vr, entry.vouch),
                 typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
             ))
             return advanced

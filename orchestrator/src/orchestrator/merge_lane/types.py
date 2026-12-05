@@ -2030,8 +2030,9 @@ class LandingCandidate:
     ``own_verify_passed`` says ``merge_wt`` holds a finished build of
     ``verified_commit`` (see :func:`own_verify_passed`); only then is there a
     ``built_commit`` to offer the warm base (task 6696).
-    ``chain_vouch`` is the green chain tip's verdict the chain links land on,
-    or ``None`` when the verify chained nothing (task 7810).
+    ``chain_vouch`` is the verdict the chain links land on: the entry's green
+    chain tip's (task 7810), or the containing verify's when that verify
+    adopted the entry (task 10995); ``None`` when there is no chain.
     ``typecheck_coverage`` is the passed type gate this landing may rest on,
     which decides its post-landing type-check (task 10998).
     """
@@ -2717,9 +2718,14 @@ def own_verify_passed(vr: InflightVerifyResult | None, *, lands_on_vouch: bool) 
     return vr is not None and vr.outcome is None and not lands_on_vouch
 
 
-def tip_vouch_of(vr: InflightVerifyResult | None) -> VouchingVerdict | None:
-    """The green chain tip's verdict *vr* carries, if any (task 7810)."""
-    return vr.tip_vouch if vr is not None else None
+def chain_links_vouch(
+    vr: InflightVerifyResult | None, vouch: Vouch | None,
+) -> VouchingVerdict | None:
+    """The verdict the chain links land on: own green tip's (task 7810), else the adopting verify's (task 10995)."""
+    own = vr.tip_vouch if vr is not None else None
+    if own is not None or vouch is None:
+        return own
+    return vouch.verdict
 
 
 def landing_typecheck_coverage(
