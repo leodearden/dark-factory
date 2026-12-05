@@ -1407,7 +1407,7 @@ class TestGetModulesWriteThroughCache:
         }
         result = scheduler._get_modules(task)
         assert result != ['task-50']
-        assert scheduler._module_cache['50'] == result
+        assert scheduler._module_cache['50'].modules == result
 
     def test_cache_parity_across_metadata_update(self, scheduler: Scheduler):
         """Derive v1 -> cache matches; evict (mirrors the terminal/redispatch
@@ -1416,7 +1416,7 @@ class TestGetModulesWriteThroughCache:
         """
         task_v1 = {'id': '51', 'metadata': {'files': ['backend/app.py']}}
         result_v1 = scheduler._get_modules(task_v1)
-        assert scheduler._module_cache['51'] == result_v1
+        assert scheduler._module_cache['51'].modules == result_v1
 
         # Mirror the terminal/redispatch eviction sweep (.pop(), not an assignment).
         scheduler._module_cache.pop('51', None)
@@ -1427,7 +1427,7 @@ class TestGetModulesWriteThroughCache:
             f'Expected the re-derive to reflect the updated metadata, got the '
             f'same modules {result_v2} for both v1 and v2 files'
         )
-        assert scheduler._module_cache['51'] == result_v2, (
+        assert scheduler._module_cache['51'].modules == result_v2, (
             'Cache must track the fresh derive, not the stale v1 value'
         )
 
@@ -1469,7 +1469,7 @@ class TestSeedModules:
         """A real file-level charter derives and caches at the configured depth."""
         result = scheduler.seed_modules('60', ['src/config/schema.py'])
         assert result == ['src/config']
-        assert scheduler._module_cache['60'] == ['src/config']
+        assert scheduler._module_cache['60'].modules == ['src/config']
 
     def test_seed_modules_all_directory_returns_empty_and_is_not_cached(
         self, scheduler: Scheduler
@@ -1490,9 +1490,11 @@ class TestSeedModules:
         calls: list[tuple[str, list[str]]] = []
         original_write = scheduler._write_module_cache
 
-        def spy(task_id: str, modules: list[str]) -> list[str]:
+        def spy(
+            task_id: str, modules: list[str], *, source_files: frozenset[str] | None
+        ) -> list[str]:
             calls.append((task_id, modules))
-            return original_write(task_id, modules)
+            return original_write(task_id, modules, source_files=source_files)
 
         scheduler._write_module_cache = spy  # type: ignore[method-assign]
 
@@ -2591,7 +2593,7 @@ class TestDispatchCooldownGate:
 
         # Prime both dicts as if task '42' has been scheduled before
         scheduler._skip_count['42'] = 5
-        scheduler._module_cache['42'] = ['somemod']
+        scheduler._write_module_cache('42', ['somemod'], source_files=None)
 
         monkeypatch.setattr(
             'orchestrator.scheduler.mcp_call', AsyncMock(return_value=task_response)
@@ -5625,9 +5627,11 @@ class TestBlastRadiusModuleCacheSeam:
         calls: list[tuple[str, list[str]]] = []
         original_write = scheduler._write_module_cache
 
-        def spy(task_id: str, modules: list[str]) -> list[str]:
+        def spy(
+            task_id: str, modules: list[str], *, source_files: frozenset[str] | None
+        ) -> list[str]:
             calls.append((task_id, modules))
-            return original_write(task_id, modules)
+            return original_write(task_id, modules, source_files=source_files)
 
         scheduler._write_module_cache = spy  # type: ignore[method-assign]
 
@@ -5646,7 +5650,7 @@ class TestBlastRadiusModuleCacheSeam:
             f'Expected exactly one _write_module_cache(936, {expected}) call; '
             f'got {calls}'
         )
-        assert scheduler._module_cache['936'] == expected
+        assert scheduler._module_cache['936'].modules == expected
 
     @pytest.mark.asyncio
     async def test_acquire_failure_persists_sanitized_files(
@@ -5703,7 +5707,9 @@ class TestBlastRadiusModuleCacheSeam:
         # Seed the cache with the PRE-refinement (wider) module set, mirroring
         # what _get_modules' write-through would already have populated on an
         # earlier dispatch-scoring read.
-        scheduler._write_module_cache('936', ['crates/reify-compiler/src/lib.rs'])
+        scheduler._write_module_cache(
+            '936', ['crates/reify-compiler/src/lib.rs'], source_files=None
+        )
         scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
             return_value={'id': '936', 'metadata': {}}
         )
@@ -5712,9 +5718,11 @@ class TestBlastRadiusModuleCacheSeam:
         calls: list[tuple[str, list[str]]] = []
         original_write = scheduler._write_module_cache
 
-        def spy(task_id: str, modules: list[str]) -> list[str]:
+        def spy(
+            task_id: str, modules: list[str], *, source_files: frozenset[str] | None
+        ) -> list[str]:
             calls.append((task_id, modules))
-            return original_write(task_id, modules)
+            return original_write(task_id, modules, source_files=source_files)
 
         scheduler._write_module_cache = spy  # type: ignore[method-assign]
 
@@ -5730,7 +5738,7 @@ class TestBlastRadiusModuleCacheSeam:
             f'Expected _write_module_cache(936, {expected}) call on the '
             f'success path; got {calls}'
         )
-        assert scheduler._module_cache['936'] == expected, (
+        assert scheduler._module_cache['936'].modules == expected, (
             f'_module_cache must be updated to the narrowed set after a '
             f"successful refinement; got {scheduler._module_cache.get('936')}"
         )
@@ -11562,7 +11570,7 @@ class TestAcquireNextBookkeepingPurgesAbsentTasks:
         # Seed bookkeeping for task 'X' that is now completed/absent.
         scheduler._skip_count['X'] = 3
         scheduler._last_dispatch_at['X'] = 123.0
-        scheduler._module_cache['X'] = ['backend/module_x']
+        scheduler._write_module_cache('X', ['backend/module_x'], source_files=None)
         # X was pending once: a non-numeric id anchors at max_id 5.
         scheduler.age_anchors.observe([_pending_task('X')], max_id=5)
 

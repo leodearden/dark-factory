@@ -1173,6 +1173,14 @@ class TaskAssignment:
 
 
 @dataclass(frozen=True)
+class _CachedLockKeys:
+    """A task's lock keys, and the sanitized metadata.files set they were derived for; None means unknown, kept until the task leaves the active set."""
+
+    modules: list[str]
+    source_files: frozenset[str] | None
+
+
+@dataclass(frozen=True)
 class BlastRadiusResult:
     """Outcome of ``Scheduler.handle_blast_radius_expansion``.
 
@@ -1519,6 +1527,17 @@ def _fallback_modules(task_id: str) -> list[str]:
     return [f'task-{task_id or "unknown"}']
 
 
+def _declared_file_set(files: object) -> frozenset[str]:
+    """*files* as the set ``metadata.files`` would record: its file-level entries; empty unless a list."""
+    return frozenset(sanitize_files_for_persist(files)) if isinstance(files, list) else frozenset()
+
+
+def _declared_files(task: Mapping[str, Any]) -> frozenset[str]:
+    """The declared file set of *task*'s row ``metadata.files``."""
+    metadata = task.get('metadata') or {}
+    return _declared_file_set(metadata.get('files', []) if isinstance(metadata, dict) else [])
+
+
 def _psi_degradations(sample: PsiSample, cfg: PsiAdmissionConfig) -> dict[str, str]:
     """Map each degraded load component whose loss disables a LIVE gate arm
     to the operator-facing description of that loss.
@@ -1797,7 +1816,7 @@ class Scheduler:
             main_branch=config.git.main_branch,
             branch_prefix=config.git.branch_prefix,
         )
-        self._module_cache: dict[str, list[str]] = {}  # task_id -> expanded modules
+        self._module_cache: dict[str, _CachedLockKeys] = {}
         self._fallback_warned: set[str] = set()  # task IDs already warned about fallback
         self._requeue_until: dict[str, float] = {}  # task_id -> monotonic deadline
         # ADDITIVE sibling of _requeue_until (task 3317 / PRD contract C3):
@@ -8660,7 +8679,7 @@ class Scheduler:
                 reason=reason,
             )
             self._write_module_cache(
-                task_id, sorted(self.lock_table.held_modules(task_id))
+                task_id, sorted(self.lock_table.held_modules(task_id)), source_files=None,
             )
         return result
 
@@ -8829,7 +8848,7 @@ class Scheduler:
             # eviction sweep happened to clear the entry. Routes through the
             # single-writer seam so cached and held module sets cannot
             # diverge.
-            self._write_module_cache(task_id, sorted(needed_set))
+            self._write_module_cache(task_id, sorted(needed_set), source_files=None)
             logger.info(f'Task {task_id} expanded to modules: {needed}')
             return BlastRadiusResult(applied=True)
 
@@ -8838,7 +8857,7 @@ class Scheduler:
             f'Task {task_id} needs modules {needed} but locks unavailable. Requeuing.'
         )
         # Cache expanded modules in memory so _get_modules uses them on retry
-        self._write_module_cache(task_id, sorted(needed_set))
+        self._write_module_cache(task_id, sorted(needed_set), source_files=None)
         # Read-modify-write so memory_hints / _causation_id attached by Stage-2
         # reconciliation survive the blast-radius-failure files write (task 1511).
         # get_task already swallows MCP errors → None, so the isinstance guard
@@ -10025,7 +10044,9 @@ class Scheduler:
         self.clear_requeue_count(task_id)
         return report_path
 
-    def _write_module_cache(self, task_id: str, modules: list[str]) -> list[str]:
+    def _write_module_cache(
+        self, task_id: str, modules: list[str], *, source_files: frozenset[str] | None,
+    ) -> list[str]:
         """The ONLY call site that assigns into ``self._module_cache``.
 
         Every derive-and-cache path (``_get_modules``, both the success and
@@ -10037,15 +10058,20 @@ class Scheduler:
         three independent writers that could diverge.  The terminal/redispatch
         eviction sweep's ``self._module_cache.pop(tid_str, None)`` is a
         delete, not a write, and does not violate this invariant.
+
+        Each writer names *source_files*, the declared file set *modules*
+        account for, or None when it cannot (see ``_CachedLockKeys``).
         """
-        self._module_cache[task_id] = modules
+        self._module_cache[task_id] = _CachedLockKeys(modules, source_files)
         return modules
 
     def _get_modules(self, task: dict) -> list[str]:
         """Extract module list from task metadata, normalized for locking.
 
         Priority: deterministic short-circuit > in-memory cache > metadata.files
-        > fallback ``task-<id>``.
+        > fallback ``task-<id>``.  The cache wins only while the task holds
+        locks or its declared files are unchanged; otherwise the entry is stale
+        and *task* is derived as on a cold miss, as a restart would derive it.
 
         Deterministic tasks (I4/B12): return ``[]`` immediately so
         ``acquire_next`` acquires an empty lock set for gate tasks.  A gate has
@@ -10059,12 +10085,24 @@ class Scheduler:
             return []
 
         task_id = str(task.get('id', ''))
-        # Check in-memory cache first (survives metadata update failures)
-        if task_id in self._module_cache:
-            return self._module_cache[task_id]
+        cached = self._module_cache.get(task_id)
+        if cached is not None and (
+            cached.source_files is None
+            or self.lock_table.is_held(task_id)
+            or cached.source_files == _declared_files(task)
+        ):
+            return cached.modules
         derived = self._modules_from_files(task)
         if derived:
-            return self._write_module_cache(task_id, derived)
+            if cached is not None:
+                logger.info(
+                    'Task %s: metadata.files changed while lock-free — lock keys %s re-derived as %s',
+                    task_id,
+                    cached.modules,
+                    derived,
+                )
+            return self._write_module_cache(task_id, derived, source_files=_declared_files(task))
+        self._module_cache.pop(task_id, None)
         if task_id not in self._fallback_warned:
             logger.warning(
                 'Task %s: no module metadata found — using fallback lock task-%s',
@@ -10094,5 +10132,5 @@ class Scheduler:
         """
         derived = derive_modules(files, self.config.lock_depth, task_id=task_id)
         if derived:
-            self._write_module_cache(task_id, derived)
+            self._write_module_cache(task_id, derived, source_files=None)
         return derived
