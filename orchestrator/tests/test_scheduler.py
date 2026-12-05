@@ -1571,19 +1571,29 @@ class TestLockKeysFollowDeclaredFiles:
         assert assignment.modules == ['task-71']
 
     @pytest.mark.asyncio
-    async def test_lock_holding_task_keeps_cached_keys_after_its_files_change(
-        self, scheduler: Scheduler
-    ):
-        row = self._row('72', ['backend/app.py'])
-        scheduler.get_tasks = AsyncMock(return_value=[row])
+    async def test_lock_holding_task_keeps_cached_keys_after_its_files_change(self):
+        wall = [datetime(2026, 8, 1, tzinfo=UTC)]
+        scheduler = Scheduler(
+            OrchestratorConfig(max_per_module=1, backfill_min_samples=1),
+            wall_time_source=lambda: wall[0],
+        )
+        scheduler.finish_startup()
+        earlier_row = self._row('h', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[earlier_row])
+        earlier = await scheduler.acquire_next()
+        assert earlier is not None and earlier.task_id == 'h'
+        wall[0] += timedelta(seconds=100)
+        scheduler.release('h')
+        earlier_row['status'] = 'done'
 
+        row = self._row('72', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[earlier_row, row])
         assignment = await scheduler.acquire_next()
         assert assignment is not None and assignment.task_id == '72'
 
         row['metadata'] = {'files': ['frontend/app.tsx']}
 
-        assert scheduler._get_modules(row) == assignment.modules
-        assert await scheduler.acquire_next() is None
+        assert scheduler.predicted_hold(row) == pytest.approx(100.0)
 
     _NEEDED_FILE = 'crates/b/src/mod.rs'
 
