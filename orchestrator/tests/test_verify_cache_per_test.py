@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -38,6 +39,7 @@ from _verify_cache_units import (
     merge_replay,
     ran_unit,
     record_entry,
+    recorded_entries,
     unit_decision,
     unit_key,
 )
@@ -541,7 +543,46 @@ class TestSettle:
 _EVIDENCE = VerifyEvidenceRef(41, 'r', 'sha-first', True)
 
 
+class _CountedWrites(Registry):
+    """A registry counting its batched and its single green writes."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.batches: list[list[str]] = []
+        self.singles = 0
+
+    async def record_greens(
+        self, keys: Iterable[UnitKey], *, evidence_event_id: int, run_id: str, sha: str,
+    ) -> tuple[Entry, ...]:
+        batch = tuple(keys)
+        self.batches.append([key.unit_id for key in batch])
+        return await super().record_greens(batch, evidence_event_id=evidence_event_id, run_id=run_id, sha=sha)
+
+    async def record_green(self, key: UnitKey, *, evidence_event_id: int, run_id: str, sha: str) -> Entry:
+        self.singles += 1
+        return await super().record_green(key, evidence_event_id=evidence_event_id, run_id=run_id, sha=sha)
+
+
 class TestRecordPerTestGreens:
+    @pytest.mark.asyncio
+    async def test_a_module_s_per_test_greens_are_recorded_in_one_registry_write(self, tmp_path):
+        tests = range(1, 301)
+        _units, record = _settled(
+            {f't{n}': _decided(Decision.MISS, n) for n in tests},
+            _verdict({}, {f'{_A}{n}': 'passed' for n in tests}),
+            junit_tests=300, collected=300,
+        )
+        registry = _CountedWrites(tmp_path / 'r.db')
+
+        outcome = await record_greens(registry, record, flake_suppressed=False, evidence=_EVIDENCE)
+
+        wanted = {f'test:{_A}{n}' for n in tests}
+        assert len(registry.batches) == 1
+        assert wanted <= set(registry.batches[0])
+        assert registry.singles == 0
+        assert wanted <= {entry.unit_id for entry in outcome.recorded}
+        assert set(await recorded_entries(registry, *(_key(n) for n in tests))) == wanted
+
     @pytest.mark.asyncio
     async def test_a_ran_green_test_is_recorded_and_the_replays_and_their_module_are_not(self, tmp_path):
         _units, record = _settled(_MIXED, _verdict(_REPLAYED_T1, {f'{_A}2': 'passed', f'{_A}3': 'passed'}))
