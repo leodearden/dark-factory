@@ -252,6 +252,68 @@ class TestUnitVocabulary:
         assert [unit['reason'] for unit in fields['units']] == ['hit', None]
 
 
+def _tally(**overrides: Any) -> verify_evidence.PerTestTally:
+    fields: dict[str, Any] = {
+        'cache_hit': 2, 'would_hit': 0, 'ran_green': 1, 'ran_red': 0,
+        'hits': (
+            verify_evidence.PerTestHit('alpha/tests/test_a.py::test_t1', 11),
+            verify_evidence.PerTestHit('alpha/tests/test_a.py::test_t2', 12),
+        ),
+        'leaks': (),
+    }
+    return verify_evidence.PerTestTally(**{**fields, **overrides})
+
+
+class TestPerTestTally:
+    def test_a_module_unit_with_a_tally_round_trips_the_wire(self):
+        unit = dataclasses.replace(_module_unit('alpha', 'test', UnitOutcome.RAN_GREEN), tests=_tally())
+
+        wire = json.loads(json.dumps(unit.to_dict()))
+
+        assert wire['tests'] == {
+            'cache_hit': 2, 'would_hit': 0, 'ran_green': 1, 'ran_red': 0,
+            'hits': [
+                {'nodeid': 'alpha/tests/test_a.py::test_t1', 'evidence_event_id': 11},
+                {'nodeid': 'alpha/tests/test_a.py::test_t2', 'evidence_event_id': 12},
+            ],
+            'leaks': [],
+        }
+        assert VerifyUnit.from_dict(wire) == unit
+        assert verify_evidence.units_from_wire([wire]) == (unit,)
+
+    def test_a_tally_round_trips_the_verify_result_codec(self):
+        unit = dataclasses.replace(_module_unit('alpha', 'test', UnitOutcome.CACHE_HIT), tests=_tally())
+
+        rebuilt = result_from_dict(json.loads(json.dumps(result_to_dict(_result(units=(unit,))))))
+
+        assert rebuilt.units == (unit,)
+
+    def test_a_unit_without_a_tally_has_no_tests_field(self):
+        unit = _module_unit('alpha', 'test', UnitOutcome.RAN_GREEN)
+
+        wire = unit.to_dict()
+
+        assert 'tests' not in wire
+        assert VerifyUnit.from_dict(wire).tests is None
+
+    def test_a_tally_whose_hits_disagree_with_its_count_is_refused(self):
+        with pytest.raises(ValueError, match=r'cache_hit=3.*hits=2|hits=2.*cache_hit=3'):
+            _tally(cache_hit=3)
+
+    def test_a_tally_with_more_leaks_than_reds_is_refused(self):
+        leak = verify_evidence.PerTestHit('alpha/tests/test_a.py::test_t3', 13)
+
+        with pytest.raises(ValueError, match=r'leaks=1.*ran_red=0|ran_red=0.*leaks=1'):
+            _tally(leaks=(leak,))
+
+    @pytest.mark.parametrize(('hit_count', 'replayed'), [(None, False), (0, False), (2, True)])
+    def test_a_unit_is_replayed_through_its_tests_when_its_tally_lists_a_hit(self, hit_count, replayed):
+        tests = None if hit_count is None else _tally(cache_hit=hit_count, hits=_tally().hits[:hit_count])
+        unit = dataclasses.replace(_module_unit('alpha', 'test', UnitOutcome.RAN_GREEN), tests=tests)
+
+        assert unit.replayed_through_tests is replayed
+
+
 def _two_module_repo(root: Path) -> str:
     for module in ('alpha', 'beta'):
         (root / module).mkdir(parents=True)
