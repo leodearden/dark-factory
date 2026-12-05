@@ -27,10 +27,10 @@ DF_ROOT = KNOWN['dark_factory']
 REIFY_PROSE = 'Filed by reify reconciliation Stage 2 (run run-reify) from Stage 1 finding f-1'
 
 
-def _stamp(description, metadata, *, project_root=DF_ROOT, run_project=RUNS.get):
+def _stamp(description, metadata, *, project_root=DF_ROOT, run_project=RUNS.get, known_projects=KNOWN):
     return with_cross_project_provenance(
         description, metadata,
-        project_root=project_root, known_projects=KNOWN, run_project=run_project,
+        project_root=project_root, known_projects=known_projects, run_project=run_project,
     )
 
 
@@ -92,6 +92,17 @@ def test_a_root_outside_known_projects_resolves_its_target_by_basename():
     assert stamped.metadata[FILED_FROM_PROJECT_KEY] == 'reify'
     assert stamped.description == cross_project_line('reify', 'some_proj') + '\n\nWork'
     assert 'some_proj' in cross_project_line('reify', 'some_proj')
+
+
+def test_a_known_root_resolves_its_target_to_its_declared_id_not_its_basename():
+    declared = {'df': DF_ROOT, 'reify': KNOWN['reify']}
+    runs = {'run-df': 'df', 'run-reify': 'reify'}
+
+    own = _stamp('Own work', {'_causation_id': 'run-df'}, run_project=runs.get, known_projects=declared)
+    foreign = _stamp('Work', {'_causation_id': 'run-reify'}, run_project=runs.get, known_projects=declared)
+
+    assert own == StampedFiling('Own work', {'_causation_id': 'run-df'})
+    assert foreign.description == cross_project_line('reify', 'df') + '\n\nWork'
 
 
 @pytest.mark.parametrize('description', [None, ''])
