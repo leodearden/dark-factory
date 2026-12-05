@@ -319,6 +319,7 @@ class ReviewCheckpoint:
         # (resolver-external, PRD boundary under harness-backend-reconnect-pi).
         decision = await resolve_and_record_route(
             role_name='deep_reviewer',
+            system_prompt=DEEP_REVIEWER.system_prompt,
             role_defaults=RoleDefaults(
                 DEEP_REVIEWER.default_model,
                 # Kept == EffortConfig.deep_reviewer's default, pinned by

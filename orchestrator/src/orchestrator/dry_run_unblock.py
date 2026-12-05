@@ -754,6 +754,7 @@ async def run_dry_run_unblock(
         # `md` comes from the single task fetch above the prompt build.
         decision = await resolve_and_record_route(
             role_name='unblock_auto',
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 ua_cfg.model, ua_cfg.effort, ua_cfg.budget_usd, ua_cfg.max_turns,
             ),

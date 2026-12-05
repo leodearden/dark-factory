@@ -3593,6 +3593,7 @@ class Harness:
         # 4). decision.effort is still carried in the routing_decision event.
         decision = await resolve_and_record_route(
             role_name='module_tagger',
+            system_prompt=TAGGER_SYSTEM_PROMPT,
             role_defaults=RoleDefaults(
                 self.config.models.module_tagger,
                 self.config.effort.module_tagger,

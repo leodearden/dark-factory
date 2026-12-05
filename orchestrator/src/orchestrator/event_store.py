@@ -55,8 +55,10 @@ class EventType(StrEnum):
     # max_turns, source_layer (which layer decided — e.g. 'config' or
     # 'policy_rule'), rule_id (the specific rule that fired, if any),
     # rejected (list of alternatives considered and turned down),
-    # routing_tier (the current adaptive-retry tier counter), and
-    # inputs_digest (a stable hash of the salient resolution inputs).  Pre-ε
+    # routing_tier (the current adaptive-retry tier counter),
+    # inputs_digest (a stable hash of the salient resolution inputs), and
+    # prompt_digest (64-hex, the role's constant prompt text, from
+    # orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role).  Pre-ε
     # this records a coarse approximation of source_layer/rule_id (only the
     # existing Rust-heuristic model upgrade is distinguishable from plain
     # config lookup); task ε swaps in the full RoutingDecision.

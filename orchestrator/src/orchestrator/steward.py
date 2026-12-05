@@ -949,6 +949,7 @@ class TaskSteward:
         # advisory resolved budget_usd as the enforced ceiling.
         decision = await resolve_and_record_route(
             role_name='steward',
+            system_prompt=STEWARD.system_prompt,
             role_defaults=RoleDefaults(
                 STEWARD.default_model, 'high',
                 STEWARD.default_budget, STEWARD.default_max_turns,
@@ -1098,6 +1099,7 @@ class TaskSteward:
         # (resolver-external).
         decision = await resolve_and_record_route(
             role_name='triage',
+            system_prompt=TRIAGE.system_prompt,
             role_defaults=RoleDefaults(
                 TRIAGE.default_model,
                 # Layer-4 effort base kept == EffortConfig.triage's default
