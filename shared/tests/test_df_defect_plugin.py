@@ -27,6 +27,7 @@ installed. The interpreter running these cases DOES have it, so every run puts a
 from __future__ import annotations
 
 import functools
+import getpass
 import itertools
 import json
 import os
@@ -383,6 +384,41 @@ class TestNoInstalledPluginButXdistLoads:
         monkeypatch.setenv('PYTEST_PLUGINS', 'named_in_parent_pytest_plugins')
         result = _run_pytest(project, *xdist, deadline=item_deadline)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _seed_dead_session_dirs(root: Path) -> None:
+    """A finished session's ``pytest-0..3`` under *root*: a child that adds
+    ``pytest-4`` and sweeps at exit deletes ``pytest-0`` and ``pytest-1``."""
+    user_root = root / f'pytest-of-{getpass.getuser()}'
+    for n in range(4):
+        (user_root / f'pytest-{n}').mkdir(parents=True)
+    (user_root / 'pytest-0' / 'leftover').write_text('x')
+
+
+def _listing(root: Path) -> list[str]:
+    return sorted(str(path.relative_to(root)) for path in root.rglob('*'))
+
+
+class TestAChildLeavesTheTempRootItInheritsUntouched:
+    """A child keeps the leg's PYTEST_DEBUG_TEMPROOT but not its PYTEST_ADDOPTS retention option (task 11079)."""
+
+    def test_under_xdist(self, tmp_path, monkeypatch, item_deadline):
+        inherited_root = tmp_path / 'inherited-root'
+        _seed_dead_session_dirs(inherited_root)
+        before = _listing(inherited_root)
+        monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(inherited_root))
+        project = _write_project(
+            tmp_path / 'unit',
+            {'pytest.ini': '[pytest]\n', 'tests/test_u.py': 'def test_u():\n    pass\n'},
+        )
+
+        result = _run_pytest(project, *_XDIST_ARGS['xdist'], deadline=item_deadline)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        after = _listing(inherited_root)
+        assert after == before, (
+            f'the child swept the temp root it inherited\nbefore: {before}\nafter:  {after}'
+        )
 
 
 _PROJECT_B_TESTS = """\
