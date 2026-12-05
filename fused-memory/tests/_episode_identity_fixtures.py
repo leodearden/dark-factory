@@ -103,8 +103,10 @@ async def run_locked(
         )
 
 
-#: Every GraphitiBackend primitive that mutates the graph.
-WRITE_PRIMITIVES: tuple[str, ...] = (
+#: The GraphitiBackend writes a referent repair would await. The edge dedup's
+#: bulk_remove_edges and the emptied-node cleanup's delete_entity also mutate
+#: the graph inside run(), but are not repairs, so they are left out.
+REPAIR_WRITE_PRIMITIVES: tuple[str, ...] = (
     'merge_entities',
     'rename_entity_node',
     'update_edge',
@@ -116,8 +118,8 @@ WRITE_PRIMITIVES: tuple[str, ...] = (
 
 
 def assert_never_repaired(graphiti: MagicMock) -> None:
-    """No write primitive of *graphiti* was awaited."""
-    for name in WRITE_PRIMITIVES:
+    """No repair write of *graphiti* was awaited."""
+    for name in REPAIR_WRITE_PRIMITIVES:
         getattr(graphiti, name).assert_not_awaited()
 
 
