@@ -694,6 +694,11 @@ async def _make_resumed_workflow(
     return workflow, cwd
 
 
+async def _invoke(workflow: TaskWorkflow, role, cwd: Path) -> AgentResult:
+    """The one place this file drives the private ``TaskWorkflow._invoke``."""
+    return await workflow._invoke(role, fixed_prompt('p'), cwd)
+
+
 async def _drive_resumed_invoke(
     tmp_path: Path, recovered_session, role, caplog, *, task_id: str = '42',
     seed_transcript: bool = False,
@@ -769,7 +774,7 @@ async def _drive_resumed_invoke(
         'orchestrator.workflow.invoke_with_cap_retry',
         new_callable=AsyncMock, side_effect=_side_effect,
     ) as mock_iwcr:
-        await workflow._invoke(role, fixed_prompt('p'), cwd)
+        await _invoke(workflow, role, cwd)
 
     return _InvokeCapture(
         kwargs=mock_iwcr.call_args.kwargs,
@@ -2158,9 +2163,7 @@ async def test_b12_cap_parked_sigterm_leaves_no_sidecar_and_no_fallback_next_boo
     workflow.usage_gate, parked = parking_usage_gate()
 
     with patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock) as spawn:
-        invocation = asyncio.create_task(
-            workflow._invoke(IMPLEMENTER, fixed_prompt('p'), cwd),
-        )
+        invocation = asyncio.create_task(_invoke(workflow, IMPLEMENTER, cwd))
         await asyncio.wait_for(parked.wait(), timeout=10)
         invocation.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -2176,9 +2179,9 @@ async def test_b12_cap_parked_sigterm_leaves_no_sidecar_and_no_fallback_next_boo
     )
     harness.config.session_resume = SessionResumeConfig()
 
-    await harness._recover_crashed_tasks()
+    rec = await _recover(harness, task_id)
 
-    assert task_id not in harness._recovered_sessions
+    assert rec.session is None
     cap = await _dispatch_capture(harness, task_id)
     assert cap.emits == []
     assert _session_resume_emits(harness) == []

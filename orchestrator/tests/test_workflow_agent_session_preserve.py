@@ -122,6 +122,25 @@ async def _make_workflow(config, git_ops, task_assignment, resume_session_id=Non
     return workflow, cwd
 
 
+async def _invoke(workflow: TaskWorkflow, cwd: Path) -> AgentResult:
+    """The one place this file drives the private ``TaskWorkflow._invoke``."""
+    return await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+
+
+def _last_invoked_session(workflow: TaskWorkflow) -> str | None:
+    """The session id _invoke's archive hook and zero-output evidence will name."""
+    return workflow._last_invoke_session_id
+
+
+def _seed_transcript(workflow: TaskWorkflow, session_id: str) -> None:
+    """Lay *session_id*'s transcript where _invoke's resume corroboration looks."""
+    config_dir = workflow._config_dir
+    assert config_dir is not None
+    transcript = config_dir.path / 'projects' / '-enc-cwd' / f'{session_id}.jsonl'
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text('{"type": "user"}\n')
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("code_default_config")
 class TestSidecarV2Wiring:
@@ -151,7 +170,7 @@ class TestSidecarV2Wiring:
             new_callable=AsyncMock,
             side_effect=_side_effect,
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await _invoke(workflow, cwd)
 
         assert seen['task_id'] == str(workflow.task_id)
         assert seen['schema_version'] == 2
@@ -175,13 +194,7 @@ class TestSidecarV2Wiring:
         # happens when the transcript is genuinely reachable there.  Without the
         # seed, _invoke correctly vetoes and this row would be asserting the
         # resume-count bump on a path that no longer resumes.
-        assert workflow._config_dir is not None
-        transcript = (
-            workflow._config_dir.path / 'projects' / '-enc-cwd'
-            / 'prior-sess-xyz.jsonl'
-        )
-        transcript.parent.mkdir(parents=True, exist_ok=True)
-        transcript.write_text('{"type": "user"}\n')
+        _seed_transcript(workflow, 'prior-sess-xyz')
 
         seen: dict[str, Any] = {}
 
@@ -198,7 +211,7 @@ class TestSidecarV2Wiring:
             new_callable=AsyncMock,
             side_effect=_side_effect,
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await _invoke(workflow, cwd)
 
         # base count 2 + 1 for this adopted resume = 3
         assert seen['resume_count'] == 3
@@ -235,7 +248,7 @@ class TestPreserveOnCancellation:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await _invoke(workflow, cwd)
 
         # Completion → sidecar cleared, and NO preserve fact was emitted.
         assert workflow.artifacts is not None
@@ -259,7 +272,7 @@ class TestPreserveOnCancellation:
             new_callable=AsyncMock,
             side_effect=_start_then_cancel,
         ), pytest.raises(asyncio.CancelledError):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await _invoke(workflow, cwd)
 
         # CancelledError from the invoke → the sidecar SURVIVES (still in-flight),
         # carrying the durable v2 binding.
@@ -279,7 +292,7 @@ class TestPreserveOnCancellation:
         # declare them — read via getattr with a default, matching
         # ``_preserve_records`` above (the default also keeps ruff B009 happy).
         assert getattr(rec, 'task_id', None) == str(workflow.task_id)
-        assert getattr(rec, 'session_id', None) == workflow._last_invoke_session_id
+        assert getattr(rec, 'session_id', None) == _last_invoked_session(workflow)
         assert getattr(rec, 'role', None) == SIMPLE_TASK.name
 
     async def test_non_cancelled_exception_clears_sidecar(
@@ -300,7 +313,7 @@ class TestPreserveOnCancellation:
             new_callable=AsyncMock,
             side_effect=RuntimeError('boom'),
         ), pytest.raises(RuntimeError, match='boom'):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await _invoke(workflow, cwd)
 
         # Non-CancelledError → sidecar cleared (session_preserved stayed False),
         # and NO preserve fact was emitted.
@@ -321,18 +334,11 @@ def _open_gate() -> MagicMock:
 
 
 async def _cancel_while_parked(workflow: TaskWorkflow, cwd: Path, parked: asyncio.Event) -> None:
-    invocation = asyncio.create_task(workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd))
+    invocation = asyncio.create_task(_invoke(workflow, cwd))
     await asyncio.wait_for(parked.wait(), timeout=10)
     invocation.cancel()
     with pytest.raises(asyncio.CancelledError):
         await invocation
-
-
-def _seed_transcript(workflow: TaskWorkflow, session_id: str) -> None:
-    assert workflow._config_dir is not None
-    transcript = workflow._config_dir.path / 'projects' / '-enc-cwd' / f'{session_id}.jsonl'
-    transcript.parent.mkdir(parents=True, exist_ok=True)
-    transcript.write_text('{"type": "user"}\n')
 
 
 _PRIOR = {'session_id': 'prior-sid', 'role': SIMPLE_TASK.name, 'resume_count': 1}
@@ -422,7 +428,7 @@ class TestSidecarFollowsTheStartedSession:
                   side_effect=_spawn_then_sigterm),
             pytest.raises(asyncio.CancelledError),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await _invoke(workflow, cwd)
 
         assert seen['midflight'] is not None
         assert seen['midflight'].session_id == seen['session_id']
@@ -460,7 +466,7 @@ class TestSidecarFollowsTheStartedSession:
                   side_effect=_reject_then_succeed),
             patch('shared.cli_invoke.asyncio.sleep', new_callable=AsyncMock),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await _invoke(workflow, cwd)
 
         first, retry = calls
         assert first['resume_session_id'] == 'prior-sid'
@@ -470,4 +476,4 @@ class TestSidecarFollowsTheStartedSession:
         assert (retry['midflight'].session_id, retry['midflight'].resume_count) == (
             retry['session_id'], 0,
         )
-        assert workflow._last_invoke_session_id == retry['session_id']
+        assert _last_invoked_session(workflow) == retry['session_id']
