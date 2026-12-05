@@ -1522,6 +1522,12 @@ _DEFLAKE_TASK_TEXT: Final[
 }
 
 
+#: The de-flake owner's origin keys, read back by flake_health.py.
+DEBT_CALL_SITE_KEY: Final = 'flake_debt_call_site'
+DEBT_TRIGGER_KEY: Final = 'flake_debt_trigger'
+DEBT_COMMAND_KEY: Final = 'flake_debt_command'
+
+
 def _deflake_metadata(row: DebtRow, ctx: DebtContext | None) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         'spawn_context': 'flake_ledger_debt',
@@ -1530,10 +1536,10 @@ def _deflake_metadata(row: DebtRow, ctx: DebtContext | None) -> dict[str, Any]:
         'flake_debt_opened_at': row.opened_at,
     }
     if ctx is not None:
-        metadata['flake_debt_call_site'] = ctx.call_site.value
-        metadata['flake_debt_trigger'] = ctx.trigger.value
+        metadata[DEBT_CALL_SITE_KEY] = ctx.call_site.value
+        metadata[DEBT_TRIGGER_KEY] = ctx.trigger.value
         if ctx.command is not None:
-            metadata['flake_debt_command'] = ctx.command
+            metadata[DEBT_COMMAND_KEY] = ctx.command
     return metadata
 
 

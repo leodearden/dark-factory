@@ -29,6 +29,9 @@ from shared.task_statuses import OwnerLiveness, owner_liveness
 
 from orchestrator.config import FlakeLedgerConfig
 from orchestrator.flake_ledger import (
+    DEBT_CALL_SITE_KEY,
+    DEBT_COMMAND_KEY,
+    DEBT_TRIGGER_KEY,
     NEVER_WIDEN_A_TIMEOUT,
     NOT_RECORDED,
     DebtRow,
@@ -67,10 +70,6 @@ _SUMMARY_LIMIT = 200
 #: Class 2 re-reads a not-yet-escalated row and its owner live, so a pass bounds how
 #: many such rows it re-reads.
 NON_CONVERGENCE_ROWS_PER_PASS: Final = 50
-
-#: The owner metadata keys ``flake_ledger.py::_deflake_metadata`` writes: the debt row
-#: has no call-site column, so the origin is read off the owner.
-_ORIGIN_KEYS: Final = ('flake_debt_call_site', 'flake_debt_trigger', 'flake_debt_command')
 
 _OWNER_LABEL: Final = {
     OwnerLiveness.OPEN: 'open',
@@ -293,7 +292,10 @@ def _origin(owner: dict | None) -> dict[str, str]:
     if owner is not None:
         metadata, _warnings = parse_metadata(owner.get('metadata'), direction='read')
         extra = metadata.model_extra or {}
-    return {key: str(extra.get(key) or NOT_RECORDED) for key in _ORIGIN_KEYS}
+    return {
+        key: str(extra.get(key) or NOT_RECORDED)
+        for key in (DEBT_CALL_SITE_KEY, DEBT_TRIGGER_KEY, DEBT_COMMAND_KEY)
+    }
 
 
 def _non_convergence_alarm(
@@ -317,8 +319,8 @@ def _non_convergence_alarm(
             f'{debt.test_id} has held open flake debt for {age}, past the {age_days} days age '
             f'backstop (open_count {debt.open_count}, opened at {debt.opened_at}). Owner: '
             f'{owner_text}. Origin read off the owner: call site '
-            f'{origin["flake_debt_call_site"]}, trigger {origin["flake_debt_trigger"]}, '
-            f'command {origin["flake_debt_command"]}. A test that re-enters debt after a fix '
+            f'{origin[DEBT_CALL_SITE_KEY]}, trigger {origin[DEBT_TRIGGER_KEY]}, '
+            f'command {origin[DEBT_COMMAND_KEY]}. A test that re-enters debt after a fix '
             'is reported separately as regressed_after_resolution; this record is the age '
             'backstop alone.\n\n' + NEVER_WIDEN_A_TIMEOUT
         ),
