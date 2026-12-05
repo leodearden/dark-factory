@@ -20,6 +20,8 @@ import df_verify_cache_plugin as plugin
 import pytest
 import yaml
 from _git_fixtures import RepoSeed, build_repo
+from _held_loop_clock import held_loop_clock
+from _off_loop_wait import await_off_loop
 from _orch_helpers import git_env_with_ceiling
 from click.testing import CliRunner
 
@@ -31,6 +33,8 @@ _FAKE_SESSION = '''\
 import json, os, pathlib, sys, time
 module = pathlib.Path(sys.argv[1])
 (module / 'env.json').write_text(json.dumps(dict(os.environ)))
+if (module / 'start_delay').exists():
+    time.sleep(float((module / 'start_delay').read_text()))
 if (module / 'progress').exists():
     sys.stdout.write((module / 'progress').read_text())
     sys.stdout.flush()
@@ -149,6 +153,28 @@ async def _record(
     return rc, capsys.readouterr().out.splitlines()
 
 
+def _log_holding(log_root: Path, module: str, text: str) -> Path | None:
+    """The ``<module>.log`` under *log_root* that holds *text*, if any."""
+    return next((log for log in log_root.rglob(f'{module}.log') if text in log.read_text(errors='replace')), None)
+
+
+async def _record_from_logged(
+    tree: _Tree, capsys: pytest.CaptureFixture[str], module: str, logged: str,
+) -> tuple[int, list[str]]:
+    """_record with the loop clock held until *module*'s log holds *logged*, so its budget counts from there."""
+    log_root = tree.root / 'logs'
+    with held_loop_clock() as release:
+        run = asyncio.ensure_future(_record(tree, capsys))
+        try:
+            await await_off_loop(
+                lambda: _log_holding(log_root, module, logged), run, what=f'{module} logged {logged!r} under {log_root}',
+            )
+        finally:
+            release()
+            await asyncio.wait({run})
+    return run.result()
+
+
 def _failure_line(lines: list[str], module: str) -> str:
     [line] = [line for line in lines if line.startswith(f'# {module}: recording failed')]
     return line
@@ -225,12 +251,16 @@ class TestRunRecord:
     @pytest.mark.asyncio
     @pytest.mark.timing(reason='the scaled module verify timeout expiring is the behaviour under test')
     async def test_a_timed_out_module_fails_the_run_and_quotes_the_end_of_its_output(self, tree, capsys):
+        timeout_secs = 1
         alpha = tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')),
-                            verify_command_timeout_secs=2)
-        (alpha / 'progress').write_text('.. [ 40%]\nstill going in tests/test_a.py::test_two\n')
+                            verify_command_timeout_secs=timeout_secs)
+        progress = '.. [ 40%]\nstill going in tests/test_a.py::test_two\n'
+        starved_start = timeout_secs * record_run.RECORD_TIMEOUT_FACTOR + 0.5
+        (alpha / 'start_delay').write_text(str(starved_start))
+        (alpha / 'progress').write_text(progress)
         (alpha / 'sleep').write_text('60')
 
-        rc, lines = await _record(tree, capsys)
+        rc, lines = await _record_from_logged(tree, capsys, 'alpha', progress)
 
         assert rc == 1, lines
         assert 'timeout' in _failure_line(lines, 'alpha'), lines
