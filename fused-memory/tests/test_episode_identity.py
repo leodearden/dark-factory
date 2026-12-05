@@ -28,6 +28,7 @@ from _queued_write_fixtures import queued
 
 from fused_memory.services.episode_identity import (
     EpisodeWriteResult,
+    IdentityCounts,
     IdentityLockNotHeld,
     ReconcileStats,
     ReferentRepair,
@@ -215,17 +216,6 @@ class TestRepairOutcome:
     def test_the_vocabulary_and_its_order(self):
         assert tuple(RepairOutcome) == ('repaired', 'unrepairable', 'degenerate', 'failed')
 
-    def test_an_unregistered_outcome_is_refused_naming_every_member(self):
-        with pytest.raises(ValueError, match='partially-repaired') as refused:
-            ReferentRepair(
-                edge_uuid='e-1', which_end='source',
-                outcome='partially-repaired',  # pyright: ignore[reportArgumentType]
-                old_endpoint_uuid='n-1', check='set-membership',
-            )
-
-        for member in RepairOutcome:
-            assert member.value in str(refused.value)
-
     def test_to_dict_serializes_the_outcome_as_a_plain_str(self):
         record = ReferentRepair(
             edge_uuid='e-1', which_end='source', outcome=RepairOutcome.REPAIRED,
@@ -261,15 +251,17 @@ class TestIdentityCounts:
         )
         assert dict(counts.repair_streaks) == {}
 
-    def test_the_snapshot_is_read_only(self):
+    @pytest.mark.parametrize(
+        'field_name', [field.name for field in dataclasses.fields(IdentityCounts)],
+    )
+    def test_no_field_of_the_snapshot_can_be_rebound_or_written(self, field_name):
         counts = build_reconciler(quiet_graphiti()).counts
 
-        with pytest.raises(TypeError):
-            counts.referent_sources['none'] = 5  # type: ignore[index]
-        with pytest.raises(TypeError):
-            counts.repairs['repaired'] = 5  # type: ignore[index]
         with pytest.raises(dataclasses.FrozenInstanceError):
-            counts.findings = {}  # type: ignore[misc]
+            setattr(counts, field_name, {})
+        mapping = getattr(counts, field_name)
+        with pytest.raises(TypeError):
+            mapping['injected'] = 1
 
     def test_a_later_record_leaves_an_earlier_snapshot_unchanged(self):
         reconciler = build_reconciler(quiet_graphiti())

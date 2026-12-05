@@ -2264,17 +2264,6 @@ class TestReferentFindingCounters:
         assert counts['set-membership'] == 1
         assert counts['corroborated'] == 0
 
-    def test_the_snapshot_is_read_only(self, reconciler):
-        findings = reconciler.counts.findings
-
-        with pytest.raises(TypeError):
-            findings['set-membership'] = 99  # type: ignore[index]
-        with pytest.raises(TypeError):
-            findings['corroborated'] = 99  # type: ignore[index]
-
-        assert reconciler.counts.findings['set-membership'] == 0
-        assert reconciler.counts.findings['corroborated'] == 0
-
 
 class TestReferentFindingOperatorLog:
     """INV-2: a structured record, NOT the logger.debug-only shape the task

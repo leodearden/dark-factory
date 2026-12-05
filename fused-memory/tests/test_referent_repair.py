@@ -2037,23 +2037,6 @@ class TestTheRepairCounts:
 
         assert dict(reconciler.counts.repair_streaks) == {'dark_factory': 1}
 
-    async def test_the_snapshot_cannot_be_used_to_mutate_state(
-        self, graphiti, reconciler,
-    ):
-        """A read-only escape hatch a consumer can write through is not an
-        escape hatch."""
-        await _repairs_of(reconciler, graphiti, misattached_task_edge())
-
-        counts = reconciler.counts
-        with pytest.raises(TypeError):
-            counts.repairs['repaired'] = 9999  # type: ignore[index]
-        with pytest.raises(TypeError):
-            counts.repair_streaks['injected'] = 1  # type: ignore[index]
-
-        fresh = reconciler.counts
-        assert fresh.repairs['repaired'] == 1
-        assert dict(fresh.repair_streaks) == {'dark_factory': 1}
-
 
 @pytest.fixture
 def to_thread_spy(monkeypatch):

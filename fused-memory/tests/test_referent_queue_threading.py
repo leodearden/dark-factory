@@ -831,17 +831,13 @@ class TestReferentSourceCounter:
         assert counts['none'] == 0
 
     @pytest.mark.asyncio
-    async def test_the_snapshot_is_read_only_and_frozen(self, service):
-        """A caller can neither write into the escape hatch's state nor see a
-        snapshot it already holds move under it."""
+    async def test_each_write_counts_and_a_held_snapshot_stays_put(self, service):
+        """Every write moves the live count; a snapshot already held does not move."""
         await service._execute_graphiti_write(
             _graphiti_value())
 
         snapshot = service.identity.counts.referent_sources
-        with pytest.raises(TypeError):
-            snapshot['none'] = 9999  # type: ignore[index]
-
-        assert service.identity.counts.referent_sources['none'] == 1
+        assert snapshot['none'] == 1
 
         await service._execute_graphiti_write(
             _graphiti_value())
