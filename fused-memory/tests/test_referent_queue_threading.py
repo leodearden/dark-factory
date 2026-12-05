@@ -1152,7 +1152,8 @@ class TestReferentsSurviveTheRealQueue:
         a chain that produced NO finding at all (a silently failed sub-pass)
         cannot pass by leaving both at zero.
         """
-        from test_referent_verification import _edge, _episode
+        from _episode_identity_fixtures import edge as _edge
+        from _episode_identity_fixtures import episode_result as _episode
 
         service.graphiti.add_episode = AsyncMock(return_value=_episode(
             edges=[_edge('e1', fact='the mirror was reconciled',

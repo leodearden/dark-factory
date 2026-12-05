@@ -33,9 +33,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _episode_identity_fixtures import WRITE_PRIMITIVES, assert_never_repaired
+from _episode_identity_fixtures import edge as _edge
+from _episode_identity_fixtures import episode_result as _episode
 from _fm_helpers import (
     MockAddEpisodeResult,
-    MockEdge,
     MockNode,
     install_identity_mocks,
 )
@@ -79,7 +81,7 @@ def _lean_service(config, build_memory_service, **collaborators):
     svc.graphiti.add_episode = AsyncMock(return_value=None)
     svc.graphiti._require_client = MagicMock()
     svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-    for name in _WRITE_PRIMITIVES:
+    for name in WRITE_PRIMITIVES:
         setattr(svc.graphiti, name, AsyncMock(return_value=None))
     install_identity_mocks(svc.graphiti)
     return svc
@@ -341,42 +343,6 @@ class TestReferentStatsVocabulary:
         assert second.findings == []
 
 
-def _episode(edges, nodes) -> MockAddEpisodeResult:
-    """An add_episode result carrying *edges* and *nodes*.
-
-    `entity_edges` is nulled so the `.edges` attribute is the one zeta reads —
-    `MockAddEpisodeResult.__post_init__` mirrors entity_edges INTO edges, and a
-    test that let both carry the same list could not tell which one was walked.
-    """
-    result = MockAddEpisodeResult(edges=edges, nodes=nodes)
-    result.entity_edges = []
-    return result
-
-
-def _edge(uuid='e1', *, fact='', source='n-src', target='n-tgt') -> MockEdge:
-    return MockEdge(
-        fact=fact, uuid=uuid, source_node_uuid=source, target_node_uuid=target,
-    )
-
-
-#: Every GraphitiBackend primitive that MUTATES the graph. zeta detects and
-#: records; the repair is leaf eta's, so none of these may ever be awaited.
-_WRITE_PRIMITIVES = (
-    'merge_entities',
-    'rename_entity_node',
-    'update_edge',
-    'reassign_edge',
-    'ensure_entity_node',
-    'refresh_entity_summary',
-    'add_episode',
-)
-
-
-def assert_never_repaired(service) -> None:
-    for name in _WRITE_PRIMITIVES:
-        getattr(service.graphiti, name).assert_not_awaited()
-
-
 class TestSetMembershipCheck:
     """Did the edge land on a node this write is not about at all?
 
@@ -407,7 +373,7 @@ class TestSetMembershipCheck:
         assert finding.endpoint_referent == Referent(number='3129')
         assert finding.referent_set == ('Task 3127',)
         assert stats.set_membership_findings == 1
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_an_endpoint_in_the_set_produces_no_finding(self, service):
@@ -423,7 +389,7 @@ class TestSetMembershipCheck:
 
         assert stats.findings == []
         assert stats.endpoints_checked == 1
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_a_non_canonical_endpoint_spelling_still_passes(self, service):
@@ -560,7 +526,7 @@ class TestSetMembershipCheck:
 
         assert stats.findings == []
         assert stats.endpoints_checked == 1
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_a_fact_citing_the_self_qualified_spelling_still_corroborates(
@@ -599,7 +565,7 @@ class TestSetMembershipCheck:
         assert finding.resolvable is False
         assert finding.intended_referent is None
         assert 'cites' in finding.reason
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_a_none_result_is_a_no_op(self, service):
@@ -609,7 +575,7 @@ class TestSetMembershipCheck:
 
         assert stats.findings == []
         assert stats.edges_scanned == 0
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_an_edgeless_result_is_a_no_op(self, service):
@@ -663,7 +629,7 @@ class TestSetMembershipCheck:
         assert stats.findings[0].edge_uuid == 'e1'
         assert stats.findings[0].check == 'set-membership'
         assert stats.set_membership_findings == 1
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_an_empty_referent_set_makes_the_whole_pass_a_no_op(self, service):
@@ -684,7 +650,7 @@ class TestSetMembershipCheck:
         assert stats.findings == []
         assert stats.edges_scanned == 0
         assert stats.endpoints_checked == 0
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_an_endpoint_this_episode_does_not_name_is_counted(self, service):
@@ -754,7 +720,7 @@ class TestPerEdgePairingCheck:
         # alone misses this mode — the row that makes both checks required.
         assert stats.set_membership_findings == 0
         assert stats.pairing_findings == 1
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_the_membership_only_shape_of_that_episode_is_clean(self, service):
@@ -906,7 +872,7 @@ class TestPerEdgePairingCheck:
         # CHECKED and found clean, not skipped — a check that did not run is not
         # a check that passed.
         assert stats.endpoints_checked == 1
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_no_counter_moves_and_no_warning_is_emitted_for_that_shape(
@@ -1095,7 +1061,7 @@ class TestFindingResolvability:
         assert finding.reason
         assert 'Task 2519' in finding.reason
         assert stats.unresolvable_findings == 1
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_two_candidates_with_no_fact_evidence_are_never_guessed_between(
@@ -1503,7 +1469,7 @@ class TestCorroboratedEndpointIsNeverRepointed:
         assert 'Task 2500' in finding.reason
         assert stats.unresolvable_findings == 1
         assert service._referent_finding_counts['unresolvable'] == 1
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_it_holds_when_the_fact_also_names_the_ambient_task(self, service):
@@ -1544,7 +1510,7 @@ class TestCorroboratedEndpointIsNeverRepointed:
         assert finding.new_endpoint_uuid is None
         assert 'Task 2500' in finding.reason
         assert 'cites' in finding.reason
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_no_node_lookup_is_issued_for_a_corroborated_finding(self, service):
@@ -2137,7 +2103,7 @@ class TestNewEndpointUuidResolution:
             referents=(Referent(number='3127'),),
         )
 
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
         service.graphiti._resolve_or_create_entity.assert_not_awaited()
 
 
@@ -3831,7 +3797,7 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.findings == []
         assert stats.endpoints_checked == 1
         assert stats.endpoints_unregistered_qualifier == 1
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
 
     @pytest.mark.asyncio
     async def test_a_registered_qualifier_is_checked_exactly_as_today(self, make_service):
@@ -3960,4 +3926,4 @@ class TestTheUnregisteredQualifierGuard:
 
         assert stats.findings == []
         assert stats.endpoints_unregistered_qualifier == 1
-        assert_never_repaired(service)
+        assert_never_repaired(service.graphiti)
