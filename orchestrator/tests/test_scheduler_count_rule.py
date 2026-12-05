@@ -396,7 +396,7 @@ class TestStateSnapshot:
             'a.py': HolderRoles(writers=('N',), sealed=('S',)),
             'b.py': HolderRoles(writers=('W',), sealed=()),
         }
-        assert snapshot.built_on == {'N': (BuiltOnRecord(task_id='S', kind='lock'),)}
+        assert snapshot.built_on == {'N': (BuiltOnRecord(task_id='S', kind=LOCK),)}
         assert snapshot.successor_of == {}
 
     async def test_successor_of_names_a_single_dependency_edge(self, tmp_path, monkeypatch):
@@ -410,10 +410,10 @@ class TestStateSnapshot:
 
         assert snapshot.successor_of == {'D': 'P'}
         assert snapshot.built_on == {
-            'D': (BuiltOnRecord(task_id='P', kind='dependency'),),
+            'D': (BuiltOnRecord(task_id='P', kind=DEPENDENCY),),
             'E': (
-                BuiltOnRecord(task_id='P', kind='dependency'),
-                BuiltOnRecord(task_id='Q', kind='dependency'),
+                BuiltOnRecord(task_id='P', kind=DEPENDENCY),
+                BuiltOnRecord(task_id='Q', kind=DEPENDENCY),
             ),
         }
 

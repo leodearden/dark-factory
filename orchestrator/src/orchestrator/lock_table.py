@@ -14,9 +14,10 @@ import sys
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from enum import Enum, StrEnum
+from enum import Enum
 from typing import NamedTuple
 
+from shared.built_on_edge import EdgeKind
 from shared.locking import modules_conflict, normalize_lock
 
 from orchestrator.attempt_register import AttemptId, AttemptRegister, AttemptState, AttemptView
@@ -65,13 +66,6 @@ class UncontestedAcquisition:
         both = sorted(set(self.acquired) & {blocker.module for blocker in self.contested})
         if both:
             raise ValueError(f'lock keys {both} cannot be both acquired and contested')
-
-
-class EdgeKind(StrEnum):
-    """Why a start is built on an attempt: it shares a key with it, or depends on it."""
-
-    LOCK = 'lock'
-    DEPENDENCY = 'dependency'
 
 
 @dataclass(frozen=True)
@@ -1259,10 +1253,10 @@ class ModuleLockTable:
             for key, (writers, sealed_holders) in roles.items()
         }
 
-    def snapshot_built_on(self) -> dict[str, tuple[tuple[str, str], ...]]:
-        """``{task_id: ((built-on task, edge kind value), ...)}`` for every task with edges, ordered by built-on attempt."""
+    def snapshot_built_on(self) -> dict[str, tuple[tuple[str, EdgeKind], ...]]:
+        """``{task_id: ((built-on task, edge kind), ...)}`` for every task with edges, ordered by built-on attempt."""
         return {
-            task_id: tuple((edge.built_on.task_id, edge.kind.value) for edge in edges)
+            task_id: tuple((edge.built_on.task_id, edge.kind) for edge in edges)
             for task_id, edges in self._edges.items()
         }
 
