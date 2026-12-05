@@ -1132,6 +1132,8 @@ class TaskReport:
     requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED
     # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block cause.
     charter_class: CharterClass | None = None
+    # Mapped from TerminalReport.merge_sha in _run_slot; the review checkpoint's merge-window input.
+    merge_sha: str | None = None
 
     @property
     def charter_class_value(self) -> str | None:
@@ -2053,7 +2055,6 @@ class Harness:
         # allowance reserve holds every task back.  The one quiet window a
         # polite service restart may use.
         self._idle_poll_sleeping = False
-        self._task_modules: dict[str, list[str]] = {}  # task_id -> modules
 
         # Escalation support
         self._escalation_queue: EscalationQueue | None = None
@@ -11250,6 +11251,7 @@ class Harness:
                 api_error_status=terminal_report.api_error_status,
                 requeue_cause=terminal_report.requeue_cause,
                 charter_class=terminal_report.charter_class,
+                merge_sha=terminal_report.merge_sha,
             )
 
             if self.event_store:
@@ -12649,7 +12651,7 @@ class Harness:
         task_reports.append(report)
         self._persist_task_result(report)
         if report.outcome == WorkflowOutcome.DONE and self.review_checkpoint:
-            self.review_checkpoint.record_merge(self._task_modules.pop(report.task_id, []))
+            self.review_checkpoint.record_merge(report.merge_sha)
             if (self.review_checkpoint.should_trigger()
                     and self._review_task is None
                     and not self._draining):
@@ -15542,7 +15544,6 @@ class Harness:
         self, assignment, lease: SlotLease, task_reports: list[TaskReport],
     ) -> asyncio.Task:
         """Start the slot task for *assignment*, running on *lease*, which holds its permit."""
-        self._task_modules[assignment.task_id] = list(assignment.modules)
         # Register escalation wake-event BEFORE create_task so Fix #1a
         # (_on_escalation_resolved orphan-flip gate) sees task_id in
         # _escalation_events immediately — closing the sub-second race
