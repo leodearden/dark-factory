@@ -572,10 +572,6 @@ def _task_result_from_row(row: sqlite3.Row) -> TaskResultRecord:
     return TaskResultRecord(**values)
 
 
-def _charter_class_value(report: TaskReport) -> str | None:
-    return None if report.charter_class is None else report.charter_class.value
-
-
 _SCHEMA = """\
 CREATE TABLE IF NOT EXISTS runs (
     run_id         TEXT PRIMARY KEY,
@@ -947,7 +943,7 @@ class RunStore:
                     # unambiguously means "row predates 3068".
                     task_report.block_reason,
                     task_report.block_phase,
-                    _charter_class_value(task_report),
+                    task_report.charter_class_value,
                 ),
             )
             conn.commit()
@@ -1106,7 +1102,7 @@ class RunStore:
                         # save_task_result above, or it silently writes NULLs.
                         tr.block_reason,
                         tr.block_phase,
-                        _charter_class_value(tr),
+                        tr.charter_class_value,
                     ),
                 )
             conn.commit()

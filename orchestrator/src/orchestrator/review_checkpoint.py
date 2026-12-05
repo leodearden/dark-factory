@@ -317,9 +317,10 @@ class ReviewCheckpoint:
         # so no task_id/scheduler/in_memory_task is passed — no metadata.routing
         # mirror. backend stays the site's own config.backends.deep_reviewer read
         # (resolver-external, PRD boundary under harness-backend-reconnect-pi).
+        system_prompt = DEEP_REVIEWER.system_prompt
         decision = await resolve_and_record_route(
             role_name='deep_reviewer',
-            system_prompt=DEEP_REVIEWER.system_prompt,
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 DEEP_REVIEWER.default_model,
                 # Kept == EffortConfig.deep_reviewer's default, pinned by
@@ -338,7 +339,7 @@ class ReviewCheckpoint:
                 label=f'Review checkpoint [{review_id}]',
                 invoke_fn=invoke_agent,
                 prompt=prompt,
-                system_prompt=DEEP_REVIEWER.system_prompt,
+                system_prompt=system_prompt,
                 cwd=self.config.project_root,
                 model=decision.model,
                 max_turns=decision.max_turns,
