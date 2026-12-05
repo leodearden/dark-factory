@@ -1,7 +1,7 @@
 // quality_view.js — the pure decisions behind the Quality tab
 // (tab_quality.jsx): which served metrics each section draws and their titles,
-// the text of a headline, a counting rule, an alarm verdict and a before/after
-// comparison, the arrays and y-axis a metric's chart draws, the cost model's
+// the text of a headline, a counting rule, an alarm verdict, a before/after
+// comparison and the git cross-check, the arrays and y-axis a metric's chart draws, the cost model's
 // readings, and where each served marker and alarm sits on that chart; and for
 // the snapshot series, its column-per-snapshot axis, step charts, marks,
 // per-member table and texts.
@@ -165,6 +165,16 @@ function beforeAfterText(entry, kind) {
     `renders no ${JSON.stringify(kind)} comparison (marker ${entry.marker_id}, metric ${entry.metric})`,
   );
   return `${effectText(entry)} · n ${entry.n_before} → ${entry.n_after}`;
+}
+
+// QualitySeries.to_wire's git_check: decision 1's cross-check of runs.db
+// landings against git's first-parent line, as of the newest value sample's
+// emitted range, so the text names that scope and never the window's.
+function gitCheckText(gitCheck) {
+  if (gitCheck === null) return 'git first-parent cross-check: not sampled yet';
+  return `runs.db landings; git first-parent disagreement in the newest sample: ${gitCheck.disagreement} `
+    + `(${gitCheck.off_first_parent} off first-parent, ${gitCheck.merges_without_landing} merges without a landing, `
+    + `${gitCheck.late_claims} late claims)`;
 }
 
 const QUALITY_BASELINE_HINT = Object.freeze({
@@ -373,6 +383,7 @@ const QUALITY_VIEW_API = {
   indexMarkers,
   alarmVerdict,
   beforeAfterText,
+  gitCheckText,
   costModelReadings,
   qualityMarks,
   snapshotAxis,

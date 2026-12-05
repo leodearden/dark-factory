@@ -43,6 +43,7 @@ const {
   chartAxis,
   indexMarkers,
   beforeAfterText,
+  gitCheckText,
   costModelReadings,
   qualityMarks,
   snapshotAxis,
@@ -359,6 +360,7 @@ function QualitySeries({ quality, markers, markersHole, onModule }) {
     <>
       {markersHole && <div style={QUALITY_NOTE_STYLE}>Markers unavailable: {markersHole}</div>}
       <QualityHeadlines metrics={quality.metrics} />
+      <div data-quality-git-check="" style={QUALITY_NOTE_STYLE}>{gitCheckText(quality.git_check)}</div>
       <QualityMetricSection name="outcomes" title="Outcomes" entries={QUALITY_TAB_LAYOUT.outcomes} quality={quality} markers={markers} />
       <QualityMetricSection name="change-cost" title="Change cost" entries={QUALITY_TAB_LAYOUT.changeCost} quality={quality} markers={markers}>
         <QualityCostModel costModel={quality.cost_model} />
