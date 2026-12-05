@@ -972,10 +972,6 @@ class LandingVerdict:
         ``delivered_checks``) rescued nothing, because the patch-id step never
         measures survival.  Equality, not truthiness: ``no_signal`` and
         ``disabled`` are truthy yet only reach a reject.
-        ``escalation/src/escalation/git_authority.py::_evidence_verdict`` still
-        repeats the comparison inline, reading only
-        :func:`validate_landing_evidence` verdicts, where the two agree; task
-        4500's call-site audit owns repointing it here.
         """
         return (
             self.accepted

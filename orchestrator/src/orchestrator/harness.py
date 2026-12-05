@@ -7182,10 +7182,9 @@ class Harness:
                 return None
 
             # Delivered-capability ground-truth guard (task 2794, generalized
-            # by task 3057). Sibling to the effect-present refinement above
-            # (same downgrade shape): git attribution and the effect-present
-            # check prove a merge advanced main and that the cited commit's
-            # paths survive at HEAD — but NOT that THIS task's OWN declared
+            # by task 3057). Sibling to the landing commit check above (same
+            # downgrade shape): git attribution and that check prove a
+            # non-empty commit advanced main — but NOT that THIS task's OWN declared
             # capability (metadata.delivered_checks) is actually complete on
             # main. A journal row / citation / merge marker attributes a
             # landing; it does not certify the deliverable. So — AFTER all
