@@ -2100,6 +2100,7 @@ async def _patch_id_commit_verdict(
     probe: dict[str, Any],
     *,
     method: LandingMethod,
+    empty_ordinary_commit_is_a_no_op: bool,
 ) -> LandingVerdict:
     """The patch-id contract's landing check on ONE attributed commit claimed to be on main.
 
@@ -2111,14 +2112,26 @@ async def _patch_id_commit_verdict(
     the delivered-checks differential.  Its two callers,
     :func:`validate_reported_landing` and :func:`validate_attributed_landing`,
     differ only in how the commit came to be attributed.
+
+    With *empty_ordinary_commit_is_a_no_op* False, an empty single-parent
+    commit is judged by containment alone: a caller-attributed landing can be
+    the tip of a worker-rebased fast-forward, and that tip may be an
+    ``--allow-empty`` rationale commit carrying nothing of its own while the
+    branch's work sits in the commits below it.  A merge commit's empty
+    change is still a no-op landing either way.
     """
     upstream = _main_ref(git_ops)
     probe['effect_check_sha'] = sha
     probe['upstream_ref'] = upstream
-    rejection = (
-        await _no_op_rejection(git_ops, f'{sha}^1', sha, probe)
-        or await _ancestry_containment_rejection(git_ops, sha, upstream, probe)
-    )
+    no_op = await _no_op_rejection(git_ops, f'{sha}^1', sha, probe)
+    if (
+        no_op is LandingReason.no_op_landing
+        and not empty_ordinary_commit_is_a_no_op
+        and len(probe.get('net_diff_head_parents') or ()) == 1
+    ):
+        probe['no_op_question'] = 'inapplicable_empty_ordinary_commit'
+        no_op = None
+    rejection = no_op or await _ancestry_containment_rejection(git_ops, sha, upstream, probe)
     if rejection is not None:
         return _reject_verdict(rejection, probe=probe, method=method)
     return _accept_verdict(sha, reason=LandingReason.landed, probe=probe, method=method)
@@ -2543,7 +2556,9 @@ async def validate_reported_landing(
     )
     if reject_reason is not None:
         return _reject_verdict(reject_reason, probe=probe, method=method)
-    return await _patch_id_commit_verdict(git_ops, reported_sha, probe, method=method)
+    return await _patch_id_commit_verdict(
+        git_ops, reported_sha, probe, method=method, empty_ordinary_commit_is_a_no_op=True,
+    )
 
 
 async def validate_attributed_landing(
@@ -2568,7 +2583,9 @@ async def validate_attributed_landing(
         effect_check_sha=None,
     )
     probe['citation'] = landing_sha
-    return await _patch_id_commit_verdict(git_ops, landing_sha, probe, method=method)
+    return await _patch_id_commit_verdict(
+        git_ops, landing_sha, probe, method=method, empty_ordinary_commit_is_a_no_op=False,
+    )
 
 
 #: Operator-facing prose for every :class:`LandingReason` member.

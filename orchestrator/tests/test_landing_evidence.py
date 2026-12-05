@@ -3957,3 +3957,44 @@ class TestValidateAttributedLanding:
         assert verdict.accepted is False
         assert verdict.reason is LandingReason.no_op_landing
         assert verdict.evidence_sha is None
+
+    async def test_an_empty_rationale_tip_of_a_rebased_fast_forward_landed(
+        self, real_git_repo: Path, real_git_ops: GitOps,
+    ) -> None:
+        """The stranded sweep's worker-rebased solo landing whose newest commit is ``--allow-empty``."""
+        repo = _Repo(real_git_repo)
+        repo.git('checkout', '-b', 'task/77', 'main')
+        repo.commit('feat(77): add the capability', {'pkg/cap77.py': _numbered('cap', 10)})
+        repo.git('commit', '--allow-empty', '-m', 'docs(77): rationale')
+        repo.git('checkout', 'main')
+        repo.commit('chore: move main on', {'pkg/other.py': _numbered('other', 3)})
+        repo.git('checkout', 'task/77')
+        repo.git('rebase', 'main')
+        tip = repo.sha('HEAD')
+        repo.git('checkout', 'main')
+        repo.git('merge', '--ff-only', 'task/77')
+        assert repo.sha('main') == tip
+
+        verdict = await validate_attributed_landing(
+            real_git_ops, '77', 'task/77', landing_sha=tip, branch_tip_sha=None,
+        )
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.evidence_sha == tip
+
+    async def test_an_empty_rationale_commit_off_main_is_not_landed(
+        self, real_git_repo: Path, real_git_ops: GitOps,
+    ) -> None:
+        repo = _Repo(real_git_repo)
+        repo.git('checkout', '-b', 'task/77', 'main')
+        repo.git('commit', '--allow-empty', '-m', 'docs(77): rationale')
+        tip = repo.sha('HEAD')
+        repo.git('checkout', 'main')
+
+        verdict = await validate_attributed_landing(
+            real_git_ops, '77', 'task/77', landing_sha=tip, branch_tip_sha=None,
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.not_landed

@@ -574,7 +574,9 @@ class TestAlreadyLandedDispatchGateMarkerPath:
             branch_base_sha=branch_base_sha,
             marker_is_ancestor_of_base=False,
         )
-        h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)
+        survival = AsyncMock(return_value=False)
+        h.git_ops.commit_effect_present_in_main = survival
+        commit_check = stub_landing_commit_check(h.git_ops)
 
         result = await h._already_landed_dispatch_gate('42')
 
@@ -587,8 +589,8 @@ class TestAlreadyLandedDispatchGateMarkerPath:
         assert call_args.args[3] == 'dispatch-gate-marker-found'
         cast(AsyncMock, h.git_ops.find_task_citation_commit).assert_not_called()
         cast(MagicMock, h._escalation_queue).submit.assert_not_called()
-        cast(AsyncMock, h.git_ops.commit_effect_present_in_main).assert_not_awaited()
-        cast(AsyncMock, h.git_ops.net_diff_is_empty).assert_awaited_once_with(
+        survival.assert_not_awaited()
+        commit_check.net_diff_is_empty.assert_awaited_once_with(
             f'{marker_sha}^1', marker_sha, probe=ANY,
         )
 
@@ -655,8 +657,9 @@ class TestAlreadyLandedDispatchGateMarkerPath:
             branch_base_sha='e' * 40,
             marker_is_ancestor_of_base=False,
         )
-        h.git_ops.net_diff_is_empty = AsyncMock(return_value=True)
-        h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=True)
+        stub_landing_commit_check(h.git_ops, net_diff_empty=True)
+        survival = AsyncMock(return_value=True)
+        h.git_ops.commit_effect_present_in_main = survival
         file_escalation = MagicMock()
         h._file_unattributed_landing_escalation = file_escalation
 
@@ -666,7 +669,7 @@ class TestAlreadyLandedDispatchGateMarkerPath:
         _task_id, _branch, verdict = file_escalation.call_args.args
         assert verdict.reason is LandingReason.no_op_landing
         assert verdict.method is LandingMethod.merge_marker
-        cast(AsyncMock, h.git_ops.commit_effect_present_in_main).assert_not_awaited()
+        survival.assert_not_awaited()
         landing_producer.assert_not_awaited()
 
     async def test_stale_marker_vetoes_flip(self, mock_orch_config) -> None:
@@ -3051,6 +3054,7 @@ class TestAlreadyLandedGateDeliveredChecksWiring:
         runner.assert_not_awaited()
         guard.assert_awaited_once()
         mark = cast(AsyncMock, h._mark_in_progress_done)
+        mark.assert_awaited_once()
         assert mark.await_args is not None
         assert mark.await_args.args[1] == _MARKER_SHA
 

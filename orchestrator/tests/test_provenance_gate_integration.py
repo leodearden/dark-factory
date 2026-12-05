@@ -249,11 +249,12 @@ class TestAlreadyLandedGateRealGitBoundaries:
             git_repo, task_id, revert_deliverable=True,
         )
         h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
+        mark_done = AsyncMock()
+        h.scheduler.mark_done = mark_done
 
         result, submit = await _drive_gate(h, task_id)
 
         assert result is True
-        mark_done = cast(AsyncMock, h.scheduler.mark_done)
         mark_done.assert_awaited_once()
         assert mark_done.await_args is not None
         assert mark_done.await_args.kwargs['sha'] == marker_sha
@@ -343,6 +344,8 @@ class TestAlreadyLandedGateRealGitBoundaries:
             git_repo, task_id, main_commit_is_twin=True,
         )
         h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
+        mark_done = AsyncMock()
+        h.scheduler.mark_done = mark_done
         tip = await h.git_ops.resolve_branch_sha(branch)
         assert twin not in (tip, await h.git_ops.get_main_sha())
 
@@ -360,7 +363,6 @@ class TestAlreadyLandedGateRealGitBoundaries:
         result, submit = await _drive_gate(h, task_id)
 
         assert result is True
-        mark_done = cast(AsyncMock, h.scheduler.mark_done)
         mark_done.assert_awaited_once()
         call = mark_done.await_args
         assert call is not None
@@ -596,10 +598,11 @@ class TestAlreadyLandedGateSurvivalSemantics:
         await _commit_all(git_repo, 'resurrect the deleted file on main')
 
         h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
+        mark_done = AsyncMock()
+        h.scheduler.mark_done = mark_done
         result, submit = await _drive_gate(h, task_id)
 
         assert result is True
-        mark_done = cast(AsyncMock, h.scheduler.mark_done)
         mark_done.assert_awaited_once()
         assert mark_done.await_args is not None
         assert mark_done.await_args.kwargs['sha'] == marker_sha
@@ -618,6 +621,8 @@ class TestAlreadyLandedGateSurvivalSemantics:
         (git_repo / 'deliverable.py').write_text(_lines('rewritten', 12))
         await _commit_all(git_repo, 'refactor: rewrite the deliverable')
         h = _wire_gate_harness(mock_orch_config, git_repo, task_id=task_id)
+        mark_done = AsyncMock()
+        h.scheduler.mark_done = mark_done
         assert await h.git_ops.commit_effect_present_in_main(marker_sha) is False
         survival_reads = {
             name: AsyncMock(wraps=getattr(h.git_ops, name))
@@ -633,7 +638,7 @@ class TestAlreadyLandedGateSurvivalSemantics:
         result, submit = await _drive_gate(h, task_id)
 
         assert result is True
-        mark_done = cast(AsyncMock, h.scheduler.mark_done)
+        mark_done.assert_awaited_once()
         assert mark_done.await_args is not None
         assert mark_done.await_args.kwargs['sha'] == marker_sha
         submit.assert_not_called()

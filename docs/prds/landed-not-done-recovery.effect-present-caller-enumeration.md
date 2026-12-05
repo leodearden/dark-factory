@@ -357,7 +357,16 @@ squashes is exactly the decay ε retires (B1). Pinned by
 rows above now call `validate_attributed_landing`, which hands the
 caller-attributed commit to `::_patch_id_commit_verdict`: its own change
 against its first parent must be non-empty (an empty marker, the task-1175
-shape, is `no_op_landing`), and it must be in main's history. A marker whose
+shape, is `no_op_landing`), and it must be in main's history. The no-op
+guard does not apply to an empty SINGLE-PARENT commit at these sites: the
+stranded sweep's ground-truth sha can be the tip of a worker-rebased
+fast-forward whose newest commit is an `--allow-empty` rationale commit, and
+reading that tip as `no_op_landing` would revert landed work to pending, the
+false negative §5 calls load-bearing. Containment alone decides such a
+commit, as `commit_effect_present_in_main` did; an empty merge commit is
+still `no_op_landing`. Pinned by
+`orchestrator/tests/test_landing_evidence.py::TestValidateAttributedLanding::test_an_empty_rationale_tip_of_a_rebased_fast_forward_landed`.
+A marker whose
 lines main later rewrote or reverted now reads `landed`: D1's accepted
 revert-blind residual (§5). The delivered-checks differential is gone from
 these sites, because no survival reject is left for it to rescue; at the two
