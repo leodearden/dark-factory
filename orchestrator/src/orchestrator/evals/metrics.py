@@ -384,6 +384,15 @@ class EvalMetrics:
     # off_pin_roles reads it.
     dispatched_models: dict[str, list[DispatchRecord]] | None = None
 
+    # Per workflow role, what its invocations spent, each role priced at its own
+    # model (role_usage). None means not recorded: a cell before task 9968, the
+    # architect path, or a failed collection. See docs/plan-scoring-and-judge.md
+    # "Workflow cells: per-role usage (task 9968)".
+    role_usage: dict[str, RoleUsage] | None = None
+    # The sum of role_usage over the roles whose spend is the candidate's
+    # (candidate_usage); None exactly when role_usage is.
+    candidate_usage: RoleUsage | None = None
+
     # Live shadow eval (plans/live-shadow-eval-prd.md C1/C4): the shadow_cells row
     # is the record's home and this is its pointer. None on every non-shadow cell
     # and on every result persisted before these fields existed.
@@ -878,9 +887,10 @@ def is_proxied_endpoint(env_overrides: dict[str, str] | None) -> bool:
     apart from a native-cloud one, and THREE sites key on it: ``runner
     .build_eval_orch_config`` (which seeds :func:`claude_endpoint_price_table`
     into ``config.prices`` for a proxied candidate, task 2820),
-    ``runner.collect_metrics`` and ``architect_eval.invoke_architect`` (both of
-    which pass it to :func:`resolve_cost_usd` as the do-not-trust-the-CLI-cost
-    flag).
+    ``runner.collect_metrics`` (per role, through
+    :func:`role_cli_cost_untrusted`) and ``architect_eval.invoke_architect``
+    (both of which pass it to :func:`resolve_cost_usd` as the
+    do-not-trust-the-CLI-cost flag).
     Those three MUST agree — a seeded price table beside a "native, trust the
     CLI figure" flag would resolve one candidate's cost two different ways — so
     the predicate gets ONE home rather than three copies a future change to the
