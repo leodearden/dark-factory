@@ -59,6 +59,8 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
+from orchestrator.narrow_gate_class import MergeGateResolution
+from orchestrator.verify import VerifyResult
 
 
 @dataclass
@@ -497,6 +499,31 @@ class TestAGreenAdoptsNothingItCannotProve:
         await _run_green_tip(s, c_slot)
 
         assert not a_verify.done() and not b_verify.done()
+        assert _cancel_causes(s) == []
+
+    @pytest.mark.parametrize('evidence', ['narrow_gate', 'scoped_breadth'])
+    async def test_a_pass_short_of_the_full_whole_tree_gate_adopts_nothing(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, evidence: str,
+    ) -> None:
+        narrow = VerifyScript(result=VerifyResult(
+            passed=True, test_output='', lint_output='', type_output='',
+            summary='comments gate passed', narrow_gate=MergeGateResolution.COMMENTS,
+        ))
+        s = await _scene(
+            git_repo, tmp_path, monkeypatch,
+            scripts={'362': narrow} if evidence == 'narrow_gate' else None,
+        )
+        if evidence == 'scoped_breadth':
+            s.config = s.config.model_copy(update={'merge_verify_breadth': 'scoped'})
+        a = await _merged(s, '361')
+        t = await _merged(s, '362', onto=_commit(a))
+        a_verify = _held_verify(asyncio.Event(), _green(a))
+        s.frontier.append(a, verify_task=a_verify, lease=_local_lease())
+        t_slot = s.frontier.append(t)
+
+        await _run_green_tip(s, t_slot)
+
+        assert not a_verify.done(), "a verdict that does not cover the head's code must not cancel its verify"
         assert _cancel_causes(s) == []
 
     async def test_a_popped_head_that_passed_on_its_own_keeps_its_verdict(

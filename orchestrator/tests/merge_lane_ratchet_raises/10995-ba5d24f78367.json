@@ -1,0 +1,18 @@
+{
+  "task_id": "10995",
+  "reason": "review fix: contained-entry adoption only on whole-tree evidence of the full gate breadth, a guard a narrow-gate or scoped pass cannot bypass (net-additive)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/inflight_verify.py",
+      "baseline": 73,
+      "current": 75
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5747,
+      "current": 5749
+    }
+  ]
+}

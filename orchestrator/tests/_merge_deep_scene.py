@@ -64,6 +64,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthReason, MergeVerifyDispatchFacts
+from orchestrator.verify import VerifyResult
 
 # ── repo fixtures ────────────────────────────────────────────────────────────
 
@@ -611,6 +612,12 @@ class _StubRemoteAllocator:
 # ── dispatch-scene spies ─────────────────────────────────────────────────────
 
 
+#: The whole-tree green a real pass reports through ``on_result``.
+_WHOLE_TREE_PASS = VerifyResult(
+    passed=True, test_output='', lint_output='', type_output='', summary='green',
+)
+
+
 def _spy_post_merge_verify(monkeypatch, outcome=None, *, raises=None) -> list[dict]:
     """Replace ``run_post_merge_verify`` with a recorder returning *outcome*.
 
@@ -627,6 +634,8 @@ def _spy_post_merge_verify(monkeypatch, outcome=None, *, raises=None) -> list[di
         calls.append({'merge_wt': merge_wt, **kwargs})
         if raises is not None:
             raise raises
+        if outcome is None and kwargs.get('on_result') is not None:
+            kwargs['on_result'](_WHOLE_TREE_PASS)
         return outcome
 
     monkeypatch.setattr(

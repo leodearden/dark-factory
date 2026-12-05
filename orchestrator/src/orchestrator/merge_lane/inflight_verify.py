@@ -68,6 +68,7 @@ from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
 from orchestrator.teardown import complete_despite_cancellation
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cancel import elide_middle
+from orchestrator.verify_plan import merge_breadth_is_full
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -460,6 +461,15 @@ class InflightVerifyRun:
             request_id=self._req.request_id, merge_sha=self._merge_commit, host=self._lease.name,
         )
         return Vouch(verdict, self._typecheck_coverage(), deep)
+
+    async def _adopt_contained_entries(self, vouch: Vouch) -> None:
+        """Hand the entries ahead that this tree contains to *vouch*, but only on
+        whole-tree evidence of the full gate breadth: a narrow gate classifies
+        this request's own delta, and a scoped gate covers its own modules, so
+        neither verdict vouches for code the entries ahead added."""
+        if self._final_result is None or not merge_breadth_is_full(self._req.config):
+            return
+        await self._lane.custody.adopt_contained_entries(self._slot, vouch)
 
     def _typecheck_coverage(self) -> TypecheckCoverage | None:
         """The type gate the final result passed, on the commit this run verified."""
@@ -924,7 +934,7 @@ class InflightVerifyRun:
                 req.task_id, self._merge_commit[:8], chain_depth,
             )
             vouch = self._vouch(deep=True)
-            await lane.custody.adopt_contained_entries(self._slot, vouch)
+            await self._adopt_contained_entries(vouch)
             return InflightVerifyResult(
                 outcome=None, merge_wt=self._item.merge_wt, spec_warm=False,
                 tip_vouch=vouch.verdict, typecheck_coverage=vouch.coverage,
@@ -950,7 +960,7 @@ class InflightVerifyRun:
         if out is None:
             logger.info(f'Task {task_id}: verify end (merge={merge}, passed=True)')
             vouch = self._vouch(deep=False)
-            await self._lane.custody.adopt_contained_entries(self._slot, vouch)
+            await self._adopt_contained_entries(vouch)
             return InflightVerifyResult(
                 outcome=None, merge_wt=self._merge_wt,
                 warm_results=self._warm_shadow_results(), spec_warm=self._spec_warm,
