@@ -30,6 +30,10 @@ from fused_memory.services.episode_identity import (
     IdentityCounts,
     IdentityLockNotHeld,
     ReconcileStats,
+    is_dependency_fact,
+    is_priority_override_reserve_now_fact,
+    is_priority_override_scalar_fact,
+    is_priority_override_ttl_fact,
 )
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.canonical_labels import Referent
@@ -468,27 +472,12 @@ def reconciler(graphiti):
 
 
 class TestDedupEpisodeEdges:
-    """Unit tests for EpisodeIdentityReconciler._dedup_episode_edges.
-
-    step-1: 3 edges sharing same (source_node_uuid, target_node_uuid, fact)
-            → 2 duplicates removed via bulk_remove_edges, returns count=2
-
-    step-3: all edges distinct → returns 0, bulk_remove_edges NOT called
-
-    step-5: None result / empty edges list → returns 0, no backend calls
-
-    step-6: normalization (case + whitespace) → 'Auth depends on Redis' and
-            '  auth  depends  on  redis  ' treated as duplicates
-
-    step-7: same fact but different source/target pairs → NOT duplicates
-    """
+    """The edge-dedup pass keeps one edge per (source, target, case- and whitespace-normalized fact)."""
 
     @pytest.mark.asyncio
     async def test_three_duplicate_edges_removes_two(self, graphiti, reconciler):
-        """step-1: 3 edges with same (source, target, fact) → 2 removed."""
-        from unittest.mock import AsyncMock
+        """3 edges with same (source, target, fact) → 2 removed."""
 
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
 
         graphiti.bulk_remove_edges = AsyncMock(return_value=2)
 
@@ -525,10 +514,8 @@ class TestDedupEpisodeEdges:
 
     @pytest.mark.asyncio
     async def test_no_duplicates_returns_zero_no_backend_call(self, graphiti, reconciler):
-        """step-3: all edges distinct → 0 removed, bulk_remove_edges NOT called."""
-        from unittest.mock import AsyncMock
+        """all edges distinct → 0 removed, bulk_remove_edges NOT called."""
 
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
 
         graphiti.bulk_remove_edges = AsyncMock(return_value=0)
 
@@ -562,8 +549,7 @@ class TestDedupEpisodeEdges:
 
     @pytest.mark.asyncio
     async def test_none_result_returns_zero(self, graphiti, reconciler):
-        """step-5a: None result → 0, no backend calls."""
-        from unittest.mock import AsyncMock
+        """None result → 0, no backend calls."""
 
         graphiti.bulk_remove_edges = AsyncMock(return_value=0)
 
@@ -574,10 +560,8 @@ class TestDedupEpisodeEdges:
 
     @pytest.mark.asyncio
     async def test_empty_edges_list_returns_zero(self, graphiti, reconciler):
-        """step-5b: result with empty edges list → 0, no backend calls."""
-        from unittest.mock import AsyncMock
+        """result with empty edges list → 0, no backend calls."""
 
-        from _fm_helpers import MockAddEpisodeResult
 
         graphiti.bulk_remove_edges = AsyncMock(return_value=0)
 
@@ -591,10 +575,8 @@ class TestDedupEpisodeEdges:
 
     @pytest.mark.asyncio
     async def test_normalization_treats_case_whitespace_variants_as_duplicate(self, graphiti, reconciler):
-        """step-6: case + whitespace normalization catches near-duplicate facts."""
-        from unittest.mock import AsyncMock
+        """case + whitespace normalization catches near-duplicate facts."""
 
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
 
         graphiti.bulk_remove_edges = AsyncMock(return_value=1)
 
@@ -624,10 +606,8 @@ class TestDedupEpisodeEdges:
 
     @pytest.mark.asyncio
     async def test_same_fact_different_node_pairs_not_duplicates(self, graphiti, reconciler):
-        """step-7: same fact text but different source/target pairs → distinct edges."""
-        from unittest.mock import AsyncMock
+        """same fact text but different source/target pairs → distinct edges."""
 
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
 
         graphiti.bulk_remove_edges = AsyncMock(return_value=0)
 
@@ -661,26 +641,12 @@ class TestDedupEpisodeEdges:
 
 
 class TestDedupEpisodeNodes:
-    """Unit tests for EpisodeIdentityReconciler._dedup_episode_nodes — the post-write
-    node-identity sweep that routes each distinct touched entity name
-    through α's (task 2198) write-time-identity chokepoint
-    ``_resolve_or_create_entity``, instead of driving
-    find_duplicate_entity_nodes/merge_entities directly (task 2202 / W6-β,
-    step-1/2).
+    """The node-dedup pass routes each distinct touched entity name through ``_resolve_or_create_entity``.
 
-    core behavior — awaits _resolve_or_create_entity once per distinct
-    touched name, de-dupes repeated names to a single call, no-ops on
-    None/empty result, skips nodes with empty/missing name, counts only
-    names that resolved to a non-None uuid.
-
-    best-effort resilience — a _resolve_or_create_entity failure for one
-    name does not propagate and does not stop subsequent names from being
-    processed.
-
-    B2 — a stateful fake demonstrates cross-episode convergence: two
-    episodes that each mint a node named 'Foo' collapse to one survivor
-    once _dedup_episode_nodes runs for each, and a further sweep on the
-    already-converged state is idempotent.
+    It resolves each distinct name once, skips nodes with no name, counts only
+    names that resolved to a uuid, and carries on past a name whose resolve
+    fails. Two episodes that each mint a node of the same name converge on one
+    survivor, and a further sweep over the converged state changes nothing.
     """
 
     @pytest.mark.asyncio
@@ -688,7 +654,6 @@ class TestDedupEpisodeNodes:
         """Repeated node names collapse to ONE _resolve_or_create_entity
         call per distinct name; each call resolving to a non-None uuid
         counts, so the total equals the number of distinct names."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         graphiti._resolve_or_create_entity = AsyncMock(
             side_effect=['uuid-a', 'uuid-b'],
@@ -723,7 +688,6 @@ class TestDedupEpisodeNodes:
     @pytest.mark.asyncio
     async def test_empty_nodes_returns_zero(self, graphiti, reconciler):
         """Empty result.nodes -> 0, no backend calls."""
-        from _fm_helpers import MockAddEpisodeResult
 
         graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
 
@@ -736,7 +700,6 @@ class TestDedupEpisodeNodes:
     @pytest.mark.asyncio
     async def test_skips_nodes_with_empty_or_missing_name(self, graphiti, reconciler):
         """Nodes with falsy or entirely absent 'name' are excluded from lookup."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
 
@@ -754,7 +717,6 @@ class TestDedupEpisodeNodes:
     async def test_none_resolve_result_not_counted(self, graphiti, reconciler):
         """A name that resolves to None (0 exact-name matches — a
         documented no-op per α's contract) is not counted as resolved."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
 
@@ -774,7 +736,6 @@ class TestDedupEpisodeNodes:
     ):
         """A _resolve_or_create_entity failure for one name is swallowed;
         the next name is still attempted; only successful resolves count."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         async def fake_resolve(name, *, group_id):
             if name == 'ServiceA':
@@ -803,7 +764,6 @@ class TestDedupEpisodeNodes:
         """B2: two episodes that each mint a node named 'Foo' converge to a
         single survivor once _dedup_episode_nodes runs for each; a further
         sweep on the already-converged state changes nothing (idempotent)."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         # Tiny in-memory name -> [uuid, ...] store simulating α's exact-name
         # collapse: resolving always returns uuids[0] (the survivor) and,
@@ -889,26 +849,15 @@ def _install_family_probe(graphiti, rows_by_substring):
 
 
 class TestNormalizeTaskNodeNames:
-    """Unit tests for EpisodeIdentityReconciler._normalize_task_node_names — the post-write
-    hook that collapses every spelling of one task's node onto the canonical
-    'Task N' form (task 2110; rewritten family-keyed by task 5264).
+    """The task-name pass collapses every spelling of a touched task's node onto 'Task N'.
 
-    The pass is keyed on the FAMILY the episode touched, not on the spelling
-    that happened to arrive. Arrival-keying had two structural blind spots: an
-    already-canonical arrival returned before a single backend call, so an
-    episode touching a fragmented task could not heal it at all; and even on
-    the bad-name path only two exact names were ever probed, so a third
-    spelling in the same family was never looked at and a 3-way split collapsed
-    to 2 at best. One group-scoped substring probe on the task's verbatim
-    digits replaces both.
-
-    Survivor policy is now ONE rule: the family's first member under the
-    backend's survivor-first ordering survives, every other member is merged
-    into it, and it is renamed onto the canonical name last. The old "a
-    canonically-named node wins regardless of provenance" special case is gone
-    — it existed to avoid recreating the exact-name duplicate
-    _dedup_episode_nodes resolves, and what rules that duplicate out now is the
-    merge-before-rename ORDER rather than family-keying on its own.
+    The pass is keyed on the FAMILY the episode touched, found by one
+    group-scoped substring probe on the task's digits, so an already-canonical
+    arrival still heals a fragmented family and every spelling in it is seen.
+    The family's first member in the backend's survivor-first order survives,
+    every other member is merged into it, and it is renamed onto the canonical
+    name last; merging first is what keeps the rename from recreating an
+    exact-name duplicate.
     """
 
     @pytest.mark.asyncio
@@ -925,7 +874,6 @@ class TestNormalizeTaskNodeNames:
         the same one rename and the same two merges, collapsing the family to a
         single canonical node.
         """
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         _install_family_probe(graphiti, {'605': _FAMILY_605})
 
@@ -962,7 +910,6 @@ class TestNormalizeTaskNodeNames:
         Both calls are recorded on one parent mock because each mock knows only
         its own await list; the interleaving is exactly what is under test.
         """
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         _install_family_probe(graphiti, {'605': _FAMILY_605})
         recorder = MagicMock()
@@ -986,7 +933,6 @@ class TestNormalizeTaskNodeNames:
         already carries that name: the graph would then hold an exact-name pair
         with no later pass in this chain to resolve it.
         """
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         _install_family_probe(graphiti, {'605': _FAMILY_605})
         graphiti.merge_entities = AsyncMock(
@@ -1010,7 +956,6 @@ class TestNormalizeTaskNodeNames:
         unable to heal that task. Probing on the canonical spelling is not
         incidental extra cost; it is the fix.
         """
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         _install_family_probe(graphiti, {'605': _FAMILY_605})
 
@@ -1028,7 +973,6 @@ class TestNormalizeTaskNodeNames:
         """A family already down to one canonically-named node is the common
         case, and it must stay cheap: the probe still runs (that is the only
         way to know the family is whole), and nothing is written."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         _install_family_probe(graphiti, {'700': [
             {'uuid': 'u-solo', 'name': 'Task 700', 'created_at': 10,
@@ -1050,7 +994,6 @@ class TestNormalizeTaskNodeNames:
         """The other half of the skip condition: a one-member family is left
         alone only when its single member is ALREADY canonically named. A lone
         'task 800' is a real repair — nothing to merge, but a name to fix."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         _install_family_probe(graphiti, {'800': [
             {'uuid': 'u-solo', 'name': 'task 800', 'created_at': 10,
@@ -1070,7 +1013,6 @@ class TestNormalizeTaskNodeNames:
     async def test_a_non_task_name_is_never_probed(self, graphiti, reconciler):
         """'Alice' names no family, so it costs nothing — the pass must not
         turn every entity an episode touches into a backend query."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         _install_family_probe(graphiti, {})
 
@@ -1090,7 +1032,6 @@ class TestNormalizeTaskNodeNames:
         merging it would have this hook commit the cross-project
         misattribution utils/cross_project_refs.py exists to DETECT — the
         normalization hook causing the very bug the split hook repairs."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         foreign = {'uuid': 'u-foreign', 'name': 'reify:605', 'created_at': 20,
              'edge_count': 7, 'mentions_count': 0, 'provenance_rank': 7}
@@ -1118,7 +1059,6 @@ class TestNormalizeTaskNodeNames:
         picked its survivor from the raw rows it would rename the WRONG node.
         Family grouping is what keeps survivor selection scoped to the family.
         """
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         _install_family_probe(graphiti, {'605': [
             {'uuid': 'u-6051', 'name': 'Task 6051', 'created_at': 5,
@@ -1147,7 +1087,6 @@ class TestNormalizeTaskNodeNames:
         """De-duplication is on the family's Referent, not on the raw spelling,
         so probe count is proportional to tasks touched rather than to
         spellings extraction produced."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         _install_family_probe(graphiti, {'605': _FAMILY_605})
 
@@ -1176,8 +1115,6 @@ class TestNormalizeTaskNodeNames:
 
     @pytest.mark.asyncio
     async def test_empty_nodes_returns_zero_without_probing(self, graphiti, reconciler):
-        from _fm_helpers import MockAddEpisodeResult
-
         _install_family_probe(graphiti, {'605': _FAMILY_605})
 
         result = MockAddEpisodeResult(nodes=[])
@@ -1199,7 +1136,6 @@ class TestNormalizeTaskNodeNames:
         are counted. What it is left in is the benign half-repaired state the
         ordering buys: one collapsed node still spelled 'task 605', with no
         second node holding the canonical name."""
-        from _fm_helpers import MockAddEpisodeResult, MockNode
 
         _install_family_probe(graphiti, {
             '605': _FAMILY_605,
@@ -1255,7 +1191,6 @@ class TestRestoreSupersededDependencyEdges:
     @pytest.mark.asyncio
     async def test_restores_only_invalidated_dependency_edges(self, graphiti, reconciler):
         """Only edges that are (a) invalidated AND (b) dependency facts are restored."""
-        from datetime import UTC, datetime
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
         edge_a = self._make_mock_edge(
@@ -1316,9 +1251,7 @@ class TestRestoreFalselySupersededSiblingEdges:
     async def test_restores_invalidated_edges_on_different_node_pairs(self, graphiti, reconciler):
         """Repro: a new valid edge on (E1,E2) plus two invalidated sibling
         edges on DIFFERENT node-pairs (E1,X) and (E2,Y) are both restored."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1355,9 +1288,7 @@ class TestRestoreFalselySupersededSiblingEdges:
         """An invalidated edge whose node-pair IS restated by a surviving valid
         edge is left untouched — it may be a legitimate contradiction the LLM
         correctly resolved, and is left to the LLM's judgment."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1384,7 +1315,6 @@ class TestRestoreFalselySupersededSiblingEdges:
     async def test_valid_edges_never_passed_to_update_edge(self, graphiti, reconciler):
         """Edges that are already valid (invalid_at is None) are never
         candidates for restoration, regardless of their node-pair."""
-        from _fm_helpers import MockEdge
 
         valid_1 = MockEdge(
             fact='valid fact 1', uuid='v1',
@@ -1426,9 +1356,7 @@ class TestRestoreFalselySupersededSiblingEdges:
     @pytest.mark.asyncio
     async def test_honors_entity_edges_fallback_when_edges_empty(self, graphiti, reconciler):
         """result.entity_edges is used when result.edges is absent/empty."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1464,9 +1392,7 @@ class TestRestoreFalselySupersededSiblingEdges:
         node-pair). This hook must not also restore it — even when its
         node-pair is unrestated — or the two hooks would double-call
         update_edge for the same edge."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1492,7 +1418,7 @@ class TestRestoreFalselySupersededSiblingEdges:
 class TestInvalidateStaleSupersededTtlEdges:
     """_invalidate_stale_superseded_ttl_edges is the mirror-image
     (under-invalidation direction) counterpart of
-    _restore_falsely_superseded_sibling_edges (task 2111). When the current
+    _restore_falsely_superseded_sibling_edges. When the current
     episode writes a fresh, valid priority-override/TTL fact for an entity,
     any OTHER currently-valid priority-override/TTL edge on that entity is a
     stale, same-subject single-valued-scalar contradiction that Graphiti's
@@ -1510,9 +1436,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         stale 10800 edge was never touched by this episode, so it is only
         discoverable via a live get_valid_edges_for_node query on the
         touched node."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1562,9 +1486,7 @@ class TestInvalidateStaleSupersededTtlEdges:
     async def test_invalidates_multiple_stale_ttl_edges(self, graphiti, reconciler):
         """Two pre-existing stale TTL edges (mirroring incident edges
         b00b805f/70ec54b4) are BOTH invalidated."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1609,9 +1531,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         """A non-TTL override edge (e.g. boost_tier) on the same node is a
         distinct, legitimately-coexisting predicate — it must never be
         invalidated alongside the TTL fact."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1650,7 +1570,6 @@ class TestInvalidateStaleSupersededTtlEdges:
         """When this episode did not write a fresh priority-override/TTL
         fact, the hook must not query the graph at all — a cheap, surgical
         no-op that never scans unrelated writes."""
-        from _fm_helpers import MockEdge
 
         unrelated = MockEdge(
             fact='Task 2265 reached status done', uuid='status-1',
@@ -1699,9 +1618,7 @@ class TestInvalidateStaleSupersededTtlEdges:
     @pytest.mark.asyncio
     async def test_honors_entity_edges_fallback_when_edges_empty(self, graphiti, reconciler):
         """result.entity_edges is used when result.edges is absent/empty."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockAddEpisodeResult, MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1744,9 +1661,7 @@ class TestInvalidateStaleSupersededTtlEdges:
     async def test_idempotent_when_only_fresh_edge_survives(self, graphiti, reconciler):
         """A re-run after invalidation finds only the single fresh valid
         edge on the touched node, and no-ops."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1784,9 +1699,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         target of a TTL fact is a generic shared value/concept node ('TTL')
         and an undirected query on it would leak into other subjects' edges
         (see test_does_not_invalidate_other_subject_ttl_edge)."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1844,9 +1757,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         This test FAILS against the prior both-endpoints implementation (which
         queried 'TTL' and invalidated the other subject's edge) and PASSES
         against the subject-scoped fix."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1910,9 +1821,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         """A stale edge spanning TWO distinct subject nodes that this episode
         both wrote fresh facts for is returned by each subject's undirected
         query, but invalidated only ONCE via the processed-uuid dedup."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -1969,9 +1878,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         (valid from t1) and A's stale edge (valid until t2) are
         simultaneously live — reopening the same-subject overlap this hook
         exists to close."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         t1 = datetime(2026, 1, 1, tzinfo=UTC)
         t2 = datetime(2026, 6, 1, tzinfo=UTC)
@@ -2032,9 +1939,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         """A transient update_edge failure for one stale edge must not stop
         processing of the next stale edge, and must not raise — the episode
         write has already committed."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -2084,9 +1989,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         fresh reserve_now=false write leaves a pre-existing stale
         reserve_now=true edge on the SAME subject un-invalidated by
         Graphiti's upstream resolver; the guard must invalidate it."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -2132,9 +2035,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         node with the fresh edge. Because the hook queries only the
         subject/source node (Task3001), the other subject's edge (reachable
         only via the shared target node) is never seen."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -2194,9 +2095,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         """A non-reserve_now override edge (e.g. boost_tier) on the same
         subject is a distinct, legitimately-coexisting predicate — it must
         never be invalidated alongside a fresh reserve_now fact."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -2238,9 +2137,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         legitimately-coexisting single-valued scalars; a reserve_now write
         does not contradict a TTL value. The union scalar matcher would have
         collapsed them and wrongly invalidated the valid TTL edge."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -2283,9 +2180,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         """Symmetric CROSS-PREDICATE GUARD (esc-2351-1): a fresh TTL write on a
         subject that ALSO has a still-valid reserve_now edge must NOT
         invalidate that reserve_now edge."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -2329,9 +2224,7 @@ class TestInvalidateStaleSupersededTtlEdges:
         fact for the same subject, each fresh scalar supersedes only its own
         stale same-predicate edge — the stale TTL and stale reserve_now edges
         are BOTH invalidated, but neither fresh edge reaches across predicates."""
-        from datetime import UTC, datetime
 
-        from _fm_helpers import MockEdge
 
         ts = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -2385,31 +2278,24 @@ class TestIsDependencyFact:
     """Module-level is_dependency_fact helper matches 'depends on' regardless of case/spacing."""
 
     def test_canonical_dependency_fact(self):
-        from fused_memory.services.episode_identity import is_dependency_fact
         assert is_dependency_fact('Task 562 depends on Task 557') is True
 
     def test_depends_on_case_insensitive(self):
-        from fused_memory.services.episode_identity import is_dependency_fact
         assert is_dependency_fact('X  Depends On  Y') is True
 
     def test_lowercase_depends_on(self):
-        from fused_memory.services.episode_identity import is_dependency_fact
         assert is_dependency_fact('module a depends on module b') is True
 
     def test_non_dependency_status_fact(self):
-        from fused_memory.services.episode_identity import is_dependency_fact
         assert is_dependency_fact('Task 562 reached status done') is False
 
     def test_non_dependency_owns_fact(self):
-        from fused_memory.services.episode_identity import is_dependency_fact
         assert is_dependency_fact('Task 562 owns module X') is False
 
     def test_empty_string(self):
-        from fused_memory.services.episode_identity import is_dependency_fact
         assert is_dependency_fact('') is False
 
     def test_none_value(self):
-        from fused_memory.services.episode_identity import is_dependency_fact
         assert is_dependency_fact(None) is False
 
 
@@ -2423,13 +2309,11 @@ class TestIsPriorityOverrideTtlFact:
     """
 
     def test_canonical_priority_override_ttl_fact(self):
-        from fused_memory.services.episode_identity import is_priority_override_ttl_fact
         assert is_priority_override_ttl_fact(
             'Task 2265 has priority override TTL of 10800 seconds'
         ) is True
 
     def test_hyphenated_priority_override_ttl_fact(self):
-        from fused_memory.services.episode_identity import is_priority_override_ttl_fact
         assert is_priority_override_ttl_fact(
             "Task 2265's priority-override TTL was updated to 86400 seconds"
         ) is True
@@ -2439,13 +2323,11 @@ class TestIsPriorityOverrideTtlFact:
         double space) between 'priority' and 'override' — the separator
         must not require exactly one hyphen or one ASCII space, else the
         stale edge would silently survive undetected."""
-        from fused_memory.services.episode_identity import is_priority_override_ttl_fact
         assert is_priority_override_ttl_fact(
             'Task 2265 has priority  override TTL of 10800 seconds'
         ) is True
 
     def test_case_insensitive(self):
-        from fused_memory.services.episode_identity import is_priority_override_ttl_fact
         assert is_priority_override_ttl_fact(
             'TASK 2265 PRIORITY OVERRIDE ttl OF 10800 SECONDS'
         ) is True
@@ -2453,29 +2335,23 @@ class TestIsPriorityOverrideTtlFact:
     def test_priority_override_without_ttl_is_false(self):
         """A boost_tier/pinned override sub-attribute (no TTL token) is a
         distinct, legitimately-coexisting predicate — must not collapse."""
-        from fused_memory.services.episode_identity import is_priority_override_ttl_fact
         assert is_priority_override_ttl_fact(
             'Task 2265 priority override boost_tier set to high'
         ) is False
 
     def test_bare_ttl_without_priority_override_is_false(self):
-        from fused_memory.services.episode_identity import is_priority_override_ttl_fact
         assert is_priority_override_ttl_fact('idempotency TTL is 600 seconds') is False
 
     def test_dependency_fact_is_false(self):
-        from fused_memory.services.episode_identity import is_priority_override_ttl_fact
         assert is_priority_override_ttl_fact('Task 562 depends on Task 557') is False
 
     def test_unrelated_fact_is_false(self):
-        from fused_memory.services.episode_identity import is_priority_override_ttl_fact
         assert is_priority_override_ttl_fact('Task 562 reached status done') is False
 
     def test_empty_string(self):
-        from fused_memory.services.episode_identity import is_priority_override_ttl_fact
         assert is_priority_override_ttl_fact('') is False
 
     def test_none_value(self):
-        from fused_memory.services.episode_identity import is_priority_override_ttl_fact
         assert is_priority_override_ttl_fact(None) is False
 
 
@@ -2486,33 +2362,21 @@ class TestIsPriorityOverrideReserveNowFact:
     reserve_now boolean scalar."""
 
     def test_canonical_priority_override_reserve_now_fact(self):
-        from fused_memory.services.episode_identity import (
-            is_priority_override_reserve_now_fact,
-        )
         assert is_priority_override_reserve_now_fact(
             'Task 3001 has priority override reserve_now enabled'
         ) is True
 
     def test_hyphenated_priority_override_reserve_now_fact(self):
-        from fused_memory.services.episode_identity import (
-            is_priority_override_reserve_now_fact,
-        )
         assert is_priority_override_reserve_now_fact(
             "Task 3001's priority-override reserve-now was set to true"
         ) is True
 
     def test_spaced_reserve_now_fact(self):
-        from fused_memory.services.episode_identity import (
-            is_priority_override_reserve_now_fact,
-        )
         assert is_priority_override_reserve_now_fact(
             'Task 3001 priority override reserve now set to false'
         ) is True
 
     def test_case_insensitive(self):
-        from fused_memory.services.episode_identity import (
-            is_priority_override_reserve_now_fact,
-        )
         assert is_priority_override_reserve_now_fact(
             'TASK 3001 PRIORITY OVERRIDE RESERVE_NOW SET TO TRUE'
         ) is True
@@ -2520,72 +2384,49 @@ class TestIsPriorityOverrideReserveNowFact:
     def test_priority_override_without_reserve_now_is_false(self):
         """A TTL/boost_tier override sub-attribute (no reserve_now token) is
         a distinct, legitimately-coexisting predicate — must not collapse."""
-        from fused_memory.services.episode_identity import (
-            is_priority_override_reserve_now_fact,
-        )
         assert is_priority_override_reserve_now_fact(
             'Task 3001 priority override boost_tier set to high'
         ) is False
 
     def test_bare_reserve_now_without_priority_override_is_false(self):
-        from fused_memory.services.episode_identity import (
-            is_priority_override_reserve_now_fact,
-        )
         assert is_priority_override_reserve_now_fact(
             'reserve_now is set to true'
         ) is False
 
     def test_dependency_fact_is_false(self):
-        from fused_memory.services.episode_identity import (
-            is_priority_override_reserve_now_fact,
-        )
         assert is_priority_override_reserve_now_fact('Task 562 depends on Task 557') is False
 
     def test_unrelated_fact_is_false(self):
-        from fused_memory.services.episode_identity import (
-            is_priority_override_reserve_now_fact,
-        )
         assert is_priority_override_reserve_now_fact('Task 562 reached status done') is False
 
     def test_empty_string(self):
-        from fused_memory.services.episode_identity import (
-            is_priority_override_reserve_now_fact,
-        )
         assert is_priority_override_reserve_now_fact('') is False
 
     def test_none_value(self):
-        from fused_memory.services.episode_identity import (
-            is_priority_override_reserve_now_fact,
-        )
         assert is_priority_override_reserve_now_fact(None) is False
 
 
 class TestIsPriorityOverrideScalarFact:
     """Module-level is_priority_override_scalar_fact combinator: True when
-    either the TTL or reserve_now sibling matcher matches (task 2351)."""
+    either the TTL or reserve_now sibling matcher matches."""
 
     def test_ttl_fact_matches(self):
-        from fused_memory.services.episode_identity import is_priority_override_scalar_fact
         assert is_priority_override_scalar_fact(
             'Task 2265 has priority override TTL of 10800 seconds'
         ) is True
 
     def test_reserve_now_fact_matches(self):
-        from fused_memory.services.episode_identity import is_priority_override_scalar_fact
         assert is_priority_override_scalar_fact(
             'Task 3001 has priority override reserve_now enabled'
         ) is True
 
     def test_other_override_sub_attribute_is_false(self):
-        from fused_memory.services.episode_identity import is_priority_override_scalar_fact
         assert is_priority_override_scalar_fact(
             'Task 3001 priority override boost_tier set to high'
         ) is False
 
     def test_unrelated_fact_is_false(self):
-        from fused_memory.services.episode_identity import is_priority_override_scalar_fact
         assert is_priority_override_scalar_fact('Task 562 reached status done') is False
 
     def test_none_value(self):
-        from fused_memory.services.episode_identity import is_priority_override_scalar_fact
         assert is_priority_override_scalar_fact(None) is False
