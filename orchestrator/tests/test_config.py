@@ -746,8 +746,9 @@ class TestModuleConfigDiscovery:
         [
             ('', ()),
             (yaml.dump({'models': {'architect': 'sonnet'}, 'tset_command': 'pytest'}), ('models', 'tset_command')),
+            ('on: push\nfoo: bar\n', ('foo',)),
         ],
-        ids=['empty', 'only-unrecognised-keys'],
+        ids=['empty', 'only-unrecognised-keys', 'mixed-type-keys'],
     )
     def test_discover_warns_when_module_yaml_sets_no_overridable_field(
         self,
