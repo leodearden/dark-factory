@@ -2950,8 +2950,8 @@ class TestRemoteCancelClearsTheHolderRendezvous:
     Clearing it then makes ``GitOps._merge_verify_lease_active`` fail-OPEN
     (``read_lock_holder_pgid`` -> ``None`` -> "not held"): the typed
     ``MergeVerifyLeaseHeld`` diagnosis ``reset_persistent_merge_worktree``
-    raises is lost, and — per the adoption teardown's LEASE
-    CLEANLINESS paragraph — DF-3071's admission guard reads ``_merge-verify``
+    raises is lost, and — as ``cli.py::cancel_verify``'s identity-gate
+    comment states — DF-3071's admission guard reads ``_merge-verify``
     as IDLE while a verify is live, so the fleet REDEPLOYS over it instead of
     deferring.  That is strictly worse than the wedged-lane risk the clear was
     added to remove.

@@ -584,7 +584,7 @@ class TestEBPassedTipTornDownBehindAGateDispatchedHeadReleasesItsLinks:
     is not what releases it.
     """
 
-    async def test_a_gate_dispatched_rebased_p_tears_down_the_passed_tip(
+    async def test_a_gate_dispatched_rebased_head_tears_down_the_passed_tip(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         scene = _scene(tmp_path, monkeypatch, merge_deep=_deep())
