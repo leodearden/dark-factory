@@ -9,18 +9,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
-from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware.host_half_successor_escalation import (
     ANCHOR_TASK_ID,
     file_host_half_successor_failure,
 )
-
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 _AUDIT_SCRIPT = 'fused-memory/scripts/audit_found_on_main_host_half.py'
 
@@ -31,7 +27,7 @@ def _pending(root: str) -> list[Escalation]:
 
 def test_a_failure_files_one_blocking_level_1_record_in_the_projects_queue(tmp_path: Path) -> None:
     root = str(tmp_path)
-    host_paths = ('scripts/x@.service', 'scripts/install-x-timer.sh')
+    host_paths = ('scripts/x@.timer', 'scripts/install-x-timer.sh')
 
     filed = file_host_half_successor_failure(
         root, parent_id='42', tag=None, host_paths=host_paths, reason='RuntimeError: table locked',

@@ -176,17 +176,22 @@ async def file_host_half_successor(
             )
     except asyncio.CancelledError:
         _failed(parent_id, 'cancelled')
-        await _escalate(project_root, tag, parent_id, host_paths, 'cancelled')
+        await _escalate(
+            project_root=project_root, tag=tag, parent_id=parent_id, host_paths=host_paths, reason='cancelled',
+        )
         raise
     except Exception as exc:
         outcome = _failed(parent_id, f'{type(exc).__name__}: {exc}', exc_info=True)
     if outcome.kind is HostHalfOutcomeKind.FAILED:
-        await _escalate(project_root, tag, parent_id, host_paths, str(outcome.detail))
+        await _escalate(
+            project_root=project_root, tag=tag, parent_id=parent_id, host_paths=host_paths,
+            reason=str(outcome.detail),
+        )
     return outcome
 
 
 async def _escalate(
-    project_root: str, tag: str | None, parent_id: str, host_paths: Sequence[str], reason: str,
+    *, project_root: str, tag: str | None, parent_id: str, host_paths: Sequence[str], reason: str,
 ) -> None:
     await asyncio.to_thread(
         file_host_half_successor_failure,
