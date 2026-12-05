@@ -1510,6 +1510,13 @@ leaves a pointer `plans/review-all-s26-memory-service-write-path-and-graph-clien
 - What repair does not automate (ε): a stale sentence carried by a VALID edge. `refresh_entity_summary`
   regenerates a summary from the edges that remain, so it cannot remove it; `set_entity_summary` stays the
   manual escape hatch (task 2057).
+- Repair-storm streak (ε): `REFERENT_REPAIR_STREAK_THRESHOLD` is ten consecutive episodes that moved an
+  endpoint, against a measured ~0.22% of live task-mentioning edges carrying a conflated endpoint at random:
+  lower pages on an ordinary burst of writes about one task family, higher buys nothing because a producer
+  regression does not self-heal (task 3672, `plans/memory-referent-fidelity-prd.md` open question 1). Only a
+  pass that checked an endpoint and moved none resets the streak, the asymmetry of
+  `orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine._record_runner_recovered`:
+  most episodes check nothing, and resetting on them would make ten unreachable.
 - Verification resolved decisions 7 and 8 (ζ): two nodes minted microseconds apart for the same label are
   a mint race, not two referents — the later one is the duplicate; a degraded target lookup defers the
   repair rather than minting off it (task 5191).

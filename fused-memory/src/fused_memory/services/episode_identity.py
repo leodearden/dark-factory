@@ -162,137 +162,63 @@ class ReconcileStats:
         return len(self.dependency_direction_findings)
 
 
-#: THE closed vocabulary of repair dispositions (task 3672, PRD leaf eta).
-#: The single normative site for the "what happened to this finding" field on
-#: every repair record — an outcome must be REGISTERED here, never spelled as a
-#: bare string at a call site, or the operator surface and leaf iota's rate key
-#: off vocabularies that drift.
-#:
-#: The four are genuinely different answers to the operator's question, and the
-#: split is load-bearing:
-#:
-#: * ``'repaired'``    — the ensure -> reassign sequence ran. ``moved=False``
-#:   inside this outcome is ``reassign_edge``'s own corroborate-before-acting
-#:   no-op (the edge was ALREADY correct), which is why the streak counts
-#:   ``moved=True`` records rather than this outcome alone.
-#: * ``'unrepairable'``— the edge was LEFT ALONE, and that was the right
-#:   answer. THREE refusals share this outcome, because they share what the
-#:   operator needs to know — nothing was written and nothing is broken:
-#:   (i) zeta could not determine a correct target and eta REFUSED TO GUESS;
-#:   (ii) zeta determined one from the whole-set fallback and eta found it
-#:   IMPLAUSIBLE (:func:`_implausible_target_reason`); (iii) the target name
-#:   resolves to a DUPLICATE-NAME group, which the repair path is not
-#:   licensed to collapse (``AmbiguousEntityError``). ``reason`` is the field
-#:   that distinguishes them, which is why the vocabulary is NOT widened to
-#:   three members every consumer would then have to re-unify. All three are
-#:   working as designed.
-#: * ``'degenerate'``  — both ends of one edge would land on one node; the edge
-#:   was skipped WHOLE. Also a refusal, which is why it shares
-#:   ``flagged_unrepairable`` with the row above.
-#: * ``'failed'``      — we tried and the backend did not cooperate. An
-#:   INFRASTRUCTURE signal, deliberately not folded into the refusal bucket:
-#:   conflating them would let a FalkorDB outage read as a scanner regression
-#:   in leaf iota's rate, and would feed a false repair-storm streak. It also
-#:   covers a repair DEFERRED because zeta's lookup of the target was degraded
-#:   (:attr:`ReferentFinding.uuid_lookup_degraded`): nothing was written, since
-#:   "could not look" is neither "absent" (mint) nor "present" (resolve), and
-#:   the backend not answering is the same infrastructure signal.
 class RepairOutcome(StrEnum):
+    """What the repair pass did about one finding."""
+
+    #: ensure_entity_node then reassign_edge ran. ``moved=False`` here is
+    #: reassign_edge's no-op on an edge that was already correct.
     REPAIRED = 'repaired'
+    #: Left alone on purpose, nothing written. ``reason`` says which refusal:
+    #: no determinable target, an implausible whole-set-fallback target, or a
+    #: target name shared by several nodes (``AmbiguousEntityError``).
     UNREPAIRABLE = 'unrepairable'
+    #: Both ends of one edge would land on one node, so the edge was skipped whole.
     DEGENERATE = 'degenerate'
+    #: Nothing written because the backend did not cooperate: a write raised,
+    #: or the target lookup was degraded so existence was unknown. An
+    #: infrastructure signal, kept apart from the refusals.
     FAILED = 'failed'
 
 
-#: CONSECUTIVE episodes whose repair pass moved at least one edge endpoint
-#: before the INV-4 storm alarm fires (task 3672, PRD leaf eta).
-#:
-#: TEN, which is this leaf's resolution of PRD OPEN QUESTION 1, taking the
-#: PRD's own suggested value. Chosen against the measured base rate: ~0.22% of
-#: live task-mentioning edges carry a conflated endpoint, arriving at random.
-#: Ten consecutive episodes each needing a repair is not that distribution by
-#: any reading, so the threshold trades a vanishing false-positive rate for a
-#: detection delay of at most ten writes — the right side of that trade for an
-#: alarm whose subject is a REGRESSION IN THE PRODUCER, which by definition
-#: persists until someone fixes it.
-#:
-#: A LOWER value would page on ordinary clustering (a burst of writes about one
-#: task family legitimately repairs several times running); a HIGHER one buys
-#: nothing, because the condition does not self-heal.
+#: Consecutive repairing episodes, per group, before the storm alarm fires.
+#: Why ten: plans/review-all-s26-memory-service-write-path-and-graph-client-prd.md
+#: §Rationale rehomed.
 REFERENT_REPAIR_STREAK_THRESHOLD: int = 10
 
 
 @dataclass(frozen=True, kw_only=True)
 class ReferentRepair:
-    """What eta DID about one :class:`ReferentFinding` — the audit record.
+    """What the repair pass did about one :class:`ReferentFinding`, refusals included.
 
-    The eta half of INV-2 structured-facts-at-failure. zeta's finding says
-    "this edge end is wrong and here is what it should point at"; this record
-    says what was then done about it, including the two dispositions where the
-    right answer was to do NOTHING. A dropped finding and a repaired one are
-    indistinguishable to a downstream rate; an ``'unrepairable'`` record is the
-    evidence a human uses to decide the case by hand.
-
-    FROZEN, and its collection field is a TUPLE, for exactly the reason
-    :class:`ReferentFinding` is: this is evidence for DESTRUCTIVE edge surgery,
-    and ``frozen=True`` blocks attribute rebinding only — a list field would
-    leave ``record.summaries_refreshed.append(...)`` open, letting a consumer
-    quietly widen the claim about what this pass actually refreshed. The
-    emptied-node stamp is applied with :func:`dataclasses.replace`, never
-    mutation, for the same reason.
-
-    Keyword-only because twelve fields, seven of them strings, is exactly the
-    shape where a positional argument silently lands in the wrong slot.
+    Frozen with a tuple collection, so a consumer cannot rewrite the evidence;
+    the emptied-node stamp is applied with :func:`dataclasses.replace`.
     """
 
-    #: The edge this record is about.
     edge_uuid: str
-    #: Which end: ``'source'`` or ``'target'``. With :attr:`edge_uuid` this is
-    #: the identity of the finding this record answers.
+    #: ``'source'`` or ``'target'``; with :attr:`edge_uuid`, the finding answered.
     which_end: str
-    #: What happened. A bare string is coerced, and an unregistered one refused.
+    #: A bare string is coerced, and an unregistered one refused.
     outcome: RepairOutcome
-    #: The node the edge end was attached to when the finding was recorded.
+    #: The node the end hung off, as ``reassign_edge`` re-read it when it ran.
     old_endpoint_uuid: str
-    #: Which zeta check produced the finding, carried through unchanged so a
-    #: reader never has to join this record back to a ``ReferentStats`` to
-    #: learn why the repair happened.
+    #: The verification check that produced the finding.
     check: str
-    #: The node the end now points at. ``''`` when nothing was targeted (every
-    #: outcome other than ``'repaired'``).
+    #: The node the end now points at; ``''`` unless repaired.
     new_endpoint_uuid: str = ''
-    #: The canonical ``node_name`` of the referent that target denotes. ``''``
-    #: when none — a finding zeta left unresolvable names no intended referent.
+    #: The target's canonical ``node_name``; ``''`` when no target was determined.
     intended_referent: str = ''
-    #: Whether ``ensure_entity_node`` MINTED the target rather than resolving
-    #: an existing node.
+    #: Whether ``ensure_entity_node`` minted the target rather than resolving it.
     minted: bool = False
-    #: Whether ``reassign_edge`` actually moved the endpoint. ``False`` on its
-    #: corroborated no-op arm — the edge was already correct.
+    #: Whether ``reassign_edge`` actually moved the endpoint.
     moved: bool = False
-    #: Node uuids whose summary is known to reflect the post-repair edge set:
-    #: the union of what ``reassign_edge`` reported refreshing itself and what
-    #: eta's backstop then re-refreshed. Says what is true of the GRAPH, not
-    #: what this method happened to call.
+    #: Nodes whose summary reflects the repaired edge set: what
+    #: ``reassign_edge`` refreshed plus what the backstop refreshed after it.
     summaries_refreshed: tuple[str, ...] = ()
-    #: The uuid of an emptied node this pass deleted, when the narrow
-    #: three-condition cleanup fired. ``''`` when nothing was deleted.
+    #: The emptied node the cleanup deleted, else ``''``.
     deleted_emptied_node: str = ''
-    #: Why, for the outcomes that did not repair — and on ``'unrepairable'``
-    #: also WHICH of that outcome's three refusals fired
-    #: (:class:`RepairOutcome`). Its AUTHOR therefore differs per
-    #: arm, under one rule: whoever actually holds the fact says it.
-    #:
-    #: * NEVER-GUESS — carried VERBATIM from ``ReferentFinding.reason``. The
-    #:   operator must see zeta's own explanation, not an eta paraphrase.
-    #: * IMPLAUSIBLE TARGET — :func:`_implausible_target_reason`'s sentence.
-    #:   zeta recorded this finding as RESOLVABLE, so its ``reason`` is empty
-    #:   and there is nothing to carry: the refusal is eta's, so is the wording.
-    #: * DUPLICATE-NAME REFUSAL — composed from ``AmbiguousEntityError``'s
-    #:   STRUCTURED fields, a fact neither pass held until the write attempt.
-    #:
-    #: On the ``'failed'`` arm it carries the exception text, or, for a repair
-    #: deferred on a degraded target lookup, eta's sentence saying so.
+    #: Why nothing was repaired: the finding's own reason (no target), the
+    #: implausibility sentence, the duplicate-name refusal, the exception text,
+    #: or the degraded-lookup deferral.
     reason: str = ''
 
     def __post_init__(self) -> None:
@@ -307,12 +233,7 @@ class ReferentRepair:
         object.__setattr__(self, 'outcome', outcome)
 
     def to_dict(self) -> dict[str, Any]:
-        """A plain, JSON-safe dict keyed exactly by this record's field names.
-
-        The payload the operator warning and the storm escalation's detail
-        carry. :attr:`summaries_refreshed` renders as a LIST because a tuple is
-        not JSON, and the escalation detail is serialized.
-        """
+        """A JSON-safe dict keyed by field name; the tuple renders as a list."""
         return {
             'edge_uuid': self.edge_uuid,
             'which_end': self.which_end,
@@ -331,44 +252,20 @@ class ReferentRepair:
 
 @dataclass
 class ReferentRepairStats:
-    """What one ``_repair_episode_referents`` run did, and what it declined to do.
-
-    The in-process half of eta's INV-2 record: returned on
-    ``ReconcileStats.repair_stats`` and carried verbatim into the repair-storm
-    escalation's detail, so the alarm ships the EVIDENCE rather than a count.
-
-    Every summary count is a ``@property`` comprehension over :attr:`repairs`
-    rather than a field, precisely so it CANNOT drift from the list it
-    summarizes — the same property-not-field discipline
-    :class:`ReferentStats` follows. A stored count is a second site that must
-    be incremented in lockstep with every append.
-    """
+    """One repair pass's records; every count is derived from them, never stored."""
 
     repairs: list[ReferentRepair] = field(default_factory=list)
 
     @property
     def repaired(self) -> int:
-        """Endpoints this pass actually MOVED.
-
-        ``moved=True`` specifically, not merely ``outcome == 'repaired'``: a
-        ``moved=False`` result is ``reassign_edge``'s corroborate-before-acting
-        no-op, meaning the edge was already correct. Counting it would make the
-        INV-4 storm streak fire on a graph that needed no repairs at all.
-        """
+        """Endpoints actually moved (``moved=True``), so an already-correct edge is not counted."""
         return sum(
             1 for r in self.repairs if r.outcome == RepairOutcome.REPAIRED and r.moved
         )
 
     @property
     def flagged_unrepairable(self) -> int:
-        """Findings RECORDED AND LEFT ALONE — the NEVER GUESS disposition.
-
-        Deliberately folds ``'unrepairable'`` and ``'degenerate'`` into ONE
-        bucket: the task's NEVER GUESS rule assigns both the same disposition
-        (recorded, not acted on), so the operator reads one number for "we
-        refused to act". ``'failed'`` is excluded on purpose — see
-        :class:`RepairOutcome`.
-        """
+        """Records left alone on purpose: unrepairable plus degenerate, never failed."""
         return sum(
             1 for r in self.repairs
             if r.outcome in (RepairOutcome.UNREPAIRABLE, RepairOutcome.DEGENERATE)
@@ -376,32 +273,22 @@ class ReferentRepairStats:
 
     @property
     def degenerate_edges(self) -> int:
-        """EDGES skipped whole, not records — a degenerate edge yields one
-        record per end, and the operator's question is how many edges."""
+        """Edges skipped whole; a degenerate edge has one record per end."""
         return len({r.edge_uuid for r in self.repairs if r.outcome == RepairOutcome.DEGENERATE})
 
     @property
     def failed(self) -> int:
-        """Findings whose repair the backend thwarted; nothing was written.
-
-        Both populations — attempted and raised, or deferred on a degraded
-        target lookup — are defined by the ``'failed'`` bullet of
-        :class:`RepairOutcome`.
-        """
+        """Records the backend thwarted; nothing was written for them."""
         return sum(1 for r in self.repairs if r.outcome == RepairOutcome.FAILED)
 
     @property
     def nodes_minted(self) -> int:
-        """Repair targets ``ensure_entity_node`` had to create."""
+        """Repair targets ``ensure_entity_node`` created."""
         return sum(1 for r in self.repairs if r.minted)
 
     @property
     def nodes_deleted(self) -> int:
-        """DISTINCT emptied nodes the cleanup phase deleted.
-
-        Distinct, because two repairs moving endpoints off the same node stamp
-        that one deletion onto both records.
-        """
+        """Distinct emptied nodes deleted; one deletion may be stamped on several records."""
         return len({
             r.deleted_emptied_node for r in self.repairs if r.deleted_emptied_node
         })
@@ -455,11 +342,22 @@ class EpisodeWriteResult:
 
 @dataclass(frozen=True)
 class IdentityCounts:
-    """A read-only snapshot of the reconciler's process-lifetime counters."""
+    """A read-only snapshot of the reconciler's counters.
 
+    The first three are monotonic process-lifetime totals a reader samples and
+    differences; every bucket exists from construction.
+    """
+
+    #: Graphiti write ATTEMPTS per referent source, counted before add_episode,
+    #: so a retried or dead-lettered item counts once per attempt and the
+    #: counter stays live through a backend outage. Read it as a rate.
     referent_sources: Mapping[str, int]
+    #: Verification findings per check, which partition the findings, and per
+    #: finding axis, counted alongside the check, so the buckets do not sum.
     findings: Mapping[str, int]
+    #: Repair totals: repaired, flagged_unrepairable, failed, nodes_minted, nodes_deleted.
     repairs: Mapping[str, int]
+    #: The live per-group consecutive-repair streak, a gauge rather than a total.
     repair_streaks: Mapping[str, int]
 
 
@@ -1778,106 +1676,29 @@ class EpisodeIdentityReconciler:
     async def _repair_episode_referents(
         self, stats: ReferentStats, *, group_id: str, episode_uuid: str = ''
     ) -> ReferentRepairStats:
-        """REPAIR the edge endpoints leaf zeta found on the wrong node.
+        """Repair the edge ends verification found on the wrong node; return one record per finding.
 
-        The write-time repair sub-pass (task 3672, PRD leaf eta). zeta
-        (``_verify_episode_referents``) detects and records; this pass is the
-        only WRITER, and it acts on nothing but zeta's structured findings — it
-        re-derives no verdict of its own. Per resolvable finding:
+        Findings are grouped by edge. An edge whose findings would put both
+        ends on one node is skipped whole; every other edge goes through
+        :meth:`_repair_edge_findings`, which lists the guards that leave a
+        finding alone. Then the nodes the repairs emptied are cleaned up, the
+        group's streak is recorded, and the storm alarm fires at the threshold.
 
-        1. ``ensure_entity_node(intended.node_name)`` — resolve-or-mint the
-           node the edge should hang off.
-        2. ``reassign_edge(edge_uuid, <that uuid>, which_end=...)`` — move the
-           one endpoint, losslessly and atomically.
-        3. ``refresh_entity_summary`` as a BACKSTOP over step 2's own internal
-           refresh (see the loop body).
+        The uuid handed to ``reassign_edge`` is always ``ensure_entity_node``'s
+        return, never the finding's ``new_endpoint_uuid``: it re-reads under
+        the lock, mints an absent target and, with ``merge_duplicates=False``,
+        refuses a target name several nodes share. ``reassign_edge`` re-reads
+        both endpoints and no-ops on an already-correct edge, so a record's old
+        endpoint is the one it reports.
 
-        It runs inside ``_reconcile_episode_identity``, under
-        ``_execute_graphiti_write``'s ``identity_lock`` hold.
-
-        ``ensure_entity_node`` IS CALLED for every resolvable finding THAT
-        SURVIVES THE REPAIR PATH'S PRE-WRITE GUARDS (see
-        :meth:`_repair_edge_findings`), and its >=2-match arm REFUSES rather
-        than collapses — it is called with ``merge_duplicates=False``. Within
-        that, the call is unconditional: no branch of this pass skips it for a
-        finding it is willing to repair, and ITS RETURN — never
-        ``finding.new_endpoint_uuid`` — is the uuid handed to ``reassign_edge``.
-        Three reasons, all of which still hold:
-
-        * It is IDEMPOTENT: once the node exists, every later call takes the
-          resolve path and mints nothing. A branch on ``new_endpoint_uuid is
-          None`` would buy no round-trips worth having and would create a
-          SECOND site that can disagree about what the edge should point at.
-        * zeta returns ``None`` for BOTH "absent" and "duplicate-name group"
-          (``_intended_endpoint_uuid``: ``len(rows) != 1`` yields ``None``, so
-          zeta never pre-empts the identity decision), and this pass does not
-          re-derive the distinction zeta explicitly declined to make: it hands
-          the name to ``ensure_entity_node`` and lets the backend, reading under
-          the lock, mint the absent one and REFUSE the duplicate-name group.
-        * It re-reads from the graph under the lock, so the target is
-          corroborated at WRITE time rather than taken from a lookup made a few
-          statements earlier. zeta's ``new_endpoint_uuid`` is demoted to what
-          its own docstring already calls it: an audit convenience.
-
-        THE PRE-WRITE GUARDS — which findings are recorded and left alone
-        rather than repaired, in what order, and under which outcome — are
-        listed once, in :meth:`_repair_edge_findings`, where they are
-        evaluated.
-
-        WHY A DUPLICATE-NAME GROUP IS REFUSED HERE AND COLLAPSED ELSEWHERE.
-        The >=2-match ``merge_entities`` collapse remains licensed on exactly
-        one path, the episode-write dedup of the PRD's seam S1 (see
-        ``plans/fm-memory-identity-prd.md``, whose S1 scope amendment names this
-        task) — and that path reaches ``_resolve_or_create_entity`` DIRECTLY,
-        never ``ensure_entity_node``. A repair is not that path: collapsing two
-        same-named nodes is irreversible, and doing it as a SIDE EFFECT of
-        moving an edge is precisely what Ratified Decision 1 forbids. Hence
-        ``merge_duplicates=False`` at this call site.
-
-        INV-3 CORROBORATE-BEFORE-ACTING is preserved by DELEGATION, not by a
-        second check here. ``reassign_edge`` re-reads BOTH endpoints from
-        topology (a directed MATCH) and returns ``moved=False`` without issuing
-        any write when the end already points at the target — so its report
-        outranks zeta's in-memory snapshot, and the record's
-        ``old_endpoint_uuid`` is read back from it rather than copied from the
-        finding. This pass must therefore never pre-read or second-guess an
-        endpoint itself: a second read would be a second answer that can
-        disagree with the one the write actually used.
-
-        WHY THE PASS NEEDS THE EPISODE'S IDENTITY. The emptied-node cleanup's
-        guard claims to distinguish "the node was MINTED by this very episode
-        out of the mis-resolved reference alone" from "the project GENUINELY
-        OWNS the task". Until it was given ``episode_uuid`` it had no datum
-        capable of making that distinction — it inferred mintedness from
-        valid-edge emptiness, which is a different and much weaker proposition
-        (see :meth:`_cleanup_emptied_nodes`, condition 4). The identifier is
-        threaded straight down to that guard and used nowhere else.
-
-        ``episode_uuid`` is KEYWORD-ONLY and DEFAULTED so the parameter is
-        purely additive: existing direct callers are unaffected, and anything
-        that forgets to pass it degrades to the STRICT, more-conservative
-        predicate rather than a looser one. ``''`` does not mean "no exclusion
-        is needed"; it means "we could not establish which episode this is, so
-        exclude nothing and refuse more deletions" — the fail-closed direction,
-        consistent with :attr:`ReferentFinding.resolvable` defaulting to
-        ``False``. See :meth:`EpisodeWriteResult.from_graphiti` for how run() extracts it.
-
-        Args:
-            stats: zeta's ``ReferentStats`` for this episode, consumed verbatim.
-            group_id: The project graph, which is also the project_id.
-            episode_uuid: UUID of the episode whose write is in flight, used
-                ONLY by the emptied-node cleanup's fourth condition. ``''``
-                (the default) is the fail-closed value.
-
-        Returns:
-            A ``ReferentRepairStats`` carrying one record per finding —
-            including the ones deliberately left alone.
+        *episode_uuid* is used only by the cleanup's foreign-relationship
+        check; ``''`` excludes nothing, which is the fail-closed value.
         """
         repair_stats = ReferentRepairStats()
 
         # Grouped by edge FIRST, so the degenerate predicate is evaluated once
         # per edge BEFORE any backend call for that edge. dict preserves
-        # insertion order, so findings are still processed in zeta's order.
+        # insertion order, so findings are still processed in verification's order.
         findings_by_edge: dict[str, list[ReferentFinding]] = {}
         for finding in stats.findings:
             findings_by_edge.setdefault(finding.edge_uuid, []).append(finding)
@@ -1947,63 +1768,25 @@ class EpisodeIdentityReconciler:
         *,
         group_id: str,
     ) -> int | None:
-        """Fold one completed repair pass into the INV-4 escape hatch.
+        """Add one pass to the repair totals and update the group's streak.
 
-        Two independent things, deliberately kept apart:
+        The totals always accumulate. The streak counts consecutive episodes
+        that moved an endpoint, by one per episode however many moved:
 
-        THE PROCESS-LIFETIME TOTALS accumulate unconditionally — monotonic
-        counters leaf iota samples and differences.
+        * at least one endpoint moved: the streak grows by one;
+        * nothing moved but a repair failed: unchanged, and no key is created,
+          since a backend fault is evidence neither of a storm nor of health;
+        * nothing moved and verification checked an endpoint: the run ends,
+          the positive health signal;
+        * nothing moved and nothing was checked: unchanged, no key created.
 
-        THE PER-GROUP STREAK counts CONSECUTIVE EPISODES that needed a repair,
-        and its update rule is a four-way branch, evaluated in this order:
+        Only a pass that looked and found nothing ends a run, so the common
+        episode that checks nothing cannot keep the alarm from ever reaching
+        the threshold.
 
-        * ``repaired >= 1`` -> ``+1``, by exactly one however many endpoints
-          moved. The streak's unit is the EPISODE; the per-episode repair count
-          rides separately in :attr:`ReferentRepairStats.repaired` and is
-          carried into the escalation's evidence. Making the increment
-          proportional would let a single wide episode breach the threshold on
-          its own, which is precisely the "one bad write" case this alarm is
-          not for.
-        * zero repairs and at least one ``'failed'`` record -> UNCHANGED, and
-          the key is not created. An infrastructure fault (a write the backend
-          refused, or a repair deferred on a degraded target lookup) is no
-          evidence either way: resetting on it would let a FalkorDB blip
-          mid-storm disarm the alarm, and incrementing on it would let an
-          outage page as a scanner regression.
-        * zero repairs but ``endpoints_checked > 0`` -> ends the run. THE
-          POSITIVE HEALTH SIGNAL: we looked at this episode's edge endpoints and
-          none needed moving.
-        * zero repairs and ``endpoints_checked == 0`` -> UNCHANGED, and the key
-          is not even created.
-
-        THE ASYMMETRY IS THE POINT, and it is copied from
-        ``MergeWorker._record_runner_recovered``, which pops a host's
-        unavailability entry only on a SUCCESSFUL probe — never on the mere
-        absence of a failure. Here the analogue of "no failure observed" is an
-        episode that declared no referents, produced no edges, or yielded no
-        findings: the pass ran, looked at nothing, and returned. That is no
-        evidence of health, and clearing the streak on it would make the alarm
-        structurally UNREACHABLE — the measured base rate is ~0.22% of live
-        task-mentioning edges, so the overwhelming majority of episodes check
-        nothing, and any one of them interleaved between two repairs would zero
-        a streak that can then never reach ten.
-
-        Only ``repaired`` (``outcome == 'repaired' and moved``) counts toward
-        the streak. A ``moved=False`` result is ``reassign_edge``'s
-        corroborate-before-acting no-op — the edge was ALREADY correct — and
-        ``'unrepairable'``/``'degenerate'``/``'failed'`` are a refusal, a
-        refusal, and an infrastructure fault respectively. None of the four is
-        evidence that the resolver is producing wrong endpoints, and counting
-        any of them would let a FalkorDB outage page as a scanner regression.
-
-        Returns:
-            The group's streak AFTER the increment, when this pass incremented
-            it — i.e. the reading the storm gate thresholds. ``None`` on the
-            other three arms. Returning the value rather than having the caller
-            re-read the streak is what keeps the gate from firing on a pass that
-            merely LEFT a breached streak in place: an episode that checked
-            nothing performs no repair, so it must not re-page an alarm it
-            produced no evidence for.
+        Returns the streak after an increment, else ``None``. The gate
+        thresholds this value rather than re-reading the streak, so a pass that
+        merely leaves a breached streak in place never re-pages.
         """
         self._referent_repair_counts['repaired'] += repair_stats.repaired
         self._referent_repair_counts['flagged_unrepairable'] += (
@@ -2028,68 +1811,16 @@ class EpisodeIdentityReconciler:
         group_id: str,
         streak: int,
     ) -> None:
-        """Fire the INV-4 repair-storm alarm for *group_id*.
+        """File the repair-storm alarm for *group_id*; never raises a generic exception.
 
-        THE PREDICATE IS ``streak >= threshold``, NOT ``==``, and the caller
-        spells it inline. Every subsequent breach re-enters here; collapsing a
-        sustained storm to ONE operator entry is the ESCALATOR's job, via its
-        pending-anchor dedupe fold. That is the same division of labour
-        ``merge_liveness`` uses — ``_record_runner_unavailable`` returns
-        ``streak >= threshold`` on every episode and the filing side folds — and
-        it is the robust arrangement: a counter that fired only on the exact
-        boundary would go permanently silent if one breach were ever missed
-        (a filing failure, a restart, a config change to the threshold), and
-        nothing downstream would notice the alarm had been disarmed.
-
-        ``orchestrator.critical_gate.critical_filing_gate`` is the canonical
-        spelling of this predicate and is deliberately NOT imported: fused-memory
-        depends on ``dark-factory-shared`` only, and the sole orchestrator
-        imports anywhere under ``fused_memory/`` are lazy, optional and confined
-        to ``reconciliation/sandbox_guard.py``. Taking a hard dependency on the
-        orchestrator package to reuse a one-line comparison would invert that
-        layering for no gain. INV-5's no-lockstep-duplication concern does not
-        bite here either, because ``>=`` is not a VOCABULARY — there is nothing
-        two sites must agree byte-for-byte about, unlike
-        :class:`RepairOutcome` above, which is exactly why that one
-        does live at a single normative site.
-
-        ``asyncio.to_thread`` IS LOAD-BEARING — do not re-inline the escalation
-        hop. ``EscalationQueue`` construction, its queue-directory scan and its
-        fsync-flushed write are blocking filesystem I/O; called directly from
-        this coroutine they would run ON the event loop and stall every other
-        concurrent memory write for their duration. That warning and its
-        precedent are already recorded on ``_check_memory_metadata`` in this
-        file ("ASYNC ON PURPOSE — do not re-inline the escalation hop"), and the
-        ported module (``middleware/candidate_key_escalation``) carries its
-        never-raise contract over but not its synchronous-caller assumption.
-        It is AWAITED rather than fire-and-forgotten so the call can never
-        outlive the write or be dropped by task GC.
-
-        The per-group IDENTITY LOCK IS STILL HELD across that hop, which is
-        accepted rather than overlooked. It is tolerable because this path runs
-        only at ``streak >= 10`` — an already-anomalous condition, not the
-        steady state — and because it folds to a single ``get_by_task`` read
-        the moment one escalation is open, so a sustained storm does not
-        repeatedly pay for a full filing.
-
-        PROJECT ROOT resolution is ``self._known_projects[group_id]`` and has NO
-        FALLBACK. graphiti's ``group_id`` IS the ``project_id`` (models/scope.py),
-        so that map is the correct and only answer. Falling back to
-        ``config.taskmaster.project_root`` is explicitly forbidden by the mem0
-        storm escalator's docstring and for the reason it gives: that field
-        defaults to ``'.'``, so the fallback files into the SERVER'S CWD, where
-        no operator is watching, and reports success doing it — a silent
-        misfile is strictly worse than a logged refusal, because it also
-        destroys the evidence that the alarm ever fired.
-
-        NEVER RAISES a generic exception. The repairs this is complaining about
-        have already committed to the graph, and this runs inside the reconcile
-        chain of an episode whose write is already durable — failing that chain
-        because the COMPLAINT about it failed would turn a heads-up into an
-        outage. Belt to the escalator's own never-raise braces, matching the
-        guard discipline every best-effort hop in this file uses;
-        ``CancelledError`` / ``KeyboardInterrupt`` / ``SystemExit`` still
-        propagate.
+        It runs on every breach (``streak >= threshold``); folding a sustained
+        storm into one operator entry is the escalator's dedupe. The project
+        root is the group's entry in the known projects with no fallback: a
+        missing root is logged as a refusal rather than filed into the server's
+        working directory. The filing is blocking filesystem I/O, so it runs
+        through ``asyncio.to_thread`` and is awaited, with the identity lock
+        still held. A filing failure is logged and swallowed, since the
+        repairs it reports have already committed; cancellation propagates.
         """
         project_root = self._known_projects.get(group_id)
         if not project_root:
@@ -2136,104 +1867,37 @@ class EpisodeIdentityReconciler:
         group_id: str,
         episode_uuid: str = '',
     ) -> None:
-        """Delete the nodes THIS PASS emptied — under four conditions, all required.
+        """Delete the nodes this pass emptied, when all four conditions hold.
 
-        Runs AFTER every reassignment for the episode, because a node is only
-        empty once every edge that was going to leave it has left.
+        It runs after every reassignment of the episode, and checks in this
+        order, cheapest first:
 
-        THE TWO SITUATIONS THE NODE CAN BE IN, and why the guard is this narrow:
+        1. A record moved an endpoint off the node (``repaired`` with
+           ``moved=True``). The node that gained the edge is never a candidate.
+        2. The name the finding reported parses as a canonical task label
+           (``parse_node_name``, which is anchored, so 'Task 42 orchestrator'
+           survives). A node with no known name is skipped.
+        3. ``get_valid_edges_for_node`` returns nothing.
+        4. ``count_foreign_relationships`` returns 0: nothing but this
+           episode's own MENTIONS is attached, invalidated RELATES_TO history
+           included.
 
-        * The project GENUINELY OWNS the task. The node keeps its pre-existing
-          edges after the repair, so the emptiness check fails and it is never
-          touched. Deleting a real task entity to fix an attribution error
-          would be a far more damaging bug than the one being fixed.
-        * The node was MINTED by this very episode out of the mis-resolved
-          reference alone. The repair leaves it edgeless and semantically
-          wrong, and it would otherwise persist as a phantom entity that future
-          writes keep re-colliding with — leaving the fix only half-working
-          and, per the PRD's "coupling" section, keeping the duplicate-name key
-          that disables ``dedup_helpers``' deterministic exact-match protection.
+        Condition 3 sees only valid RELATES_TO, while the delete is a DETACH
+        DELETE, so a project-owned 'Task N' whose edges the stale-TTL pass just
+        invalidated would otherwise lose its history. ``delete_entity(force=False)``
+        re-runs condition 3's query, which only guards the race where the node
+        gains a valid edge before the delete. Both imprecisions of condition 4
+        (a self-loop counts twice; ``episode_uuid=''`` excludes nothing) only
+        ever refuse a delete; if it refuses unexpectedly, investigate the node
+        rather than relaxing the check.
 
-        THE FOUR CONDITIONS, in the order they are evaluated — the two free
-        local checks first, then the cheap typed query, then the new untyped
-        degree query, so the ~99.8% clean path pays nothing extra inside the
-        identity lock:
-
-        1. This pass moved at least one endpoint OFF the node — an
-           ``outcome='repaired'`` record with ``moved=True``. A ``moved=False``
-           no-op emptied nothing, so it is not even a candidate and neither
-           query is issued for it. The node that GAINED the edge is never a
-           candidate either; deleting the repair target would undo the repair.
-        2. Its name parses as a canonical task label —
-           :func:`~fused_memory.utils.canonical_labels.parse_node_name`, the
-           single normative label vocabulary (PRD leaf beta), reused here
-           rather than respelled as a regex at the delete site. That function
-           is ANCHORED by design, so a node merely MENTIONING a task
-           ('Task 42 orchestrator') returns ``None`` and survives. This is the
-           guard where a drifting pattern would delete a real entity, which is
-           exactly the duplication INV-5 exists to prevent.
-        3. ``get_valid_edges_for_node`` returns empty.
-        4. :meth:`GraphitiBackend.count_foreign_relationships` returns 0 — the
-           node has NO relationship of ANY type or validity other than THIS
-           episode's own ``MENTIONS`` link.
-
-        WHY CONDITION 4 EXISTS, AND WHAT CONDITION 3 ALONE COULD NOT
-        DISTINGUISH. Conditions 1-3 do not test the proposition this guard's
-        stated intent claims, and the gap is a confirmed data-loss defect, not
-        a theoretical one:
-
-        * ``get_valid_edges_for_node`` is ``MATCH (n:Entity {uuid:$uuid})
-          -[e:RELATES_TO]-() WHERE e.invalid_at IS NULL``. It sees ONLY
-          currently-valid ``RELATES_TO``, and is blind both to INVALIDATED
-          ``RELATES_TO`` history and to ``MENTIONS`` from Episodic nodes.
-        * ``delete_entity_node`` issues a bare ``MATCH (n:Entity {uuid:$uuid})
-          DETACH DELETE n``, destroying EVERY relationship — all of the above
-          included.
-        * ``parse_node_name`` cannot help, because a genuine ``Task N`` node
-          passes it BY CONSTRUCTION: it is exactly a canonical task label.
-
-        The exposure is reachable inside ONE critical section.
-        :meth:`_invalidate_stale_superseded_ttl_edges` is sub-pass FOUR of the
-        same ``_reconcile_episode_identity`` chain and exists precisely to
-        invalidate same-subject superseded edges; this cleanup is sub-pass
-        EIGHT. So a real, project-owned ``Task N`` node whose facts were
-        TTL-invalidated at pass 4 reads as "empty" at pass 8 the moment this
-        pass moves its one remaining valid edge away — and would be
-        irreversibly deleted with its full temporal history.
-
-        WHAT ``force=False`` DOES AND DOES NOT SUPPLY. The delete goes through
-        :meth:`GraphitiBackend.delete_entity` with ``force=False``, never the
-        lower-level ``delete_entity_node``, and that argument still guards a
-        genuine RACE on VALID edges — a node that gains a live edge between our
-        read and the delete — turning the lost race into an
-        ``ActiveEdgesError`` refusal. That is worth keeping.
-
-        It is NOT, however, "a second, INDEPENDENT check" of the emptiness this
-        cleanup is predicated on, as this docstring previously claimed:
-        ``delete_entity`` re-checks by calling ``get_valid_edges_for_node`` —
-        the SAME query — so it is blind to exactly what condition 4 exists to
-        see. A same-query recheck cannot see what the first query missed.
-        Condition 4 is the only thing standing between this cleanup and
-        destroying a real entity's temporal history.
-
-        ``delete_entity_node`` issues a bare DETACH DELETE with no edge guard
-        and no neighbour refresh, so using it would mean re-implementing both.
-
-        CONDITION 4 IS THE CONSERVATIVE DIRECTION BY CONSTRUCTION. Its two
-        imprecisions both only ever REFUSE a delete: an undirected self-loop
-        double-counts, and an unresolved ``episode_uuid`` of ``''`` drops the
-        exclusion entirely (see :meth:`EpisodeWriteResult.from_graphiti`). If it ever fires
-        more often than expected, the correct response is to INVESTIGATE THE
-        NODE — something is attached to it that nobody expected — never to
-        relax the predicate.
-
-        The stamp back onto the matching records uses
-        :func:`dataclasses.replace`, never mutation — the record is frozen
-        because it is evidence for destructive edge surgery.
+        A deletion is stamped onto the matching records with
+        :func:`dataclasses.replace`. A candidate whose check or delete raises
+        is logged and skipped; cancellation propagates.
         """
         candidates: list[str] = []
         for record in repair_stats.repairs:
-            if record.outcome != 'repaired' or not record.moved:
+            if record.outcome != RepairOutcome.REPAIRED or not record.moved:
                 continue
             uuid = record.old_endpoint_uuid
             if uuid in candidates:
@@ -2322,53 +1986,14 @@ class EpisodeIdentityReconciler:
 
     @staticmethod
     def _is_degenerate_edge(findings: list[ReferentFinding]) -> bool:
-        """Would repairing this edge's findings fold it into a self-loop?
+        """Would repairing this edge's findings leave both ends on one node?
 
-        ONE predicate, evaluated once per edge BEFORE any backend call for that
-        edge — deliberately NOT an ``except ValueError`` around
-        ``reassign_edge``. That primitive does refuse a move whose new endpoint
-        equals the endpoint left in place, but by the time it raises, the FIRST
-        end has already committed: the half-attributed edge the rule exists to
-        prevent has already happened, and the exception arrives too late to be
-        a guard. Deciding before any write is the only formulation that can
-        "skip the edge whole".
-
-        Two shapes, both reachable, both producing the identical outcome:
-
-        LITERAL — two findings share an ``old_endpoint_uuid``. Both ends
-        already sit on the node being repaired away from, i.e. a self-loop on
-        the wrong node. Not hypothetical:
-        :meth:`GraphitiBackend.get_valid_edges_for_node`'s own docstring
-        documents that an A->A ``RELATES_TO`` edge exists in this graph and
-        double-matches its undirected query.
-
-        PROJECTED — two RESOLVABLE findings share an ``intended_referent``. The
-        two moves would converge both ends onto one node. Equally reachable
-        through zeta's rules: ``_candidate_targets`` subtracts ``endpoint`` and
-        ``other_endpoint``, neither of which removes a THIRD referent that both
-        ends would legitimately move onto. This is the SAME predicate evaluated
-        on post-repair endpoints, which is why it lives here as one extra
-        comparison rather than as a second guard that could drift.
-
-        Comparing the intended ``node_name`` rather than a resolved uuid is
-        equivalent and available BEFORE the mint: ``ensure_entity_node`` keys
-        on the NAME, so two findings converge on one node exactly when their
-        referents render the same ``node_name``.
-
-        THE COMPARISON IS ON THE RENDERED NAME, NOT ON THE ``Referent``.
-        Those are not the same test. :attr:`Referent.node_name` returns
-        ``f'{project_id}:{number}'` whenever ``project_id`` is non-empty,
-        IGNORING ``kind`` entirely — so two ``Referent``s differing only in
-        ``kind`` render the SAME node name while comparing unequal as frozen
-        dataclasses. Comparing the objects would therefore miss a convergence
-        the mint will then actually perform. It happens to be unobservable
-        today only because ``canonical_labels.KIND_LABELS`` has exactly one
-        entry, and this is a pre-write safety gate for destructive edge
-        surgery — the post-hoc ``reassign_edge`` ValueError arrives too late to
-        substitute for it — so it must not silently depend on that.
-
-        Resolvable findings only, on the projected arm: a finding eta will
-        never act on cannot converge with anything.
+        True when two findings share an old endpoint (a self-loop on the wrong
+        node), or two resolvable findings target the same rendered
+        ``node_name``, which is what ``ensure_entity_node`` keys on (two
+        Referents differing only in ``kind`` render the same name). Decided
+        before any write, because ``reassign_edge``'s self-loop refusal would
+        arrive after the first end had already moved.
         """
         if len(findings) < 2:
             return False
@@ -2388,79 +2013,27 @@ class EpisodeIdentityReconciler:
         *,
         group_id: str,
     ) -> None:
-        """Run the repair sequence for one non-degenerate edge's findings.
+        """Repair one non-degenerate edge's findings, recording each.
 
-        Split out from :meth:`_repair_episode_referents` so the pre-write
-        degenerate predicate reads as a gate on the whole edge rather than as
-        another branch inside the per-finding loop.
+        Four dispositions leave a finding unwritten, checked in this order:
 
-        FOUR PRE-WRITE DISPOSITIONS, in the order they are evaluated. Each
-        RECORDS the finding and moves on — none drops it — and all four stop
-        before anything is written:
+        1. No target was determined: ``unrepairable`` with verification's reason.
+        2. The target lookup was degraded: ``failed``, deferred.
+        3. A whole-set-fallback target that is not plausible
+           (``_implausible_target_reason``): ``unrepairable``, never minted.
+        4. ``ensure_entity_node`` raises ``AmbiguousEntityError`` because the
+           target name is shared: ``unrepairable``.
 
-        1. ZETA-UNRESOLVABLE — no target was determined at all. Carries zeta's
-           own ``reason`` verbatim (NEVER GUESS, the structural default).
-        2. DEGRADED-LOOKUP DEFERRAL — a target WAS determined, but zeta's
-           lookup of its node was degraded
-           (:attr:`ReferentFinding.uuid_lookup_degraded`), so neither resolving
-           nor minting is grounded. Deferred BEFORE ``ensure_entity_node``.
-        3. IMPLAUSIBLE TARGET — a target WAS determined, from the whole-set
-           fallback, and it is not one this pass may mint a node for
-           (:func:`_implausible_target_reason`). Refused BEFORE
-           ``ensure_entity_node``, so the phantom node is never minted.
-        4. DUPLICATE-NAME REFUSAL — the target name resolves to two or more
-           nodes, and collapsing them is not this path's act to make. The
-           backend's guard: ``ensure_entity_node`` raises
-           ``AmbiguousEntityError`` and the write block's arm catches it.
-
-        The three refusals (1, 3, 4) record ``outcome='unrepairable'`` — the
-        edge was left alone — and are distinguishable by ``reason``, which is
-        the field that exists to say why; the outcome vocabulary is
-        deliberately not widened. Disposition 2 records ``'failed'``: it is the
-        backend not answering, not a refusal, and keeping refusals out of
-        ``'failed'`` is what leaves that bucket meaning a FalkorDB outage.
-
-        TWO GUARDS PER FINDING, NOT ONE, split at the commit point. The first
-        wraps ``ensure_entity_node`` + ``reassign_edge`` — everything that can
-        fail with NOTHING written — and its generic ``except`` records
-        ``'failed'``; disposition 4's ``AmbiguousEntityError`` is peeled off
-        AHEAD of that one, because a refusal is not a fault (see the arm's own
-        comment). The second guard wraps only the post-write summary backstop,
-        whose failures cannot un-write the move that already landed and
-        therefore must not be able to book it as ``'failed'``. Sharing one
-        ``except`` across the commit point is what would let a cosmetic
-        post-write problem report an episode's real repair as an infrastructure
-        fault that did nothing.
+        Otherwise ``ensure_entity_node`` then ``reassign_edge`` run under one
+        guard, whose other failures record ``failed``. After a committed move
+        the summary backstop runs under a separate guard, so its failure can
+        never turn a real repair into ``failed``.
         """
         for finding in findings:
             intended = finding.intended_referent
             if not finding.resolvable or intended is None:
-                # NEVER GUESS, as the STRUCTURAL default rather than a branch
-                # this pass chose to add. `ReferentFinding.resolvable` already
-                # DEFAULTS to False — zeta made fail-closed structural, so a
-                # finding is unrepairable unless something positively
-                # determined a target — and this arm is what honours it.
-                #
-                # The PRD's boundary row, verbatim: "Unary fact, no correct
-                # target: flagged, recorded, left unrepaired". Its live case is
-                # the fact "Umbrella task 2519 was filed and then cancelled to
-                # avoid orphaning its vector" sitting on the `Task 2520` node —
-                # the fact names exactly ONE task and it is not the one the
-                # edge landed on, so there is no second candidate to move it
-                # to and any target eta picked would be invented.
-                #
-                # The RECORD EXISTING AT ALL is the point. A dropped finding
-                # and a repaired one are indistinguishable to leaf iota's rate
-                # and to an operator reading the audit; an 'unrepairable'
-                # record carrying zeta's own `reason` is the evidence a human
-                # uses to decide the case by hand. The reason is copied
-                # VERBATIM rather than paraphrased — a paraphrase is a second
-                # site that can drift from the rule that actually fired.
-                #
-                # `intended is None` is folded in here rather than crashed on:
-                # zeta forbids that shape (a resolvable finding always names a
-                # referent) but the TYPE permits it, and fail-closed means an
-                # impossible shape becomes a refusal, never a guess.
+                # NEVER GUESS: no target was determined, so the finding is recorded
+                # with verification's own reason, verbatim, and left alone.
                 repair_stats.repairs.append(ReferentRepair(
                     edge_uuid=finding.edge_uuid,
                     which_end=finding.which_end,
@@ -2472,9 +2045,8 @@ class EpisodeIdentityReconciler:
                 continue
 
             if finding.uuid_lookup_degraded:
-                # DEFERRED, not resolved-or-minted off a lookup that could not
-                # look. Why this books 'failed': RepairOutcome's 'failed'
-                # bullet.
+                # The target lookup was degraded, so whether the node exists is
+                # unknown: deferred as 'failed' rather than resolved or minted.
                 logger.warning(
                     'Referent repair DEFERRED for edge %s (%s end): the lookup '
                     'of target %r was degraded, so the edge is left unrepaired '
@@ -2499,42 +2071,10 @@ class EpisodeIdentityReconciler:
                 continue
 
             if not finding.target_cited:
-                # TARGET PLAUSIBILITY, and it must refuse BEFORE the write
-                # below — that ordering is the whole user-observable signal.
-                # `ensure_entity_node` resolves-or-MINTS, so reaching it with an
-                # implausible target is how a phantom node gets created with a
-                # real edge repointed onto it. Refusing here means it is never
-                # minted at all, rather than minted and then regretted.
-                #
-                # THE GATE IS `not finding.target_cited` because the target came
-                # from `_candidate_pool`'s whole-set FALLBACK exactly when the
-                # fact does not cite it — the pool is `cited & referents`
-                # whenever that intersection is non-empty, so a fallback target
-                # can never be in `cited` and an intersection target always is.
-                # See that property's docstring for the derivation. The
-                # intersection arm is deliberately untouched: a fact that NAMES
-                # the target is materially stronger evidence than the whole
-                # declared set.
-                #
-                # `target_node_exists` READS `finding.new_endpoint_uuid` rather
-                # than issuing a fresh `get_nodes_by_exact_name`. zeta's lookup
-                # was made under the SAME `identity_lock(group_id)`
-                # critical section a few statements earlier with no intervening
-                # writer, and this method ALREADY reads that same field at this
-                # same site for `minted=` — so this is a second read of an
-                # existing dependency, not a new one, and it costs no round-trip
-                # inside the lock where every query serializes same-group
-                # writes. A stale `None` can only ever REFUSE: it covers absent
-                # and duplicate-name group, and in both cases the direction is
-                # fail-closed. (The duplicate-name case is refused twice over —
-                # the DUPLICATE-NAME REFUSAL below would refuse it too.) A
-                # degraded lookup never reaches here: it was deferred above, so
-                # this guard never reads an existence answer nobody could check.
-                # This is EVIDENCE, not the repair TARGET: the target still
-                # comes from `ensure_entity_node`'s return, so the standing
-                # objection to branching on `new_endpoint_uuid` — "a SECOND site
-                # that can disagree about what the edge should point at" — does
-                # not apply.
+                # A whole-set-fallback target (the fact does not cite it) must be
+                # plausible before ensure_entity_node can mint it. Existence is read
+                # from verification's lookup, made under this same lock; a stale None
+                # can only refuse.
                 reason = _implausible_target_reason(
                     intended,
                     known_projects=self._known_projects,
@@ -2559,32 +2099,13 @@ class EpisodeIdentityReconciler:
                     ))
                     continue
 
-            # PER-FINDING containment, not per-pass: each finding names a
-            # distinct (edge, end), so one failure carries NO information about
-            # the others, and aborting the batch would leave the graph in a
-            # state neither zeta's findings nor eta's records describe. A batch
-            # of independent edge repairs must be able to make partial
-            # progress.
-            #
-            # `'failed'` is a THIRD disposition, distinct from BOTH
-            # `'repaired'` and `'unrepairable'`: unrepairable means we REFUSED
-            # TO GUESS, failed means we TRIED and the backend did not
-            # cooperate. Conflating them would let a FalkorDB outage read as a
-            # scanner regression in leaf iota's rate, and would feed a false
-            # repair-storm streak whose whole claim is that the scanner or the
-            # resolver has REGRESSED.
+            # Per-finding containment: each finding names a distinct edge end, so
+            # one failure must not abort the rest.
             try:
                 target_uuid = await self._graphiti.ensure_entity_node(
                     intended.node_name, group_id=group_id,
-                    # NO MERGE ON REPAIR. `merge_duplicates=True` is the
-                    # backend default and is licensed for exactly one path —
-                    # the episode-write dedup of the PRD's seam S1, which
-                    # reaches `_resolve_or_create_entity` directly and never
-                    # this method. A repair is not that path: folding two
-                    # same-named nodes together is irreversible, and it would
-                    # be a SIDE EFFECT of moving an edge rather than a
-                    # deliberate act (Ratified Decision 1). The >=2 arm now
-                    # raises instead, and is caught immediately below.
+                    # Never merge as a side effect of moving an edge; a shared name
+                    # raises AmbiguousEntityError instead.
                     merge_duplicates=False,
                 )
                 result = await self._graphiti.reassign_edge(
@@ -2595,28 +2116,9 @@ class EpisodeIdentityReconciler:
             except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
                 raise
             except AmbiguousEntityError as exc:
-                # A THIRD POSITION, and it must sit AHEAD of the generic
-                # `except Exception` below or it never fires. Neither existing
-                # disposition describes it:
-                #
-                # * not `'unrepairable'`-by-NEVER-GUESS — we did not refuse to
-                #   guess; zeta determined a target and this pass agreed with
-                #   it. What stopped us is a property of the GRAPH, not of the
-                #   evidence.
-                # * not `'failed'` — the backend did not fail. It did exactly
-                #   what it was asked: it REFUSED an irreversible collapse the
-                #   repair path is not licensed to trigger. Booking a refusal
-                #   as a fault would put it in the same bucket as a FalkorDB
-                #   outage, inflate leaf iota's failure rate with an event that
-                #   is working as designed, and feed a repair-storm streak
-                #   whose whole claim is that something REGRESSED.
-                #
-                # It lands on `'unrepairable'` because that is what actually
-                # happened — the edge is left alone and a human must adjudicate
-                # the duplicates — and the `reason` is the field that exists to
-                # say WHY. It names the duplicate-name group from the
-                # exception's STRUCTURED fields rather than from its message,
-                # so nothing here parses a string.
+                # Ahead of the generic arm: a duplicate-name refusal is the graph
+                # needing a human, not a backend fault, so it is 'unrepairable' with
+                # the group named from the exception's structured fields.
                 logger.warning(
                     'Referent repair REFUSED for one edge end: the target name '
                     '%r resolves to %d nodes in %s, and collapsing them is not '
@@ -2657,24 +2159,9 @@ class EpisodeIdentityReconciler:
                 ))
                 continue
 
-            # STEP 3 SITS OUTSIDE THE WRITE GUARD, in its own, deliberately.
-            # By here the endpoint move has ALREADY COMMITTED to the graph, so
-            # the two steps' failures mean opposite things and must not share
-            # an `except`: a raise from the backstop caught by the write guard
-            # above would record `outcome='failed'` with `moved` never set —
-            # a committed repair booked as an infrastructure failure that did
-            # nothing. That would un-count it in `ReferentRepairStats.repaired`,
-            # suppress its streak increment, and drop the
-            # emptied node from `_cleanup_emptied_nodes` candidacy: the exact
-            # "report zero repairs for an episode that performed one" shape
-            # that `_backstop_endpoint_summaries` and the cleanup's own
-            # independent guard both already exist to rule out. Same reasoning,
-            # same remedy, third site.
-            #
-            # `_backstop_endpoint_summaries` swallows per node, so only a
-            # malformed `result` reaches this arm — and when it does, the
-            # fallback reports what `reassign_edge` said IT refreshed, read
-            # totally so the recovery path cannot itself raise.
+            # The move has committed, so a backstop failure must not book it as
+            # 'failed'. Only a malformed result reaches this arm; the fallback
+            # reports what reassign_edge said it refreshed, read so it cannot raise.
             refreshed: tuple[str, ...] = ()
             if moved:
                 try:
@@ -2710,11 +2197,9 @@ class EpisodeIdentityReconciler:
                 check=finding.check,
                 new_endpoint_uuid=target_uuid,
                 intended_referent=intended.node_name,
-                # zeta found no pre-existing node keyed by this name moments
-                # earlier under this same lock, so ensure_entity_node minted.
-                # A degraded lookup was deferred above and never reaches here,
-                # and a duplicate-name group raised AmbiguousEntityError before
-                # this record was built, so `None` here means only "absent".
+                # Verification found no node of this name under this same lock, and a
+                # degraded lookup or a shared name never reaches here, so None means
+                # the target was minted.
                 minted=finding.new_endpoint_uuid is None,
                 moved=moved,
                 summaries_refreshed=refreshed,
@@ -2722,44 +2207,10 @@ class EpisodeIdentityReconciler:
             repair_stats.repairs.append(record)
 
             if moved:
-                # THE CURE, SAID OUT LOUD. Every other disposition on this path
-                # already logs — zeta's finding, eta's refusal, its failure,
-                # the emptied-node delete — and the endpoint move, the one
-                # thing this pass exists to perform, did not. INFO matches that
-                # delete line (a strictly more destructive COMPLETED action,
-                # already at INFO), and `server/main.py` sets INFO as the
-                # deployed root level, so the line genuinely reaches syslog.
-                #
-                # GATED ON `moved` — the same discriminator
-                # `ReferentRepairStats.repaired` counts, because a `moved=False`
-                # result is `reassign_edge`'s corroborate-before-acting no-op:
-                # the edge was already correct and nothing was written, so
-                # there is no executed repair to announce. Sharing the ONE
-                # discriminator makes the line count and that property agree by
-                # construction rather than by two sites staying in lockstep.
-                #
-                # The two added keys are the only facts `record` does not hold:
-                # eta is told its scope by its CALLER (nine projects interleave
-                # in one log), and the old endpoint's NAME lives on the
-                # finding. There is deliberately no `new_endpoint_name` —
-                # `intended_referent` already IS that node's canonical
-                # `node_name`, so a second key would carry one value twice
-                # under two names. The payload is built AT the emission because
-                # `%s` defers the string rendering, never the `to_dict()` call;
-                # no `isEnabledFor` guard, unlike the verify pass's finding log,
-                # because that one runs per finding on the DOMINANT shape and
-                # this one at most once per executed repair.
-                #
-                # SETTLED FACTS ONLY, which is why `deleted_emptied_node` is
-                # dropped rather than carried. `_cleanup_emptied_nodes` stamps
-                # it onto the record by `dataclasses.replace` strictly AFTER
-                # this loop, so here it is `''` for EVERY repair — including
-                # the ones whose old endpoint is about to be deleted. Reporting
-                # it would hand an aggregating consumer a value that is
-                # constant by construction and that contradicts the `deleted
-                # emptied node` INFO line the cleanup emits moments later. The
-                # deletion has its own line; this one says only what is true
-                # when it is emitted.
+                # One INFO line per executed repair, gated on `moved` as
+                # ReferentRepairStats.repaired is, so the two counts agree. It adds
+                # only the group and the old endpoint's name to the record, and omits
+                # deleted_emptied_node, which the cleanup stamps after this loop.
                 settled = {
                     key: value
                     for key, value in record.to_dict().items()
@@ -2777,43 +2228,19 @@ class EpisodeIdentityReconciler:
     async def _backstop_endpoint_summaries(
         self, result: dict[str, Any], *, group_id: str
     ) -> tuple[str, ...]:
-        """Step 3 of the repair sequence — a BACKSTOP, not a third unconditional call.
+        """Refresh whichever affected endpoint summary ``reassign_edge`` did not report refreshing.
 
-        ``reassign_edge`` already refreshes the two AFFECTED endpoint summaries
-        after a real move (the OLD endpoint, which lost the edge, and the NEW
-        one, which gained it) — but per-node try/except that LOGS AND SWALLOWS,
-        reporting only what actually succeeded in ``refreshed_nodes``. That
-        leaves the two naive options both wrong:
+        ``reassign_edge`` refreshes both affected endpoints itself but swallows
+        a per-node failure, reporting only successes in ``refreshed_nodes``.
+        Refreshing just the remainder keeps the old endpoint's summary from
+        still naming a referent it no longer carries, at no cost when nothing
+        failed. A failed refresh here is logged and skipped, since the move has
+        committed; cancellation propagates. A stale sentence carried by a
+        VALID edge is not repaired here (why:
+        ``plans/review-all-s26-memory-service-write-path-and-graph-client-prd.md``
+        §Rationale rehomed).
 
-        * An unconditional third call DOUBLES the summary regeneration on the
-          ~100% happy path, inside the per-group identity lock where every
-          extra round-trip serializes same-group writes.
-        * Omitting step 3 entirely leaves the PRD's stated user-observable
-          signal — "the ``Task N±1`` summary no longer contains it" — silently
-          degradable whenever that swallowed exception fires.
-
-        Reading ``refreshed_nodes`` and re-refreshing only the REMAINDER is the
-        only formulation that makes the signal a guarantee at zero happy-path
-        cost: it is the primitive's own report of what it actually achieved,
-        and it is the only way to tell the two apart from out here.
-
-        Per-node try/except that logs and swallows a generic ``Exception``: the
-        topology move has ALREADY COMMITTED by the time this runs, so a failed
-        summary regeneration must never un-count the repair — that would report
-        zero repairs for an episode that performed one, the exact
-        silent-degradation shape INV-2 rules out.
-        ``CancelledError``/``KeyboardInterrupt``/``SystemExit`` propagate.
-
-        :meth:`GraphitiBackend.set_entity_summary` (task 2057) remains the
-        documented MANUAL escape hatch for a stale sentence still carried by a
-        genuinely VALID edge, and is deliberately never invoked from here:
-        overwriting a summary verbatim is not a decision a write-time pass may
-        take unattended.
-
-        Returns:
-            The union of what ``reassign_edge`` reported refreshing and what
-            this backstop then refreshed — what is true of the GRAPH, not what
-            was called.
+        Returns what is now refreshed: the reported nodes plus this backstop's.
         """
         already = list(result.get('refreshed_nodes') or ())
         affected = [
@@ -2949,7 +2376,7 @@ class EpisodeIdentityReconciler:
             return default
 
     def record_referent_source(self, source: str) -> None:
-        """Count one Graphiti write attempt under its referent source."""
+        """Count one Graphiti write attempt under its referent source; call it before ``add_episode``."""
         self._referent_source_counts[source] += 1
 
     @property
