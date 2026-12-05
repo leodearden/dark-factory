@@ -194,6 +194,7 @@ from orchestrator.merge_lane.landing_evidence import (
     file_unattributed_landing_escalation,
     found_on_main_note,
     is_valid_sha_40,
+    validate_attributed_landing,
     validate_landing_evidence,
 )
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
@@ -14816,17 +14817,13 @@ class Harness:
                     branch_base_sha,
                 ) and await self.git_ops.is_ancestor(marker, branch_base_sha):
                     return False
-                # CANDIDATE mode (task 2678): the marker's subject match
-                # already attributes this landing to task_id — only the
-                # FIX 1' effect-present guard remains.  Before it, an
-                # empty-net-diff marker (the task-1175 shape) was stamped
-                # done anyway.
-                verdict = await validate_landing_evidence(
+                # The marker's subject match attributes this landing; the
+                # patch-id commit check judges it and refuses an empty
+                # marker (the task-1175 shape).  See the caller-enumeration
+                # doc's §7 (task 12742).
+                verdict = await validate_attributed_landing(
                     self.git_ops, task_id, branch,
-                    branch_tip_sha=None,
-                    candidate_sha=marker,
-                    delivered_checks=list(declared_checks(metadata).checks),
-                    checks_enabled=self.config.delivered_checks.enabled,
+                    landing_sha=marker, branch_tip_sha=None,
                 )
                 if not verdict.accepted:
                     self._file_unattributed_landing_escalation(task_id, branch, verdict)
