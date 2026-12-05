@@ -30,7 +30,7 @@ from _queued_write_fixtures import queued
 from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import IdentityLockBusy, IdentityLockReentry
-from fused_memory.services.memory_service import MemoryService, ReconcileStats
+from fused_memory.services.memory_service import MemoryService
 
 _P = 'dark_factory'
 _HANG_GUARD_S = 5
@@ -154,22 +154,10 @@ def _add_episode_payload() -> dict:
     }
 
 
-def _stub_the_identity_reconcile(service: MemoryService, monkeypatch) -> None:
-    """No-op the post-write reconcile the queue write runs under its hold.
-
-    ``monkeypatch.setattr`` refuses a missing attribute, so when task 9168 (ε)
-    moves the reconcile out of MemoryService this stub fails loudly instead
-    of silently stubbing nothing.
-    """
-    monkeypatch.setattr(
-        service, '_reconcile_episode_identity', AsyncMock(return_value=ReconcileStats()),
-    )
-
-
 class TestTheQueueWriteIsTheOneUnboundedHolder:
 
     @virtual_clock_test
-    async def test_a_merge_waits_for_an_in_flight_queue_write(self, service, monkeypatch):
+    async def test_a_merge_waits_for_an_in_flight_queue_write(self, service):
         service.config.identity_lock.acquire_timeout_seconds = 30
         order: list[str] = []
         gate = asyncio.Event()
@@ -186,7 +174,6 @@ class TestTheQueueWriteIsTheOneUnboundedHolder:
             return {'merged': True}
 
         service.graphiti.add_episode = AsyncMock(side_effect=add_episode)
-        _stub_the_identity_reconcile(service, monkeypatch)
         service.graphiti.merge_entities = AsyncMock(side_effect=merge)
 
         async with asyncio.timeout(_HANG_GUARD_S):
@@ -207,10 +194,9 @@ class TestTheQueueWriteIsTheOneUnboundedHolder:
         assert order == ['write-start', 'write-end', 'merge-start', 'merge-end']
 
     @virtual_clock_test
-    async def test_the_queue_write_ignores_the_configured_bound(self, service, monkeypatch):
+    async def test_the_queue_write_ignores_the_configured_bound(self, service):
         service.config.identity_lock.acquire_timeout_seconds = 0.01
         service.graphiti.add_episode = AsyncMock(return_value=MockAddEpisodeResult())
-        _stub_the_identity_reconcile(service, monkeypatch)
 
         async with asyncio.timeout(_HANG_GUARD_S):
             async with identity_lock_held_by_another_task(service.graphiti, _P):
