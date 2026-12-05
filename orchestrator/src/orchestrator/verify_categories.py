@@ -560,10 +560,10 @@ INFRA_TRANSIENT_CATEGORIES: frozenset[FailureCategory] = frozenset(
 # into the row. Every other candidate was considered and excluded on its own
 # row, with the reasoning recorded there: INFRA_TIMEOUT and
 # PYTEST_INTERNALERROR fail (2) — a hang and a collection-time INTERNALERROR
-# are both non-completions a diff can genuinely CAUSE; DISK_FULL likewise
-# fails (2) — a diff can generate the artifacts that fill the disk;
-# SEMAPHORE_TIMEOUT and ENV_TRANSIENT fail (3), but on residuals documented
-# where each is actually adjudicated, not here: SEMAPHORE_TIMEOUT's on this
+# are both non-completions a diff can genuinely CAUSE; DISK_FULL fails (2)
+# and (3) — see its row comment; SEMAPHORE_TIMEOUT and ENV_TRANSIENT fail
+# (3), but on residuals documented where each is actually adjudicated, not
+# here: SEMAPHORE_TIMEOUT's on this
 # table's own FailureCategory.SEMAPHORE_TIMEOUT row comment (a real,
 # column-0 emitter line landing outside run_all's framing — the historical
 # gap verify_classify.py::_classify_environmental's docstring describes is
