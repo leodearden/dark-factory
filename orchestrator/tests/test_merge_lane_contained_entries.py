@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from _merge_lane_fakes import VerifyTask, VerifyTasks, lane_scene_config
@@ -327,7 +328,8 @@ class TestWhichContainedEntriesAreAdopted:
 
     @pytest.mark.parametrize('status', ['done', 'already_merged'])
     async def test_a_head_that_already_landed_is_kept_out_without_refusing_the_run(
-        self, config: OrchestratorConfig, verifies: VerifyTasks, status: str,
+        self, config: OrchestratorConfig, verifies: VerifyTasks,
+        status: Literal['done', 'already_merged'],
     ) -> None:
         landed = _entry(config, 'a', base=_MAIN, verify=await verifies.finished(_green()))
         landed.item.request.result.set_result(MergeOutcome(status=status))
