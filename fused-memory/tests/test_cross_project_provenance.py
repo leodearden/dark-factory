@@ -7,6 +7,8 @@ this project's own (the task-3057 defect).
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
 
@@ -54,6 +56,13 @@ def test_a_declared_origin_is_stamped_normalised_when_no_run_matches():
     stamped = _stamp('Work', {FILED_FROM_PROJECT_KEY: 'Reify'})
 
     assert stamped.metadata[FILED_FROM_PROJECT_KEY] == 'reify'
+    assert stamped.description == cross_project_line('reify', 'dark_factory') + '\n\nWork'
+
+
+def test_json_string_metadata_is_read_as_the_dict_it_denotes():
+    stamped = _stamp('Work', json.dumps({FILED_FROM_PROJECT_KEY: 'reify'}))
+
+    assert stamped.metadata == {FILED_FROM_PROJECT_KEY: 'reify'}
     assert stamped.description == cross_project_line('reify', 'dark_factory') + '\n\nWork'
 
 

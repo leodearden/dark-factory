@@ -10,6 +10,7 @@ from typing import Any
 from shared.filing_origin import FILED_FROM_PROJECT_KEY, filed_from_project
 from shared.project_id import normalize_project_id
 
+from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.models.scope import resolve_project_id
 
 __all__ = [
@@ -43,24 +44,25 @@ def cross_project_line(origin: str, target: str) -> str:
 
 def with_cross_project_provenance(
     description: str | None,
-    metadata: Mapping[str, Any],
+    metadata: str | dict[str, Any] | None,
     *,
     project_root: str,
     known_projects: Mapping[str, str],
     run_project: RunProjectLookup,
 ) -> StampedFiling:
     """The filing as it should be stored: stamped when its origin is known and is not its target."""
-    origin = _origin(metadata, run_project)
+    resolved = raw_metadata_dict(metadata, source='cross_project_provenance')
+    origin = _origin(resolved, run_project)
     target = _target(project_root, known_projects)
     if origin is None or origin == target:
-        return StampedFiling(description, dict(metadata))
+        return StampedFiling(description, dict(resolved))
     logger.info(
         'cross-project filing from %s into %s (project_root=%s) stamped',
         origin, target, project_root,
     )
     return StampedFiling(
         _prefixed(description, cross_project_line(origin, target)),
-        {**metadata, FILED_FROM_PROJECT_KEY: origin},
+        {**resolved, FILED_FROM_PROJECT_KEY: origin},
     )
 
 
