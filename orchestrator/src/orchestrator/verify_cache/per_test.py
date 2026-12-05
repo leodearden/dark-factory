@@ -61,13 +61,11 @@ _OUTCOME_RANK: Mapping[Outcome, int] = MappingProxyType({'skipped': 0, 'passed':
 
 @dataclass(frozen=True)
 class PerTestDecisions:
-    """The decision of each keyed recorded test of *module*'s test *run*, by repo
-    nodeid; *unkeyed* recordings could not be keyed, and *reason* says why."""
+    """The decision of each keyed recorded test of *module*, by repo nodeid; *reason*
+    says how keying its recordings fared, and the module's test unit carries it."""
 
     module: str
-    run: PlannedRun
     decided: Mapping[str, UnitDecision]
-    unkeyed: int
     reason: str
 
     def __post_init__(self) -> None:
@@ -96,11 +94,10 @@ class PerTestDecisions:
 
 @dataclass(frozen=True)
 class ModuleTestKeys:
-    """The key of each live recorded test of *module*'s test *run* in one tree, by
-    repo nodeid; why each other recording keys nothing; and how the keying fared."""
+    """The key of each live recorded test of *module* in one tree, by repo nodeid;
+    why each other recording keys nothing; and how the keying fared."""
 
     module: str
-    run: PlannedRun
     keys: Mapping[str, UnitKey]
     unkeyed: Mapping[str, str]
     reason: str
@@ -123,9 +120,17 @@ async def key_module_tests(
     except Exception as exc:
         logger.warning('verify_cache.per_test: keying module %s failed: %s: %s', module, type(exc).__name__, exc)
         failed = f'per-test keying of module {module} failed: {type(exc).__name__}: {exc}'
-        return ModuleTestKeys(module, run, MappingProxyType({}), MappingProxyType({}), failed)
-    keyed_of = f'keyed {len(keyed)} of {len(keyed) + len(unkeyed)} recorded tests of module {module}'
-    return ModuleTestKeys(module, run, MappingProxyType(keyed), MappingProxyType(unkeyed), keyed_of)
+        return ModuleTestKeys(module, MappingProxyType({}), MappingProxyType({}), failed)
+    return ModuleTestKeys(module, MappingProxyType(keyed), MappingProxyType(unkeyed), _keyed_of(module, keyed, unkeyed))
+
+
+def _keyed_of(module: str, keyed: Mapping[str, UnitKey], unkeyed: Mapping[str, str]) -> str:
+    """How many of *module*'s recordings were keyed, and, when some were not, why the first of those was not."""
+    counted = f'keyed {len(keyed)} of {len(keyed) + len(unkeyed)} recorded tests of module {module}'
+    if not unkeyed:
+        return counted
+    nodeid = min(unkeyed)
+    return f'{counted}; {len(unkeyed)} unkeyed, first {nodeid}: {unkeyed[nodeid]}'
 
 
 async def _keyed_tests(
@@ -184,7 +189,7 @@ def decide_module_tests(
         nodeid: UnitDecision(key, policy.decide(modes, role, key, view, never_cache=False, now=now))
         for nodeid, key in keyed.keys.items()
     }
-    return PerTestDecisions(keyed.module, keyed.run, MappingProxyType(decided), len(keyed.unkeyed), keyed.reason)
+    return PerTestDecisions(keyed.module, MappingProxyType(decided), keyed.reason)
 
 
 def _manifest_entry(key: UnitKey, decision: CacheDecision) -> dict[str, object]:
@@ -295,15 +300,25 @@ _RAN: Mapping[Outcome, UnitOutcome] = MappingProxyType({'passed': UnitOutcome.RA
 
 
 def settle_module_tests(
-    decisions: PerTestDecisions, verdict: PerTestVerdict, module: RecordedUnit,
+    decisions: PerTestDecisions, verdict: PerTestVerdict | None, module: RecordedUnit,
 ) -> tuple[RecordedUnit, tuple[RecordedUnit, ...]]:
     """*module*, the module test unit as the module tier settled it, refined by what
-    the plugin reported of its tests; and a TEST-tier unit for each decided test
-    that replayed or ran. A skip is not a pass, so a skipped test is no unit.
+    the plugin reported of its tests (*verdict*, None when it reported nothing); and
+    a TEST-tier unit for each decided test that replayed or ran. The module unit's
+    reason ends by saying how keying its recorded tests fared."""
+    settled, tests = (module, ()) if verdict is None else _settled_by_verdict(decisions, verdict, module)
+    unit = settled.unit
+    reason = '; '.join(part for part in (unit.reason, f'per-test tier: {decisions.reason}') if part)
+    return dataclasses.replace(settled, unit=dataclasses.replace(unit, reason=reason)), tests
 
-    Each test unit carries the module leg, so a test green is admitted exactly
-    when the module leg is clean. Once any test replayed, the module's own green
-    is refused: a replay is not new evidence."""
+
+def _settled_by_verdict(
+    decisions: PerTestDecisions, verdict: PerTestVerdict, module: RecordedUnit,
+) -> tuple[RecordedUnit, tuple[RecordedUnit, ...]]:
+    """A skip is not a pass, so a skipped test is no unit. Each test unit carries
+    the module leg, so a test green is admitted exactly when the module leg is
+    clean. Once any test replayed, the module's own green is refused: a replay is
+    not new evidence."""
     keyed = {nodeid: (key, decision) for nodeid, key, decision in decisions.keyed()}
     replays = [
         (test.nodeid, _test_unit(*keyed[test.nodeid], None, module)) for test in verdict.replayed if test.nodeid in keyed

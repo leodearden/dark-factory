@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sqlite3
 from collections.abc import Iterable
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -91,13 +93,13 @@ def _decided(decision: Decision, n: int, evidence: int | None = None) -> UnitDec
 def _decisions() -> per_test.PerTestDecisions:
     """t1 HIT (evidence 11), t2 WOULD_HIT (evidence 12), t3 MISS, and one unkeyed recording."""
     return per_test.PerTestDecisions(
-        module='alpha', run=_TEST_RUN,
+        module='alpha',
         decided=MappingProxyType({
             f'{_A}1': _decided(Decision.HIT, 1, 11),
             f'{_A}2': _decided(Decision.WOULD_HIT, 2, 12),
             f'{_A}3': _decided(Decision.MISS, 3),
         }),
-        unkeyed=1, reason='keyed 3 of 4 recorded tests',
+        reason='keyed 3 of 4 recorded tests',
     )
 
 
@@ -290,6 +292,20 @@ class KeyingRepo:
         )
         assert outcome.recorded == len(_OBSERVATIONS), outcome
 
+    async def key(
+        self,
+        *,
+        fingerprint: toolchain.ToolchainFingerprint = _TOOLCHAIN,
+        now: datetime,
+        registry: Registry | None = None,
+        worktree: Path | None = None,
+    ) -> per_test.ModuleTestKeys:
+        """Key alpha's recorded tests at HEAD."""
+        tree = await tree_objects.tree_of(self.repo, 'HEAD')
+        return await per_test.key_module_tests(
+            registry or self.registry, worktree or self.repo, tree, 'alpha', _TEST_RUN, fingerprint, now,
+        )
+
     async def decide(
         self,
         *,
@@ -301,10 +317,7 @@ class KeyingRepo:
     ) -> per_test.PerTestDecisions:
         """Key alpha's recorded tests at HEAD, then decide them against one view, as replay.py does."""
         now = now or datetime.now(UTC)
-        tree = await tree_objects.tree_of(self.repo, 'HEAD')
-        keyed = await per_test.key_module_tests(
-            registry or self.registry, worktree or self.repo, tree, 'alpha', _TEST_RUN, fingerprint, now,
-        )
+        keyed = await self.key(fingerprint=fingerprint, now=now, registry=registry, worktree=worktree)
         view = await policy.consult(registry or self.registry, list(keyed.keys.values()))
         return per_test.decide_module_tests(keyed, modes, 'merge', view, now)
 
@@ -338,7 +351,7 @@ class TestDecideModuleTests:
 
         assert _decisions_of(decided) == dict.fromkeys(_RECORDED, Decision.HIT)
         assert {nodeid: decided.decided[nodeid].decision.entry for nodeid in _RECORDED} == greens
-        assert decided.unkeyed == 0
+        assert decided.reason == 'keyed 3 of 3 recorded tests of module alpha'
 
     @pytest.mark.asyncio
     async def test_editing_code_one_test_ran_misses_only_that_test(self, keying):
@@ -363,22 +376,26 @@ class TestDecideModuleTests:
         await keying.record_greens()
         commit_edit(keying.repo, _TEST_FILE, 'def test_t1():\n    assert True\n')
 
-        decided = await keying.decide()
+        keyed = await keying.key(now=datetime.now(UTC))
 
-        assert dict(decided.decided) == {}
-        assert decided.unkeyed == len(_RECORDED)
+        assert dict(keyed.keys) == {}
+        assert set(keyed.unkeyed) == set(_RECORDED)
+        assert {why.startswith('its test file or a conftest changed') for why in keyed.unkeyed.values()} == {True}
+        assert keyed.reason.startswith(f'keyed 0 of 3 recorded tests of module alpha; 3 unkeyed, first {_A}1: ')
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('dead', ['old', 'interpreter'])
     async def test_a_dead_recording_is_unkeyed(self, keying, dead):
         await keying.record_greens()
         if dead == 'old':
-            decided = await keying.decide(now=datetime.now(UTC) + timedelta(days=31))
+            keyed = await keying.key(now=datetime.now(UTC) + timedelta(days=31))
         else:
-            decided = await keying.decide(fingerprint=dataclasses.replace(_TOOLCHAIN, interpreter='CPython 3.14.0'))
+            keyed = await keying.key(
+                now=datetime.now(UTC), fingerprint=dataclasses.replace(_TOOLCHAIN, interpreter='CPython 3.14.0'),
+            )
 
-        assert dict(decided.decided) == {}
-        assert decided.unkeyed == len(_RECORDED)
+        assert dict(keyed.keys) == {}
+        assert set(keyed.unkeyed) == set(_RECORDED)
 
     @pytest.mark.asyncio
     async def test_log_mode_decides_would_hit(self, keying):
@@ -427,26 +444,34 @@ class TestDecideModuleTests:
 _MODULE_TEST = 'module:alpha:test'
 
 
-def _settle_decisions(**decided: UnitDecision) -> per_test.PerTestDecisions:
-    """Per-test decisions of module alpha, by test number (``t1=...``)."""
+def _settle_decisions(*, keying: str = 'keyed every recorded test', **decided: UnitDecision) -> per_test.PerTestDecisions:
+    """Per-test decisions of module alpha, by test number (``t1=...``), whose keying fared as *keying* says."""
     return per_test.PerTestDecisions(
-        module='alpha', run=_TEST_RUN,
+        module='alpha',
         decided=MappingProxyType({f'{_A}{name.removeprefix("t")}': d for name, d in decided.items()}),
-        unkeyed=0, reason='keyed every recorded test',
+        reason=keying,
     )
 
+
+#: How _settled's module test unit, decided MISS, reads before its per-test tier is named.
+_MIXED_MODULE_REASON = unit_decision(Decision.MISS).decision.reason
 
 #: t1 HIT (evidence 11), t2 MISS, t3 WOULD_HIT (evidence 13).
 _MIXED = {'t1': _decided(Decision.HIT, 1, 11), 't2': _decided(Decision.MISS, 2), 't3': _decided(Decision.WOULD_HIT, 3, 13)}
 
 
 def _settled(
-    decided: dict[str, UnitDecision], verdict: PerTestVerdict | None, *, rc: int = 0, **leg: int | None,
+    decided: dict[str, UnitDecision],
+    verdict: PerTestVerdict | None,
+    *,
+    rc: int = 0,
+    keying: str = 'keyed every recorded test',
+    **leg: int | None,
 ):
     """Settle module alpha's test leg, run with exit status *rc* and *leg*'s junit counts, against *decided*."""
     replay = merge_replay(
         {_MODULE_TEST: unit_decision(Decision.MISS, key=unit_key(_MODULE_TEST))},
-        tests={'alpha': _settle_decisions(**decided)},
+        tests={'alpha': _settle_decisions(keying=keying, **decided)},
     )
     leg_run = LegRun(_MODULE_TEST, clean_leg(Leg.TEST, rc=rc, **leg), tests=verdict)
     return replay.settle((ran_unit(_MODULE_TEST, rc),), (leg_run,))
@@ -538,6 +563,26 @@ class TestSettle:
 
         assert [unit.tests for unit in units] == [None, None]
         assert [recorded.unit.unit for recorded in record.units] == [_MODULE_TEST]
+
+    @pytest.mark.parametrize('verdict', [None, _verdict(_REPLAYED_T1, {f'{_A}2': 'passed', f'{_A}3': 'passed'})])
+    def test_the_module_unit_names_how_keying_its_recorded_tests_fared(self, verdict):
+        failed = 'per-test keying of module alpha failed: RegistryError: recordings row is corrupt'
+
+        units, _record = _settled(_MIXED, verdict, keying=failed)
+
+        module = {unit.unit: unit for unit in units}[_MODULE_TEST]
+        assert module.reason == f'{_MIXED_MODULE_REASON}; per-test tier: {failed}'
+
+    def test_a_wholly_replayed_module_names_its_keying_after_its_replay(self):
+        every = {'t1': _decided(Decision.HIT, 1, 11), 't2': _decided(Decision.HIT, 2, 12)}
+        verdict = _verdict({f'{_A}1': (_key(1).key, 11), f'{_A}2': (_key(2).key, 12)}, {})
+
+        units, _record = _settled(every, verdict, junit_tests=0, collected=None, keying='keyed 2 of 2')
+
+        reason = {unit.unit: unit for unit in units}[_MODULE_TEST].reason
+        assert reason is not None
+        assert reason.startswith('replayed through its tests: ')
+        assert reason.endswith('; per-test tier: keyed 2 of 2')
 
 
 _EVIDENCE = VerifyEvidenceRef(41, 'r', 'sha-first', True)
@@ -689,6 +734,11 @@ class SeamRepo:
         return await task_verify(
             self.repo, cache_config(self.repo, modes), self.modules, self.access, list(_SEAM_TASK_FILES),
         )
+
+    def corrupt_recordings(self, module: str) -> None:
+        """Make every recordings row of *module* unreadable: its reads stop being JSON."""
+        with closing(sqlite3.connect(self.registry.path)) as conn, conn:
+            conn.execute("UPDATE recordings SET reads = '{' WHERE module = ?", (module,))
 
     async def recorded_gate(self, modes: VerifyCacheConfig = ON_MODES) -> dict[str, Entry]:
         return await record_run(self.registry, await self.gate(modes), event_id=_SEAM_EVIDENCE)
@@ -880,6 +930,36 @@ class TestReplayAtTheVerifySeam:
         assert {entry.unit_id for entry in consumed if entry.unit_id.startswith('test:')} == {
             f'test:{_A}1', f'test:{_A}3',
         }
+
+    @pytest.mark.asyncio
+    async def test_a_corrupt_recording_turns_off_only_its_module_s_per_test_tier_and_says_why(self, seam):
+        await seam.record(1, 2, 3)
+        await seam.recorded_gate()
+        seam.corrupt_recordings('alpha')
+        commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
+
+        result = await seam.gate()
+
+        assert result.passed, result.summary
+        assert seam.ran() == _SEAM_TESTS
+        alpha = _alpha_test(result)
+        assert alpha.tests is None
+        assert alpha.reason is not None
+        assert 'per-test tier: per-test keying of module alpha failed' in alpha.reason
+
+    @pytest.mark.asyncio
+    async def test_a_corrupt_recording_leaves_the_module_tier_s_replays_standing(self, seam):
+        await seam.record(1, 2, 3)
+        await seam.recorded_gate()
+        seam.corrupt_recordings('alpha')
+        commit_edit(seam.repo, 'beta/src/beta/__init__.py', 'B = 2\n')
+
+        result = await seam.gate()
+
+        assert result.passed, result.summary
+        assert seam.ran() == set()
+        alpha = {unit_id: unit.outcome for unit_id, unit in units_by_id(result).items() if unit_id.startswith('module:alpha:')}
+        assert alpha == dict.fromkeys(('module:alpha:lint', 'module:alpha:test', 'module:alpha:type'), UnitOutcome.CACHE_HIT)
 
     @pytest.mark.asyncio
     async def test_a_verdict_that_cannot_be_read_is_no_verdict_and_records_no_module_green(self, seam):

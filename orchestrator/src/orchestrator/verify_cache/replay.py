@@ -195,16 +195,18 @@ class ReplayPlan:
         ran = {unit.unit: unit for unit in ran_units}
         leg_runs = {leg_run.unit_id: leg_run for leg_run in legs}
         leg_of = {unit_id: leg_run.leg for unit_id, leg_run in leg_runs.items()}
+        tests_by_unit = self._tests_by_unit()
         settled: list[RecordedUnit] = []
         tests: list[RecordedUnit] = []
         for unit_id, decided in self.modules.items():
             if unit_id not in ran and decided.decision.decision is not Decision.HIT:
                 continue
             module = _settled(unit_id, UnitTier.MODULE, decided, _outcome_of(ran.get(unit_id)), leg_of.get(unit_id))
-            leg_run = leg_runs.get(unit_id)
-            decisions = self._tests_by_unit().get(unit_id)
-            if decisions is not None and leg_run is not None and leg_run.tests is not None:
-                module, module_tests = per_test.settle_module_tests(decisions, leg_run.tests, module)
+            decisions = tests_by_unit.get(unit_id)
+            if decisions is not None:
+                leg_run = leg_runs.get(unit_id)
+                verdict = None if leg_run is None else leg_run.tests
+                module, module_tests = per_test.settle_module_tests(decisions, verdict, module)
                 tests += module_tests
             settled.append(module)
         settled += [
