@@ -16,10 +16,13 @@ from _submit_stack import stack as stack
 from shared.agent_filing_sources import AgentFilingSource
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY, is_pure_gate_shape
 from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware.agent_filing_routing_guard import route_agent_filing
 from fused_memory.middleware.curator_types import PreparedCandidate
 from fused_memory.middleware.gitignored_deliverable_guard import GitignoredDeliverableFinding
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 _IGNORED = '.taskmaster/tasks/tasks.json'
 _FINDING = GitignoredDeliverableFinding(ignored_paths=(_IGNORED,))

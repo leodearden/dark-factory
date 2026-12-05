@@ -21,6 +21,7 @@ from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY
 from shared.task_statuses import ACTIVE, TERMINAL
 
 from fused_memory.backends.task_backend_errors import TASKMASTER_UNAVAILABLE, TaskmasterError
+from fused_memory.backends.task_backend_types import UpdateTaskResult
 from fused_memory.middleware.curator_types import PreparedCandidate
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
@@ -452,7 +453,7 @@ def _fail_updates_of(stack: Stack, monkeypatch: pytest.MonkeyPatch, task_id: str
     """Every update of *task_id* fails with a backend outage; every other update runs as before."""
     update = stack.backend.update_task
 
-    async def _outage_for_task(requested: str, project_root: str, *args: Any, **kwargs: Any) -> dict:
+    async def _outage_for_task(requested: str, project_root: str, *args: Any, **kwargs: Any) -> UpdateTaskResult:
         if str(requested) == task_id:
             raise TaskmasterError(TASKMASTER_UNAVAILABLE, f'store unreachable updating task {task_id}')
         return await update(requested, project_root, *args, **kwargs)

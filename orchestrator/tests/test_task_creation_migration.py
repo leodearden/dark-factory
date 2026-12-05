@@ -345,7 +345,9 @@ def test_every_filing_site_stamps_an_agent_filing_source():
     for param in _FILING_SITE_PROMPTS:
         [render] = param.values
         assert callable(render)
-        found = set(re.findall(r'"source": "([^"]+)"', render()))
+        prompt = render()
+        assert isinstance(prompt, str)
+        found = set(re.findall(r'"source": "([^"]+)"', prompt))
         assert found, f'{param.id}: renders no metadata.source'
         assert found <= agent_sources, f'{param.id}: {found - agent_sources} is not an AgentFilingSource'
         stamped |= found
