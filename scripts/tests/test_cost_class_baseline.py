@@ -230,6 +230,20 @@ class TestProvenance:
         named = {cost.test for classes in baseline.cells.values() for cell in classes.values() for cost in cell.top}
         assert not [name for name in named if 'test_gone' in name]
 
+    def test_an_unreadable_junit_file_is_one_unresolved_record(self, tmp_path):
+        project = git_tree(tmp_path / 'corrupt', {
+            'orchestrator/orchestrator.yaml': '', 'orchestrator/tests/test_one.py': 'def test_one():\n    pass\n',
+        })
+        logs = project / 'data' / 'verify-logs' / 'T1'
+        write_gz(
+            logs / 'attempt-1.orchestrator.junit-20261201T000000_1Z.xml.gz',
+            junit_xml('2026-12-01T00:00:00+00:00', [('tests.test_one', 'test_one', 2.0, 'pass')]),
+        )
+        (logs / 'attempt-2.orchestrator.junit-20261202T000000_1Z.xml.gz').write_bytes(b'not gzip')
+        measured = ccb.measure(project, project)
+        assert (measured.unresolved, measured.window.artefacts) == (1, 2)
+        assert measured.cells['orchestrator'][SMALL].tests == 1
+
     def test_a_test_under_no_verify_module_is_unattributed(self, baseline):
         assert baseline.unattributed == 1
         assert sum(cell.tests for classes in baseline.cells.values() for cell in classes.values()) == 16
@@ -270,7 +284,7 @@ class TestRenderJson:
             'first': '2026-12-01T00:00:00Z',
             'last': '2026-12-05T00:00:00Z',
             'runs': 5,
-            'unresolved_testcases': 1,
+            'unresolved_records': 1,
             'unattributed_tests': 1,
             'module_class_fallback_tests': 0,
             'measured_tree_sha': _head(root),

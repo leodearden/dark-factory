@@ -67,8 +67,9 @@ BASELINE_README = (
     'is the sum of its tests\' per-pass costs, one full pass of that module x class; p50_s and p90_s '
     'are the median and inclusive 90th percentile of those per-test costs, and top lists the '
     f'{TOP} costliest. A test the window never timed is absent. A junit case naming a function the '
-    'measured tree does not define counts in evidence.unresolved_testcases, and a test under no '
-    'verify module in evidence.unattributed_tests.\n'
+    'measured tree does not define, and an archived junit file that cannot be read, each count once '
+    'in evidence.unresolved_records; a test under no verify module counts in '
+    'evidence.unattributed_tests.\n'
     'THE SHAPE A RATCHET WOULD FREEZE: the ratchet block, {module: {class: case_seconds}}, written by '
     'the same renderer from the same cells as modules, never by hand. Every module carries all four '
     'classes, so a 0 -> N rise of large or host in a module is a changed value, not a new key.\n'
@@ -248,7 +249,7 @@ def _evidence_json(baseline: Baseline, measured_on: str) -> dict[str, object]:
     window = baseline.window
     return {
         'pattern': window.pattern, 'artefacts': window.artefacts, 'first': window.first, 'last': window.last,
-        'runs': baseline.runs, 'unresolved_testcases': baseline.unresolved,
+        'runs': baseline.runs, 'unresolved_records': baseline.unresolved,
         'unattributed_tests': baseline.unattributed,
         'module_class_fallback_tests': baseline.module_class_fallback,
         'measured_tree_sha': baseline.measured_tree_sha, 'measured_on': measured_on,
@@ -313,7 +314,8 @@ def _header(baseline: Baseline, measured_on: str, command: str) -> str:
         f'- Measured tree at `{baseline.measured_tree_sha}`\n'
         f'- Evidence: `{window.pattern}`, {window.artefacts} artefacts, {baseline.runs} runs, '
         f'{window.first or "—"} .. {window.last or "—"}\n'
-        f'- Unresolved testcases: {baseline.unresolved}; tests under no verify module: {baseline.unattributed}; '
+        f'- Unresolved records (junit cases naming no defined function, unreadable junit files): '
+        f'{baseline.unresolved}; tests under no verify module: {baseline.unattributed}; '
         f'tests classed by their module\'s marks alone: {baseline.module_class_fallback}'
     )
 
