@@ -1066,6 +1066,7 @@ def mock_memory_backends() -> dict[str, MagicMock]:
     # A bare MagicMock probe yields an AsyncMock usage that the real WriteJournal
     # rejects, dropping the graphiti backend_ops row; this one measures nothing.
     graphiti.token_probe = lambda: measure_llm_tokens(None)
+    install_identity_mocks(graphiti)
 
     mem0 = MagicMock()
     mem0.search = AsyncMock(return_value={'results': []})
