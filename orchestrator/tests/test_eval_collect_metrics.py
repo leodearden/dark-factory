@@ -17,7 +17,6 @@ from _zcode_fixture import refused_stderr
 from shared.cli_invoke import AgentResult, SubprocessResult
 from shared.vllm_bridge_route import BridgeSettings
 
-from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.agents.zcode_backend import parse_zcode_output
 from orchestrator.config import ModelsConfig, PriceEntry
 from orchestrator.evals import runner
@@ -30,29 +29,24 @@ from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.review_outcome import ReviewRoundCounts
 from orchestrator.routing import DispatchedRoute, RoutingDecision
 from orchestrator.verify import VerifyResult
-from orchestrator.workflow import FailedInvocation, InvocationUsage, WorkflowMetrics
+from orchestrator.workflow import FailedInvocation, WorkflowMetrics
 
 _RUNNER_LOGGER = 'orchestrator.evals.runner'
 
 
+def _recorded_metrics(*invocations: tuple[DispatchedRoute, AgentResult]) -> WorkflowMetrics:
+    """Real WorkflowMetrics holding *invocations*, recorded as TaskWorkflow._invoke records them."""
+    metrics = WorkflowMetrics()
+    for route, result in invocations:
+        metrics.record_invocation(result, route, backend='claude')
+    return metrics
+
+
 def _workflow() -> MagicMock:
     wf = MagicMock()
-    for name in (
-        'total_duration_ms', 'total_output_tokens', 'total_input_tokens',
-        'total_cache_read_tokens', 'total_cache_create_tokens', 'total_turns',
-        'execute_iterations', 'verify_attempts', 'judge_invocations',
-        'judge_early_exits',
-    ):
-        setattr(wf.metrics, name, 0)
-    wf.metrics.total_cost_usd = 0.0
-    wf.metrics.judge_cost_usd = 0.0
-    wf.metrics.dispatched_routes = []
-    wf.metrics.bridge_settings = None
-    wf.metrics.failed_invocations = ()
-    wf.metrics.review_rounds = ()
-    wf.metrics.amendment_rounds = 0
-    wf.metrics.invocation_usages = ()
+    wf.metrics = WorkflowMetrics()
     wf.config.models = ModelsConfig()
+    wf.config.prices = {}
     wf.config.env_overrides = {}
     wf.config.role_env_overrides = {}
     wf.config.max_execute_iterations = 20
@@ -198,22 +192,14 @@ def _glm_cell_workflow(price: PriceEntry) -> MagicMock:
     wf.config.models.implementer = 'glm-5.3'
     wf.config.env_overrides = {'ANTHROPIC_BASE_URL': 'https://x'}
     wf.config.prices = {'glm-5.3': price}
-    wf.metrics.total_input_tokens = 1_193
-    wf.metrics.total_output_tokens = 12_537
-    wf.metrics.total_cache_read_tokens = 1_370_402
-    wf.metrics.total_cache_create_tokens = 13_702
-    wf.metrics.total_cost_usd = 99.0
-    wf.metrics.invocation_usages = (
-        InvocationUsage(
-            _dispatched('implementer', 'glm-5.3', 'config', None, 'glm-5.3'),
-            TokenUsage(
-                input_tokens=1_193, output_tokens=12_537,
-                cache_read_tokens=1_370_402, cache_create_tokens=13_702,
-            ),
-            1,
-            99.0,
+    wf.metrics = _recorded_metrics((
+        _dispatched('implementer', 'glm-5.3', 'config', None, 'glm-5.3'),
+        AgentResult(
+            success=True, output='', cost_usd=99.0, turns=1,
+            input_tokens=1_193, output_tokens=12_537,
+            cache_read_tokens=1_370_402, cache_create_tokens=13_702,
         ),
-    )
+    ))
     return wf
 
 
@@ -253,12 +239,10 @@ _REVIEWER_CLI = 1.5
 def _role_split_workflow() -> MagicMock:
     """A proxied mimo-pro implementer cell whose Claude judge and reviewer run natively."""
     wf = _workflow()
-    wf.metrics = WorkflowMetrics()
     wf.config.models = ModelsConfig(
         implementer='mimo-pro', debugger='mimo-pro', judge='sonnet', reviewer='opus',
     )
     wf.config.env_overrides = {'ANTHROPIC_BASE_URL': 'https://x'}
-    wf.config.role_env_overrides = {}
     wf.config.prices = {'mimo-pro': _MIMO_PRO}
     invocations = (
         ('implementer', 'mimo-pro', AgentResult(
@@ -277,10 +261,10 @@ def _role_split_workflow() -> MagicMock:
             cache_read_tokens=50_000, cache_create_tokens=120_000,
         )),
     )
-    for role, model, result in invocations:
-        wf.metrics.record_invocation(
-            result, _dispatched(role, model, 'config', None, model), backend='claude',
-        )
+    wf.metrics = _recorded_metrics(*(
+        (_dispatched(role, model, 'config', None, model), result)
+        for role, model, result in invocations
+    ))
     return wf
 
 
@@ -442,7 +426,7 @@ def _clean_routes() -> list[DispatchedRoute]:
 def _seated_workflow(routes: list[DispatchedRoute]) -> MagicMock:
     wf = _workflow()
     wf.config.models = ModelsConfig(implementer='sonnet', judge='sonnet')
-    wf.metrics.dispatched_routes = routes
+    wf.metrics = _recorded_metrics(*((route, AgentResult(success=True, output='')) for route in routes))
     return wf
 
 
@@ -461,6 +445,8 @@ class TestCollectMetricsRecordsDispatchedModels:
             m = await _collect(repo, base, workflow=wf)
 
         assert m.dispatched_models == {'implementer': [_PINNED_SONNET], 'judge': [_PINNED_JUDGE]}
+        assert m.role_usage is not None
+        assert m.role_usage.keys() == m.dispatched_models.keys()
         assert not _runner_warnings(caplog)
 
     async def test_a_role_without_a_seat_on_its_default_does_not_warn(
@@ -624,6 +610,24 @@ class TestFailedCollectionKeepsItsReviewRounds:
 
 
 @pytest.mark.asyncio
+async def test_a_cell_whose_collection_raised_records_no_usage_breakdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """The fallback stamps no cost-bearing field, so no breakdown sits beside a missing cell total (task 9968)."""
+    persisted = await _failed_collection_cell(
+        tmp_path, monkeypatch,
+        invocations=((
+            _dispatched('implementer', 'sonnet', 'config', None, 'claude-sonnet-5-5'),
+            AgentResult(success=True, output='', cost_usd=2.0, turns=3, input_tokens=1_000),
+        ),),
+    )
+
+    assert 'cost_usd' not in persisted.metrics
+    assert 'role_usage' not in persisted.metrics
+    assert 'candidate_usage' not in persisted.metrics
+
+
+@pytest.mark.asyncio
 class TestBridgeConfoundIsRecorded:
     """What shared.vllm_bridge did to a cell's claude calls reaches its EvalResult (task 9969)."""
 
@@ -692,6 +696,7 @@ async def _failed_collection_cell(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     *, bridge_settings: object = None, failed_invocations: object = (),
     review_rounds: object = (), amendment_rounds: object = 0,
+    invocations: tuple[tuple[DispatchedRoute, AgentResult], ...] = (),
 ) -> EvalResult:
     """The persisted cell of a run whose workflow holds these records and whose metric collection raised."""
     workflow = MagicMock()
@@ -700,7 +705,8 @@ async def _failed_collection_cell(
         return SimpleNamespace(outcome='done')
 
     workflow.run = run
-    workflow.metrics.dispatched_routes = []
+    workflow.config.models = ModelsConfig()
+    workflow.metrics = _recorded_metrics(*invocations)
     workflow.metrics.bridge_settings = bridge_settings
     workflow.metrics.failed_invocations = failed_invocations
     workflow.metrics.review_rounds = review_rounds
