@@ -47,7 +47,6 @@ from shared.cli_invoke import (
 )
 from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.cost_store import CostStore
-from shared.declared_checks import declared_checks
 from shared.eval_lane import eval_lane_provenance
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
@@ -195,7 +194,6 @@ from orchestrator.merge_lane.landing_evidence import (
     found_on_main_note,
     is_valid_sha_40,
     validate_attributed_landing,
-    validate_landing_evidence,
 )
 from orchestrator.merge_lane.queue_store import MergeQueueStore, recover_pending_merges
 from orchestrator.merge_lane.skew_tripwire import emit_pipeline_landing_tripwire
@@ -7088,26 +7086,18 @@ class Harness:
         if action == RecoveryAction.MARK_DONE_WITH_PROVENANCE:
             # BranchState docstring invariant (task_ground_truth.py): sha is
             # always populated for ON_MAIN / GONE_WITH_MERGE_MARKER — the
-            # only variants that reach MARK_DONE_WITH_PROVENANCE. Guard it
-            # explicitly (review finding, task 2678 amendment): passing
-            # candidate_sha=None below would silently switch
-            # validate_landing_evidence from CANDIDATE to DISCOVERY mode
-            # instead of failing loudly on the violated invariant — a
-            # materially different code path (citation discovery + lineage
-            # against `branch`) than the effect-only check this call site
-            # intends. The one known way to reach sha=None is a TOCTOU in
-            # the git-archaeology fallback (_resolve_branch_state: the
-            # branch ref is deleted between the is_ancestor and
-            # resolve_branch_sha calls) — practically near-unreachable, so
-            # fail loud rather than silently degrade (project norm).
+            # only variants that reach MARK_DONE_WITH_PROVENANCE. The one
+            # known way to reach sha=None is a TOCTOU in the git-archaeology
+            # fallback (_resolve_branch_state: the branch ref is deleted
+            # between the is_ancestor and resolve_branch_sha calls), so fail
+            # loud rather than judge no commit at all.
             assert report.branch_state.sha is not None, (
                 f'BranchState invariant violated for task {tid}: kind='
                 f'{report.branch_state.kind!r} carries no sha'
             )
 
             # The live branch tip feeds both the degenerate veto below and
-            # validate_landing_evidence (where it is diagnostic only —
-            # CANDIDATE mode never reads it for the decision), so it is
+            # the landing verdict's probe (diagnostic only), so it is
             # resolved once, before a revert reaps the worktree.
             branch_tip_sha = await self.git_ops.resolve_branch_sha(branch)
 
@@ -7151,42 +7141,37 @@ class Harness:
 
             on_main = report.branch_state.kind == BranchStateKind.ON_MAIN
 
-            # FIX 1' effect-present refinement (task 2500/2678): a cited
-            # ON_MAIN commit or merge marker stays an ancestor of main
-            # forever — ancestry is immutable history — even after a LATER
-            # commit on main reverts exactly the paths it touched (the
-            # found_on_main post-hoc-revert blind spot; reify
-            # esc-5179-3/esc-5181-2). Sibling to the degenerate-branch
-            # refinement above: same downgrade shape, flip only on positive
-            # evidence. Delegates to the shared validate_landing_evidence
-            # helper (task 2678, INV-5) in CANDIDATE mode, applied
-            # UNIFORMLY to BOTH the on_main and marker sub-cases —
-            # attribution is already established by recovery_for's
-            # ground-truth report, so only the effect-present guard
-            # remains. Previously this check was gated on ``on_main`` only,
-            # so the marker sub-case skipped the guard and an empty-net-diff
-            # merge marker was stamped done: the task-1175 shape, which was
-            # a re-derivation clobber rather than a revert. No escalation on
-            # reject here by design; the reject is recorded as a
-            # landing_evidence_rejected event before any revert (task 4496).
-            verdict = await validate_landing_evidence(
+            # The ground-truth report attributes the sha; the patch-id
+            # commit check judges that commit itself (non-empty, in main's
+            # history), uniformly for both sub-cases, refusing an empty
+            # marker (the task-1175 shape).  See the caller-enumeration doc's
+            # §7 (task 12742).  Every reject is recorded before any revert
+            # (task 4496); none escalates.
+            verdict = await validate_attributed_landing(
                 self.git_ops, tid, branch,
+                landing_sha=report.branch_state.sha,
                 branch_tip_sha=branch_tip_sha,
-                candidate_sha=report.branch_state.sha,
-                delivered_checks=list(declared_checks(metadata).checks),
-                checks_enabled=self.config.delivered_checks.enabled,
             )
             self._landing_rejects.observe(
                 verdict, event_store=self.event_store,
                 site=LandingRejectSite.reconcile_sweep,
                 task_id=tid, task_status=status,
             )
+            if verdict.reason == LandingReason.git_error:
+                # No claim either way, as for an 'errored' delivered-checks
+                # block below: no mark, no revert, retried next sweep.
+                logger.warning(
+                    'Reconcile: task %s %s evidence sha %s could not be judged '
+                    '(git_error) — leaving it for the next sweep',
+                    tid, 'ON_MAIN' if on_main else 'merge-marker',
+                    report.branch_state.sha,
+                )
+                return None
             if not verdict.accepted:
                 logger.warning(
-                    'Reconcile: task %s %s evidence sha %s rejected by '
-                    'landing-evidence validation (reason=%s) — not marking '
-                    'done; a survival reject cannot tell a revert from a heavy '
-                    'later rewrite (see the landing_evidence_rejected event)',
+                    'Reconcile: task %s %s evidence sha %s rejected by the '
+                    'patch-id commit check (reason=%s) — not marking done '
+                    '(see the landing_evidence_rejected event)',
                     tid, 'ON_MAIN' if on_main else 'merge-marker',
                     report.branch_state.sha, verdict.reason,
                 )
