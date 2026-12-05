@@ -449,7 +449,7 @@ async def test_tag_task_modules_does_not_cache_directory_wide_module(tmp_path):
     # Task 1: directory entry must NOT produce a cached wide module.
     # Before fix: cache['1'] = ['crates/reify-eval'] — subtree-wide prefix lock.
     entry_1 = h.scheduler._module_cache.get('1')
-    cached_1 = [] if entry_1 is None else entry_1.modules
+    cached_1 = [] if entry_1 is None else list(entry_1.modules)
     assert cached_1 == [], (
         f'Directory charter must NOT be cached as a wide module; '
         f'got _module_cache["1"]={cached_1!r}. '
@@ -459,7 +459,7 @@ async def test_tag_task_modules_does_not_cache_directory_wide_module(tmp_path):
     # Task 2: real file IS cached (strip keeps it, files_to_modules derives a module).
     # At lock_depth=2, src/config/schema.py → 'src/config'.
     entry_2 = h.scheduler._module_cache.get('2')
-    cached_2 = [] if entry_2 is None else entry_2.modules
+    cached_2 = [] if entry_2 is None else list(entry_2.modules)
     assert cached_2 != [], (
         f'Real file must produce a cached module; got _module_cache["2"]={cached_2!r}.'
     )

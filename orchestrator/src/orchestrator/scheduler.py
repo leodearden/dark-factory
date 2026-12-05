@@ -1176,7 +1176,7 @@ class TaskAssignment:
 class _CachedLockKeys:
     """A task's lock keys, and the sanitized metadata.files set they were derived for; None means unknown, kept until the task leaves the active set."""
 
-    modules: list[str]
+    modules: tuple[str, ...]
     source_files: frozenset[str] | None
 
 
@@ -1527,15 +1527,21 @@ def _fallback_modules(task_id: str) -> list[str]:
     return [f'task-{task_id or "unknown"}']
 
 
-def _declared_file_set(files: object) -> frozenset[str]:
-    """*files* as the set ``metadata.files`` would record: its file-level entries; empty unless a list."""
-    return frozenset(sanitize_files_for_persist(files)) if isinstance(files, list) else frozenset()
-
-
-def _declared_files(task: Mapping[str, Any]) -> frozenset[str]:
-    """The declared file set of *task*'s row ``metadata.files``."""
+def _row_files(task: Mapping[str, Any]) -> list[Any]:
+    """*task*'s row ``metadata.files`` as written; empty unless a list."""
     metadata = task.get('metadata') or {}
-    return _declared_file_set(metadata.get('files', []) if isinstance(metadata, dict) else [])
+    files = metadata.get('files', []) if isinstance(metadata, dict) else []
+    return files if isinstance(files, list) else []
+
+
+def _declared_file_set(files: list[Any]) -> frozenset[str]:
+    """*files* as the set ``metadata.files`` would record: its file-level entries."""
+    return frozenset(sanitize_files_for_persist(files))
+
+
+def _row_declared_file_set(task: Mapping[str, Any]) -> frozenset[str]:
+    """The declared file set of *task*'s row ``metadata.files``."""
+    return _declared_file_set(_row_files(task))
 
 
 def _psi_degradations(sample: PsiSample, cfg: PsiAdmissionConfig) -> dict[str, str]:
@@ -10065,16 +10071,17 @@ class Scheduler:
         Each writer names *source_files*, the declared file set *modules*
         account for, or None when it cannot (see ``_CachedLockKeys``).
         """
-        self._module_cache[task_id] = _CachedLockKeys(modules, source_files)
+        self._module_cache[task_id] = _CachedLockKeys(tuple(modules), source_files)
         return modules
 
     def _get_modules(self, task: dict) -> list[str]:
         """Extract module list from task metadata, normalized for locking.
 
         Priority: deterministic short-circuit > in-memory cache > metadata.files
-        > fallback ``task-<id>``.  The cache wins only while the task holds
-        locks or its declared files are unchanged; otherwise the entry is stale
-        and *task* is derived as on a cold miss, as a restart would derive it.
+        > fallback ``task-<id>``.  The cache wins while its source is unknown
+        (``_CachedLockKeys.source_files`` is None), the task holds locks, or
+        its declared files are unchanged; otherwise the entry is stale and
+        *task* is derived as on a cold miss, as a restart would derive it.
 
         Deterministic tasks (I4/B12): return ``[]`` immediately so
         ``acquire_next`` acquires an empty lock set for gate tasks.  A gate has
@@ -10090,11 +10097,12 @@ class Scheduler:
         task_id = str(task.get('id', ''))
         cached = self._module_cache.get(task_id)
         if cached is not None and (
-            cached.source_files is None
-            or self.lock_table.is_held(task_id)
-            or cached.source_files == _declared_files(task)
+            cached.source_files is None or self.lock_table.is_held(task_id)
         ):
-            return cached.modules
+            return list(cached.modules)
+        declared = _row_declared_file_set(task)
+        if cached is not None and cached.source_files == declared:
+            return list(cached.modules)
         derived = self._modules_from_files(task)
         if derived:
             if cached is not None:
@@ -10104,7 +10112,7 @@ class Scheduler:
                     cached.modules,
                     derived,
                 )
-            return self._write_module_cache(task_id, derived, source_files=_declared_files(task))
+            return self._write_module_cache(task_id, derived, source_files=declared)
         self._module_cache.pop(task_id, None)
         if task_id not in self._fallback_warned:
             logger.warning(
@@ -10117,12 +10125,10 @@ class Scheduler:
 
     def _modules_from_files(self, task: dict) -> list[str]:
         """*task*'s lock keys derived from ``metadata.files``; empty when it lists none that derive."""
-        metadata = task.get('metadata') or {}
-        files = metadata.get('files', []) if isinstance(metadata, dict) else []
-        if not isinstance(files, list) or not files:
+        files = _row_files(task)
+        if not files:
             return []
-        task_id = str(task.get('id', ''))
-        return derive_modules(files, self.config.lock_depth, task_id=task_id)
+        return derive_modules(files, self.config.lock_depth, task_id=str(task.get('id', '')))
 
     def seed_modules(self, task_id: str, files: list[str]) -> list[str]:
         """Public entry point for the harness module-tagger.

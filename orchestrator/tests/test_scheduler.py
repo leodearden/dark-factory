@@ -1407,7 +1407,7 @@ class TestGetModulesWriteThroughCache:
         }
         result = scheduler._get_modules(task)
         assert result != ['task-50']
-        assert scheduler._module_cache['50'].modules == result
+        assert list(scheduler._module_cache['50'].modules) == result
 
     def test_cache_parity_across_metadata_update(self, scheduler: Scheduler):
         """Derive v1 -> cache matches; evict (mirrors the terminal/redispatch
@@ -1416,7 +1416,7 @@ class TestGetModulesWriteThroughCache:
         """
         task_v1 = {'id': '51', 'metadata': {'files': ['backend/app.py']}}
         result_v1 = scheduler._get_modules(task_v1)
-        assert scheduler._module_cache['51'].modules == result_v1
+        assert list(scheduler._module_cache['51'].modules) == result_v1
 
         # Mirror the terminal/redispatch eviction sweep (.pop(), not an assignment).
         scheduler._module_cache.pop('51', None)
@@ -1427,7 +1427,7 @@ class TestGetModulesWriteThroughCache:
             f'Expected the re-derive to reflect the updated metadata, got the '
             f'same modules {result_v2} for both v1 and v2 files'
         )
-        assert scheduler._module_cache['51'].modules == result_v2, (
+        assert list(scheduler._module_cache['51'].modules) == result_v2, (
             'Cache must track the fresh derive, not the stale v1 value'
         )
 
@@ -1469,7 +1469,7 @@ class TestSeedModules:
         """A real file-level charter derives and caches at the configured depth."""
         result = scheduler.seed_modules('60', ['src/config/schema.py'])
         assert result == ['src/config']
-        assert scheduler._module_cache['60'].modules == ['src/config']
+        assert list(scheduler._module_cache['60'].modules) == ['src/config']
 
     def test_seed_modules_all_directory_returns_empty_and_is_not_cached(
         self, scheduler: Scheduler
@@ -5736,7 +5736,7 @@ class TestBlastRadiusModuleCacheSeam:
             f'Expected exactly one _write_module_cache(936, {expected}) call; '
             f'got {calls}'
         )
-        assert scheduler._module_cache['936'].modules == expected
+        assert list(scheduler._module_cache['936'].modules) == expected
 
     @pytest.mark.asyncio
     async def test_acquire_failure_persists_sanitized_files(
@@ -5824,7 +5824,7 @@ class TestBlastRadiusModuleCacheSeam:
             f'Expected _write_module_cache(936, {expected}) call on the '
             f'success path; got {calls}'
         )
-        assert scheduler._module_cache['936'].modules == expected, (
+        assert list(scheduler._module_cache['936'].modules) == expected, (
             f'_module_cache must be updated to the narrowed set after a '
             f"successful refinement; got {scheduler._module_cache.get('936')}"
         )
