@@ -1825,6 +1825,14 @@ entries:
     origin_phase: review
     manifested_phase: review
     note: Loose fit. A review remedy asserted a failure-blast-radius conclusion (a timeout 'fails that one item') without checking pytest's session-scoped fixture caching, and the agent corrected it on re-check.
+  - date: '2026-12-04'
+    project: dark_factory
+    session: 256f4f2d-4761-4d97-a339-1f6ad2869fbb
+    origin_phase: recon
+    manifested_phase: recon
+    invariant_violated: corroborate-before-acting
+    note: The recon record reads a file that returned 'File does not exist' and states 'NOT met', then the same record asserts 'condition (a) is met' and re-raises human_review_required. The conclusion is not supported by the evidence the agent actually obtained. The digest is truncated, so the full decision logic is not visible.
+    evidence_quote: '...ot-video/docs/mass-task-reset-2026-04-21-findings.md this cycle returned \"File does not exist\". NOT met.\nDECISION: condition (a) is met -> per policy, RE-RAISE metadata.human_review_required=true'
 - id: merge-state-not-git-corroborated
   title: Merge-lane state answers come from run-scoped caches and persisted snapshots that diverge from git truth
   severity: high
@@ -11096,6 +11104,20 @@ entries:
     manifested_phase: unknown
     note: The orchestrated-task worktree session shows two ModuleNotFoundError hits and one 'no such file or directory', which fits the missing-venv/import failure in a task worktree. The digest has no evidence that this was the architect explore phase, so both phases stay unknown.
     evidence_quote: (record 37) modulenotfounderror
+  - date: '2026-12-04'
+    project: dark_factory
+    session: 8f1f944c-d8a5-4ea8-b892-b4e4f82b6f9e
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Worktree lacks a .venv, so test runs fail with ModuleNotFoundError. The digest does not show which phase this session was in, so both phases are unknown.
+    evidence_quote: 'venv .venv subdirectory not found in venv path /home/leo/src/dark-factory/.worktrees/12717. ... E   ModuleNotFoundError: No module named ''moved_symbols'''
+  - date: '2026-12-04'
+    project: dark_factory
+    session: ecfaedad-8fbf-42f6-ba98-fa1e422c3659
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: 'Session is orchestrated-task, not architect explore-phase, so phase is not supported. The mechanism matches: a ModuleNotFoundError for a first-party package (shared.junit_cases) occurs inside the task worktree (cwd .worktrees/11794). Related not-found failures (orchestrator.leg_timings, shared/.venv) appear in the same session.'
+    evidence_quote: '(record 109) [modulenotfounderror] E   ModuleNotFoundError: No module named ''shared.junit_cases'''
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -14594,6 +14616,22 @@ entries:
     manifested_phase: unknown
     note: The guard trip is rendered as a bare 'blocked:' template with the matched substring or reason dropped, so the guard cannot be identified from the digest.
     evidence_quote: '- (record 46) blocked:'
+  - date: '2026-12-04'
+    project: dark_factory
+    session: fad6cc91-c43c-4bdd-b2b0-8f5e13857de9
+    origin_phase: unknown
+    manifested_phase: implement
+    invariant_violated: structured-facts-at-failure
+    note: The digest generator renders guard and not-found signals as bare templates. The Guard Trips and Not Found sections show 'blocked:' and 'does not exist' etc. with the matched detail dropped. The session is an implementer reproducing and planning a fix for this renderer defect.
+    evidence_quote: Digest's Guard Trips section renders '(turn 3) blocked:' with no matched substring/detail following it
+  - date: '2026-12-04'
+    project: dark_factory
+    session: ee34c3da-9860-4641-aa59-265cb5d1be9b/subagents/agent-a3a7d614c8bf88b53
+    origin_phase: recon
+    manifested_phase: recon
+    invariant_violated: structured-facts-at-failure
+    note: The digest renders the guard trip as a bare unformatted f-string template, with {task_id} unfilled and the matched reason cut off after 'has a live'. This is the digest generator dropping the matched substring and showing a template instead, which is the mechanism this entry names.
+    evidence_quote: '- (record 45) [blocked:] f''recon-stage write blocked: task {task_id} has a live '''
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -26463,6 +26501,13 @@ entries:
     manifested_phase: ops
     note: A watcher session's Retry Loops bucket lists the designed re-arm call (watcher-rearm.sh with a bounded --timeout 3600 wait, followed by date -u) as 'Bash x5'. This is the watcher's normal per-rotation loop, not a retry of a failing command.
     evidence_quote: 'Bash x5: {"command": "cd $DARK_FACTORY_ROOT && scripts/watcher-rearm.sh --queue-dir /home/leo/src/dark-factory/data/escalations --level 1 --timeout 3600 2>/tmp/rearm-err.$$ | jq -r ''.id'' ; cat /tmp/rearm-err.$$; rm -f /tmp/rearm-err.$$; date -u +%s", "timeout": 3660000}'
+  - date: '2026-12-04'
+    project: dark_factory
+    session: 2f87a180-bf30-49b5-bb57-dcde5a6071d9
+    origin_phase: ops
+    manifested_phase: ops
+    note: The digest's Retry Loops bucket flags the watcher's designed re-arm call (exit 124 CEILING, watcher-rearm-declared) and its remaining-seconds date check as retry loops, even though the Designed Outcomes section records both as intended results.
+    evidence_quote: 'Bash x4 (2 designed-outcome results: [exit 124] [watcher-rearm-declared])'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -30892,6 +30937,13 @@ entries:
     - h12
     - h10
     - kind:confusion
+  - date: '2026-12-04'
+    project: dark_factory
+    session: 50603755-78a5-4a0b-a972-b3d3d53de140
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The digest shows two guard trips rendered as bare '[blocked:]' lines with no stated reason. The matched lines are ordinary source code, so the digest does not show the agent receiving a refusal reason.
+    evidence_quote: "- (record 45) [blocked:] 160\t    if gate is StarvationGate.PARK_BLOCKED:"
   filed_tickets:
   - ticket: tkt_0RXQQS31QA3HT3JTB21HR32P94
     project_root: /home/leo/src/dark-factory
@@ -49342,6 +49394,45 @@ candidates:
   finding_tags:
   - h11
   - kind:confusion
+- id: cand-20261204-1
+  title: Ruff isort reclassifies first-party imports as third-party in a worktree where the package is unimportable, forcing repeated import-block rewrites
+  cause: When the project's packages are not importable from the task worktree, ruff's import sorter does not recognise them as first-party, so it moves them out of their block. The agent must then re-run ruff and re-edit import blocks, costing turns and context without changing behaviour.
+  area: tooling
+  first_seen: '2026-12-04'
+  disposition: pending
+  sightings:
+  - date: '2026-12-04'
+    project: dark_factory
+    session: ecfaedad-8fbf-42f6-ba98-fa1e422c3659
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: I001 [*] Import block is un-sorted or un-formatted
+- id: cand-20261204-2
+  title: Recon agent calls nonexistent MCP tool names (search, count_memories_by_metadata) and cannot verify suppression state
+  cause: The agent invokes tool names that the fused-memory server does not expose, so each call fails with 'No such tool available'. Those failed calls leave it unable to check stage2_suppress state for tasks 1115 and 409, so suppression decisions go unverified.
+  area: fused-memory MCP tool surface / recon agent tool-name discovery
+  first_seen: '2026-12-04'
+  disposition: pending
+  sightings:
+  - date: '2026-12-04'
+    project: dark_factory
+    session: 54ece898-1da3-4b11-821b-353b15097393
+    origin_phase: recon
+    manifested_phase: recon
+    evidence_quote: 'count_memories_by_metadata({"filters": "{\"task_id\": \"1115\", \"stage2_suppress\": true}", "project_id": "solar_challenge_platform"}) -> <tool_use_error>Error: No such tool available: count_memories_by_metadata</tool_use_error>'
+- id: cand-20261204-3
+  title: Digest not_found signal fires on error text quoted inside a retrieved memory payload, not on a failed lookup in the session
+  cause: The signal extractor matches error-class strings anywhere in the record body, including a stored memory's descriptive text, so a session with zero tool errors and a single quoted memory record is scored as a not_found event. The false signal inflates the session's score and can send codebook mining toward a non-event.
+  area: digest-pipeline
+  first_seen: '2026-12-04'
+  disposition: pending
+  sightings:
+  - date: '2026-12-04'
+    project: dark_factory
+    session: 1fea78dc-f517-4854-88ec-a9e8a66dab03
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'ith `from playwright.sync_api import Page` added to the conftest it failed with ModuleNotFoundError: No module named ''playwright''. So conftest fixtures that take pytest-playwright''s `page` must leave it unannotated.'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
