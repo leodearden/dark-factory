@@ -11,6 +11,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_type_hints
 
+from shared.quality_series.rows import CharterClass
 from shared.sqlite_column_migration import add_column_if_missing_sync
 from shared.sqlite_sync_base import CheckpointResult, apply_full_durability_pragmas_sync
 
@@ -536,6 +537,7 @@ class TaskResultRecord:
     completed_at: datetime | None
     block_reason: str | None
     block_phase: str | None
+    charter_class: CharterClass | None
 
 
 _TASK_RESULT_COLUMNS = tuple(field.name for field in fields(TaskResultRecord))
@@ -553,12 +555,25 @@ def _task_result_from_row(row: sqlite3.Row) -> TaskResultRecord:
             f'task_results row for task {values["task_id"]!r} (run {values["run_id"]!r}): '
             f'unknown outcome {values["outcome"]!r}'
         ) from None
+    if values['charter_class'] is not None:
+        try:
+            values['charter_class'] = CharterClass(values['charter_class'])
+        except ValueError:
+            raise ValueError(
+                f'task_results row for task {values["task_id"]!r} (run {values["run_id"]!r}): '
+                f'unknown charter_class {values["charter_class"]!r}, '
+                f'expected one of {sorted(c.value for c in CharterClass)}'
+            ) from None
     for name, numeric_type in _TASK_RESULT_NUMERIC_TYPES.items():
         values[name] = numeric_type(values[name] or 0)
     values['completed_at'] = (
         datetime.fromisoformat(values['completed_at']) if values['completed_at'] else None
     )
     return TaskResultRecord(**values)
+
+
+def _charter_class_value(report: TaskReport) -> str | None:
+    return None if report.charter_class is None else report.charter_class.value
 
 
 _SCHEMA = """\
@@ -627,6 +642,8 @@ CREATE TABLE IF NOT EXISTS task_results (
     -- output in an operationally-queried store (see task 3068 decisions).
     block_reason        TEXT,
     block_phase         TEXT,
+    -- Task 8462 (PRD decision 9): NULL = no charter class, or the row predates it.
+    charter_class       TEXT,
     PRIMARY KEY (run_id, task_id)
 );
 
@@ -705,6 +722,7 @@ class RunStore:
             # table, so the _SCHEMA additions above reach FRESH DBs only.  Every
             # already-deployed runs.db needs the explicit ALTER.
             self._migrate_task_results_block_context(conn)
+            self._migrate_task_results_charter_class(conn)
             self._migrate_scheduler_state_ewa_value(conn)
             self._migrate_scheduler_state_hold_columns(conn)
             self._migrate_runs_code_sha(conn)
@@ -747,6 +765,18 @@ class RunStore:
             logger.info(
                 'RunStore: migrated task_results — added %s', ', '.join(added)
             )
+
+    def _migrate_task_results_charter_class(self, conn: sqlite3.Connection) -> None:
+        """Add ``charter_class`` to a pre-8462 ``task_results``.
+
+        Same shape as :meth:`_migrate_runs_code_sha`, run right after the
+        block-context migration so a migrated DB gets a fresh one's column
+        order. An existing row reads NULL, meaning "no charter class, or the
+        row predates task 8462".
+        """
+        if add_column_if_missing_sync(conn, 'task_results', 'charter_class', 'TEXT'):
+            conn.commit()
+            logger.info('RunStore: migrated task_results — added charter_class')
 
     def _migrate_scheduler_state_ewa_value(self, conn: sqlite3.Connection) -> None:
         """Add ``ewa_value`` to a pre-4559 ``scheduler_state``.
@@ -896,8 +926,8 @@ class RunStore:
                 ' cost_usd, duration_ms, agent_invocations, '
                 ' execute_iterations, verify_attempts, review_cycles, '
                 ' steward_cost_usd, steward_invocations, completed_at, '
-                ' block_reason, block_phase) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                ' block_reason, block_phase, charter_class) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 (
                     run_id,
                     task_report.task_id,
@@ -917,6 +947,7 @@ class RunStore:
                     # unambiguously means "row predates 3068".
                     task_report.block_reason,
                     task_report.block_phase,
+                    _charter_class_value(task_report),
                 ),
             )
             conn.commit()
@@ -1054,8 +1085,8 @@ class RunStore:
                     ' cost_usd, duration_ms, agent_invocations, '
                     ' execute_iterations, verify_attempts, review_cycles, '
                     ' steward_cost_usd, steward_invocations, completed_at, '
-                    ' block_reason, block_phase) '
-                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                    ' block_reason, block_phase, charter_class) '
+                    'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                     (
                         run_id,
                         tr.task_id,
@@ -1075,6 +1106,7 @@ class RunStore:
                         # save_task_result above, or it silently writes NULLs.
                         tr.block_reason,
                         tr.block_phase,
+                        _charter_class_value(tr),
                     ),
                 )
             conn.commit()
