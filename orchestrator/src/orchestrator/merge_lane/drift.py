@@ -33,6 +33,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WarmSeedUnavailable
 from orchestrator.merge_lane.liveness import drift_check_lane
 from orchestrator.merge_lane.types import MergeRequest
+from orchestrator.verify_plan import effective_merge_module_configs
 from orchestrator.verify_runner import (
     DriftDetector,
     HostAllocator,
@@ -331,11 +332,14 @@ async def _run_drift_legs(
     # derive/scope task_files (unlike merge_lane/post_merge_verify.py::run_post_merge_verify's serial-lane
     # dispatching-host derivation) — the derivation gate is intentionally
     # dropped here.  task_files_tuple stays None so BOTH the spec and the
-    # LocalRunner below run the whole suite.
+    # LocalRunner below run the whole suite.  Both legs and the local flake
+    # gate share the effective merge set, an empty one widened too, unlike
+    # merge_lane/post_merge_verify.py::merge_boundary_module_configs (task 9922).
     task_files_tuple = None
-    spec = build_merge_verify_spec(req.config, req.module_configs, task_files_tuple)
+    module_configs = effective_merge_module_configs(req.config, req.module_configs)
+    spec = build_merge_verify_spec(req.config, module_configs, task_files_tuple)
     local_runner = LocalRunner(
-        wt, req.config, req.module_configs, task_files_tuple,
+        wt, req.config, module_configs, task_files_tuple,
         run_scoped=verifier.run_scoped,
         run_unscoped=verifier.run_unscoped_typechecks,
         task_id=req.task_id,

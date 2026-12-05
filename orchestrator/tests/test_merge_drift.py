@@ -25,7 +25,7 @@ import asyncio
 import dataclasses
 import json
 import logging
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -34,7 +34,7 @@ import pytest
 from _drift_lanes import registered_drift_lanes
 from _git_fixtures import seed_repo
 from _lane_test_helpers import get_head
-from _merge_lane_fakes import FakeVerifier, delegates_to, hangs_until
+from _merge_lane_fakes import FakeVerifier, VerifyScript, delegates_to, hangs_until
 from _orch_helpers import wait_responsive
 from _seed_script_stubs import (
     CURRENT_LOCKING_SEED_SCRIPT,
@@ -43,8 +43,10 @@ from _seed_script_stubs import (
     seed_default_warm_base,
     warm_pool_git_config,
 )
+from _verify_artifact_fixtures import registry_config
 
-from orchestrator.config import GitConfig, OrchestratorConfig, VerifyRunnerConfig
+from orchestrator import verify
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, WorktreeKind
 from orchestrator.merge_lane.drift import (
@@ -1179,16 +1181,25 @@ class _DriftScene:
     remote: MagicMock
     allocator: HostAllocator
     event_store: _RecordingEventStore
+    throwaway_worktree: Path
+    quarantined: list[str] = dataclasses.field(default_factory=list)
 
     @classmethod
     def build(
-        cls, tmp_path: Path, *, remote_verify: AsyncMock | None = None, **config: Any,
+        cls,
+        tmp_path: Path,
+        *,
+        remote_verify: AsyncMock | None = None,
+        registry: Iterable[ModuleConfig] = (),
+        **config: Any,
     ) -> _DriftScene:
-        git_ops = _no_pool_git_ops(tmp_path / '_throwaway')
+        throwaway_worktree = tmp_path / '_throwaway'
+        git_ops = _no_pool_git_ops(throwaway_worktree)
         req = MagicMock()
         req.task_id = 'task-6648-drift'
         req.module_configs = []
-        req.config = OrchestratorConfig(
+        req.config = registry_config(
+            registry,
             project_root=tmp_path,
             verify_runners=[
                 VerifyRunnerConfig(
@@ -1204,11 +1215,11 @@ class _DriftScene:
         remote.is_local = False
         remote.run_merge_verify = remote_verify or AsyncMock(return_value=_PASS)
         allocator = HostAllocator([remote], quarantine=set())
-        return cls(git_ops, req, remote, allocator, _RecordingEventStore())
+        return cls(git_ops, req, remote, allocator, _RecordingEventStore(), throwaway_worktree)
 
     def run(self, verifier: FakeVerifier, **options: Any) -> Coroutine[Any, Any, None]:
         return _run_drift_check(
-            self.git_ops, self.req, 'drift-sha', None, self.event_store, set().add,
+            self.git_ops, self.req, 'drift-sha', None, self.event_store, self.quarantined.append,
             verifier=verifier, allocator=self.allocator, **options,
         )
 
@@ -1680,3 +1691,123 @@ class TestDriftCheckLandHookReArmsAndCoalesces:
                 worker, MagicMock(), req, 'sha', verifier=PRODUCTION_VERIFIER,
             )
             assert spawned is None
+
+
+# ---------------------------------------------------------------------------
+# task 9922: both drift legs and the local flake gate share the effective
+# merge module set
+#
+# At merge_verify_breadth='full' the local leg's run executes every registered
+# module, so a red in a module the landing task did not touch must still map
+# to its subproject for the isolated re-run to confirm it as a flake.
+# ---------------------------------------------------------------------------
+
+_ORCH_MC = ModuleConfig(prefix='orchestrator', test_command='uv run --directory orchestrator pytest tests/')
+_ESCALATION_MC = ModuleConfig(prefix='escalation', test_command='uv run --directory escalation pytest tests/')
+_DRIFT_REGISTRY = [_ESCALATION_MC, _ORCH_MC]
+
+# Module-relative, as pytest prints it from the orchestrator module dir.
+_OBSERVED_FLAKE_FILE = 'tests/test_merge_gate_rerun_end_to_end.py'
+_OBSERVED_FLAKE_ID = (
+    f'{_OBSERVED_FLAKE_FILE}::test_merge_gate_reruns_xdist_loadgroup_failures_by_their_plain_node_ids'
+)
+
+_TOUCHED_SETS = pytest.mark.parametrize(
+    'touched', [[_ESCALATION_MC], []], ids=['task-without-orchestrator', 'zero-module'],
+)
+
+
+def _failing_local_result(node_id: str) -> VerifyResult:
+    """A local-leg merge-verify red naming exactly *node_id*, in the
+    ``FAILED <nodeid>`` shape the flake gate recovers ids from.
+    """
+    return VerifyResult(
+        passed=False,
+        test_output=f'FAILED {node_id}\n',
+        lint_output='',
+        type_output='',
+        summary='Failures: tests failed',
+        category='test_failure',
+        cause_hint='AssertionError: boom',
+        failing_leg_categories=['test_failure'],
+    )
+
+
+_GENUINE_RERUN_RED = VerifyResult(
+    passed=False, test_output='FAILED again\n', lint_output='', type_output='',
+    summary='Failures: tests failed', category='test_failure',
+)
+
+
+def _full_breadth_scene(tmp_path: Path, touched: list[ModuleConfig]) -> _DriftScene:
+    """A drift scene over the two-module registry whose landing task touched *touched*.
+
+    The observed test file is materialized in the orchestrator module of the
+    throwaway worktree, because the flake gate maps an id to its subproject by
+    probing the file on disk.
+    """
+    scene = _DriftScene.build(
+        tmp_path, registry=_DRIFT_REGISTRY, merge_verify_breadth='full',
+    )
+    scene.req.module_configs = list(touched)
+    flake_file = scene.throwaway_worktree / 'orchestrator' / _OBSERVED_FLAKE_FILE
+    flake_file.parent.mkdir(parents=True, exist_ok=True)
+    flake_file.write_text('def test_x():\n    pass\n')
+    return scene
+
+
+async def _run_with_isolated_rerun(scene: _DriftScene, rerun: VerifyResult) -> AsyncMock:
+    """Run the drift check with a local red naming the observed id, re-run as *rerun*.
+
+    Returns the isolated re-run engine, so a caller can see which module it ran.
+    """
+    verifier = FakeVerifier(VerifyScript(result=_failing_local_result(_OBSERVED_FLAKE_ID)))
+    rerun_engine = AsyncMock(return_value=rerun)
+    with patch.object(verify, 'run_verification', new=rerun_engine):
+        await scene.run(verifier)
+    return rerun_engine
+
+
+@pytest.mark.asyncio
+class TestDriftLegsMapFlakesAgainstTheEffectiveModuleSet:
+    """The drift check's local flake gate maps ids against every module the run covered."""
+
+    @_TOUCHED_SETS
+    async def test_untouched_module_flake_is_suppressed_and_the_legs_agree(
+        self, tmp_path: Path, touched: list[ModuleConfig],
+    ) -> None:
+        scene = _full_breadth_scene(tmp_path, touched)
+        await _run_with_isolated_rerun(scene, _PASS)
+
+        parity = scene.event_store.data_for(EventType.verdict_parity_ok)
+        assert len(parity) == 1, (
+            f'a re-run-green red in the untouched orchestrator module must be '
+            f'suppressed so the legs agree; events: {scene.event_store.types()}'
+        )
+        assert parity[0]['passed'] is True
+        assert parity[0]['local_category'] == 'merge_flake_suppressed'
+        assert scene.quarantined == []
+
+    @_TOUCHED_SETS
+    async def test_both_legs_run_the_whole_registry(
+        self, tmp_path: Path, touched: list[ModuleConfig],
+    ) -> None:
+        scene = _full_breadth_scene(tmp_path, touched)
+        verifier = FakeVerifier()
+        await scene.run(verifier)
+
+        spec = scene.remote.run_merge_verify.await_args.args[1]
+        registry = {mc.prefix for mc in _DRIFT_REGISTRY}
+        assert {vc.prefix for vc in spec.verify_commands} == registry
+        assert {mc.prefix for mc in verifier.verify_calls[0].module_configs} == registry
+
+    async def test_genuine_red_still_diverges_and_quarantines_the_remote(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _full_breadth_scene(tmp_path, [_ESCALATION_MC])
+        rerun_engine = await _run_with_isolated_rerun(scene, _GENUINE_RERUN_RED)
+
+        rerun_modules = [awaited.args[2].prefix for awaited in rerun_engine.await_args_list]
+        assert rerun_modules == ['orchestrator'], 'the isolated re-run must decide the verdict'
+        assert scene.parity_events() == 0
+        assert scene.quarantined == ['laptop']
