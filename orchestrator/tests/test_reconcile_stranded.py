@@ -426,7 +426,8 @@ class TestReconcileOneStrandedLandingCommitCheck:
         assert result == 1
 
     async def test_on_main_empty_ordinary_commit_marks_done_on_that_sha(
-        self, harness: Harness,
+        self, harness: Harness, scheduler_double: MagicMock,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         """review:12742:b3914d7fdabc — a worker-rebased solo landing whose
         newest commit is an ``--allow-empty`` rationale commit: the ON_MAIN
@@ -435,17 +436,20 @@ class TestReconcileOneStrandedLandingCommitCheck:
         reverted and re-dispatched."""
         tid = '9014'
         tip = 'deadbeef' + 'b' * 32
-        harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
-            return_value={'status': 'in-progress', 'metadata': {}},
+        monkeypatch.setattr(
+            harness.scheduler, 'get_task',
+            AsyncMock(return_value={'status': 'in-progress', 'metadata': {}}),
         )
-        harness.git_ops.is_ancestor = AsyncMock(return_value=True)  # type: ignore[attr-defined]
-        harness.git_ops.resolve_branch_sha = AsyncMock(return_value=tip)  # type: ignore[attr-defined]
-        harness.git_ops.find_task_citation_commit = AsyncMock(return_value=tip)  # type: ignore[attr-defined]
+        monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
+        monkeypatch.setattr(harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=tip))
+        monkeypatch.setattr(
+            harness.git_ops, 'find_task_citation_commit', AsyncMock(return_value=tip),
+        )
         stub_landing_commit_check(harness.git_ops, merge=False, net_diff_empty=True)
 
         await _reconcile_stranded(harness, tid, 'in-progress')
 
-        harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
+        scheduler_double.set_task_status.assert_awaited_once_with(
             tid, 'done',
             done_provenance={'kind': 'found_on_main', 'commit': tip, 'note': ANY},
         )
