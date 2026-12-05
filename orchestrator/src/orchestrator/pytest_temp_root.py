@@ -8,7 +8,9 @@ the roots that legs killed without unwinding left behind, once they are older
 than STALE_ROOT_AGE_SECS (task 12088). Roots sit at <tmp>/dfpt-<uid>/<4 hex>,
 short enough for a socket in a test's tmp_path to fit the AF_UNIX path limit
 (task 12494); the pre-12494 <tmp>/df-pytest-temproots-<uid> dir is reaped the
-same way and removed once empty.
+same way and removed once empty. Every pytest session under a root keeps its
+numbered dir until the leg removes the root, so a later session in the leg
+never deletes an earlier one's tree (task 11079).
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import contextlib
 import logging
 import os
 import secrets
+import shlex
 import shutil
 import stat
 import tempfile
@@ -26,12 +29,19 @@ import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 from shared.asyncio_tasks import await_all_through_cancels
 
 logger = logging.getLogger(__name__)
 
 PYTEST_TEMP_ROOT_ENV = 'PYTEST_DEBUG_TEMPROOT'
+PYTEST_ADDOPTS_ENV = 'PYTEST_ADDOPTS'
+
+#: Far more sessions than any leg runs, so no session's exit deletes another's numbered dir.
+KEEP_EVERY_SESSION_ADDOPTS = ('-o', 'tmp_path_retention_count=1000000')
+
+_NO_ENV: Mapping[str, str] = MappingProxyType({})
 
 STALE_ROOT_AGE_SECS = 24 * 3600.0
 
@@ -58,10 +68,34 @@ class PytestTempRoot:
 
     path: Path | None
 
-    def export_into(self, env: Mapping[str, str]) -> dict[str, str]:
+    def export_into(
+        self, env: Mapping[str, str], *, overlaid_on: Mapping[str, str] = _NO_ENV,
+    ) -> dict[str, str]:
+        """*env* plus the root and the retention option; *overlaid_on* is what the child lays *env* over."""
         if self.path is None:
             return dict(env)
-        return {**env, PYTEST_TEMP_ROOT_ENV: str(self.path)}
+        addopts = env.get(PYTEST_ADDOPTS_ENV, overlaid_on.get(PYTEST_ADDOPTS_ENV, ''))
+        return {
+            **env,
+            PYTEST_TEMP_ROOT_ENV: str(self.path),
+            PYTEST_ADDOPTS_ENV: _with_retention_option(addopts),
+        }
+
+
+def _with_retention_option(addopts: str) -> str:
+    if _carries_retention_option(addopts):
+        return addopts
+    option = shlex.join(KEEP_EVERY_SESSION_ADDOPTS)
+    return f'{addopts} {option}' if addopts.strip() else option
+
+
+def _carries_retention_option(addopts: str) -> bool:
+    try:
+        tokens = shlex.split(addopts)
+    except ValueError:
+        return False
+    option = list(KEEP_EVERY_SESSION_ADDOPTS)
+    return any(tokens[i:i + len(option)] == option for i in range(len(tokens)))
 
 
 def _allocate() -> Path:
