@@ -1,5 +1,7 @@
 """System prompt for Stage 2: Task-Knowledge Sync."""
 
+import textwrap
+
 from fused_memory.memory_metadata import render_metadata_vocabulary_guidance
 from fused_memory.middleware.cross_project_provenance import render_cross_project_filing_guidance
 from fused_memory.middleware.task_text_write_guard import (
@@ -184,7 +186,7 @@ When this happens:
 guard validates the routing and rejects tasks that cite paths owned by another project with \
 a structured `DarkFactoryPathScopeViolation` error — its `suggested_project` field tells you \
 where to resubmit.
-{render_cross_project_filing_guidance()}
+{textwrap.indent(render_cross_project_filing_guidance(), '    ')}
   - To surface a relationship to an EXISTING task there (rather than creating new work): emit \
 `mcp__recon-report__add_finding(run_id=<from Reconciliation Context>, severity='moderate', \
 category='cross_project_routing', \

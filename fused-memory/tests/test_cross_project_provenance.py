@@ -8,6 +8,7 @@ this project's own (the task-3057 defect).
 from __future__ import annotations
 
 import json
+import textwrap
 
 import pytest
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
@@ -134,9 +135,11 @@ def test_a_server_without_reconciliation_knows_no_runs():
     assert no_reconciliation_runs('anything') is None
 
 
-def test_the_stage2_prompt_carries_the_cross_project_filing_guidance():
+def test_the_stage2_prompt_nests_the_guidance_under_its_create_new_work_bullet():
     guidance = render_cross_project_filing_guidance()
+    create_new_work = STAGE2_SYSTEM_PROMPT.index('\n  - To create new work there:')
+    nested = textwrap.indent(guidance, '    ')
 
-    assert guidance
-    assert guidance in STAGE2_SYSTEM_PROMPT
     assert FILED_FROM_PROJECT_KEY in guidance
+    assert all(line.startswith('- ') for line in guidance.splitlines())
+    assert STAGE2_SYSTEM_PROMPT.find(nested, create_new_work) > create_new_work

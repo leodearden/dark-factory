@@ -44,14 +44,14 @@ def cross_project_line(origin: str, target: str) -> str:
 
 
 def render_cross_project_filing_guidance() -> str:
-    """The Stage 2 prompt's rules for filing new work into another project."""
+    """The Stage 2 prompt's rules for filing new work into another project, as unindented bullets."""
     return (
-        "    - Write the description in the target project's terms. Do not open it with a "
+        "- Write the description in the target project's terms. Do not open it with a "
         "sentence that frames the task as this project's own filing, such as "
         '"Filed by <this project> reconciliation Stage 2 (run ...)".\n'
-        f"    - Set `metadata.{FILED_FROM_PROJECT_KEY}` to this cycle's project_id, beside "
+        f"- Set `metadata.{FILED_FROM_PROJECT_KEY}` to this cycle's project_id, beside "
         "the `_causation_id`.\n"
-        "    - The submit_task boundary prepends one cross-project provenance sentence naming "
+        "- The submit_task boundary prepends one cross-project provenance sentence naming "
         "both projects, so do not write your own."
     )
 
