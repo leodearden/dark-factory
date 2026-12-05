@@ -15,16 +15,18 @@ import math
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from _flake_ledger_seed import seed_occurrence
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from orchestrator.flake_health import HEALTH_ESCALATION_ROLE, FlakeHealthSweep
+from shared.task_submit import SubmitOutcome
 
 from orchestrator import flake_report
 from orchestrator.config import FlakeLedgerConfig
+from orchestrator.flake_health import HEALTH_ESCALATION_ROLE, FlakeHealthSweep
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
     FlakeCallSite,
@@ -36,9 +38,9 @@ NOW = datetime(2026, 10, 18, 12, 0, tzinfo=UTC)
 PROJECT = 'dark_factory'
 
 
-def _cfg(**overrides: object) -> FlakeLedgerConfig:
+def _cfg(**overrides: Any) -> FlakeLedgerConfig:
     """Every knob pinned explicitly, so no assertion here leans on a code default."""
-    values: dict[str, object] = {
+    values: dict[str, Any] = {
         'enabled': True,
         'debt_age_escalate_days': 3,
         'gate_blind_rate_threshold': 0.25,
@@ -98,7 +100,7 @@ class _OwnerTasks:
             return None, None
         return {'id': task_id, 'status': task['status'], 'metadata': task.get('metadata', {})}, None
 
-    async def submit_task(self, arguments: dict) -> object:
+    async def submit_task(self, arguments: dict) -> SubmitOutcome:
         raise AssertionError('the health sweep must never file a task')
 
     async def commit_planning(self, task_ids: list[str]) -> None:
@@ -130,6 +132,11 @@ def _seed_unconfirmable(
 
 def _pending(queue: EscalationQueue, category: str | None = None) -> list[Escalation]:
     return [e for e in queue.get_pending() if category is None or e.category == category]
+
+
+def _resolve(queue: EscalationQueue, record: Escalation) -> None:
+    """Close *record* as a human does; a level-2 close must state its class."""
+    queue.resolve(record.id, 'looked at it', resolved_by='interactive', resolution_class='actionable')
 
 
 def _gate_blind_bucket_after(now: datetime, window_hours: int) -> datetime:
@@ -207,7 +214,7 @@ class TestGateBlind:
         _seed_unconfirmable(fx.db_path, 8)
         await fx.tick(_cfg())
         (record,) = _pending(fx.queue)
-        fx.queue.resolve(record.id, 'looked at it')
+        _resolve(fx.queue, record)
         fx.clock.advance(seconds=901)
 
         await fx.tick(_cfg())
@@ -218,7 +225,7 @@ class TestGateBlind:
         _seed_unconfirmable(fx.db_path, 8)
         await fx.tick(_cfg())
         (first,) = _pending(fx.queue)
-        fx.queue.resolve(first.id, 'looked at it')
+        _resolve(fx.queue, first)
         fx.clock.now = _gate_blind_bucket_after(NOW, 168)
 
         await fx.tick(_cfg())
