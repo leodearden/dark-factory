@@ -16,8 +16,10 @@ from fused_memory.middleware.cross_project_provenance import (
     StampedFiling,
     cross_project_line,
     no_reconciliation_runs,
+    render_cross_project_filing_guidance,
     with_cross_project_provenance,
 )
+from fused_memory.reconciliation.prompts.stage2 import STAGE2_SYSTEM_PROMPT
 
 KNOWN = {'dark_factory': '/srv/dark-factory', 'reify': '/srv/reify'}
 RUNS = {'run-reify': 'reify', 'run-df': 'dark_factory'}
@@ -119,3 +121,11 @@ def test_the_callers_metadata_is_not_mutated():
 
 def test_a_server_without_reconciliation_knows_no_runs():
     assert no_reconciliation_runs('anything') is None
+
+
+def test_the_stage2_prompt_carries_the_cross_project_filing_guidance():
+    guidance = render_cross_project_filing_guidance()
+
+    assert guidance
+    assert guidance in STAGE2_SYSTEM_PROMPT
+    assert FILED_FROM_PROJECT_KEY in guidance
