@@ -19,20 +19,34 @@ import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from escalation.categories import EscalationCategory
+from shared.task_metadata import parse_metadata
+from shared.task_statuses import OwnerLiveness, owner_liveness
 
 from orchestrator.config import FlakeLedgerConfig
-from orchestrator.flake_ledger import NEVER_WIDEN_A_TIMEOUT, FlakeLedgerTaskClient
+from orchestrator.flake_ledger import (
+    NEVER_WIDEN_A_TIMEOUT,
+    NOT_RECORDED,
+    DebtRow,
+    FlakeLedgerTaskClient,
+    read_debt,
+    resolve_debt,
+)
 from orchestrator.flake_report import (
+    DEFAULT_OWNER_READ_BUDGET_SECS,
+    DebtReportRow,
     FlakeLedgerReport,
     GateBlindCounter,
+    OwnerStatuses,
     SystemicCounter,
     build_configured_report,
     corroborate_owners,
+    format_age,
+    is_over_age,
 )
 
 if TYPE_CHECKING:
@@ -49,6 +63,20 @@ HEALTH_TICK_SECS: Final = 60.0
 HEALTH_ESCALATION_ROLE: Final = 'orchestrator-flake-ledger-health'
 
 _SUMMARY_LIMIT = 200
+
+#: Class 2 re-reads each candidate's row and owner live, so a pass bounds how many.
+_NON_CONVERGENCE_ROWS_PER_PASS: Final = 50
+
+#: The owner metadata keys ``flake_ledger.py::_deflake_metadata`` writes: the debt row
+#: has no call-site column, so the origin is read off the owner.
+_ORIGIN_KEYS: Final = ('flake_debt_call_site', 'flake_debt_trigger', 'flake_debt_command')
+
+_OWNER_LABEL: Final = {
+    OwnerLiveness.OPEN: 'open',
+    OwnerLiveness.DEFERRED: 'deferred, so never dispatched',
+    OwnerLiveness.CLOSED: 'cancelled or gone',
+    OwnerLiveness.DONE: 'done, but its debt cycle did not close',
+}
 _FILENAME_SAFE = re.compile(r'[a-z0-9_]+')
 
 
@@ -209,6 +237,133 @@ def systemic_alarms(report: FlakeLedgerReport) -> list[HealthAlarm]:
     ]
 
 
+# --- class 2: the de-flake cycle is not converging ------------------------------
+
+
+class _OwnerUnreadable(Exception):
+    """A live owner read failed: nothing is known about the owner (INV-4)."""
+
+
+def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]:
+    """Open rows past the age backstop, oldest first, at most
+    :data:`_NON_CONVERGENCE_ROWS_PER_PASS`.
+
+    Only from a measured report whose batch owner read succeeded.  An unowned row whose
+    owner filing is still on the due list is the drain's to report, so it is left out.
+    """
+    if not report.measured or not isinstance(report.owner_read, OwnerStatuses):
+        return []
+    age_days = report.non_convergence.age_threshold_days
+    rows = [
+        row for row in report.open_debt
+        if is_over_age(row.age, age_days)
+        and not (row.debt.owner_task_id is None and row.pending_since is not None)
+    ]
+    return rows[:_NON_CONVERGENCE_ROWS_PER_PASS]
+
+
+async def _same_open_cycle(db_path: Path, debt: DebtRow) -> DebtRow | None:
+    """*debt*'s row re-read live, or ``None`` unless it is still the same open cycle."""
+    live = await asyncio.to_thread(read_debt, db_path, debt.test_id)
+    if live is None or live.resolved_at is not None:
+        return None
+    same = (live.opened_at, live.open_count, live.owner_task_id)
+    return live if same == (debt.opened_at, debt.open_count, debt.owner_task_id) else None
+
+
+async def _read_owner(task_client: FlakeLedgerTaskClient, owner_task_id: str) -> dict | None:
+    """The owner read live; ``None`` is a corroborated absence.  Raises
+    :class:`_OwnerUnreadable` on a raise, an in-band error or the budget expiring."""
+    try:
+        async with asyncio.timeout(DEFAULT_OWNER_READ_BUDGET_SECS):
+            task, error = await task_client.get_task(owner_task_id)
+    except Exception as exc:
+        raise _OwnerUnreadable(f'{type(exc).__name__}: {exc}') from exc
+    if error is not None:
+        raise _OwnerUnreadable(f'{type(error).__name__}: {error}')
+    return task
+
+
+def _origin(owner: dict | None) -> dict[str, str]:
+    extra: dict[str, Any] = {}
+    if owner is not None:
+        metadata, _warnings = parse_metadata(owner.get('metadata'), direction='read')
+        extra = metadata.model_extra or {}
+    return {key: str(extra.get(key) or NOT_RECORDED) for key in _ORIGIN_KEYS}
+
+
+def _non_convergence_alarm(
+    debt: DebtRow, age_delta: timedelta | None, owner: dict | None, age_days: int, now: datetime,
+) -> HealthAlarm:
+    age = format_age(age_delta)
+    if debt.owner_task_id is None:
+        owner_text = 'no owner: no live task owns this row and no owner filing is pending'
+    else:
+        liveness = owner_liveness(None if owner is None else owner.get('status'))
+        owner_text = f'task {debt.owner_task_id}, {_OWNER_LABEL[liveness]}'
+    origin = _origin(owner)
+    return HealthAlarm(
+        category=EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE,
+        sentinel=f'flake-ledger-non-convergence-{_token(debt.test_id)}-cycle-{debt.open_count}',
+        summary=(
+            f'Flake debt not converging: {debt.test_id} open {age} '
+            f'(cycle {debt.open_count}, backstop {age_days}d)'
+        ),
+        detail=(
+            f'{debt.test_id} has held open flake debt for {age}, past the {age_days} days age '
+            f'backstop (open_count {debt.open_count}, opened at {debt.opened_at}). Owner: '
+            f'{owner_text}. Origin read off the owner: call site '
+            f'{origin["flake_debt_call_site"]}, trigger {origin["flake_debt_trigger"]}, '
+            f'command {origin["flake_debt_command"]}. A test that re-enters debt after a fix '
+            'is reported separately as regressed_after_resolution; this record is the age '
+            'backstop alone.\n\n' + NEVER_WIDEN_A_TIMEOUT
+        ),
+        suggested_action=(
+            'Find why no fix for this test has landed: read the owner de-flake task, or file '
+            'one if no live task owns the row. `orchestrator flake-ledger` shows its chain.'
+        ),
+        evidence=(
+            {
+                'observation': (
+                    f'{debt.test_id} open {age} > {age_days}d, open_count {debt.open_count}, '
+                    f'owner {owner_text}'
+                ),
+                'measured_at': f'opened_at={debt.opened_at}; read at {now.isoformat()}',
+                'ref': f'owner_task_id={debt.owner_task_id or "none"}',
+            },
+        ),
+    )
+
+
+async def _corroborated_alarm(
+    db_path: Path,
+    project_id: str,
+    row: DebtReportRow,
+    age_days: int,
+    now: datetime,
+    *,
+    task_client: FlakeLedgerTaskClient,
+) -> HealthAlarm | None:
+    """*row*'s class-2 alarm, only if a live re-read still finds it open (INV-3).
+
+    A DONE owner is closed through :func:`resolve_debt` first; only a cycle that still
+    will not close escalates.  Raises :class:`_OwnerUnreadable`.
+    """
+    debt = await _same_open_cycle(db_path, row.debt)
+    if debt is None:
+        return None
+    owner = None
+    if debt.owner_task_id is not None:
+        owner = await _read_owner(task_client, debt.owner_task_id)
+        if owner_liveness(None if owner is None else owner.get('status')) is OwnerLiveness.DONE:
+            if await resolve_debt(db_path, project_id, debt.test_id, task_client=task_client):
+                return None
+            debt = await _same_open_cycle(db_path, debt)
+            if debt is None:
+                return None
+    return _non_convergence_alarm(debt, row.age, owner, age_days, now)
+
+
 # --- filing --------------------------------------------------------------------
 
 
@@ -300,7 +455,7 @@ class FlakeHealthSweep:
         self._last_pass = now
         try:
             return await self._run_pass(
-                db_path, cfg, now,
+                db_path, project_id, cfg, now,
                 task_client=task_client,
                 escalation_queue=escalation_queue,
                 filing_claimant_run_id=filing_claimant_run_id,
@@ -312,6 +467,7 @@ class FlakeHealthSweep:
     async def _run_pass(
         self,
         db_path: Path,
+        project_id: str,
         cfg: FlakeLedgerConfig,
         now: datetime,
         *,
@@ -326,11 +482,31 @@ class FlakeHealthSweep:
         report = await corroborate_owners(report, task_client.get_statuses)
         filed: list[str] = []
         deduped = 0
-        for alarm in [*gate_blind_alarms(report, now), *systemic_alarms(recent)]:
+
+        def file(alarm: HealthAlarm) -> None:
+            nonlocal deduped
             if _file(alarm, escalation_queue, filing_claimant_run_id):
                 filed.append(alarm.sentinel)
             elif escalation_queue is not None:
                 deduped += 1
+
+        for alarm in [*gate_blind_alarms(report, now), *systemic_alarms(recent)]:
+            file(alarm)
+        # Last, so a failing owner read cannot cost the other two classes.
+        age_days = report.non_convergence.age_threshold_days
+        for row in non_convergence_candidates(report):
+            try:
+                alarm = await _corroborated_alarm(
+                    db_path, project_id, row, age_days, now, task_client=task_client,
+                )
+            except _OwnerUnreadable as exc:
+                logger.warning(
+                    'flake_health: the owner of %s could not be read (%s); class 2 stops for '
+                    'this pass', row.debt.test_id, exc,
+                )
+                break
+            if alarm is not None:
+                file(alarm)
         logger.info(
             'flake_health: pass at %s filed %d record(s) %s, %d already covered',
             now.isoformat(), len(filed), filed, deduped,
