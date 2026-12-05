@@ -3840,27 +3840,31 @@ class ModuleConfig:
         check_module_verify_cache(f'module {self.prefix!r}', self.verify_cache)
 
 
-class ModuleConfigLoadError(ValueError):
-    """A module ``orchestrator.yaml`` exists but does not load."""
+class ConfigYamlLoadError(ValueError):
+    """A config YAML exists but does not load as a mapping."""
 
     def __init__(self, path: Path, reason: str) -> None:
         self.path = path
         self.reason = reason
-        super().__init__(f'module config {path} does not load: {reason}')
+        super().__init__(f'config YAML {path} does not load: {reason}')
 
 
-def _read_module_yaml(yaml_path: Path) -> dict[str, Any]:
+def _read_yaml_mapping(path: Path) -> dict[Any, Any]:
+    """The top-level mapping of the YAML file at *path*; ``{}`` when the file is empty.
+
+    Raises ``ConfigYamlLoadError`` when the file cannot be read, does not parse (an
+    undecodable byte included: PyYAML decodes the bytes itself), or its top level is
+    not a mapping. Keys are whatever YAML parsed them as, so ``on:`` is ``True``.
+    """
     try:
-        with open(yaml_path, 'rb') as f:
+        with open(path, 'rb') as f:
             raw = yaml.safe_load(f)
     except (OSError, yaml.YAMLError) as exc:
-        raise ModuleConfigLoadError(yaml_path, str(exc)) from exc
+        raise ConfigYamlLoadError(path, str(exc)) from exc
     if raw is None:
         return {}
     if not isinstance(raw, dict):
-        raise ModuleConfigLoadError(
-            yaml_path, f'top level is a {type(raw).__name__}, expected a mapping of override fields',
-        )
+        raise ConfigYamlLoadError(path, f'top level is a {type(raw).__name__}, expected a mapping')
     return raw
 
 
@@ -3891,7 +3895,7 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     - Results are inserted into the returned dict in ``(depth, lex)`` order so iteration is
       deterministic regardless of filesystem order.
     - A discovered ``orchestrator.yaml`` that cannot be read, does not parse, or whose top
-      level is not a mapping raises ``ModuleConfigLoadError`` naming the file and the cause;
+      level is not a mapping raises ``ConfigYamlLoadError`` naming the file and the cause;
       a broken file is never treated as absent. A file that loads but sets no overridable
       field is skipped with a WARNING.
 
@@ -3973,7 +3977,7 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     found.sort(key=lambda item: (item[0].count('/'), item[0]))
     configs: dict[str, ModuleConfig] = {}
     for prefix, yaml_path in found:
-        raw = _read_module_yaml(yaml_path)
+        raw = _read_yaml_mapping(yaml_path)
         kwargs = {k: raw[k] for k in _OVERRIDABLE_FIELDS if k in raw}
         if not kwargs:
             logger.warning(
@@ -7184,29 +7188,9 @@ def census_config_keys(config_path: Path) -> ConfigKeyCensus:
     is treated as a genuinely clean census with ``parse_error=None``.
     """
     try:
-        with open(config_path) as f:
-            tree = yaml.safe_load(f)
-    except (OSError, UnicodeDecodeError) as e:
-        # UnicodeDecodeError is a ValueError, NOT an OSError, and it surfaces
-        # lazily from inside safe_load()'s read rather than from open() — so
-        # without it named here a non-UTF-8 file is the one "could not be read
-        # at all" shape that escapes BOTH handlers, propagating out of a
-        # function documented to never raise and giving check-config a
-        # traceback where the structured diagnostic belongs.
-        return ConfigKeyCensus([], [], f'cannot read {config_path}: {e}')
-    except yaml.YAMLError as e:
-        return ConfigKeyCensus([], [], f'invalid YAML in {config_path}: {e}')
-    if tree is None:
-        # An EMPTY (or comments-only) project YAML is legitimate — it means "all
-        # defaults", and pydantic-settings loads it without complaint — so it is
-        # a genuinely clean census, NOT a parse failure.
-        return ConfigKeyCensus([], [])
-    if not isinstance(tree, dict):
-        return ConfigKeyCensus(
-            [], [],
-            f'top-level YAML document in {config_path} is a '
-            f'{type(tree).__name__}, expected a mapping',
-        )
+        tree = _read_yaml_mapping(config_path)
+    except ConfigYamlLoadError as e:
+        return ConfigKeyCensus([], [], str(e))
     shadow_index = _build_shadow_index(OrchestratorConfig)
     ignored: list[ConfigIgnoredKey] = []
     unknown = _walk_unknown_keys(

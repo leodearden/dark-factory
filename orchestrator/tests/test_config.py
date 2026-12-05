@@ -24,13 +24,13 @@ from orchestrator.config import (
     BackendsConfig,
     BudgetsConfig,
     ConfigRequiredError,
+    ConfigYamlLoadError,
     CpuPriorityConfig,
     EffortConfig,
     JobserverConfig,
     LaneCommand,
     ModelsConfig,
     ModuleConfig,
-    ModuleConfigLoadError,
     OrchestratorConfig,
     PriceEntry,
     SccacheConfig,
@@ -709,7 +709,7 @@ class TestModuleConfigDiscovery:
     ):
         bad_yaml = self._beside_a_valid_module(tmp_path)
         bad_yaml.write_bytes(content)
-        with pytest.raises(ModuleConfigLoadError) as excinfo:
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
             _discover_module_configs(tmp_path)
         assert excinfo.value.path == bad_yaml
         assert str(bad_yaml) in str(excinfo.value)
@@ -726,7 +726,7 @@ class TestModuleConfigDiscovery:
     ):
         bad_yaml = self._beside_a_valid_module(tmp_path)
         bad_yaml.write_text(content)
-        with pytest.raises(ModuleConfigLoadError) as excinfo:
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
             _discover_module_configs(tmp_path)
         assert excinfo.value.path == bad_yaml
         assert str(bad_yaml) in str(excinfo.value)
@@ -735,7 +735,7 @@ class TestModuleConfigDiscovery:
     def test_discover_raises_for_unreadable_yaml(self, tmp_path: Path):
         bad_yaml = self._beside_a_valid_module(tmp_path)
         os.symlink(tmp_path / 'missing-target.yaml', bad_yaml)
-        with pytest.raises(ModuleConfigLoadError) as excinfo:
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
             _discover_module_configs(tmp_path)
         assert excinfo.value.path == bad_yaml
         assert isinstance(excinfo.value.__cause__, OSError)
@@ -746,7 +746,7 @@ class TestModuleConfigDiscovery:
         backend = tmp_path / 'backend'
         backend.mkdir()
         (backend / 'orchestrator.yaml').write_text('test_command: [unclosed\n')
-        with pytest.raises(ModuleConfigLoadError):
+        with pytest.raises(ConfigYamlLoadError):
             load_config(config_path)
 
     @pytest.mark.parametrize(
