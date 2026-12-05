@@ -1140,14 +1140,12 @@ def _unused_variable_stalls(count: int) -> list[VerifyResult]:
     ]
 
 
-async def _exhausted_hold(wf: TaskWorkflow, results: list[VerifyResult]) -> dict:
-    with (
-        patch(
-            'orchestrator.workflow.run_scoped_verification',
-            new=AsyncMock(side_effect=results),
-        ),
-        patch('asyncio.sleep', new_callable=AsyncMock),
-    ):
+async def _exhausted_hold(results: list[VerifyResult]) -> dict:
+    wf = make_infra_retry_workflow(
+        verify_infra_retry_max_attempts=len(results),
+        task_verify=AsyncMock(side_effect=results),
+    )
+    with patch('asyncio.sleep', new_callable=AsyncMock):
         assert await wf._run_scoped_verification_with_infra_retry(verify_attempt=0) is None
     assert wf._infra_hold_info is not None
     return wf._infra_hold_info
@@ -1157,32 +1155,45 @@ class TestInfraHoldReasonIsTruthful:
 
     @pytest.mark.asyncio
     async def test_reason_names_the_plain_category_value(self):
-        hold = await _exhausted_hold(
-            make_infra_retry_workflow(verify_infra_retry_max_attempts=3), _unused_variable_stalls(3),
-        )
+        hold = await _exhausted_hold(_unused_variable_stalls(3))
         assert '<FailureCategory' not in hold['reason']
         assert 'category=semaphore_timeout' in hold['reason']
 
     @pytest.mark.asyncio
     async def test_reason_carries_the_last_attempts_cause(self):
         results = _unused_variable_stalls(3)
-        hold = await _exhausted_hold(make_infra_retry_workflow(verify_infra_retry_max_attempts=3), results)
+        hold = await _exhausted_hold(results)
         assert results[-1].cause_hint in hold['reason']
 
     @pytest.mark.asyncio
     async def test_empty_cause_falls_back_to_summary(self):
         last = _semaphore_stall('', summary='semaphore acquisition stalled for 900s')
         hold = await _exhausted_hold(
-            make_infra_retry_workflow(verify_infra_retry_max_attempts=3),
             [_semaphore_stall('stall #1'), _semaphore_stall('stall #2'), last],
         )
         assert last.summary in hold['reason']
         assert '<FailureCategory' not in hold['reason']
 
     @pytest.mark.asyncio
+    async def test_reason_carries_only_the_first_200_characters_of_the_cause(self):
+        cause = 'error: ' + 'a' * 193 + 'TRUNCATED-TAIL'
+        hold = await _exhausted_hold(
+            [_semaphore_stall('stall #1'), _semaphore_stall('stall #2'), _semaphore_stall(cause)],
+        )
+        assert hold['reason'].endswith(f': {cause[:200]}')
+        assert 'TRUNCATED-TAIL' not in hold['reason']
+
+    @pytest.mark.asyncio
+    async def test_reason_has_no_cause_separator_when_there_is_no_cause(self):
+        hold = await _exhausted_hold(
+            [_semaphore_stall('stall #1'), _semaphore_stall('stall #2'), _semaphore_stall('', summary='')],
+        )
+        assert hold['reason'].endswith('(category=semaphore_timeout)')
+
+    @pytest.mark.asyncio
     async def test_only_the_reason_changes(self):
         results = _unused_variable_stalls(3)
-        hold = await _exhausted_hold(make_infra_retry_workflow(verify_infra_retry_max_attempts=3), results)
+        hold = await _exhausted_hold(results)
         assert hold['detail'] == results[-1].failure_report()
         assert hold['category'] == 'infra_issue'
         assert hold['escalate_to_human'] is True

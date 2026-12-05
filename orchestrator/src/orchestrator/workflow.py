@@ -11702,8 +11702,10 @@ class TaskWorkflow:
             cause = (last_infra_result.cause_hint or last_infra_result.summary or '').strip()
             reason = (
                 f'Verify infra-transient outcome not resolved after {max_attempts} '
-                f'in-process retries (category={category}): {cause[:200]}'
+                f'in-process retries (category={category})'
             )
+            if cause:
+                reason += f': {cause[:200]}'
             detail = last_infra_result.failure_report()
             hold_phase = None
             hold_errno = None

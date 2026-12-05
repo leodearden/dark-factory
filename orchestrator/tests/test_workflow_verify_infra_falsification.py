@@ -109,6 +109,21 @@ class TestInfraTransientSameSignatureFalsification:
         assert wf._infra_hold_info is None
 
     @pytest.mark.asyncio
+    async def test_hints_differing_only_by_a_file_line_tail_are_one_signature(self):
+        first, second = _stalls(
+            'error: unused variable: `x` --> src/lib.rs:12:5',
+            'error: unused variable: `x` --> src/lib.rs:99:5',
+        )
+        verify = AsyncMock(side_effect=[first, second])
+        wf = _workflow(verify)
+
+        result = await _run_wrapper(wf)
+
+        assert verify.await_count == 2
+        assert result is second
+        assert wf._infra_hold_info is None
+
+    @pytest.mark.asyncio
     async def test_falsified_failure_reaches_debugger_then_signature_guard(self):
         verify = AsyncMock(return_value=infra_category_verify_result(
             category='semaphore_timeout', cause_hint=LINT_HINT,
