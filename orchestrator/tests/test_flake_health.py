@@ -27,7 +27,11 @@ from shared.task_submit import SubmitOutcome
 
 from orchestrator import flake_report
 from orchestrator.config import FlakeLedgerConfig
-from orchestrator.flake_health import HEALTH_ESCALATION_ROLE, FlakeHealthSweep
+from orchestrator.flake_health import (
+    HEALTH_ESCALATION_ROLE,
+    NON_CONVERGENCE_ROWS_PER_PASS,
+    FlakeHealthSweep,
+)
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
     DueItem,
@@ -502,6 +506,38 @@ class TestNonConvergence:
         await fx.tick(_cfg())
 
         assert _pending(fx.queue) == []
+        assert fx.tasks.task_calls == ['9001']
+
+    async def test_rows_past_the_cap_are_reached_once_the_oldest_are_covered(self, fx):
+        cap = NON_CONVERGENCE_ROWS_PER_PASS
+        test_ids = [f'orchestrator/tests/test_cap.py::test_{i:03d}' for i in range(cap + 1)]
+        for i, test_id in enumerate(test_ids):
+            seed_debt(
+                fx.db_path, test_id=test_id,
+                opened_at=(NOW - timedelta(days=4) + timedelta(minutes=i)).isoformat(),
+                owner_task_id=str(9000 + i),
+            )
+            fx.tasks.tasks[str(9000 + i)] = {'status': 'pending'}
+        newest = test_ids[cap]
+
+        await fx.tick(_cfg())
+
+        first = _pending(fx.queue, NON_CONVERGENCE)
+        assert len(first) == cap
+        assert not any(newest in record.summary for record in first)
+
+        for record in first:
+            _resolve(fx.queue, record)
+        fx.tasks.task_calls.clear()
+        fx.clock.advance(seconds=901)
+        report = await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert newest in record.summary
+        assert fx.tasks.task_calls == [str(9000 + cap)]
+        assert report is not None
+        assert len(report.filed) == 1
+        assert report.deduped == cap
 
     async def test_a_reloaded_age_threshold_applies_at_the_next_pass(self, fx):
         seed_debt(fx.db_path, test_id=B, opened_at=_days_ago(2), owner_task_id='9001')
