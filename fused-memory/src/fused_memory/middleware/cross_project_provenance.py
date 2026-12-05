@@ -18,6 +18,7 @@ __all__ = [
     'StampedFiling',
     'cross_project_line',
     'no_reconciliation_runs',
+    'render_cross_project_filing_guidance',
     'with_cross_project_provenance',
 ]
 
@@ -40,6 +41,19 @@ class StampedFiling:
 def cross_project_line(origin: str, target: str) -> str:
     """The sentence a cross-project filing's description opens with."""
     return f'Cross-project filing: routed from {origin} into {target}.'
+
+
+def render_cross_project_filing_guidance() -> str:
+    """The Stage 2 prompt's rules for filing new work into another project."""
+    return (
+        "    - Write the description in the target project's terms. Do not open it with a "
+        "sentence that frames the task as this project's own filing, such as "
+        '"Filed by <this project> reconciliation Stage 2 (run ...)".\n'
+        f"    - Set `metadata.{FILED_FROM_PROJECT_KEY}` to this cycle's project_id, beside "
+        "the `_causation_id`.\n"
+        "    - The submit_task boundary prepends one cross-project provenance sentence naming "
+        "both projects, so do not write your own."
+    )
 
 
 def with_cross_project_provenance(
