@@ -686,11 +686,12 @@ async def _acquire_identity_lock(
     if timeout is None:
         await lock.acquire()
         return
-    started = time.monotonic()
+    loop = asyncio.get_running_loop()
+    started = loop.time()
     try:
         await asyncio.wait_for(lock.acquire(), timeout)
     except TimeoutError:
-        raise IdentityLockBusy(group_id, time.monotonic() - started) from None
+        raise IdentityLockBusy(group_id, loop.time() - started) from None
 
 
 class IncompleteEnumerationError(Exception):

@@ -47,6 +47,8 @@ from fused_memory.backends.graphiti_client import (
     _PROVENANCE_RANK_ORDER,
     AmbiguousEntityError,
     GraphitiBackend,
+    IdentityLockBusy,
+    IdentityLockReentry,
     SurvivorRankTypeError,
     _MultiTenantFalkorDriver,
 )
@@ -132,8 +134,6 @@ class TestIdentityLock:
     async def test_re_entry_by_the_holding_task_raises_instead_of_deadlocking(
         self, mock_config, make_backend,
     ):
-        from fused_memory.backends.graphiti_client import IdentityLockReentry
-
         backend = make_backend(mock_config)
 
         async with asyncio.timeout(_HANG_GUARD_S):
@@ -148,8 +148,6 @@ class TestIdentityLock:
     async def test_a_child_task_under_the_hold_inherits_it_and_re_entry_raises(
         self, mock_config, make_backend,
     ):
-        from fused_memory.backends.graphiti_client import IdentityLockReentry
-
         backend = make_backend(mock_config)
         seen: dict[str, object] = {}
 
@@ -172,8 +170,6 @@ class TestIdentityLock:
     async def test_a_bounded_wait_on_a_held_lock_raises_identity_lock_busy(
         self, mock_config, make_backend,
     ):
-        from fused_memory.backends.graphiti_client import IdentityLockBusy
-
         backend = make_backend(mock_config)
 
         async with asyncio.timeout(_HANG_GUARD_S):
@@ -186,15 +182,12 @@ class TestIdentityLock:
 
         busy = exc_info.value
         assert busy.group_id == 'g1'
-        assert isinstance(busy.waited_s, float)
-        assert busy.waited_s > 0
+        assert busy.waited_s == pytest.approx(0.01)
         assert 'g1' in str(busy)
         assert 'identity_lock.acquire_timeout_seconds' in str(busy)
 
     @virtual_clock_test
     async def test_both_spellings_of_a_group_name_one_hold(self, mock_config, make_backend):
-        from fused_memory.backends.graphiti_client import IdentityLockReentry
-
         backend = make_backend(mock_config)
 
         async with asyncio.timeout(_HANG_GUARD_S):
@@ -275,8 +268,6 @@ class TestIdentityLocks:
     async def test_opposite_orders_both_wait_on_the_first_sorted_group(
         self, mock_config, make_backend,
     ):
-        from fused_memory.backends.graphiti_client import IdentityLockBusy
-
         backend = make_backend(mock_config)
         inside = {'P': asyncio.Event(), 'Q': asyncio.Event()}
 
