@@ -179,7 +179,7 @@ elsewhere, or original to this file:
                                  |   ``VerifyPort`` (task 5028); deep_landing's
                                  |   builds a fake-verified lane by design.
   _finalized_rows                | the original sqlite reader; deep_landing's
-                                 |   delegates to its own ``_event_rows``.
+                                 |   delegates to the scene's ``_event_rows``.
   -------------------------------+-------------------------------------------
   _assert_two_way_quiescent      | the six-surface worker half is a port of
      (six-surface half)          |   the deep_landing and invariant-gate

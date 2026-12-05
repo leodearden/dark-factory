@@ -15,8 +15,6 @@ rows, the ``advance_main`` spy and the verify tasks.
 from __future__ import annotations
 
 import asyncio
-import json
-import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +26,7 @@ from _merge_deep_scene import (
     StackedFrontier,
     _create_branch_editing,
     _ephemeral_merge_wt,
+    _event_rows,
     _external_main_bump,
     _land_outside_the_stack,
     _local_lease,
@@ -38,6 +37,7 @@ from _merge_deep_scene import (
     _merge_commit_onto,
     _rev_parse,
     _spy_advance_main,
+    _vouching,
     picked_request,
     place_and_build,
 )
@@ -190,35 +190,21 @@ def _tip_verdict(slot: InflightEntrySlot) -> VouchingVerdict:
     )
 
 
-def _rows(db_path: Path, event_type: str) -> list[tuple[str, dict]]:
-    """Every *event_type* row's (task_id, data), in order, read back from sqlite."""
-    conn = sqlite3.connect(str(db_path))
-    try:
-        rows = conn.execute(
-            'SELECT task_id, data FROM events WHERE event_type = ? ORDER BY rowid',
-            (event_type,),
-        ).fetchall()
-    finally:
-        conn.close()
-    return [(task_id, json.loads(data)) for task_id, data in rows]
-
-
-def _cancel_causes(s: _Scene) -> list[tuple[str, str]]:
-    return [(tid, data['cause']) for tid, data in _rows(s.db_path, 'merge_verify_cancelled')]
+def _cancel_causes(s: _Scene) -> list[tuple[str | None, str]]:
+    return [(row.task_id, row.data['cause']) for row in _event_rows(s.db_path, 'merge_verify_cancelled')]
 
 
 async def _finalized(s: _Scene, tid: str) -> dict:
     """*tid*'s one merge_finalized row, once its outcome's done-callback has written it."""
     def _row() -> list[dict]:
-        return [d for _, d in _rows(s.db_path, 'merge_finalized') if d.get('branch') == tid]
+        return [
+            row.data for row in _event_rows(s.db_path, 'merge_finalized')
+            if row.data.get('branch') == tid
+        ]
 
     rows = await poll_responsive(_row, label=f'merge_finalized for {tid}')
     assert len(rows) == 1, rows
     return rows[0]
-
-
-def _vouching(row: dict) -> tuple[object, object, object]:
-    return row['vouching_request_id'], row['vouching_merge_sha'], row['vouching_host']
 
 
 def _names(verdict: VouchingVerdict) -> tuple[str, str, str | None]:
@@ -560,14 +546,14 @@ class TestAGreenAdoptsNothingItCannotProve:
         b_verify = _held_verify(asyncio.Event(), _green(b))
         s.frontier.append(b, verify_task=b_verify, lease=_local_lease())
         c_slot = s.frontier.append(c)
-        popped = s.worker._inflight_popleft()
+        popped = s.frontier.pop_head()
         assert popped is a_slot.entry
 
         await _run_green_tip(s, c_slot)
 
         assert b_verify.cancelled()
         assert _cancel_causes(s) == [('362', 'tip_adopted')]
-        assert await s.worker._finalize_inflight(popped) is True
+        assert await s.frontier.finalize(popped) is True
         assert await s.frontier.finalize_in_order() == [True, True]
         assert _outcome(a).vouched_by is None
         assert _outcome(b).vouched_by == _tip_verdict(c_slot)

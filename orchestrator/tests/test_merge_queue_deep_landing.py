@@ -76,6 +76,7 @@ from _merge_deep_scene import (
     _create_branch_editing,
     _drain_residue,
     _ephemeral_merge_wt,
+    _event_rows,
     _events_for_task,
     _land_outside_the_stack,
     _local_lease,
@@ -94,6 +95,7 @@ from _merge_deep_scene import (
     _spy_advance_main,
     _spy_chain_lane_release,
     _verify_row,
+    _vouching,
     place_and_build,
 )
 from _merge_deep_scene import git_repo as git_repo
@@ -370,32 +372,9 @@ def _assert_quiescent(
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def _event_rows(db_path: Path, event_type: str) -> list[dict]:
-    """Return every *event_type* row's parsed ``data`` dict, in order.
-
-    Reads the durable tier through real sqlite (the idiom at
-    test_merge_queue.py:7588-7605) rather than a capturing fake, because a
-    field only reaches η1 if it survives ``json.dumps`` into the ``data``
-    column — a fake that records the dict by reference would pass even for a
-    value the real emit path drops or cannot serialise.
-    """
-    import json
-    import sqlite3
-
-    conn = sqlite3.connect(str(db_path))
-    try:
-        rows = conn.execute(
-            'SELECT data FROM events WHERE event_type = ? ORDER BY rowid',
-            (event_type,),
-        ).fetchall()
-    finally:
-        conn.close()
-    return [json.loads(r[0]) for r in rows]
-
-
 def _finalized_rows(db_path: Path) -> list[dict]:
     """Every ``merge_finalized`` row's ``data``, in order."""
-    return _event_rows(db_path, 'merge_finalized')
+    return [row.data for row in _event_rows(db_path, 'merge_finalized')]
 
 
 @pytest.mark.asyncio
@@ -1969,10 +1948,6 @@ def _tips_vouch(s: dict) -> VouchingVerdict:
 def _tips_deep_vouch(s: dict) -> Vouch:
     """What the green chain tip hands each entry its tree contains."""
     return Vouch(_tips_vouch(s), None, deep=True)
-
-
-def _vouching(row: dict) -> tuple[object, object, object]:
-    return row['vouching_request_id'], row['vouching_merge_sha'], row['vouching_host']
 
 
 def _delivered_terminal_task(reason: str):
@@ -3617,7 +3592,10 @@ def _verify_event_for(scene: _DeltaScene, merge_sha: str) -> dict:
     the item's OWN merge commit" a property of the LOOKUP rather than an
     assertion a caller has to remember to read.
     """
-    rows = [r for r in _event_rows(scene.db_path, 'merge_verify') if r['merge_sha'] == merge_sha]
+    rows = [
+        r.data for r in _event_rows(scene.db_path, 'merge_verify')
+        if r.data['merge_sha'] == merge_sha
+    ]
     assert rows, (
         f'no merge_verify event carries {merge_sha}: the round did not verify '
         f"the item's own merge commit"

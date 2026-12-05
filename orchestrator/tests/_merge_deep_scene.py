@@ -35,6 +35,8 @@ the rest) are never patched, so they stay ordinary from-imports.
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,11 +45,13 @@ from typing import Any, Literal, TypedDict
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config
+from _merge_queue_harness import finalize_through_gate
 
 from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import worker as _mq
+from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
 from orchestrator.merge_lane.types import (
     CapPermit,
@@ -62,6 +66,7 @@ from orchestrator.merge_lane.types import (
     SpecPermit,
     VerifyWorktreeHandle,
 )
+from orchestrator.merge_lane.verify_cancellation import VerifyCancelCause
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthReason, MergeVerifyDispatchFacts
 from orchestrator.verify import VerifyResult
@@ -741,8 +746,6 @@ async def picked_request(
     the lane tracks it at MERGING as it does a request it is about to merge.
     The *behind* requests are enqueued after it and stay buffered, as the
     candidates a chain build reserves."""
-    from orchestrator.merge_lane.intake import enqueue_merge_request
-
     req = _make_req(task_id, task_id, config, repo)
     for queued in (req, *(_make_req(tid, tid, config, repo) for tid in behind)):
         await enqueue_merge_request(queue, queued, store)
@@ -815,24 +818,26 @@ class StackedFrontier:
         self.trees.append(tree)
         return slot
 
+    def pop_head(self) -> InflightEntry:
+        """Take the deque head off for its finalize, as FINALIZE-HEAD does."""
+        return self.worker._inflight_popleft()
+
+    async def finalize(self, entry: InflightEntry) -> bool:
+        """Finalize a popped *entry* through any gate a rebased head parks on;
+        whether it advanced main."""
+        return await finalize_through_gate(self.worker, entry)
+
     async def finalize_in_order(self, *, heads: int | None = None) -> list[bool]:
-        """Pop and finalize the deque head first, as FINALIZE-HEAD does, through
-        any gate a rebased head parks on, and on a head that does not land tear
-        every entry behind it down, as the head-failure cascade does; returns
-        whether each finalized head advanced main.  *heads* stops after that
-        many, leaving the rest on the deque."""
-        from _merge_queue_harness import finalize_through_gate
-
-        from orchestrator.merge_lane.verify_cancellation import VerifyCancelCause
-
+        """Pop and finalize the deque head first, and on a head that does not
+        land tear every entry behind it down, as the head-failure cascade
+        does; returns whether each finalized head advanced main.  *heads*
+        stops after that many, leaving the rest on the deque."""
         worker = self.worker
         advanced: list[bool] = []
         while worker._inflight and all(advanced) and len(advanced) != heads:
-            advanced.append(await finalize_through_gate(worker, worker._inflight_popleft()))
+            advanced.append(await self.finalize(self.pop_head()))
         while worker._inflight and not all(advanced):
-            await worker._tear_down_inflight_entry(
-                worker._inflight_popleft(), VerifyCancelCause.CASCADE,
-            )
+            await worker._tear_down_inflight_entry(self.pop_head(), VerifyCancelCause.CASCADE)
         return advanced
 
 
@@ -913,19 +918,45 @@ def _drain_residue(worker: SpeculativeMergeWorker) -> set[str]:
 # ── durable-tier readers ─────────────────────────────────────────────────────
 
 
-def _events_for_task(db_path: Path, task_id: str) -> list[str]:
-    """Return every ``event_type`` recorded against *task_id*, in order."""
-    import sqlite3
+@dataclass(frozen=True)
+class EventRow:
+    """One row of the durable event tier, its ``data`` parsed back from JSON."""
 
+    task_id: str | None
+    event_type: str
+    data: dict
+
+
+def _event_log(db_path: Path) -> list[EventRow]:
+    """Every event row in *db_path*, in order.
+
+    Read through real sqlite rather than a capturing fake: a field only
+    reaches a reader if it survives ``json.dumps`` into the ``data`` column.
+    """
     conn = sqlite3.connect(str(db_path))
     try:
-        rows = conn.execute(
-            'SELECT event_type FROM events WHERE task_id = ? ORDER BY rowid',
-            (task_id,),
-        ).fetchall()
+        rows = conn.execute('SELECT task_id, event_type, data FROM events ORDER BY rowid').fetchall()
     finally:
         conn.close()
-    return [r[0] for r in rows]
+    return [
+        EventRow(task_id, event_type, json.loads(data or '{}'))
+        for task_id, event_type, data in rows
+    ]
+
+
+def _event_rows(db_path: Path, event_type: str) -> list[EventRow]:
+    """Every *event_type* row, in order."""
+    return [row for row in _event_log(db_path) if row.event_type == event_type]
+
+
+def _events_for_task(db_path: Path, task_id: str) -> list[str]:
+    """Return every ``event_type`` recorded against *task_id*, in order."""
+    return [row.event_type for row in _event_log(db_path) if row.task_id == task_id]
+
+
+def _vouching(row: dict) -> tuple[object, object, object]:
+    """A ``merge_finalized`` row's adopting verdict: request id, merge sha, host."""
+    return row['vouching_request_id'], row['vouching_merge_sha'], row['vouching_host']
 
 
 # ── the SHIPPED canary arithmetic, transcribed ───────────────────────────────
