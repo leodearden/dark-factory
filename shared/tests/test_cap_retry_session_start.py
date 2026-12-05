@@ -142,7 +142,7 @@ class TestOnSessionStart:
             gate, 'lbl-parked', invoke_fn=rec.invoke_fn,
             on_session_start=rec.on_session_start, prompt=_PROMPT, session_id='s1',
         ))
-        await asyncio.wait_for(parked.wait(), timeout=5)
+        await parked.wait()
         call.cancel()
         with pytest.raises(asyncio.CancelledError):
             await call

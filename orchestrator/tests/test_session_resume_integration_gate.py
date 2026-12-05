@@ -51,6 +51,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _code_default_hatch import require_code_default_config
 from _git_fixtures import LIB_FUNCTION_SEED, RepoSeed, seed_repo
+from _orch_helpers import wait_responsive
 from _workflow_helpers import (
     FakeBriefing,
     FakeMcp,
@@ -2164,7 +2165,7 @@ async def test_b12_cap_parked_sigterm_leaves_no_sidecar_and_no_fallback_next_boo
 
     with patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock) as spawn:
         invocation = asyncio.create_task(_invoke(workflow, IMPLEMENTER, cwd))
-        await asyncio.wait_for(parked.wait(), timeout=10)
+        await wait_responsive(parked.wait(), label='fresh invoke parks in the usage gate')
         invocation.cancel()
         with pytest.raises(asyncio.CancelledError):
             await invocation
