@@ -24,6 +24,8 @@ class PureGateTrigger(StrEnum):
     EXECUTION_CLASS_OPERATIONAL = 'execution_class=operational'
     EXECUTION_CLASS_DECISION = 'execution_class=decision'
     OPERATIONAL_ASK_REGISTRY = 'operational_ask_registry'
+    GITIGNORED_DELIVERABLE = 'gitignored_deliverable'
+    HUMAN_CURATOR_GATE = 'human_curator_gate'
 
 
 def is_pure_gate_shape(metadata: Mapping[str, object]) -> bool:

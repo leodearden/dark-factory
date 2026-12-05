@@ -67,6 +67,7 @@ from fused_memory.memory_metadata import (
     SUPERSEDED_BY_METADATA_KEY,
     TRIAGE_CONTESTED_METADATA_KEY,
 )
+from fused_memory.middleware.agent_filing_routing_guard import route_agent_filing
 from fused_memory.middleware.deferral_gate import StatusWriteScope
 from fused_memory.middleware.deterministic_task_guard import (
     deterministic_task_error,
@@ -9778,7 +9779,12 @@ def create_mcp_server(
                 A ``task_kind='normal'`` submission whose declared ``files``
                 are ALL gitignored is flagged (or rejected under
                 FUSED_GITIGNORED_DELIVERABLE_ENFORCE): no commit can deliver
-                it, so it should likely be ``task_kind='deterministic'``.
+                it, so it should likely be ``task_kind='deterministic'``. A
+                filing from an agent filer (``metadata.source`` in
+                ``shared.agent_filing_sources.AgentFilingSource``) is
+                converted into a human pure gate instead (``pure_gate_from``
+                'gitignored_deliverable'), as is one carrying
+                ``human_curator_gate``.
 
                 allow_mcp_markup (optional): set to ``True`` to bypass the
                 MCP-markup boundary guard when the task text quotes envelope markup
@@ -10079,6 +10085,25 @@ def create_mcp_server(
             return _enumeration.rejection
         description, metadata = _enumeration.description, _enumeration.metadata
 
+        # Gitignored-deliverable lint (task 3611): a task_kind='normal' filing
+        # whose declared files are ALL gitignored can never produce a commit.
+        # One placement covers the curator and planning_mode paths, because
+        # their split happens inside task_interceptor.submit_task.
+        _gitignored_finding = await asyncio.to_thread(
+            gitignored_deliverable_finding,
+            task_kind=task_kind,
+            metadata=metadata,
+            probe=make_gitignore_probe(project_root),
+        )
+        # An agent filer's undeliverable filing becomes a pure gate and its
+        # finding is consumed — see agent_filing_routing_guard.py's docstring.
+        _routed = route_agent_filing(metadata, _gitignored_finding)
+        metadata, _gitignored_finding = _routed.metadata, _routed.lint_finding
+        # The normal-task text lints below read the routed task_kind: a
+        # converted filing is a pure gate, so it is neither warned about nor
+        # rejected as the normal task it no longer is.
+        _lint_task_kind = task_kind if _routed.converted_by is None else _routed.metadata['task_kind']
+
         # Routing-intent lint (task 2563) — declaration-only: a
         # task_kind='normal' submission whose text DECLARES a different
         # execution path (e.g. "DO NOT IMPLEMENT", "no-code", "deterministic;
@@ -10090,7 +10115,7 @@ def create_mcp_server(
         # task_interceptor.submit_task). Never coerces task_kind or
         # execution_class — see routing_intent_guard.py's module docstring.
         _routing_finding = routing_intent_finding(
-            title, description, details, task_kind=task_kind, metadata=metadata,
+            title, description, details, task_kind=_lint_task_kind, metadata=metadata,
         )
         _routing_warning: dict[str, Any] | None = None
         if _routing_finding is not None:
@@ -10106,22 +10131,12 @@ def create_mcp_server(
         # execution_class — see operational_suggestion_guard.py's module
         # docstring.
         _op_finding = operational_suggestion_finding(
-            title, description, details, task_kind=task_kind, metadata=metadata,
+            title, description, details, task_kind=_lint_task_kind, metadata=metadata,
         )
         _op_warning: dict[str, Any] | None = None
         if _op_finding is not None:
             _op_warning = operational_suggestion_warning(_op_finding)
 
-        # Gitignored-deliverable lint (task 3611): a task_kind='normal' filing
-        # whose declared files are ALL gitignored can never produce a commit.
-        # One placement covers the curator and planning_mode paths, because
-        # their split happens inside task_interceptor.submit_task.
-        _gitignored_finding = await asyncio.to_thread(
-            gitignored_deliverable_finding,
-            task_kind=task_kind,
-            metadata=metadata,
-            probe=make_gitignore_probe(project_root),
-        )
         if _gitignored_finding is not None and gitignored_deliverable_enforced():
             return gitignored_deliverable_reject(_gitignored_finding)
 

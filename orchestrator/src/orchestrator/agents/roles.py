@@ -17,6 +17,7 @@ from shared.followup_items import (
     MAX_SUMMARY_CHARS,
 )
 from shared.prompt_artifact import PromptSpec
+from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 
 from orchestrator.agents.branch_history_guidance import (
     BRANCH_HISTORY_GUIDANCE,
@@ -1619,9 +1620,10 @@ git add -- .
 )
 
 
-# Canonical complexity rubric — published verbatim at both submit_task
-# instruction chokepoints so every task-creating role advertises the field.
-# Source of truth: plans/author-declared-complexity-prd.md:90-99.
+# Canonical complexity and routing rubrics — published verbatim at the one
+# submit_task instruction chokepoint, submit_only_instructions, so every
+# task-creating role advertises both. Complexity's source of truth:
+# plans/author-declared-complexity-prd.md:90-99.
 _COMPLEXITY_RUBRIC = """\
 complexity (optional): set to "simple" to route this task to the
 single-agent fast path (one Sonnet agent explores, plans, edits, and
@@ -1637,6 +1639,22 @@ priority or to touch several files/modules, as long as the change is
 mechanically simple. When unsure, omit it — the full path
 is the safe default, and a mis-declared task simply falls back to the
 architect.\
+"""
+
+_ROUTING_RUBRIC = f"""\
+Routing: an agent delivers a task only as a commit. Docs, code and test edits
+are agent work: file them normally and never mark them operational.
+- A one-time operational ask no agent can carry out (restart a service, run a
+  script after X lands, edit a gitignored or uncommittable store such as a
+  task database): add "execution_class": "operational" to `metadata`.
+- HUMAN-ONLY work, whose deliverable requires a human (an operator ruling, a
+  curator adjudication sitting): add "execution_class": "decision", plus
+  "{HUMAN_CURATOR_GATE_KEY}": true when a curation is the deliverable. Never
+  file it as an ordinary task: that dispatches an agent that cannot deliver it.
+The submit boundary turns these into a deterministic gate that escalates to a
+human (docs/task-authoring.md §4-5). It converts a filing whose `files` are all
+gitignored, or that carries {HUMAN_CURATOR_GATE_KEY}, the same way, and the
+response then carries `routing_notice`. Name only paths git can commit in `files`.\
 """
 
 
@@ -1700,6 +1718,8 @@ def submit_only_instructions(
         '   `tasks.json` asynchronously.'
         + '\n\n'
         + _COMPLEXITY_RUBRIC
+        + '\n\n'
+        + _ROUTING_RUBRIC
     )
     return textwrap.indent(raw, caller_indent)
 
@@ -1767,12 +1787,7 @@ reaper to maybe recover:
         f"A `{FOLLOWUP_ITEMS_REFUSED_ERROR}` error is the exception to skipping: it is\n"
         "correctable, so fix what its `reason` and `detail` name (add the file to the\n"
         "top-level `files`, or move the extra items into a second call) and resubmit once.\n"
-        'An observation that is not a work item is not filed here: see "## Escalation".\n'
-        "A one-time operational ask that no agent can carry out (restart a service,\n"
-        "run a script after X lands) IS filed here too: add\n"
-        '"execution_class": "operational" to `metadata` and the submit boundary\n'
-        "turns it into a deterministic human gate (docs/task-authoring.md §4-5).\n"
-        "Docs, code and test edits are agent work — never mark them operational."
+        'An observation that is not a work item is not filed here: see "## Escalation".'
     ),
     defects=FOLLOWUP_DEFECT_FILING,
 )
