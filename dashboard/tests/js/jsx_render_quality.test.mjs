@@ -478,7 +478,7 @@ function layoutEntries(window) {
   return [...QUALITY_LAYOUT.outcomes, ...QUALITY_LAYOUT.changeCost];
 }
 
-function qualityFixture(window, { served = '100', requested = served } = {}) {
+function qualityFixture(window, { served = '100', requested = served, gitCheck } = {}) {
   const ids = layoutEntries(window).flatMap(entry => [entry.metric, entry.beside]).filter(id => id !== null);
   const quality = qualityPayload({
     axis: Array.from({ length: LANDINGS }, () => ({})),
@@ -486,6 +486,7 @@ function qualityFixture(window, { served = '100', requested = served } = {}) {
     costModel: COST_MODEL,
     modules: MODULE_ROWS,
     beforeAfter: [NOT_YET, COST_RATIO, BESIDE_RATE],
+    gitCheck,
   });
   const body = qualityBody({ quality, markers: qualityMarkers(QUALITY_MARKER_ROWS), window: served });
   return { ...body, WINDOW: { ...body.WINDOW, requested } };
@@ -602,6 +603,25 @@ test('tab_quality.jsx::QualityTab renders one StatTile per laid-out metric, its 
     assert.equal(spark.getAttribute('d'), sparkPaths(metric.rolling.center, 100, 28).line, entry.metric);
   });
 });
+
+const gitCheckLine = container => container.querySelector('[data-quality-git-check]');
+
+for (const [served, gitCheck] of [
+  ['the newest sample’s counts', { off_first_parent: 1, merges_without_landing: 0, late_claims: 5, disagreement: 6 }],
+  ['no sample yet', null],
+]) {
+  test(`tab_quality.jsx::QualityTab captions the series with gitCheckText of the served git_check: ${served}`, async t => {
+    const harness = openWindow(t);
+    const { window } = harness;
+    const body = qualityFixture(window, { gitCheck });
+    const { container } = mountQuality(harness, { answers: { [qualityUrl(window)]: answered(body) } });
+    await settle(window);
+
+    const line = gitCheckLine(container);
+    assert.ok(line, container.textContent);
+    assert.equal(line.textContent, window.DF_QUALITY_VIEW.gitCheckText(body.QUALITY.value.git_check));
+  });
+}
 
 function plotGeomOf(window, panel, count, values, minAxisMax) {
   const [, , width, height] = panel.querySelector('svg').getAttribute('viewBox').split(' ').map(Number);

@@ -1298,10 +1298,47 @@ the rail badges, the topbar and the filters, whose task counts come from
 `/api/v2/dashboard/tasks?projection=census`. Switching tabs fetches the
 newly-needed data at once. It presents these tabs: **Overview**, **Orchestrators**, **Tasks**, **Scheduler**,
 **Curator**, **Performance**, **Memory**, **Reconciliation**, **Merge
-Queue**, **Costs**, **Burndown**, **Escalations**, and **Analytics**
-(escalation analytics). It's read-only situational awareness across the
+Queue**, **Costs**, **Burndown**, **Escalations**, **Analytics**
+(escalation analytics), and **Quality**. It's read-only situational awareness across the
 whole fleet at a glance — reach for direct MCP reads (below) when you need
 a specific answer right now.
+
+#### Quality tab
+
+The **Quality** tab shows one project at a time, over a window counted in landings (100, 300 or
+all), not in days. Opening it, or changing the project, window or module, reads
+`GET /api/v2/dashboard/quality?project=&window=&module=` once; the tab is never polled. The project
+selector starts at the first configured project and remembers the last one chosen in the browser's
+localStorage (`df.quality.project`). Every figure comes from `data/burndown/quality.db`, which the
+dashboard's 600 s quality loop fills from each project's runs.db and git, its quality-metrics
+snapshot files and `dashboard/regime-markers.yaml`
+(`dashboard/src/dashboard/loops.py::_quality_loop`; `plans/quality-dashboard-prd.md` decision 14 and
+its β Correction).
+
+Each section and where its rules live (decisions are in `plans/quality-dashboard-prd.md`):
+
+- **Headline tiles**: always the last 100 measured landings, whatever the window (decision 13).
+- **Outcomes**: decisions 3–4. **Change cost** and its cost model: decisions 5–8 and the served `cost_model`.
+- **Before / after each marker**: decision 13. **Modules**: decision 6; a row click re-reads with `?module=`.
+- **Snapshots**: decision 20 and its ι Correction. The files come from §"Nightly quality snapshot (03:45)".
+- **Markers** on the charts: decisions 11–12 and §Contract → Markers, Correction (δ). Curated entries,
+  artefact ranges among them, live in `dashboard/regime-markers.yaml`.
+
+This runbook restates no counting rule. Each metric serves its own `rule` (decision 22), shown as the
+panel caption and the tile tooltip. The producers are `shared/src/shared/quality_series/rows.py::Outcomes`
+and `::Cost`.
+
+Reading the states (decision 15, Correction (γ)):
+
+- **stale** names its cause: "N landings not yet sampled" (cleared by the next tick), the reason of a
+  gap sample that followed the newest value, or a value sample older than the freshness bound.
+- **unknown** is never a zero. Either the source has not written for this project ("no producer has
+  written here"), or the reason names too few measured landings, or the project has only gap
+  samples. A root with no runs.db shows the gap's reason verbatim.
+- The line under the headline tiles is decision 1's git first-parent cross-check. It reports the newest
+  sample's counts, not the window's.
+
+The PRD's "Boundary-test results" section holds the live evidence for each of these behaviours.
 
 #### Payload budgets
 
