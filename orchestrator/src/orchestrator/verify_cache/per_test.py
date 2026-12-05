@@ -50,7 +50,7 @@ VERDICT_FORMAT = 1
 
 _MANIFEST_NAME = 'manifest.json'
 _VERDICT_GLOB = 'verdict-*.json'
-_VERDICT_FIELDS = frozenset({'format', 'replayed', 'outcomes'})
+_VERDICT_FIELDS = frozenset({'format', 'replayed', 'outcomes', 'ran_unlisted'})
 _REPLAYED_FIELDS = frozenset({'nodeid', 'key', 'evidence_event_id'})
 #: The plugin deselects a HIT and runs every other test, so any decision but these reads as a miss.
 _PLUGIN_DECISION: Mapping[Decision, str] = MappingProxyType({Decision.HIT: 'hit', Decision.WOULD_HIT: 'would_hit'})
@@ -217,6 +217,7 @@ def read_verdict(scratch: Path) -> PerTestVerdict | Unreadable | None:
         return None
     replayed: dict[str, ReplayedTest] = {}
     outcomes: dict[str, Outcome] = {}
+    ran_unlisted = 0
     for path in paths:
         try:
             verdict = _verdict(json.loads(path.read_text(encoding='utf-8')), path.name)
@@ -226,9 +227,11 @@ def read_verdict(scratch: Path) -> PerTestVerdict | Unreadable | None:
         for nodeid, outcome in verdict.outcomes.items():
             earlier = outcomes.get(nodeid, outcome)
             outcomes[nodeid] = max(earlier, outcome, key=_OUTCOME_RANK.__getitem__)
+        ran_unlisted += verdict.ran_unlisted
     return PerTestVerdict(
         replayed=tuple(test for _nodeid, test in sorted(replayed.items())),
         outcomes=MappingProxyType(dict(sorted(outcomes.items()))),
+        ran_unlisted=ran_unlisted,
     )
 
 
@@ -244,6 +247,7 @@ def _verdict(raw: object, where: str) -> PerTestVerdict:
         outcomes=MappingProxyType({
             str(nodeid): _outcome(outcome, f'{where}.outcomes[{nodeid}]') for nodeid, outcome in outcomes.items()
         }),
+        ran_unlisted=typed_field(fields, 'ran_unlisted', int, where),
     )
 
 
@@ -369,9 +373,10 @@ def _hit(nodeid: str, test: RecordedUnit) -> PerTestHit:
 
 def _wholly_replayed(module: RecordedUnit, verdict: PerTestVerdict) -> bool:
     """Whether the module leg ran green with every test it collected replayed: the
-    plugin reported no test running, and junit counted none."""
+    plugin reported no test running, listed or not, and junit, when the leg wrote
+    one, counted none."""
     leg = module.leg
     return (
-        module.unit.outcome in GREEN_OUTCOMES and not verdict.outcomes
-        and leg is not None and leg.junit_tests == 0
+        module.unit.outcome in GREEN_OUTCOMES and not verdict.outcomes and verdict.ran_unlisted == 0
+        and leg is not None and leg.junit_tests in (None, 0)
     )

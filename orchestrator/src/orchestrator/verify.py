@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -100,9 +101,11 @@ from orchestrator.verify_admission_record import (
     legs_from_wire,
     plan_request,
 )
+from orchestrator.verify_cache import per_test
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
+from orchestrator.verify_cache.per_test import PerTestDecisions
 from orchestrator.verify_cache.policy import LegResult
-from orchestrator.verify_cache.recorder import CacheRecord, CacheReport, LegRun
+from orchestrator.verify_cache.recorder import CacheRecord, CacheReport, LegRun, PerTestVerdict
 from orchestrator.verify_cache.registry import Candidate, Entry
 from orchestrator.verify_cache.replay import CacheAccess, ReplayPlan, plan_replay
 from orchestrator.verify_categories import (
@@ -2901,16 +2904,23 @@ WORKER_DEATH_SUMMARY_MARKER = 'session aborted after worker death'
 # PRODUCERS as above. See `unconsumed_replay_result`.
 UNCONSUMED_REPLAY_SUMMARY_MARKER = 'replayed verdict without a consumption record'
 
+# The FOURTH (task 5657): a module's tests were decided one by one, but what
+# the pytest plugin reported of them is unreadable or disagrees with those
+# decisions, so nothing says which of them ran. Same CONSTRAINT ON PRODUCERS
+# as above. See `_replay_verdict_result`.
+REPLAY_VERDICT_SUMMARY_MARKER = 'per-test replay verdict disagrees with its decisions'
+
 # Every marker that makes a summary fragment a no-verdict note.
 # `_aggregate_results` carries each such fragment through verbatim, so a new
 # no-verdict note needs only its marker added here.
 _NO_VERDICT_SUMMARY_MARKERS = (
     SIGNAL_KILL_SUMMARY_MARKER, WORKER_DEATH_SUMMARY_MARKER, UNCONSUMED_REPLAY_SUMMARY_MARKER,
+    REPLAY_VERDICT_SUMMARY_MARKER,
 )
 
 
 def is_no_verdict_summary(summary: str) -> bool:
-    """True when *summary* carries a no-verdict note — a signal-killed leg, an xdist-truncated session or an unconsumed replay — so it records no verdict on the code."""
+    """True when *summary* carries a no-verdict note — a signal-killed leg, an xdist-truncated session, an unconsumed replay or an unusable per-test replay verdict — so it records no verdict on the code."""
     return any(marker in summary for marker in _NO_VERDICT_SUMMARY_MARKERS)
 
 
@@ -2922,6 +2932,24 @@ def unconsumed_replay_result(result: 'VerifyResult', reason: str) -> 'VerifyResu
         summary=f'Failures: {UNCONSUMED_REPLAY_SUMMARY_MARKER}: {_without_fragment_separator(reason)}',
         category='',
         cause_hint=reason,
+    )
+
+
+def _replay_verdict_result(result: 'VerifyResult', unit_id: str, reason: str) -> 'VerifyResult':
+    """*result* failed as no verdict: the plugin's verdict on test unit *unit_id* is
+    unreadable or disagrees with its decisions. Which of its tests ran is unknown, so
+    its leg leaves the cache record and records no green."""
+    hint = f'{unit_id}: {reason}'
+    record = result.cache_record
+    return replace(
+        result,
+        passed=False,
+        summary=f'Failures: {REPLAY_VERDICT_SUMMARY_MARKER}: {_without_fragment_separator(hint)}',
+        category='',
+        cause_hint=hint,
+        cache_record=None if record is None else replace(
+            record, legs=tuple(leg for leg in record.legs if leg.unit_id != unit_id),
+        ),
     )
 
 
@@ -10131,11 +10159,54 @@ async def _run_unreplayed(replay: ReplayPlan, run: ModuleRun, mc: ModuleConfig |
     remaining = replay.without_replayed(mc)
     if remaining is None:
         return _cache_hit_result(replay, replayed)
-    result = await run(remaining)
+    tests = replay.tests_for(mc.prefix)
+    if tests is not None and tests.decided and remaining.test_command:
+        result = await _run_replaying_tests(tests, run, remaining)
+    else:
+        result = await run(remaining)
     if not result.passed:
         return result
-    hints = (result.cause_hint, _replay_hint(replayed))
-    return replace(result, cause_hint=' | '.join(hint for hint in hints if hint))
+    return replace(result, cause_hint=_joined_hints(result.cause_hint, _replay_hint(replayed)))
+
+
+async def _run_replaying_tests(decisions: PerTestDecisions, run: ModuleRun, mc: ModuleConfig) -> VerifyResult:
+    """*mc* run with the plugin replaying the tests *decisions* decided HIT, its verdict
+    on them attached to the module's test leg; no verdict when that is unreadable or
+    disagrees with *decisions*. Its manifest and verdicts live outside the worktree."""
+    scratch_dir = await asyncio.to_thread(tempfile.TemporaryDirectory, prefix='df-verify-cache-replay-')
+    try:
+        scratch = Path(scratch_dir.name)
+        overlay = await asyncio.to_thread(decisions.write_manifest, scratch)
+        result = await run(replace(mc, verify_env={**(mc.verify_env or {}), **overlay}))
+        verdict = await asyncio.to_thread(per_test.read_verdict, scratch)
+    finally:
+        await asyncio.to_thread(scratch_dir.cleanup)
+    if verdict is None:
+        return result
+    unit_id = verify_evidence.module_leg_name(mc.prefix, verify_evidence.Leg.TEST)
+    if isinstance(verdict, per_test.Unreadable):
+        return _replay_verdict_result(result, unit_id, verdict.reason)
+    disagreement = per_test.check(decisions, verdict)
+    if disagreement is not None:
+        return _replay_verdict_result(result, unit_id, disagreement)
+    attached = _with_test_verdict(result, unit_id, verdict)
+    if not attached.passed or not verdict.replayed:
+        return attached
+    replayed = f'replayed {len(verdict.replayed)} tests of {unit_id} from recorded greens'
+    return replace(attached, cause_hint=_joined_hints(attached.cause_hint, replayed))
+
+
+def _with_test_verdict(result: VerifyResult, unit_id: str, verdict: PerTestVerdict) -> VerifyResult:
+    """*result* with *verdict* attached to the leg that ran test unit *unit_id*."""
+    record = result.cache_record
+    if record is None:
+        return result
+    legs = tuple(replace(leg, tests=verdict) if leg.unit_id == unit_id else leg for leg in record.legs)
+    return replace(result, cache_record=replace(record, legs=legs))
+
+
+def _joined_hints(*hints: str) -> str:
+    return ' | '.join(hint for hint in hints if hint)
 
 
 def _settled_against(replay: ReplayPlan, result: VerifyResult) -> VerifyResult:

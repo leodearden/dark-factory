@@ -1036,6 +1036,13 @@ class TestReplay:
         assert verdict['outcomes'] == {f'{_RP}3': 'passed', f'{_RP}4': 'failed', f'{_RP}5': 'skipped'}
 
     @pytest.mark.parametrize('workers', ['0', '2'])
+    def test_the_verdict_counts_each_test_that_ran_outside_the_manifest(self, replaying, workers):
+        done, verdicts = replaying.replay(_MIXED, '-n', workers)
+
+        (verdict,) = verdicts
+        assert verdict['ran_unlisted'] == 1, done.stdout + done.stderr
+
+    @pytest.mark.parametrize('workers', ['0', '2'])
     def test_a_session_whose_every_collected_test_replayed_passes(self, replaying, workers):
         done, verdicts = replaying.replay(dict.fromkeys(_ALL_REPLAY_NODES, 'hit'), '-n', workers)
 
@@ -1044,6 +1051,7 @@ class TestReplay:
         (verdict,) = verdicts
         assert sorted(replayed['nodeid'] for replayed in verdict['replayed']) == sorted(_ALL_REPLAY_NODES)
         assert verdict['outcomes'] == {}
+        assert verdict['ran_unlisted'] == 0
 
     def test_an_uncollected_hit_replays_nothing_and_keeps_pytests_own_status(self, replaying):
         done, verdicts = replaying.replay({'tests/test_gone.py::test_x': 'hit'}, '-n', '0', '-k', 'no_such_test')

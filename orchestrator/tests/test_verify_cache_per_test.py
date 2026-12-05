@@ -105,7 +105,9 @@ def _write_verdict(scratch: Path, name: str, document: object) -> Path:
     return path
 
 
-def _plugin_verdict(replayed: dict[str, tuple[str, int]], outcomes: dict[str, str]) -> dict[str, object]:
+def _plugin_verdict(
+    replayed: dict[str, tuple[str, int]], outcomes: dict[str, str], ran_unlisted: int = 0,
+) -> dict[str, object]:
     """A verdict in the shape df_verify_cache_plugin.py::_ReplayPlugin writes."""
     return {
         'format': plugin.VERDICT_FORMAT,
@@ -113,13 +115,17 @@ def _plugin_verdict(replayed: dict[str, tuple[str, int]], outcomes: dict[str, st
             {'nodeid': nodeid, 'key': key, 'evidence_event_id': evidence} for nodeid, (key, evidence) in replayed.items()
         ],
         'outcomes': outcomes,
+        'ran_unlisted': ran_unlisted,
     }
 
 
-def _verdict(replayed: dict[str, tuple[str, int]], outcomes: dict[str, Outcome]) -> PerTestVerdict:
+def _verdict(
+    replayed: dict[str, tuple[str, int]], outcomes: dict[str, Outcome], ran_unlisted: int = 0,
+) -> PerTestVerdict:
     return PerTestVerdict(
         replayed=tuple(ReplayedTest(nodeid, key, evidence) for nodeid, (key, evidence) in replayed.items()),
         outcomes=MappingProxyType(outcomes),
+        ran_unlisted=ran_unlisted,
     )
 
 
@@ -171,20 +177,22 @@ class TestWire:
         )
 
     def test_the_verdicts_of_a_chained_leg_are_read_as_one(self, tmp_path):
-        _write_verdict(tmp_path, '1', _plugin_verdict({f'{_A}1': ('k1', 11)}, {f'{_A}2': 'passed'}))
-        _write_verdict(tmp_path, '2', _plugin_verdict({f'{_A}5': ('k5', 15)}, {f'{_A}3': 'failed'}))
+        _write_verdict(tmp_path, '1', _plugin_verdict({f'{_A}1': ('k1', 11)}, {f'{_A}2': 'passed'}, ran_unlisted=2))
+        _write_verdict(tmp_path, '2', _plugin_verdict({f'{_A}5': ('k5', 15)}, {f'{_A}3': 'failed'}, ran_unlisted=1))
 
         verdict = per_test.read_verdict(tmp_path)
 
         assert isinstance(verdict, PerTestVerdict)
         assert verdict.replayed == (ReplayedTest(f'{_A}1', 'k1', 11), ReplayedTest(f'{_A}5', 'k5', 15))
         assert dict(verdict.outcomes) == {f'{_A}2': 'passed', f'{_A}3': 'failed'}
+        assert verdict.ran_unlisted == 3
 
     @pytest.mark.parametrize(('document', 'named'), [
         ('{not json', 'verdict-bad.json'),
         ({**_plugin_verdict({}, {}), 'format': plugin.VERDICT_FORMAT + 1}, 'format'),
         (_plugin_verdict({}, {f'{_A}2': 'errored'}), 'outcomes'),
         ({**_plugin_verdict({}, {}), 'replayed': [{'nodeid': f'{_A}1', 'key': 'k1'}]}, 'replayed'),
+        (_plugin_verdict({}, {}, ran_unlisted=-1), 'ran_unlisted'),
     ])
     def test_a_malformed_verdict_is_unreadable_naming_the_file_and_field(self, tmp_path, document, named):
         _write_verdict(tmp_path, 'bad', document)
@@ -490,6 +498,23 @@ class TestSettle:
         assert module.tests is not None
         assert module.tests.hits == (PerTestHit(f'{_A}1', 11), PerTestHit(f'{_A}2', 12))
         assert module.replayed_through_tests
+
+    @pytest.mark.parametrize('junit_tests', [0, None])
+    def test_a_module_whose_every_listed_test_replayed_but_an_unlisted_one_ran_is_no_cache_hit(self, junit_tests):
+        every = {'t1': _decided(Decision.HIT, 1, 11), 't2': _decided(Decision.HIT, 2, 12)}
+        verdict = _verdict({f'{_A}1': (_key(1).key, 11), f'{_A}2': (_key(2).key, 12)}, {}, ran_unlisted=1)
+
+        units, _record = _settled(every, verdict, junit_tests=junit_tests, collected=None)
+
+        assert {unit.unit: unit for unit in units}[_MODULE_TEST].outcome is UnitOutcome.RAN_GREEN
+
+    def test_a_wholly_replayed_module_whose_leg_wrote_no_junit_is_a_cache_hit(self):
+        every = {'t1': _decided(Decision.HIT, 1, 11), 't2': _decided(Decision.HIT, 2, 12)}
+        verdict = _verdict({f'{_A}1': (_key(1).key, 11), f'{_A}2': (_key(2).key, 12)}, {})
+
+        units, _record = _settled(every, verdict, junit_tests=None, collected=None)
+
+        assert {unit.unit: unit for unit in units}[_MODULE_TEST].outcome is UnitOutcome.CACHE_HIT
 
     def test_a_would_hit_test_that_failed_is_a_leak(self):
         units, record = _settled(_MIXED, _verdict(_REPLAYED_T1, {f'{_A}2': 'passed', f'{_A}3': 'failed'}), rc=1)
@@ -814,3 +839,27 @@ class TestReplayAtTheVerifySeam:
         assert {entry.unit_id for entry in consumed if entry.unit_id.startswith('test:')} == {
             f'test:{_A}1', f'test:{_A}3',
         }
+
+    @pytest.mark.asyncio
+    async def test_a_verdict_that_cannot_be_read_is_no_verdict_and_records_no_module_green(self, seam):
+        commit_edit(seam.repo, 'alpha/tests/conftest.py', (
+            'import os\nfrom pathlib import Path\n\n\n'
+            'def pytest_sessionfinish(session):\n'
+            f"    manifest = os.environ.get('{per_test.REPLAY_ENV}')\n"
+            "    if manifest:\n"
+            "        Path(manifest).with_name('verdict-garbled.json').write_text('{')\n"
+        ))
+        await seam.record(1, 2, 3)
+
+        result = await seam.gate()
+
+        assert not result.passed
+        assert is_no_verdict_summary(result.summary), result.summary
+        assert 'verdict-garbled.json' in result.cause_hint
+        assert result.cache_record is not None
+        recorded = await record_greens(
+            seam.registry, result.cache_record, flake_suppressed=False,
+            evidence=VerifyEvidenceRef(_SEAM_EVIDENCE, 'r', head_of(seam.repo), False),
+        )
+        assert _MODULE_TEST not in {entry.unit_id for entry in recorded.recorded}, recorded.reason
+        assert f'{_MODULE_TEST}: test counts unknown' not in recorded.reason

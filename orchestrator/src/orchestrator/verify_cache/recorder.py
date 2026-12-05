@@ -32,11 +32,17 @@ class ReplayedTest:
 
 @dataclass(frozen=True)
 class PerTestVerdict:
-    """What the plugin reported of a module's test leg: the tests it replayed, and
-    the outcome of each other test the manifest decided, by repo nodeid."""
+    """What the plugin reported of a module's test leg: the tests it replayed, the
+    outcome of each other test the manifest decided, by repo nodeid, and how many
+    tests the manifest does not list ran."""
 
     replayed: tuple[ReplayedTest, ...]
     outcomes: Mapping[str, Outcome]
+    ran_unlisted: int
+
+    def __post_init__(self) -> None:
+        if self.ran_unlisted < 0:
+            raise ValueError(f'a verdict counts ran_unlisted={self.ran_unlisted} tests: a count is never negative')
 
 
 @dataclass(frozen=True)

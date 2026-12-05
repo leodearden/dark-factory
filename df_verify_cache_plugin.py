@@ -692,7 +692,8 @@ def _replay_entry(nodeid: str, raw: Any) -> ReplayEntry:
 class _ReplayPlugin:
     """Deselects the tests the manifest decided HIT, and has the reporting
     process (the only process, or the xdist controller) write the session's
-    replays and each other manifest test's outcome as one verdict file.
+    replays, each other manifest test's outcome and how many tests outside the
+    manifest ran as one verdict file.
 
     xdist workers collect but never report, so each hands its replays to the
     controller through config.workeroutput. The controller collects nothing,
@@ -705,6 +706,7 @@ class _ReplayPlugin:
         self._workeroutput: dict[str, Any] | None = getattr(config, 'workeroutput', None)
         self._replayed: dict[str, ReplayEntry] = {}
         self._outcomes: dict[str, set[str]] = {}
+        self._ran_unlisted: set[str] = set()
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, session: pytest.Session, config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -735,6 +737,7 @@ class _ReplayPlugin:
             return
         nodeid = _repo_node_path(self._config, report.nodeid)
         if nodeid not in self._manifest.tests:
+            self._ran_unlisted.add(nodeid)
             return
         phases = self._outcomes.setdefault(nodeid, set())
         if report.failed or report.outcome == 'rerun':
@@ -765,6 +768,7 @@ class _ReplayPlugin:
                 for nodeid, entry in sorted(self._replayed.items())
             ],
             'outcomes': {nodeid: _folded_outcome(phases) for nodeid, phases in sorted(self._outcomes.items())},
+            'ran_unlisted': len(self._ran_unlisted),
         }
 
 

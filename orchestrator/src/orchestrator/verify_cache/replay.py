@@ -15,7 +15,7 @@ from types import MappingProxyType
 
 from shared.git_async import run_git
 
-from orchestrator import deployed_sha, verify_evidence
+from orchestrator import deployed_sha, verify_evidence, verify_plan
 from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig
 from orchestrator.verify_cache import keys, per_test, policy, toolchain, tree_objects
 from orchestrator.verify_cache.keys import UnitKey
@@ -298,14 +298,22 @@ async def _decide_all(
     plan_dict = None if plan is None else plan.to_dict()
     tree_key = keys.tree_unit_key(tree, executed_spec_hash(plan_dict, modules), base)
     module_keys = await _module_keys(worktree, tree, plan, executed, base, leg_env)
+    now = access.clock()
+    test_keys = await _test_keys(access.registry, worktree, tree, plan, executed, module_keys, base, leg_env, now)
     source = access.registry if access.registry is not None else access.shipped
-    view = await policy.consult(source, [tree_key, *module_keys.values()])
+    view = await policy.consult(
+        source, [tree_key, *module_keys.values(), *(key for keyed in test_keys for key in keyed.keys.values())],
+    )
     never = {mc.prefix for mc in executed if mc is not None and mc.verify_cache == 'never'}
-    decide = functools.partial(policy.decide, modes, role, view=view, now=access.clock())
+    decide = functools.partial(policy.decide, modes, role, view=view, now=now)
     tree_decision = UnitDecision(tree_key, decide(tree_key, never_cache=bool(never)))
+    module_decisions = _module_decisions(modules, module_keys, tree_decision, never, decide)
     return ReplayPlan(
-        role=role, modes=modes, tree=tree_decision,
-        modules=MappingProxyType(_module_decisions(modules, module_keys, tree_decision, never, decide)),
+        role=role, modes=modes, tree=tree_decision, modules=MappingProxyType(module_decisions),
+        tests=MappingProxyType({
+            keyed.module: per_test.decide_module_tests(keyed, modes, role, view, now)
+            for keyed in test_keys if _tests_decided_one_by_one(module_decisions.get(module_leg_name(keyed.module, Leg.TEST)))
+        }),
     )
 
 
@@ -349,9 +357,49 @@ async def _module_keys(
         runs = () if mc is None else tuple(run for run in plan.runs if run.module_prefix == mc.prefix)
         if mc is None or not runs:
             continue
-        fingerprint = dataclasses.replace(base, verify_env=tuple(leg_env(mc).items()))
+        fingerprint = _module_fingerprint(base, leg_env, mc)
         found.update((key.unit_id, key) for key in keys.module_unit_keys(inputs, VerifyPlan(runs=runs), fingerprint))
     return found
+
+
+def _module_fingerprint(
+    base: toolchain.ToolchainFingerprint, leg_env: LegEnv, mc: ModuleConfig,
+) -> toolchain.ToolchainFingerprint:
+    """*base* under the env module *mc*'s own legs run with."""
+    return dataclasses.replace(base, verify_env=tuple(leg_env(mc).items()))
+
+
+async def _test_keys(
+    registry: Registry | None,
+    worktree: Path,
+    tree: str,
+    plan: VerifyPlan | None,
+    executed: Sequence[ModuleConfig | None],
+    module_keys: Mapping[str, UnitKey],
+    base: toolchain.ToolchainFingerprint,
+    leg_env: LegEnv,
+    now: datetime,
+) -> tuple[per_test.ModuleTestKeys, ...]:
+    """The recorded tests of each executed module whose test run is keyed, keyed under
+    that module's own leg env. Only a dispatcher holds recordings (A5.3), and a
+    never-cache module has no test decided one by one."""
+    if registry is None or plan is None:
+        return ()
+    keyed = [
+        per_test.key_module_tests(registry, worktree, tree, mc.prefix, run, _module_fingerprint(base, leg_env, mc), now)
+        for mc in executed
+        if mc is not None and mc.verify_cache != 'never' and module_leg_name(mc.prefix, Leg.TEST) in module_keys
+        for run in plan.runs
+        if run.module_prefix == mc.prefix and run.cmd is not None and verify_plan.planned_run_leg(run) is Leg.TEST
+    ]
+    return tuple(await asyncio.gather(*keyed))
+
+
+def _tests_decided_one_by_one(module_test: UnitDecision | None) -> bool:
+    """Whether a module whose test unit decided *module_test* runs its test leg with
+    every test of it at stake: a HIT replays the leg, and DISABLED or UNAVAILABLE
+    already run every test."""
+    return module_test is not None and module_test.decision.decision in (Decision.MISS, Decision.WOULD_HIT)
 
 
 def _module_decisions(
