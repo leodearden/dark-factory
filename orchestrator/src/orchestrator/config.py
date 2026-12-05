@@ -3851,7 +3851,7 @@ class ModuleConfigLoadError(ValueError):
 
 def _read_module_yaml(yaml_path: Path) -> dict[str, Any]:
     try:
-        with open(yaml_path) as f:
+        with open(yaml_path, 'rb') as f:
             raw = yaml.safe_load(f)
     except (OSError, yaml.YAMLError) as exc:
         raise ModuleConfigLoadError(yaml_path, str(exc)) from exc
