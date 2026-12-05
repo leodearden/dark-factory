@@ -20,6 +20,7 @@ from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
+from _merge_deep_scene import _external_main_bump
 from _merge_lane_fakes import (
     FakeRemoteRunner,
     FakeVerifier,
@@ -317,14 +318,17 @@ class TestAHeadFailureCascadeRestacksItsFollowersInOrder:
     """Task test 2: when the head fails, the cascade parks its dead-chained
     followers with their permits, so each re-anchors at its own dispatch, in
     order. F1 lands on main, and F2 stacks on F1's replacement instead of
-    being re-merged onto main in the cascade and again at its dispatch."""
+    being re-merged onto main in the cascade and again at its dispatch.
+
+    Main moves by a pure ref bump while A verifies, so F1's green, on a tree
+    whose root is no longer main, adopts nothing (task 10995) and A still
+    fails on its own verdict."""
 
     async def test_the_second_follower_holds_the_first_followers_replacement(
         self, tmp_path: Path,
     ) -> None:
         scene = _scene(tmp_path)
         a, f1, f2 = [await scene.request(name) for name in ('A', 'F1', 'F2')]
-        main_before = await rev_parse(scene.repo, 'main')
         f2_entered, release_f2 = asyncio.Event(), asyncio.Event()
         f2_again, release_f2_again = asyncio.Event(), asyncio.Event()
         f1_again, release_f1_again = asyncio.Event(), asyncio.Event()
@@ -338,6 +342,7 @@ class TestAHeadFailureCascadeRestacksItsFollowersInOrder:
             remote_after_head=[hangs_until(release_f1_again, entered=f1_again)],
         ) as run:
             await run.head_verifying(a)
+            main_before = await _external_main_bump(scene.repo)
             run.put(f1)
             await until(
                 lambda: bool(scene.events.of(EventType.merge_verify, 'F1')),

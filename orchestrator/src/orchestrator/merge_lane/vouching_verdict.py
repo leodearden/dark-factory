@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
+
 
 @dataclass(frozen=True)
 class VouchingVerdict:
@@ -37,6 +39,20 @@ class VouchingVerdict:
             merge_sha=_non_empty_str(raw, 'merge_sha'),
             host=host,
         )
+
+
+@dataclass(frozen=True)
+class Vouch:
+    """What a green verify hands each in-flight entry its tree contains (task 10995).
+
+    ``verdict`` is the green verify, ``coverage`` its type gate, and ``deep``
+    is True only for a chain tip's verify, whose adoptions count toward a
+    deep verify's yield.
+    """
+
+    verdict: VouchingVerdict
+    coverage: TypecheckCoverage | None
+    deep: bool
 
 
 @dataclass(frozen=True)

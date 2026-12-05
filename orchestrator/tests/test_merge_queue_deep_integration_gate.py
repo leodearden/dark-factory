@@ -179,7 +179,7 @@ elsewhere, or original to this file:
                                  |   ``VerifyPort`` (task 5028); deep_landing's
                                  |   builds a fake-verified lane by design.
   _finalized_rows                | the original sqlite reader; deep_landing's
-                                 |   delegates to its own ``_event_rows``.
+                                 |   delegates to the scene's ``_event_rows``.
   -------------------------------+-------------------------------------------
   _assert_two_way_quiescent      | the six-surface worker half is a port of
      (six-surface half)          |   the deep_landing and invariant-gate
@@ -291,6 +291,7 @@ from typing import TYPE_CHECKING, Literal, TypedDict, cast
 
 import pytest
 from _merge_deep_scene import (
+    StackedFrontier,
     _abort_hook_at,
     _canary_predicate_items_per,
     _create_branch_editing,
@@ -339,7 +340,6 @@ from orchestrator.merge_lane.types import (
     MergeResult,
     RealMergeItem,
     SpecPermit,
-    VerifyWorktreeHandle,
 )
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthBasis
@@ -1694,9 +1694,10 @@ class _GateScene:
                          <- I2 ... Ik (links, built on I1's merge commit)
 
         The head is appended through the real ``_inflight_append`` chokepoint
-        after a real ``_note_transition``, so it is genuinely registered at
-        VERIFYING and genuinely visible to ``_finalizing_head_entry`` /
-        ``_inflight[0]`` — which is what ``_adopt_head_on_tip_authority``
+        after a real ``_note_transition``, with its tested tree published
+        (:class:`StackedFrontier`), so it is genuinely registered at VERIFYING,
+        genuinely visible to ``_finalizing_head_entry`` / ``_inflight[0]``, and
+        contained in the tip's tree — which is what ``_adopt_contained_entries``
         reads.  Stuffing the deque directly would leave the ItemLifecycle
         registry disagreeing with it, and the conservation oracle would then be
         auditing a state production never produces.
@@ -1713,8 +1714,6 @@ class _GateScene:
         by construction when its task is cancelled, while a remote one SIGKILLs
         and must clear the holder-pgid rendezvous explicitly.
         """
-        from orchestrator.merge_lane.types import ItemLifecycleState
-
         assert self.head_entry is None, (
             'a scene has ONE slot-1 head; attaching a second would leave the '
             'first unfinalized in the deque and every ordering claim below it '
@@ -1740,25 +1739,18 @@ class _GateScene:
             base_sha=main_sha,      # slot 1 CASes against REAL main
             speculative=speculative,    # the trust anchor (chains only when alone, PRD D5)
         )
-        entry = InflightEntry(
-            item=head_item,
+        # The frontier seeds the head's VerifyWorktreeHandle with its own
+        # ephemeral, as `VerifyDispatcher.dispatch` does, so a head running the
+        # REAL `_run_inflight_verify` has somewhere for a warm swap to publish.
+        entry = StackedFrontier(worker, main_sha).append(
+            head_item,
             lease=lease if lease is not None else _local_lease(),
             verify_task=(
                 task_factory(self.git_ops) if task_factory is not None
                 else _gate_head_verify_task()
-            ),  # type: ignore[arg-type]
-            merge_wt=wt,
-            was_speculative=speculative,
-            # Mirrors `VerifyDispatcher.dispatch`: the box is built alongside the entry and
-            # seeded with the item's own ephemeral, so a head running the REAL
-            # `_run_inflight_verify` has somewhere for a warm swap to publish.
-            verify_wt=VerifyWorktreeHandle(merge_wt=wt),
-        )
-        worker._note_transition(
-            popped.request_id, ItemLifecycleState.MERGING,
-            ItemLifecycleState.DISPATCHING, live_obj=head_item,
-        )
-        worker._inflight_append(entry)
+            ),
+        ).entry
+        assert entry is not None
         self.head_entry = entry
         self.head_mc = head_mc
         return entry
@@ -1789,6 +1781,8 @@ class _GateScene:
         ``'head_advanced'`` and ``'head_entry'``, so the composition rows read
         one uniform ``scene.rounds`` regardless of which driver produced it.
         """
+        from orchestrator.merge_lane.types import ItemLifecycleState
+
         assert self.head_entry is not None, (
             'adopting_round_ requires attach_head() first — without a slot-1 '
             'entry there is nothing to adopt and this is just round_'
@@ -1825,19 +1819,25 @@ class _GateScene:
             base_sha=self.head_mc,  # stacked on the head's merge commit
             speculative=True,       # slot 2 — chains whatever the frontier holds (PRD D5)
         )
+        # The real `_verifier_loop` moves the item to DISPATCHING before the
+        # dispatch and appends the entry behind the head right after it, before
+        # its verify runs: adoption reads the entries ahead of it there.
+        worker._note_transition(
+            popped.request_id, ItemLifecycleState.MERGING,
+            ItemLifecycleState.DISPATCHING, live_obj=item,
+        )
         entry = await worker.verify_dispatch.dispatch(item)
         assert entry is not None, 'dispatch must not decline: a host is free'
         assert entry.verify_task is not None
+        worker._inflight_append(entry)
         await entry.verify_task
         # `_finalize_inflight` does NOT pop — the real `_verifier_loop` calls
         # `_inflight_popleft()` and hands it the entry it took.  Mirror that,
         # or the head stays in `_inflight` forever and `frozen_prefix()` keeps
         # reporting a landed item against a base main has long since passed.
-        # Conditional because the ADOPTING arm may already have removed it:
-        # a head that was still verifying is torn down and retired by the
-        # adoption itself, and popping again would take the wrong entry.
-        if worker._inflight and worker._inflight[0] is head_entry:
-            assert worker._inflight_popleft() is head_entry
+        for taken in (head_entry, entry):
+            if worker._inflight and worker._inflight[0] is taken:
+                assert worker._inflight_popleft() is taken
         head_advanced = await asyncio.wait_for(
             worker._finalize_inflight(head_entry), timeout=60,
         )
@@ -2156,12 +2156,22 @@ async def _make_gate_scene(
             'script has nowhere to be consumed on this arm'
         )
     elif not remote:
+        from orchestrator.verify import VerifyResult
+
         verdicts = list(script or [])
+        whole_tree_pass = VerifyResult(
+            passed=True, test_output='ok', lint_output='', type_output='',
+            summary='ok', category='',
+        )
 
         async def _oracle(_git_ops, _req, merge_wt, **kwargs):
             scene.posted.append({'merge_wt': merge_wt, **kwargs})
             passed = verdicts.pop(0) if verdicts else True
-            return None if passed else _fail_verify_result()
+            if not passed:
+                return _fail_verify_result()
+            if kwargs.get('on_result') is not None:
+                kwargs['on_result'](whole_tree_pass)
+            return None
 
         monkeypatch.setattr(
             'orchestrator.merge_lane.verify_dispatch.run_post_merge_verify', _oracle,
@@ -4215,7 +4225,7 @@ class TestBoundaryRowsComposed:
         # arrived.  There is no in-flight verify to cancel, no lease to
         # reclaim early, and no worktree to re-publish — the entry's lease and
         # worktree stay on ``_finalize_inflight``'s ORDINARY release path.
-        # What still happens is the part the row is about: ``chain_adopted``
+        # What still happens is the part the row is about: ``vouch``
         # is set BEFORE that branch, so the red verdict is DECLINED either way.
         #
         # The other arm — a head still verifying when the tip passes, which
@@ -4225,7 +4235,7 @@ class TestBoundaryRowsComposed:
         # them is not a convenience: one scene has ONE head, so a single test
         # cannot state both, and asserting the live-head chokepoint here would
         # be asserting a branch this scene provably does not enter.
-        assert head_entry.chain_adopted is True, (
+        assert head_entry.lands_on_vouch is True, (
             'the tip must DECLINE the head\'s red verdict — that flag is set '
             'before the done/not-done split, so it holds on both arms'
         )

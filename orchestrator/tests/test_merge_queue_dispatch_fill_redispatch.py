@@ -1010,13 +1010,16 @@ class TestGateReverifyDoesNotParkTheLoop:
             assert not head.result.done(), lane.observed()
             assert lane.worker.frozen_prefix() == (head.request_id, waiter.request_id)
 
-    async def test_finished_follower_waits_for_gated_head_and_lands_after_it(
+    async def test_finished_follower_adopts_the_gated_head_and_lands_after_it(
         self, git_ops: GitOps, config: OrchestratorConfig,
     ) -> None:
+        """The follower's tree holds the head's rebased commit on an unmoved
+        main, so its green lands the head on its verdict, cancelling the
+        head's gate re-verify (task 10995), and then lands itself."""
         verifier = _GateVerifier()
         async with _running_lane(git_ops, config, verifier=verifier) as lane:
             lane.worker.verify_dispatch.VERIFY_ABANDON_POLL_SECS = _FAST_POLL_SECS
-            head, drift = await _gate_head(lane, verifier)
+            head, _drift = await _gate_head(lane, verifier)
             waiter = await lane.enqueue(GATE_WAITER)
             await lane.settle(
                 lambda: _hosts_of(lane).get(lane.remote.name) == [GATE_WAITER],
@@ -1025,18 +1028,17 @@ class TestGateReverifyDoesNotParkTheLoop:
             )
 
             lane.remote_gate.set()
-            for _ in range(10):
-                await asyncio.sleep(_FAST_POLL_SECS)
-                assert not waiter.result.done(), lane.observed()
-                assert await lane.git_ops.get_main_sha() == drift, lane.observed()
-
-            verifier.gate_release.set()
             head_outcome = await wait_responsive(head.result, label=f'{GATED_HEAD} outcome')
             waiter_outcome = await wait_responsive(
                 waiter.result, label=f'{GATE_WAITER} outcome',
             )
+            assert not verifier.gate_release.is_set()
+            verifier.gate_release.set()
 
             assert head_outcome.status == 'done', head_outcome
+            assert head_outcome.vouched_by is not None, head_outcome
+            assert head_outcome.vouched_by.request_id == waiter.request_id, head_outcome
+            assert waiter_outcome.vouched_by is None, waiter_outcome
             assert waiter_outcome.status == 'done', waiter_outcome
             assert head_outcome.merge_sha is not None and waiter_outcome.merge_sha is not None, (
                 head_outcome, waiter_outcome,

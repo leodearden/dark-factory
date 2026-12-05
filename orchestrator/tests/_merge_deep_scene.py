@@ -35,6 +35,9 @@ the rest) are never patched, so they stay ordinary from-imports.
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypedDict
@@ -42,22 +45,31 @@ from typing import Any, Literal, TypedDict
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import lane_scene_config
+from _merge_queue_harness import finalize_through_gate
 
 from orchestrator.config import DepthRow, GitConfig, MergeDeepConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import worker as _mq
+from orchestrator.merge_lane.intake import enqueue_merge_request
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
 from orchestrator.merge_lane.types import (
     CapPermit,
     ChainResult,
     DeepPlacement,
+    InflightEntry,
+    InflightEntrySlot,
+    ItemLifecycleState,
     MergeResult,
     QueuedBranch,
     RealMergeItem,
     SpecPermit,
+    VerifyWorktreeHandle,
 )
+from orchestrator.merge_lane.verify_cancellation import VerifyCancelCause
 from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.merge_verify_facts import ChainDepthReason, MergeVerifyDispatchFacts
+from orchestrator.verify import VerifyResult
 
 # ── repo fixtures ────────────────────────────────────────────────────────────
 
@@ -377,6 +389,18 @@ async def _external_main_bump(repo: Path) -> str:
     return new
 
 
+async def _land_outside_the_stack(repo: Path) -> None:
+    """Fast-forward main onto a commit no in-flight tree holds.
+
+    Unlike :func:`_external_main_bump` it changes main's tree, so a rebased
+    head's gate re-verifies the rebased commit as a dispatch rather than
+    taking the same-tree history leg, whose command is the operational yaml's.
+    """
+    await _create_branch_editing(repo, 'task/199', 'z.txt', 'edit-199\n')
+    await _merge_commit_off_main(repo, 'task/199', '199')
+    await _run(['git', 'merge', '--ff-only', 'task/199'], cwd=repo)
+
+
 def _abort_hook_at(call_no: int, *, outcome=None, raises=None, bump_repo=None):
     """Build an :func:`_spy_advance_main` hook that disrupts call *call_no*.
 
@@ -593,6 +617,12 @@ class _StubRemoteAllocator:
 # ── dispatch-scene spies ─────────────────────────────────────────────────────
 
 
+#: The whole-tree green a real pass reports through ``on_result``.
+_WHOLE_TREE_PASS = VerifyResult(
+    passed=True, test_output='', lint_output='', type_output='', summary='green',
+)
+
+
 def _spy_post_merge_verify(monkeypatch, outcome=None, *, raises=None) -> list[dict]:
     """Replace ``run_post_merge_verify`` with a recorder returning *outcome*.
 
@@ -609,6 +639,8 @@ def _spy_post_merge_verify(monkeypatch, outcome=None, *, raises=None) -> list[di
         calls.append({'merge_wt': merge_wt, **kwargs})
         if raises is not None:
             raise raises
+        if outcome is None and kwargs.get('on_result') is not None:
+            kwargs['on_result'](_WHOLE_TREE_PASS)
         return outcome
 
     monkeypatch.setattr(
@@ -697,6 +729,118 @@ def _spy_advance_main(
     return calls
 
 
+# ── stacked frontier (task 10995) ────────────────────────────────────────────
+
+
+async def picked_request(
+    worker: SpeculativeMergeWorker,
+    queue: asyncio.Queue[Any],
+    store: EventStore,
+    task_id: str,
+    config: OrchestratorConfig,
+    repo: Path,
+    *,
+    behind: Sequence[str] = (),
+) -> MergeRequest:
+    """A request through the real enqueue chokepoint, picked by the merger, so
+    the lane tracks it at MERGING as it does a request it is about to merge.
+    The *behind* requests are enqueued after it and stay buffered, as the
+    candidates a chain build reserves."""
+    req = _make_req(task_id, task_id, config, repo)
+    for queued in (req, *(_make_req(tid, tid, config, repo) for tid in behind)):
+        await enqueue_merge_request(queue, queued, store)
+    worker._drain_queue_into_lanes()
+    assert worker._intake.pop_next_pickable() is req
+    return req
+
+
+def _tree_members(item: RealMergeItem, chain: ChainResult | None) -> tuple[TreeMember, ...]:
+    owner = TreeMember(
+        request_id=item.request.request_id,
+        task_id=item.request.task_id,
+        merge_commit=(item.merge_result.merge_commit or '').strip(),
+        tip=item.merged_branch_tip,
+        own=True,
+    )
+    if chain is None:
+        return (owner,)
+    links = tuple(
+        TreeMember(request_id=rid, task_id=task_id, merge_commit=commit, tip=tip, own=True)
+        for rid, (task_id, commit), tip in zip(
+            chain.link_request_ids, chain.links, chain.link_tips, strict=True,
+        )
+    )
+    return (owner, *links)
+
+
+class StackedFrontier:
+    """Entries put on a lane's in-flight deque in land order, each carrying the
+    tested tree its dispatch publishes (task 10995).
+
+    Each base resolves by commit through ``resolve_tested_tree`` over the
+    trees already stacked, as ``VerifyDispatcher`` resolves it, so a tree
+    contains an entry ahead exactly when production's would.
+    """
+
+    def __init__(self, worker: SpeculativeMergeWorker, main_sha: str) -> None:
+        self.worker = worker
+        self.main_sha = main_sha
+        self.trees: list[TestedTree] = []
+
+    def append(
+        self,
+        item: RealMergeItem,
+        *,
+        verify_task: asyncio.Task[Any] | None = None,
+        lease: Any = None,
+        chain: ChainResult | None = None,
+    ) -> InflightEntrySlot:
+        """Put *item* on the deque at VERIFYING and publish its tree; the slot
+        is what its verify is handed."""
+        entry = InflightEntry(
+            item=item, lease=lease, verify_task=verify_task,
+            merge_wt=item.merge_wt, was_speculative=item.speculative, chain=chain,
+            verify_wt=VerifyWorktreeHandle(merge_wt=item.merge_wt),
+        )
+        self.worker._note_transition(
+            item.request.request_id, ItemLifecycleState.MERGING,
+            ItemLifecycleState.DISPATCHING, live_obj=item,
+        )
+        self.worker._inflight_append(entry)
+        tree = resolve_tested_tree(
+            base_commit=item.base_sha,
+            base_on_main=item.base_sha == self.main_sha,
+            live_trees=self.trees,
+            own_members=_tree_members(item, chain),
+        )
+        slot = InflightEntrySlot(entry)
+        slot.publish_tree(tree)
+        self.trees.append(tree)
+        return slot
+
+    def pop_head(self) -> InflightEntry:
+        """Take the deque head off for its finalize, as FINALIZE-HEAD does."""
+        return self.worker._inflight_popleft()
+
+    async def finalize(self, entry: InflightEntry) -> bool:
+        """Finalize a popped *entry* through any gate a rebased head parks on;
+        whether it advanced main."""
+        return await finalize_through_gate(self.worker, entry)
+
+    async def finalize_in_order(self, *, heads: int | None = None) -> list[bool]:
+        """Pop and finalize the deque head first, and on a head that does not
+        land tear every entry behind it down, as the head-failure cascade
+        does; returns whether each finalized head advanced main.  *heads*
+        stops after that many, leaving the rest on the deque."""
+        worker = self.worker
+        advanced: list[bool] = []
+        while worker._inflight and all(advanced) and len(advanced) != heads:
+            advanced.append(await self.finalize(self.pop_head()))
+        while worker._inflight and not all(advanced):
+            await worker._tear_down_inflight_entry(self.pop_head(), VerifyCancelCause.CASCADE)
+        return advanced
+
+
 # ── permit census / residue drain ────────────────────────────────────────────
 
 
@@ -774,19 +918,45 @@ def _drain_residue(worker: SpeculativeMergeWorker) -> set[str]:
 # ── durable-tier readers ─────────────────────────────────────────────────────
 
 
-def _events_for_task(db_path: Path, task_id: str) -> list[str]:
-    """Return every ``event_type`` recorded against *task_id*, in order."""
-    import sqlite3
+@dataclass(frozen=True)
+class EventRow:
+    """One row of the durable event tier, its ``data`` parsed back from JSON."""
 
+    task_id: str | None
+    event_type: str
+    data: dict
+
+
+def _event_log(db_path: Path) -> list[EventRow]:
+    """Every event row in *db_path*, in order.
+
+    Read through real sqlite rather than a capturing fake: a field only
+    reaches a reader if it survives ``json.dumps`` into the ``data`` column.
+    """
     conn = sqlite3.connect(str(db_path))
     try:
-        rows = conn.execute(
-            'SELECT event_type FROM events WHERE task_id = ? ORDER BY rowid',
-            (task_id,),
-        ).fetchall()
+        rows = conn.execute('SELECT task_id, event_type, data FROM events ORDER BY rowid').fetchall()
     finally:
         conn.close()
-    return [r[0] for r in rows]
+    return [
+        EventRow(task_id, event_type, json.loads(data or '{}'))
+        for task_id, event_type, data in rows
+    ]
+
+
+def _event_rows(db_path: Path, event_type: str) -> list[EventRow]:
+    """Every *event_type* row, in order."""
+    return [row for row in _event_log(db_path) if row.event_type == event_type]
+
+
+def _events_for_task(db_path: Path, task_id: str) -> list[str]:
+    """Return every ``event_type`` recorded against *task_id*, in order."""
+    return [row.event_type for row in _event_log(db_path) if row.task_id == task_id]
+
+
+def _vouching(row: dict) -> tuple[object, object, object]:
+    """A ``merge_finalized`` row's adopting verdict: request id, merge sha, host."""
+    return row['vouching_request_id'], row['vouching_merge_sha'], row['vouching_host']
 
 
 # ── the SHIPPED canary arithmetic, transcribed ───────────────────────────────

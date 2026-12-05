@@ -104,6 +104,11 @@ def _git_config() -> GitConfig:
     )
 
 
+def _slot_task_id(slot: InflightEntrySlot | None) -> str | None:
+    """The task whose verify handed *slot* to the adoption port."""
+    return slot.entry.item.request.task_id if slot is not None and slot.entry is not None else None
+
+
 class _LivePolicy:
     """The real base policy over a frontier the test holds, for a test that
     lets the dispatcher's own base decisions run (task 12567)."""
@@ -253,8 +258,8 @@ class _Ports:
             ),
             bench_from_verify=lambda slot, exc: self._async_record('bench_from_verify', str(exc)),
             bench_unavailable_runner=lambda name, exc: self.record('bench_unavailable_runner', name),
-            adopt_head_on_tip_authority=lambda item, verdict, coverage: self._async_record(
-                'adopt', item.request.task_id, verdict, coverage,
+            adopt_contained_entries=lambda slot, vouch: self._async_record(
+                'adopt', _slot_task_id(slot), vouch.verdict, vouch.coverage,
             ),
             admission_halted=lambda: self.admission_halted,
             requeue_built_item=lambda item: self.record('requeue_built_item', item.request.task_id),

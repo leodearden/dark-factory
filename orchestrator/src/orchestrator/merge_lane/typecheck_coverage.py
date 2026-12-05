@@ -22,15 +22,15 @@ What "covered" means per landing kind:
   A full re-verify is its own dispatch and earns its own coverage.
 - A chain: every member below the tip is an ancestor of it, so vouched; the
   last link is the tip itself, so tree verified.
-- A head adopted on a green tip's authority: vouched only when the tip really
-  contains its commit.
+- An entry adopted on a containing verify's vouch: vouched only when that
+  verify's commit really contains its commit.
 - Trains, narrow and trivial verdicts, and any runner that reports no tree
   carry no coverage, so the check runs.
 
-"Vouched" is decided by commit ancestry, not by the adoption flag
-(``InflightEntry.vouched_by``): task 10995 found that a head can be adopted on
-a tip that does not contain it, and a flag-keyed vouch would skip the check for
-exactly that uncovered head.  The vouch also requires the gated commit's own
+"Vouched" is decided by commit ancestry, not by the adoption record
+(``InflightEntry.vouch``): task 10995 found that a head could be adopted on a
+tip that did not contain it, and a vouch keyed on that record would skip the
+check for exactly such an uncovered entry.  The vouch also requires the gated commit's own
 tree to be the tree the gate reported, so the lane's pairing of a reported tree
 with the commit it dispatched is proved at use rather than trusted.
 """

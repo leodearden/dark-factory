@@ -149,9 +149,9 @@ def tree_contains(base_sha: str, commit: str, frontier: Sequence[InflightEntry])
 
     Read through the frontier's recorded base chain, newest to oldest: a base
     owned by an entry steps to that entry's own base, and a chain tip holds
-    its entry's own commit.  This is the one containment definition task
-    10995 shares; InflightEntry.tree, read by merge commit (task 11048),
-    replaces it.
+    its entry's own commit.  It decides only a dispatch's restack, from
+    recorded bases, before a tree exists; adoption reads containment off
+    InflightEntry.tree instead (merge_lane/contained_entries.py, task 10995).
     """
     target = commit.strip()
     current = base_sha.strip()
