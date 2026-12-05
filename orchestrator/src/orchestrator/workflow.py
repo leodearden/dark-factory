@@ -80,7 +80,7 @@ from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import AgentResult, invoke_agent
-from orchestrator.agents.prompt_digest import digest_for_role
+from orchestrator.agents.prompt_digest import digest_for_role_or_none
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.agents.roles import (
@@ -16186,7 +16186,8 @@ class TaskWorkflow:
         The record carries ``plan_steps``/``plan_modules`` derived from
         *plan_shape*, the shape the resolver saw. The event also carries
         ``prompt_digest``, the digest of *system_prompt* (the one this
-        invocation sent) with the role's briefing templates.
+        invocation sent) with the role's briefing templates, or None when it
+        cannot be computed.
 
         Best-effort (never raises) but awaited synchronously inside
         ``_invoke``'s critical path — it is not fire-and-forget in the
@@ -16212,7 +16213,6 @@ class TaskWorkflow:
             digest = _routing_inputs_digest(
                 role, self.task_id, self.plan, self.modules, state.routing_tier,
             )
-            prompt_digest = digest_for_role(role.name, system_prompt)
             decision = RoutingDecisionMirror(
                 role=role.name,
                 model=model,
@@ -16247,7 +16247,7 @@ class TaskWorkflow:
                 data={
                     **decision.model_dump(),
                     'inputs_digest': digest,
-                    'prompt_digest': prompt_digest,
+                    'prompt_digest': digest_for_role_or_none(role.name, system_prompt),
                 },
             )
 

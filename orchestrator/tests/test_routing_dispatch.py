@@ -41,6 +41,8 @@ _HELPER = 'orchestrator.routing_dispatch'
 
 _STEWARD_DEFAULTS = RoleDefaults(model='opus', effort='high', budget_usd=5.0, max_turns=100)
 _SYSTEM_PROMPT = 'You are a test role.'
+# A lone surrogate cannot be UTF-8 encoded, so digesting this prompt raises.
+_UNENCODABLE_PROMPT = 'You are a test role.\ud800'
 
 
 def _mk_cfg(*, ceilings: dict | None = None):
@@ -480,7 +482,9 @@ class TestEventCarriesPromptDigest:
     """The routing_decision event carries the digest of the role's constant
     prompt text (plans/quality-dashboard-prd.md decision 10)."""
 
-    async def _digest(self, system_prompt: str) -> str:
+    async def _digest(
+        self, system_prompt: str, *, in_memory_task: dict | None = None,
+    ) -> str | None:
         rec = _RecordingEventStore()
         await resolve_and_record_route(
             role_name='steward',
@@ -489,6 +493,7 @@ class TestEventCarriesPromptDigest:
             config=_mk_cfg(),
             task_id='2537',
             task_metadata={},
+            in_memory_task=in_memory_task,
             event_store=rec,
         )
         (entry,) = _routing_entries(rec)
@@ -499,6 +504,7 @@ class TestEventCarriesPromptDigest:
         second = await self._digest(STEWARD.system_prompt)
 
         assert first == second
+        assert first is not None
         assert re.fullmatch(r'[0-9a-f]{64}', first)
         assert first == digest_for_role('steward', STEWARD.system_prompt)
 
@@ -507,3 +513,11 @@ class TestEventCarriesPromptDigest:
         edited = await self._digest(STEWARD.system_prompt + '\nchanged rule')
 
         assert stock != edited
+
+    async def test_a_digest_failure_still_records_the_decision(self) -> None:
+        task: dict = {'metadata': {}}
+
+        digest = await self._digest(_UNENCODABLE_PROMPT, in_memory_task=task)
+
+        assert digest is None
+        assert task['metadata']['routing']['history']

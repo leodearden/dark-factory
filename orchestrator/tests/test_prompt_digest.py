@@ -5,10 +5,16 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 
+import pytest
 from _workflow_architect_dispatch import architect_briefing_builders
 
 from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.agents.prompt_digest import ROLE_BRIEFINGS, digest_for_role, prompt_digest
+from orchestrator.agents.prompt_digest import (
+    ROLE_BRIEFINGS,
+    digest_for_role,
+    digest_for_role_or_none,
+    prompt_digest,
+)
 from orchestrator.agents.roles import ARCHITECT
 from orchestrator.escalation_rulings import Ruling, RulingAudience, render_rulings_section
 
@@ -68,6 +74,18 @@ def test_a_role_digest_is_stable_64_hex():
 
     assert _HEX64.match(first)
     assert digest_for_role('architect', ARCHITECT.system_prompt) == first
+
+
+@pytest.mark.parametrize('role_name', sorted(ROLE_BRIEFINGS))
+def test_every_mapped_role_digests(role_name: str):
+    assert _HEX64.match(digest_for_role(role_name, 'S'))
+
+
+def test_a_digest_that_cannot_be_computed_is_none():
+    unencodable = 'S\ud800'
+
+    assert digest_for_role_or_none('architect', unencodable) is None
+    assert digest_for_role_or_none('architect', 'S') == digest_for_role('architect', 'S')
 
 
 def test_a_changed_system_prompt_changes_the_digest():

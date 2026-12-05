@@ -23,8 +23,9 @@ Why a new module (not ``routing.py`` or ``workflow.py``):
   ``AgentRole`` and heterogeneous per-site context.
 
 The event also carries ``prompt_digest``, the digest of the system prompt the
-caller sends with the role's briefing templates
-(``orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role``).
+caller sends with the role's briefing templates, or null when it cannot be
+computed
+(``orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role_or_none``).
 
 ``resolve_and_record_route`` replicates ``_record_routing_decision``'s three
 independent failure boundaries so telemetry never crashes a caller: the
@@ -57,7 +58,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from shared.task_metadata import RoutingDecisionMirror, RoutingState
 
-from orchestrator.agents.prompt_digest import digest_for_role
+from orchestrator.agents.prompt_digest import digest_for_role_or_none
 from orchestrator.event_store import EventType
 from orchestrator.routing import RouteInputs, resolve_route
 
@@ -266,7 +267,6 @@ async def resolve_and_record_route(
             modules or [],
             routing_state.routing_tier,
         )
-        prompt_digest = digest_for_role(role_name, system_prompt)
         mirror = RoutingDecisionMirror(
             role=role_name,
             model=decision.model,
@@ -294,7 +294,7 @@ async def resolve_and_record_route(
         event_data = {
             **mirror.model_dump(),
             'inputs_digest': digest,
-            'prompt_digest': prompt_digest,
+            'prompt_digest': digest_for_role_or_none(role_name, system_prompt),
         }
         if applied_budget_usd is not None:
             # This site enforces a per-invocation cap distinct in kind from the

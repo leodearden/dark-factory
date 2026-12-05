@@ -815,7 +815,8 @@ are in `dashboard/src/dashboard/data/quality_markers.py`.
   resolved system prompt (artifact pins included) plus the string constants compiled into the role's
   briefing builders (`orchestrator/src/orchestrator/agents/prompt_digest.py::ROLE_BRIEFINGS`), into
   the orchestrator-package functions they name, transitively, and into the module constants any of
-  them name.
+  them name. The key is null when the digest cannot be computed (a warning is logged); the routing
+  record still lands.
 - `deep_reviewer` and `unblock_auto` digest their system prompt alone, because their briefings are
   assembled in modules that import `routing_dispatch`.
 - Text a builder reaches only through a function outside the orchestrator package (`shared`, the

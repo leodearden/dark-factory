@@ -57,8 +57,9 @@ class EventType(StrEnum):
     # rejected (list of alternatives considered and turned down),
     # routing_tier (the current adaptive-retry tier counter),
     # inputs_digest (a stable hash of the salient resolution inputs), and
-    # prompt_digest (64-hex, the role's constant prompt text, from
-    # orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role).  Pre-ε
+    # prompt_digest (64-hex, the role's constant prompt text, or null when it
+    # cannot be computed, from
+    # orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role_or_none).  Pre-ε
     # this records a coarse approximation of source_layer/rule_id (only the
     # existing Rust-heuristic model upgrade is distinguishable from plain
     # config lookup); task ε swaps in the full RoutingDecision.

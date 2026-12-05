@@ -17,6 +17,7 @@ import functools
 import hashlib
 import inspect
 import json
+import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from types import CodeType, FunctionType, MappingProxyType
 
@@ -24,6 +25,8 @@ from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.triage import build_triage_prompt
 from orchestrator.module_tagger_prompt import build_tagger_prompt
 from orchestrator.review_suggestions.prior_round import build_resettled_adjudicator_prompt
+
+logger = logging.getLogger(__name__)
 
 _B = BriefingAssembler
 
@@ -74,6 +77,19 @@ def prompt_digest(system_prompt: str, briefings: Iterable[Callable[..., object]]
 
 def digest_for_role(role_name: str, system_prompt: str) -> str:
     return prompt_digest(system_prompt, ROLE_BRIEFINGS.get(role_name, ()))
+
+
+def digest_for_role_or_none(role_name: str, system_prompt: str) -> str | None:
+    """:func:`digest_for_role`, or None when computing it raises.
+
+    For the routing_decision writers: a digest failure must cost the record
+    its digest, never the record itself.
+    """
+    try:
+        return digest_for_role(role_name, system_prompt)
+    except Exception:
+        logger.warning('prompt_digest: cannot digest role %s', role_name, exc_info=True)
+        return None
 
 
 @functools.cache

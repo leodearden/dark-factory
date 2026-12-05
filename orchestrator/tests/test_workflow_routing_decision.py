@@ -719,6 +719,9 @@ class TestInvokeRecordsPlanShape:
 
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 
+# A lone surrogate cannot be UTF-8 encoded, so digesting this prompt raises.
+_UNENCODABLE_PROMPT = 'You are a test role.\ud800'
+
 
 @pytest.mark.asyncio
 class TestRoutingDecisionCarriesPromptDigest:
@@ -750,6 +753,17 @@ class TestRoutingDecisionCarriesPromptDigest:
 
         stock, edited = (e['data']['prompt_digest'] for e in _routing_decision_entries(rec))
         assert stock != edited
+
+    async def test_a_digest_failure_still_records_the_decision(self, tmp_path: Path) -> None:
+        rec = _RecordingEventStore()
+        wf = _make_workflow(event_store=rec)
+        undigestible = dataclasses.replace(IMPLEMENTER, system_prompt=_UNENCODABLE_PROMPT)
+
+        await _invoke_role(wf, undigestible, tmp_path)
+
+        (entry,) = _routing_decision_entries(rec)
+        assert entry['data']['prompt_digest'] is None
+        assert wf.task['metadata']['routing']['history']
 
 
 class TestSelectModelForRoleRetired:
