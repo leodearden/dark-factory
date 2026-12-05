@@ -14,8 +14,8 @@ from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.models.scope import resolve_project_id
 
 __all__ = [
+    'FilingToStore',
     'RunProjectLookup',
-    'StampedFiling',
     'cross_project_line',
     'no_reconciliation_runs',
     'render_cross_project_filing_guidance',
@@ -33,7 +33,7 @@ def no_reconciliation_runs(run_id: str) -> None:
 
 
 @dataclass(frozen=True)
-class StampedFiling:
+class FilingToStore:
     description: str | None
     metadata: dict[str, Any]
 
@@ -63,18 +63,18 @@ def with_cross_project_provenance(
     project_root: str,
     known_projects: Mapping[str, str],
     run_project: RunProjectLookup,
-) -> StampedFiling:
+) -> FilingToStore:
     """The filing as it should be stored: stamped when its origin is known and is not its target."""
     resolved = raw_metadata_dict(metadata, source='cross_project_provenance')
     origin = _origin(resolved, run_project)
     target = _target(project_root, known_projects)
     if origin is None or origin == target:
-        return StampedFiling(description, dict(resolved))
+        return FilingToStore(description, dict(resolved))
     logger.info(
         'cross-project filing from %s into %s (project_root=%s) stamped',
         origin, target, project_root,
     )
-    return StampedFiling(
+    return FilingToStore(
         _prefixed(description, cross_project_line(origin, target)),
         {**resolved, FILED_FROM_PROJECT_KEY: origin},
     )

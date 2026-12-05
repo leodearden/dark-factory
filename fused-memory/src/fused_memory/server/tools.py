@@ -10168,7 +10168,7 @@ def create_mcp_server(
         if _gitignored_finding is not None and gitignored_deliverable_enforced():
             return gitignored_deliverable_reject(_gitignored_finding)
 
-        _stamped = with_cross_project_provenance(
+        _filing = with_cross_project_provenance(
             description, metadata,
             project_root=project_root, known_projects=_kp,
             run_project=(
@@ -10176,7 +10176,7 @@ def create_mcp_server(
                 if reconciliation_harness is not None else no_reconciliation_runs
             ),
         )
-        description, metadata = _stamped.description, _stamped.metadata
+        description, metadata = _filing.description, _filing.metadata
 
         result = await task_interceptor.submit_task(
             project_root=project_root,

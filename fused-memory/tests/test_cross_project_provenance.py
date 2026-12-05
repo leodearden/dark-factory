@@ -14,7 +14,7 @@ import pytest
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
 
 from fused_memory.middleware.cross_project_provenance import (
-    StampedFiling,
+    FilingToStore,
     cross_project_line,
     no_reconciliation_runs,
     render_cross_project_filing_guidance,
@@ -51,7 +51,7 @@ def test_a_run_filing_into_its_own_project_is_unchanged():
 
     stamped = _stamp('Own work', metadata)
 
-    assert stamped == StampedFiling('Own work', metadata)
+    assert stamped == FilingToStore('Own work', metadata)
     assert FILED_FROM_PROJECT_KEY not in stamped.metadata
 
 
@@ -84,7 +84,7 @@ def test_the_run_lookup_wins_over_a_conflicting_declared_origin():
 def test_a_filing_naming_no_origin_is_unchanged(metadata):
     stamped = _stamp('Work', metadata)
 
-    assert stamped == StampedFiling('Work', metadata)
+    assert stamped == FilingToStore('Work', metadata)
 
 
 def test_a_root_outside_known_projects_resolves_its_target_by_basename():
@@ -102,7 +102,7 @@ def test_a_known_root_resolves_its_target_to_its_declared_id_not_its_basename():
     own = _stamp('Own work', {'_causation_id': 'run-df'}, run_project=runs.get, known_projects=declared)
     foreign = _stamp('Work', {'_causation_id': 'run-reify'}, run_project=runs.get, known_projects=declared)
 
-    assert own == StampedFiling('Own work', {'_causation_id': 'run-df'})
+    assert own == FilingToStore('Own work', {'_causation_id': 'run-df'})
     assert foreign.description == cross_project_line('reify', 'df') + '\n\nWork'
 
 
