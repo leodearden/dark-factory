@@ -59,68 +59,27 @@ logger = logging.getLogger(__name__)
 _T = TypeVar('_T')
 
 
-# Canonical relational verb for dependency facts (mirrors routing/classifier.py:19).
-# Used by _restore_superseded_dependency_edges to identify edges that should
-# never be superseded by LLM edge-resolution.
+# The canonical relational verb for dependency facts, as in
+# routing/classifier.py::_CATEGORY_PATTERNS.
 _DEPENDENCY_FACT_RE = re.compile(r'\bdepends on\b', re.I)
 
 
 def is_dependency_fact(fact: str | None) -> bool:
-    """Return True when *fact* expresses a dependency relationship.
-
-    Uses the canonical ``depends on`` phrasing (case-insensitive, word-boundary
-    anchored) that matches the project's relational verb in classifier.py.
-    """
+    """Return True when *fact* says ``depends on`` (case-insensitive, whole words)."""
     return bool(fact) and _DEPENDENCY_FACT_RE.search(fact) is not None  # type: ignore[arg-type]
 
 
-# Priority-override facts carry several independent sub-attributes (e.g.
-# boost_tier, pinned, reserve_now, TTL) that legitimately coexist as distinct
-# valid edges on the same entity. Matching on the "priority override" phrase
-# alone would treat all of those sub-attributes as one single-valued
-# predicate and wrongly invalidate one when another is written — recreating
-# the over-invalidation failure mode task 2111 fixed. Requiring BOTH tokens
-# restricts this classifier to the genuinely single-valued TTL scalar named
-# in the task 2265 incident, used by
-# ``_invalidate_stale_superseded_ttl_edges`` to identify same-subject
-# contradictions that Graphiti's upstream edge-resolver under-invalidated.
+# A priority override has several sub-attributes (boost_tier, pinned,
+# reserve_now, TTL) that coexist as distinct valid edges on one subject, so the
+# "priority override" phrase alone does not name a single-valued predicate.
+# Each scalar matcher therefore requires the phrase AND its own token, in
+# either order. The separators accept runs of hyphens and any whitespace,
+# newlines included, because the facts are LLM-generated text.
 _PRIORITY_OVERRIDE_TTL_FACT_RE = re.compile(
     r'\bpriority[-\s]+override\b.*\bTTL\b|\bTTL\b.*\bpriority[-\s]+override\b',
     re.I | re.S,
 )
-
-
-def is_priority_override_ttl_fact(fact: str | None) -> bool:
-    """Return True when *fact* expresses a priority-override TTL value.
-
-    Requires BOTH a ``priority[-\\s]+override`` phrase AND a ``TTL`` token
-    (case-insensitive, in either order) — see
-    ``_PRIORITY_OVERRIDE_TTL_FACT_RE`` for why both are required. The
-    separator allows one-or-more hyphen/whitespace characters (not just a
-    single hyphen or ASCII space) so LLM-generated free text with double
-    spaces, newlines, or other Unicode whitespace between the two words is
-    still classified correctly.
-    """
-    return (
-        bool(fact) and _PRIORITY_OVERRIDE_TTL_FACT_RE.search(fact) is not None  # type: ignore[arg-type]
-    )
-
-
-# Sibling of _PRIORITY_OVERRIDE_TTL_FACT_RE (task 2351, follow-up to 2319,
-# esc-2319-8). reserve_now is the SAME class of single-valued scalar as TTL:
-# the scheduler overrides table (server/tools.py) stores it as a single
-# INTEGER column per task_id row, written/cleared via COALESCE the same way
-# boost_tier/pinned/ttl_until are — never a list of co-existing values for one
-# subject. So a fresh "reserve_now = true" (or false/cleared) fact leaving a
-# pre-existing "reserve_now" edge with the opposite value still valid on the
-# same subject is the identical under-invalidation risk task 2319 fixed for
-# TTL — a reader (or the scheduler dispatch loop) could believe a reservation
-# is active when it was cleared, or vice versa. Requiring BOTH the
-# "priority override" phrase AND a reserve_now token (accepting the
-# underscore/hyphen/space separator variants an LLM-generated fact might use,
-# mirroring _PRIORITY_OVERRIDE_TTL_FACT_RE's own separator tolerance) keeps
-# this matcher from collapsing other override sub-attributes (boost_tier,
-# pinned, TTL) into the reserve_now predicate.
+# reserve_now also accepts an underscore separator.
 _PRIORITY_OVERRIDE_RESERVE_NOW_FACT_RE = re.compile(
     r'\bpriority[-\s]+override\b.*\breserve[-\s_]+now\b'
     r'|\breserve[-\s_]+now\b.*\bpriority[-\s]+override\b',
@@ -128,15 +87,15 @@ _PRIORITY_OVERRIDE_RESERVE_NOW_FACT_RE = re.compile(
 )
 
 
-def is_priority_override_reserve_now_fact(fact: str | None) -> bool:
-    """Return True when *fact* expresses a priority-override reserve_now value.
+def is_priority_override_ttl_fact(fact: str | None) -> bool:
+    """Return True when *fact* states a priority-override TTL value."""
+    return (
+        bool(fact) and _PRIORITY_OVERRIDE_TTL_FACT_RE.search(fact) is not None  # type: ignore[arg-type]
+    )
 
-    Sibling of ``is_priority_override_ttl_fact`` (task 2351) for the
-    reserve_now boolean scalar — same single-valued-per-subject shape and the
-    same under-invalidation risk; see
-    ``_PRIORITY_OVERRIDE_RESERVE_NOW_FACT_RE`` for why both tokens are
-    required.
-    """
+
+def is_priority_override_reserve_now_fact(fact: str | None) -> bool:
+    """Return True when *fact* states a priority-override reserve_now value."""
     return (
         bool(fact)
         and _PRIORITY_OVERRIDE_RESERVE_NOW_FACT_RE.search(fact) is not None  # type: ignore[arg-type]
@@ -144,35 +103,14 @@ def is_priority_override_reserve_now_fact(fact: str | None) -> bool:
 
 
 def is_priority_override_scalar_fact(fact: str | None) -> bool:
-    """Return True when *fact* matches any recognized single-valued
-    priority-override scalar shape (TTL or reserve_now).
+    """Return True when *fact* states any single-valued priority-override scalar.
 
-    Convenience combinator for callers that only need a single "is this fact
-    SOME priority-override scalar shape" boolean, with no need to know which
-    one. ``_invalidate_stale_superseded_ttl_edges`` (task 2319, extended by
-    task 2351) does NOT call this function — it always needs to know WHICH
-    class(es) a fact matches, to keep TTL and reserve_now from being
-    collapsed into one predicate, so it calls
-    ``priority_override_scalar_predicates`` directly for both the fire
-    pre-filter and candidate matching. Using this union matcher for either of
-    those would be unsafe: it cannot distinguish a fresh reserve_now write
-    from a still-valid TTL edge on the same subject, which would
-    re-invalidate the TTL edge (and vice versa) — see
-    ``priority_override_scalar_predicates`` and the hook body.
+    This union cannot tell TTL from reserve_now, so it must not decide which
+    edge a fresh fact supersedes; ``priority_override_scalar_predicates`` does.
     """
     return is_priority_override_ttl_fact(fact) or is_priority_override_reserve_now_fact(fact)
 
 
-# The set of distinct single-valued priority-override predicate classes a fact
-# can carry. TTL and reserve_now are DISTINCT, legitimately-coexisting
-# sub-attributes on the same subject (see the module comment at the top of
-# this section) — a fresh reserve_now write does NOT contradict a valid TTL
-# edge, and vice versa. The stale-superseded hook uses this per-edge predicate
-# set (never the union matcher) to decide which candidates a fresh edge
-# actually supersedes: only same-predicate candidates are invalidated. Using
-# the union matcher for candidate matching would collapse TTL and reserve_now
-# into one class and re-introduce the cross-predicate over-invalidation the
-# two-token matchers (task 2111 lineage) exist to prevent.
 _PRIORITY_OVERRIDE_SCALAR_PREDICATES: tuple[tuple[str, Any], ...] = (
     ('ttl', is_priority_override_ttl_fact),
     ('reserve_now', is_priority_override_reserve_now_fact),
@@ -180,15 +118,9 @@ _PRIORITY_OVERRIDE_SCALAR_PREDICATES: tuple[tuple[str, Any], ...] = (
 
 
 def priority_override_scalar_predicates(fact: str | None) -> frozenset[str]:
-    """Return the set of single-valued priority-override predicate classes
-    *fact* matches (a subset of ``{'ttl', 'reserve_now'}``).
+    """Return the scalar classes *fact* states, a subset of ``{'ttl', 'reserve_now'}``.
 
-    A fact normally matches exactly one class, but the return type is a set so
-    a (rare) fact mentioning both scalars is handled without silently picking
-    one. The stale-superseded hook invalidates a candidate edge only when its
-    predicate set INTERSECTS the fresh edge's predicate set for the same
-    subject — the discrimination that keeps a reserve_now write from
-    invalidating a valid TTL edge (and vice versa).
+    A set rather than one name, so a fact naming both scalars keeps both.
     """
     if not fact:
         return frozenset()
@@ -199,17 +131,10 @@ def priority_override_scalar_predicates(fact: str | None) -> frozenset[str]:
 
 @dataclass
 class ReconcileStats:
-    """Aggregated counts from one ``_reconcile_episode_identity`` run.
+    """What one ``EpisodeIdentityReconciler.run`` did, pass by pass.
 
-    Returned to the caller and logged for observability — NOT wired into the
-    durable write-journal schema (extending that schema is out of scope for task
-    2202 / W6-β). Each int field mirrors the int return of the
-    correspondingly-named post-write sweep — including
-    ``stale_ttl_edges_invalidated`` (task 2319), the under-invalidation-
-    direction counterpart of ``sibling_edges_restored``. ``errors`` collects
-    the label of any sub-pass that raised (task 2202 step-4's best-effort
-    guard); an all-zeros, empty-errors instance signals a fully-converged,
-    idempotent reconcile.
+    Each int field is the count its pass returned. All zeros with no
+    ``errors`` means the episode was already converged.
     """
 
     edges_deduped: int = 0
@@ -218,26 +143,17 @@ class ReconcileStats:
     stale_ttl_edges_invalidated: int = 0
     nodes_resolved: int = 0
     task_names_normalized: int = 0
-    #: The verification sub-pass's findings (task 3671, PRD leaf zeta). A
-    #: STRUCTURED RECORD SET rather than an int, deliberately: zeta's
-    #: postcondition is INV-2 structured-facts-at-failure — "which edge, which
-    #: end, which check, what should it have pointed at" — and a count cannot
-    #: carry any of that, which is exactly why the logger.debug-only int shape
-    #: above is not enough for it. Leaf eta reads the findings off this field.
+    #: The verification pass's findings: which edge, which end, which check,
+    #: and what it should have pointed at.
     referent_stats: ReferentStats = field(default_factory=lambda: ReferentStats())
-    #: The repair sub-pass's records (task 3672, PRD leaf eta) — what was
-    #: actually DONE about the findings on ``referent_stats``, including the
-    #: two dispositions where the right answer was to do nothing. A structured
-    #: record set for the same reason zeta's is: "we refused to guess at this
-    #: edge end" is a fact an operator has to act on, and no count can carry
-    #: it. Eta is the only WRITING consumer of zeta's detect-only output.
+    #: What the repair pass did about each finding, refusals included.
     repair_stats: ReferentRepairStats = field(
         default_factory=lambda: ReferentRepairStats()
     )
-    #: The dependency-direction check's records (task 3770, the ninth
-    #: sub-pass), one per finding it reported. A record whose
+    #: One record per dependency-direction finding; a record whose
     #: ``contradicts_ground_truth`` is true names an edge that was retired.
     dependency_direction_findings: list[dict] = field(default_factory=list)
+    #: The label of every pass that raised; its field keeps its default.
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -579,31 +495,17 @@ class EpisodeIdentityReconciler:
 
     @staticmethod
     def _normalize_fact(text: str) -> str:
-        """Normalize a fact string for dedup comparison.
+        """Lowercase *text* and collapse its whitespace, as graphiti_core does.
 
-        Replicates graphiti_core's internal normalization:
-        lowercase + collapse whitespace.  Two facts that differ only in
-        capitalisation or spacing are treated as the same edge.
+        Two facts that differ only in case or spacing compare equal.
         """
         return re.sub(r'\s+', ' ', text.lower()).strip()
 
     async def _dedup_episode_edges(self, write: EpisodeWriteResult, *, group_id: str) -> int:
-        """Remove duplicate edges produced by a single add_episode call.
+        """Delete all but the first of the write's edges sharing one fact between one node pair.
 
-        Graphiti's LLM extraction pipeline can emit multiple edges that
-        express the same fact (same source_node_uuid, target_node_uuid,
-        and normalised fact text).  This method groups the edges returned
-        in *result* by that triple and deletes all but the first edge in
-        each group via ``bulk_remove_edges``.
-
-        Args:
-            result: The value returned by ``add_episode`` (typically an
-                    AddEpisodeResults object with an ``edges`` attribute).
-                    Handles ``None`` and objects with empty/missing edges
-                    gracefully.
-
-        Returns:
-            Number of duplicate edges removed (0 when nothing to do).
+        Edges are grouped by (source node, target node, normalized fact).
+        Returns the number of edges ``bulk_remove_edges`` removed.
         """
         edges = write.edges
         if not edges:
@@ -632,44 +534,17 @@ class EpisodeIdentityReconciler:
         return await self._graphiti.bulk_remove_edges(duplicates, group_id=group_id)
 
     async def _dedup_episode_nodes(self, write: EpisodeWriteResult, *, group_id: str) -> int:
-        """Resolve/collapse exact-name duplicate entity nodes touched by one add_episode call.
+        """Collapse exact-name duplicates of every entity name the write touched.
 
-        graphiti_core's ingestion-time entity resolution (resolve_extracted_nodes)
-        only resolves each extracted node against candidates surfaced by hybrid
-        embedding+BM25 search — there is no guaranteed exact-name Cypher lookup.
-        (Until FalkorDB index provisioning landed — docs/prds/falkordb-index-provisioning.md,
-        task 3708, 2026-10-02 — no fulltext index existed, so the BM25 leg silently
-        returned zero rows and this search was cosine-only.)
-        When that search misses an existing canonical node, ingestion mints a
-        brand-new node even though a node with the exact same name already
-        exists. This sweep re-checks each entity name this episode touched by
-        delegating to α's (task 2198) write-time-identity chokepoint
+        graphiti_core resolves an extracted node only against hybrid-search
+        candidates, so it can mint a second node under a name that already
+        exists. Each distinct name goes through
         ``GraphitiBackend._resolve_or_create_entity``, which resolves a lone
-        match, no-ops on zero matches, and collapses >=2 matches into a
-        canonical survivor via ``merge_entities``.
+        match, no-ops on none and merges two or more into one survivor.
 
-        Modelled on ``_dedup_episode_edges``; handles None / empty result the
-        same way. Each resolve is best-effort (mirrors
-        ``_restore_superseded_dependency_edges``): a transient backend error
-        resolving one name must not fail an already-committed episode write,
-        and must not stop subsequent names from being processed. Unresolved
-        names simply survive to be healed the next time an episode touches
-        that name.
-
-        Runs under ``_execute_graphiti_write``'s ``identity_lock(group_id)``
-        hold (via ``_reconcile_episode_identity``) and does no locking of its own.
-
-        Args:
-            result: The value returned by ``add_episode`` (typically an
-                    AddEpisodeResults object with a ``nodes`` attribute).
-                    Handles ``None`` and objects with empty/missing nodes
-                    gracefully.
-
-        Returns:
-            Number of distinct names that resolved to a non-None uuid (0
-            when nothing to do). This is a resolve count, not a merge
-            count — a name can resolve without any collapse having been
-            necessary.
+        A name whose resolve raises is logged and skipped; the next episode
+        touching it heals it. Returns the number of names that resolved to a
+        node, which counts resolves, not merges.
         """
         nodes = write.nodes
         if not nodes:
@@ -716,28 +591,12 @@ class EpisodeIdentityReconciler:
     async def _restore_superseded_dependency_edges(
         self, write: EpisodeWriteResult, *, group_id: str
     ) -> int:
-        """Undo false dependency-edge invalidations caused by LLM edge-resolution.
+        """Clear ``invalid_at`` on every invalidated dependency-fact edge the write touched.
 
-        Graphiti's upstream ``add_episode`` LLM pipeline can falsely supersede
-        existing "X depends on Y" edges when a new dependency fact is added for
-        a hub entity (dependencies are additive, so supersession is wrong for
-        them). This method scans the edges returned in *result* — exactly the
-        edges this episode touched — and clears ``invalid_at`` for any that are
-        both (a) invalidated AND (b) express a dependency fact.
-
-        Modelled on ``_dedup_episode_edges``; handles None / empty result the
-        same way. Legitimate dependency removals flow through
-        ``remove_dependency`` (a different code path) and are unaffected.
-
-        Args:
-            result: The value returned by ``add_episode`` (typically an
-                    AddEpisodeResults object with an ``edges`` attribute).
-                    Handles ``None`` and objects with empty/missing edges
-                    gracefully.
-
-        Returns:
-            Number of dependency edges whose invalidation was reversed (0 when
-            nothing to do).
+        Dependencies are additive, so graphiti_core's edge resolution never
+        supersedes one legitimately; a real removal goes through
+        ``remove_dependency`` instead. An edge whose restore raises is logged
+        and skipped. Returns the number of edges restored.
         """
         edges = write.edges
         if not edges:
@@ -784,56 +643,16 @@ class EpisodeIdentityReconciler:
     async def _restore_falsely_superseded_sibling_edges(
         self, write: EpisodeWriteResult, *, group_id: str
     ) -> int:
-        """Undo false sibling-edge invalidations caused by LLM edge-resolution.
+        """Clear ``invalid_at`` on invalidated edges whose node pair no valid edge in the write restates.
 
-        Graphiti's upstream ``add_episode`` LLM pipeline can falsely supersede
-        pre-existing edges that merely SHARE an entity node with a newly-added
-        fact, even when the new fact does not contradict them (an
-        over-triggering "most-recent-edge-wins per node" heuristic). A
-        legitimate temporal supersession always replaces a fact between the
-        SAME two entities with a newer fact between those same two entities,
-        so graphiti both sets ``invalid_at`` on the old edge AND adds a new
-        valid edge on that same node-pair. This method scans the edges
-        returned in *result* — exactly the edges this episode touched — and
-        clears ``invalid_at`` for any invalidated edge whose
-        ``(source_node_uuid, target_node_uuid)`` pair is NOT restated by any
-        surviving (``invalid_at is None``) edge in this same write: such an
-        edge cannot be a legitimate supersession, so its invalidation is
-        provably the sibling-invalidation bug.
-
-        Known limitation: an invalidated edge whose node-pair IS restated by
-        a surviving valid edge (a same-node-pair invalidation) is left
-        untouched, since it may be a legitimate contradiction the LLM
-        correctly resolved — that case is left to the LLM's judgment
-        (documented follow-up, not handled here). The opposite-direction
-        gap — a pre-existing edge the LLM failed to invalidate at all,
-        left coexisting with a fresh contradictory edge — is handled for
-        the narrow priority-override/TTL fact-shape by
-        ``_invalidate_stale_superseded_ttl_edges`` (task 2319); it remains
-        unhandled here for other fact shapes.
-
-        Modelled on ``_restore_superseded_dependency_edges``; handles None /
-        empty result the same way. Dependency-fact edges (``is_dependency_fact``)
-        are excluded from restore candidates here even when their node-pair
-        is unrestated: ``_restore_superseded_dependency_edges`` already
-        restores every invalidated dependency edge unconditionally
-        (regardless of node-pair) earlier in the same post-write chain, so
-        this hook would otherwise issue a redundant second ``update_edge``
-        call for the same edge. This keeps the two hooks' contracts
-        non-overlapping without relying on any in-place mutation of *result*
-        (the edge objects returned by ``add_episode`` are not refreshed by a
-        subsequent ``update_edge`` call, so ``invalid_at`` here always
-        reflects the pre-restore state regardless of hook order).
-
-        Args:
-            result: The value returned by ``add_episode`` (typically an
-                    AddEpisodeResults object with an ``edges`` attribute).
-                    Handles ``None`` and objects with empty/missing edges
-                    gracefully.
-
-        Returns:
-            Number of sibling edges whose false invalidation was reversed (0
-            when nothing to do).
+        A legitimate supersession replaces a fact between two nodes with a
+        newer fact between the same two, so an invalidated edge whose
+        (source, target) pair no surviving edge of this write restates was
+        superseded only for sharing a node with the new fact. An invalidated
+        edge whose pair IS restated may be a real contradiction and is left
+        alone. Dependency-fact edges are skipped: the dependency restore pass
+        owns them. An edge whose restore raises is logged and skipped.
+        Returns the number of edges restored.
         """
         edges = write.edges
         if not edges:
@@ -896,111 +715,26 @@ class EpisodeIdentityReconciler:
     async def _invalidate_stale_superseded_ttl_edges(
         self, write: EpisodeWriteResult, *, group_id: str
     ) -> int:
-        """Invalidate pre-existing stale priority-override scalar edges left
-        behind when Graphiti's upstream LLM edge-resolver under-invalidates.
+        """Invalidate valid priority-override scalar edges that a fresh edge of the write supersedes.
 
-        Covers every predicate class recognized by
-        ``priority_override_scalar_predicates`` — the TTL scalar (task 2319)
-        and the reserve_now boolean scalar (task 2351, follow-up to 2319 via
-        esc-2319-8) — since both are genuinely single-valued-per-subject
-        fields on the scheduler override model and share the identical
-        under-invalidation risk. The two classes are tracked and matched
-        SEPARATELY throughout (see steps 1 and 3 below); this hook never
-        collapses them via the ``is_priority_override_scalar_fact`` union
-        matcher, which would re-invalidate a still-valid TTL edge on a fresh
-        reserve_now write (or vice versa). The rest of this docstring refers
-        to "priority-override/TTL" for historical continuity with task 2319,
-        but every step applies equally to reserve_now facts.
+        A fresh edge is a valid edge of the write that states a TTL or
+        reserve_now scalar (``priority_override_scalar_predicates``). For each
+        fresh edge's subject (source) node, every other valid edge on that node
+        stating one of the same scalar classes is invalidated, so the newest
+        write is the only valid edge of its (subject, scalar) shape. A
+        candidate of a different class is left alone: TTL and reserve_now
+        coexist on one subject.
 
-        Mirror-image (under-invalidation direction) counterpart of
-        ``_restore_falsely_superseded_sibling_edges`` (task 2111), which
-        fixes the OVER-invalidation direction and documents this exact gap
-        in its "Known limitation" note. Graphiti's ``dedupe_edges``/
-        ``resolve_edge_contradictions`` pipeline can fail to set
-        ``invalid_at`` on a pre-existing edge that a freshly-written edge
-        contradicts, leaving two-or-more ``invalid_at is None`` edges
-        asserting contradictory values for the same single-valued scalar
-        (task 2265's TTL incident: 10800 and 86400 both valid for ~2h10m).
+        Only the subject is queried. ``get_valid_edges_for_node`` is
+        undirected, and the target of a scalar fact is a value node shared by
+        every subject that ever stated that scalar, so querying it would
+        reach other subjects' edges.
 
-        Unlike the sibling hook, which scans only ``result``'s edges (because
-        graphiti TOUCHES the edges it falsely invalidates, so they carry the
-        fresh ``invalid_at`` and appear in the result), this hook must
-        re-query live graph state: the pre-existing stale edge was NOT
-        touched by this episode, so it is generally absent from
-        ``result.edges``. It therefore:
-
-        1. Scans *result* for the "authoritative fresh" set — valid
-           (``invalid_at is None``) edges whose
-           ``priority_override_scalar_predicates`` predicate-class set is
-           non-empty — and records, per subject, which classes it wrote. If
-           no edge yields a non-empty set, returns 0 without any graph query
-           — this scopes the hook to fire only when the current episode
-           actually wrote a priority-override/TTL or reserve_now fact.
-        2. For each distinct SUBJECT (``source_node_uuid``) of an
-           authoritative-fresh edge — never the object/target node — queries
-           ``graphiti.get_valid_edges_for_node`` for every currently-valid
-           edge on that node — including pre-existing stale edges this
-           episode never touched. The target/object of a TTL fact is a
-           generic value/concept node ("TTL", "X seconds") shared across
-           every task that ever mentioned a TTL; because
-           ``get_valid_edges_for_node`` is UNDIRECTED, querying that shared
-           node would return — and this hook would then invalidate — the
-           priority-override/TTL edges of OTHER subjects, silently destroying
-           valid, current facts belonging to unrelated entities (the
-           cross-entity over-invalidation failure mode this hook must NOT
-           reintroduce). The subject Task node is on BOTH the stale and the
-           fresh edge, so querying it alone still catches the genuine
-           same-subject stale edge; the target query is both harmful and
-           unnecessary. This is what enforces the docstring invariant that
-           only *same-subject* single-valued scalars are superseded.
-        3. Invalidates every returned edge that is not itself one of the
-           authoritative-fresh edges AND whose own
-           ``priority_override_scalar_predicates`` classes INTERSECT the
-           fresh classes recorded for that same subject in step 1: it is a
-           same-subject, SAME-PREDICATE contradiction of the fact just
-           written. A candidate of a DIFFERENT scalar class — e.g. a
-           still-valid TTL edge on a subject whose fresh write this episode
-           was reserve_now — does not intersect and is left untouched, even
-           though both are "priority-override scalar" facts; this
-           intersection check is what keeps the two classes from being
-           collapsed into one (see ``priority_override_scalar_predicates``).
-           The invalidation timestamp is computed PER SUBJECT — the newest
-           ``valid_at`` among *that subject's own* authoritative-fresh
-           edges (falling back to ``datetime.now(UTC)`` only when that
-           subject's fresh edge(s) carried no ``valid_at``), so the stale
-           fact's supersession is stamped as of the moment that subject's
-           own new fact became valid. A single episode may write fresh TTL
-           facts for two different subjects at different ``valid_at``
-           times; using a single global max across every subject instead
-           would stamp an earlier subject's stale edge with a later
-           subject's timestamp, reopening a same-subject overlap window
-           between the two — the exact defect this hook exists to close.
-           A processed-uuid set deduplicates edges reachable from more than
-           one subject node (an undirected per-node query returns an edge
-           spanning two queried subjects under both endpoints), so each
-           stale edge is invalidated at most once. Each invalidation attempt is
-           individually best-effort — mirroring the sibling hook's per-edge
-           guard — so a transient backend failure for one stale edge is
-           logged and counted but does not stop the remaining edges from
-           being processed or fail the already-committed episode.
-
-        This enforces the invariant that the newest write for a given
-        (entity, predicate)-shape is the only ``invalid_at is None`` edge of
-        that shape. It is idempotent: a re-run sees only the single
-        surviving fresh edge and no-ops. It structurally cannot invalidate
-        the fresh edge itself, since authoritative-fresh uuids are excluded
-        from the invalidation candidates.
-
-        Args:
-            result: The value returned by ``add_episode`` (typically an
-                    AddEpisodeResults object with an ``edges`` attribute).
-                    Handles ``None`` and objects with empty/missing edges
-                    gracefully.
-            group_id: The project graph to query/write.
-
-        Returns:
-            Number of stale priority-override/TTL edges invalidated (0 when
-            nothing to do).
+        Each stale edge is stamped with the newest ``valid_at`` among its own
+        subject's fresh edges, else now (UTC), and invalidated at most once.
+        A write with no fresh edge issues no query. An edge whose
+        invalidation raises is logged and skipped. Returns the number of edges
+        invalidated.
         """
         edges = write.edges
         if not edges:
@@ -1008,18 +742,7 @@ class EpisodeIdentityReconciler:
 
         keep_uuids: set[str] = set()
         subject_node_uuids: set[str] = set()
-        # PER-SUBJECT predicate classes freshly written by THIS episode. A
-        # candidate stale edge is invalidated only when its own predicate
-        # class(es) intersect the fresh classes recorded for its subject —
-        # NOT merely because it matches the union scalar matcher. TTL and
-        # reserve_now legitimately coexist on one subject; a fresh reserve_now
-        # write must not invalidate a still-valid TTL edge (and vice versa).
         subject_predicates: dict[str, set[str]] = {}
-        # PER-SUBJECT supersession stamps, not a single global max: see the
-        # docstring's step 3 for why using one global max across every
-        # subject touched by this episode would be imprecise when the
-        # episode writes fresh TTL facts for multiple distinct subjects at
-        # different valid_at times.
         subject_stamps: dict[str, datetime] = {}
         for edge in edges:
             if getattr(edge, 'invalid_at', None) is not None:
@@ -1032,17 +755,6 @@ class EpisodeIdentityReconciler:
             edge_uuid = getattr(edge, 'uuid', '') or ''
             if edge_uuid:
                 keep_uuids.add(edge_uuid)
-            # SUBJECT-SCOPED: collect ONLY the subject/source node, never the
-            # object/target. For a fact "Task N priority override TTL of X
-            # seconds" the source is the subject Task node and the target is a
-            # generic value/concept node ("TTL", "X seconds") shared across
-            # every task that ever mentioned a TTL. get_valid_edges_for_node is
-            # UNDIRECTED, so querying that shared target node would return the
-            # priority-override/TTL edges of OTHER subjects and invalidate their
-            # valid, current facts — the cross-entity over-invalidation failure
-            # mode. The subject Task node is on BOTH the stale and the fresh
-            # edge, so querying it alone still catches the genuine same-subject
-            # stale edge; the target query is both harmful and unnecessary.
             src = getattr(edge, 'source_node_uuid', '') or ''
             valid_at = getattr(edge, 'valid_at', None)
             if src:
@@ -1054,8 +766,6 @@ class EpisodeIdentityReconciler:
                     subject_stamps[src] = valid_at
 
         if not keep_uuids:
-            # This episode did not write a fresh priority-override/TTL fact —
-            # nothing to supersede, and no graph query needed.
             return 0
 
         invalidated = 0
@@ -1065,15 +775,7 @@ class EpisodeIdentityReconciler:
             candidates = await self._graphiti.get_valid_edges_for_node(
                 node_uuid, group_id=group_id,
             )
-            # This subject's own stamp — the newest valid_at among its
-            # authoritative-fresh edges, falling back to now(UTC) only when
-            # unavailable for THIS subject (never another subject's stamp).
             stamp = subject_stamps.get(node_uuid) or datetime.now(UTC)
-            # Predicate classes freshly written for THIS subject. Only a
-            # candidate carrying one of these same classes is a genuine
-            # supersession; a candidate of a different scalar class (e.g. a
-            # valid TTL edge when the fresh fact was reserve_now) coexists
-            # legitimately and must be left untouched.
             fresh_classes = subject_predicates.get(node_uuid, set())
             for candidate in candidates:
                 candidate_uuid = candidate.get('uuid', '') or ''
@@ -1085,9 +787,6 @@ class EpisodeIdentityReconciler:
                 if not (candidate_classes & fresh_classes):
                     continue
                 if candidate_uuid in processed_uuids:
-                    # Undirected per-node query: an edge shared between two
-                    # touched nodes is returned once per endpoint. Invalidate
-                    # it at most once.
                     continue
                 processed_uuids.add(candidate_uuid)
                 try:
@@ -1126,12 +825,12 @@ class EpisodeIdentityReconciler:
     ) -> list[dict]:
         """Report extracted dependency facts whose direction Taskmaster rejects.
 
-        The ninth post-write sub-pass (task 3770). The classification rules live
-        in ``middleware/dependency_direction_check.py``.
+        The classification rules live in
+        ``middleware/dependency_direction_check.py``.
 
-        - Scope gate first: an episode with no dependency shorthand returns
-          ``[]`` without reading Taskmaster.
-        - The project root is ``self._known_projects[group_id]`` with no
+        - An episode with no dependency fact returns ``[]`` without reading
+          Taskmaster.
+        - The project root is the group's entry in the known projects, with no
           fallback. Task ids overlap across projects, so an unregistered group
           is refused with a WARNING rather than judged against another
           project's graph.
@@ -1229,87 +928,29 @@ class EpisodeIdentityReconciler:
         return record
 
     async def _normalize_task_node_names(self, write: EpisodeWriteResult, *, group_id: str) -> int:
-        """Collapse every spelling of a touched task's node onto 'Task N'.
+        """Collapse every spelling of each touched task's node onto one node named 'Task N'.
 
-        graphiti_core's LLM entity extraction mints task-entity nodes under
-        whichever spelling the source text used — 'task 132', 'tasks 153',
-        'task #1153' — so one task accumulates a FAMILY of same-meaning nodes
-        that split its edges. This pass repairs the families the episode just
-        touched (task 2110; rewritten family-keyed by task 5264).
+        Extraction mints task nodes under whatever spelling the text used
+        ('task 132', 'tasks 153', 'task #1153'), so one task can split into a
+        family of nodes. For each distinct task the write's nodes name, even
+        when the write itself used the canonical spelling, one
+        ``find_entity_nodes_by_name_substring`` probe on the number fetches
+        candidates and ``group_task_node_families`` keeps the family members
+        (why the rule is applied here and not in Cypher:
+        ``plans/review-all-s26-memory-service-write-path-and-graph-client-prd.md``
+        §Rationale rehomed).
 
-        It is keyed on the FAMILY, not on the arriving spelling. Keying on the
-        arrival had two structural blind spots, and the first is the one that
-        mattered most:
-
-        1. When extraction happened to mint the ALREADY-CANONICAL spelling,
-           the pass returned before issuing a single backend call. An episode
-           about a fragmented task was therefore structurally unable to heal
-           it — the more canonical the extraction, the less repair happened.
-        2. Even on a bad-name arrival only TWO exact names were ever probed,
-           the arriving one and the canonical one. A third spelling in the
-           same family was never looked at, so a 3-way split collapsed to 2 at
-           best and re-split on the next differently-spelled extraction.
-
-        Both are fixed by one group-scoped probe per distinct task NUMBER, via
-        ``find_entity_nodes_by_name_substring``. That probe is a deliberately
-        dumb prefilter — a ``CONTAINS`` match that also returns 'Task 6051',
-        'Task 1605' and the foreign 'reify:605' — and precision comes
-        afterwards from ``group_task_node_families``, which applies
-        ``task_naming``'s one acceptance rule. Keeping the rule in Python is
-        what stops a second copy of the task-label vocabulary appearing inside
-        a Cypher string, where it could be neither tested nor kept in step with
-        utils/canonical_labels.py.
-
-        Survivor selection is ONE rule: the family's first member under the
-        backend's survivor-first ordering (highest provenance_rank, then oldest,
-        then uuid — where provenance_rank is valid RELATES_TO plus Episodic
-        MENTIONS, task 4986, so episode links now count toward survival too)
-        survives, every other member is merged into it, and it is renamed onto
-        the canonical name last. The earlier two-branch policy — a
-        canonically-named node wins regardless of provenance — existed to avoid
-        recreating the exact-name duplicate ``_dedup_episode_nodes`` resolves.
-        Where the two policies differ is the tracked motivating case: with
-        'Task 605' holding 2 edges and 'task 605' holding 13, the old rule
-        dragged 13 edges across and the new one moves 2.
-
-        What keeps that exact-name duplicate from reappearing is the ORDER,
-        not family-keying on its own. Renaming first would leave the
-        just-renamed survivor and the family's pre-existing canonical member
-        BOTH named 'Task N' between the two awaits, and this pass is
-        best-effort — so a merge failing there would leave that pair behind.
-        ``_dedup_episode_nodes`` has already run by then, earlier in
-        ``_reconcile_episode_identity``, and nothing later in the chain
-        collapses it, so the pair would survive until some future episode
-        mentions that task again — which for the fragmented families this
-        repair exists for is exactly what may never happen.
-        Merging first cannot mint a same-name twin, and a failed
-        rename merely leaves one fully-collapsed node under a non-canonical
-        name, which the next episode touching that task renames.
-
-        Each family is best-effort (mirrors ``_dedup_episode_nodes``): this
-        runs after the episode is already committed, so a transient backend
-        error for one family must neither fail that write nor stop the
-        remaining families. An unrepaired family simply survives to be healed
-        the next time an episode touches that task.
-
-        Args:
-            result: The value returned by ``add_episode`` (typically an
-                    AddEpisodeResults object with a ``nodes`` attribute).
-                    Handles ``None`` and objects with empty/missing nodes
-                    gracefully.
-            group_id: Project graph the episode was written to.
-
-        Returns:
-            Number of nodes successfully renamed or merged into a canonical
-            survivor (0 when nothing to do).
+        The family's first member in the backend's survivor-first order
+        (highest provenance rank, then oldest, then uuid) survives. Every
+        other member is merged into it, and only then is it renamed to the
+        canonical name, so a failure part way never leaves two nodes named
+        'Task N'. A family whose repair raises is logged and skipped. Returns
+        the number of merges plus renames.
         """
         nodes = write.nodes
         if not nodes:
             return 0
 
-        # De-duplicated on the Referent rather than on the raw spelling, so an
-        # episode carrying both 'Task 605' and 'task 605' probes once: probe
-        # count tracks tasks touched, not spellings extraction produced.
         referents: dict[Referent, None] = {}
         for node in nodes:
             referent = task_node_referent(getattr(node, 'name', '') or '')
@@ -3210,102 +2851,28 @@ class EpisodeIdentityReconciler:
         content: str,
         referent_source: str,
     ) -> ReconcileStats:
-        """Fold the nine post-write identity/verification/repair sweeps into one call.
+        """Run the nine identity passes over one ``add_episode`` *result*, in body order.
 
-        Task 2202 (W6-β): the single reconcile step ``_execute_graphiti_write``
-        runs immediately after ``add_episode``, inside α's (task 2198)
-        per-group identity lock — making entity identity a write-time
-        guarantee instead of a best-effort post-hoc sweep. This obsoletes the
-        recurring "duplicate Graphiti node -> manual FalkorDB merge" operator
-        runbook (tasks 2073/2081/2110/2118, the /unblock Graphiti-dedup
-        protocol): those incidents arose because the sweeps ran outside any
-        lock and could race with a concurrent same-group write; folding them
-        into one locked reconcile closes that race.
+        The caller must hold ``graphiti.identity_lock(group_id)``; otherwise
+        this raises ``IdentityLockNotHeld`` before touching the backend.
+        *result* is read once through ``EpisodeWriteResult.from_graphiti``.
 
-        Runs the first six sub-passes in their pre-existing chain order —
-        dependency-restore before sibling-restore, matching the ordering
-        this replaces at the ``_execute_graphiti_write`` call site (a
-        dependency edge must be un-superseded before the sibling-restore
-        pass considers it, so it is correctly skipped there rather than
-        double-processed) — and aggregates each sub-pass's int return into
-        the matching ``ReconcileStats`` field. ``_invalidate_stale_superseded_
-        ttl_edges`` (task 2319) runs immediately after
-        ``_restore_falsely_superseded_sibling_edges``, grouping the two
-        edge-temporal passes together, and before ``_dedup_episode_nodes``:
-        it is the mirror-image, under-invalidation-direction counterpart of
-        the sibling-restore pass.
+        The passes run in the order the body awaits them: the four edge
+        passes, node dedup, task-name normalisation, referent verification,
+        the repair of what verification found, and the dependency-direction
+        check. Why that order:
+        ``plans/review-all-s26-memory-service-write-path-and-graph-client-prd.md``
+        §Rationale rehomed.
 
-        ``_verify_episode_referents`` (task 3671, PRD leaf zeta) runs LAST,
-        after ``_normalize_task_node_names``, and that ordering is load-bearing:
-        it keys on the canonical ``Task N`` names the normalization pass
-        produces, and the ``new_endpoint_uuid`` it resolves — plus any repair
-        leaf eta performs off its findings — must describe POST-normalization
-        topology. Minting a ``Task N`` node before normalization ran would
-        create exactly the duplicate that pass exists to collapse. (Should task
-        3335's cross-project split ever land, zeta must run after that too, for
-        the same reason.) It is also the one sub-pass that performs no writes:
-        it DETECTS and records, and its ``ReferentStats`` is the structured
-        evidence eta acts on.
+        A pass that raises is logged, its label is appended to
+        ``ReconcileStats.errors``, its field keeps its default, and the later
+        passes still run. Cancellation, ``KeyboardInterrupt`` and
+        ``SystemExit`` propagate at once.
 
-        ``_repair_episode_referents`` (task 3672, PRD leaf eta) is the EIGHTH
-        and last, and the ONLY WRITING CONSUMER of zeta's detect-only output —
-        it re-derives no verdict of its own, acting on nothing but the findings
-        handed to it. Its placement after zeta is a data dependency (it takes
-        zeta's ``ReferentStats`` as its argument), and its placement after
-        ``_normalize_task_node_names`` is load-bearing in the SAME direction
-        zeta's is, only more so: eta MINTS ``Task N`` nodes and REPOINTS edges
-        onto them, so minting before normalization ran would create exactly the
-        duplicate-name pair that pass exists to collapse — the repair would
-        introduce the disease it was called to cure.
-
-        It runs under ``_execute_graphiti_write``'s ``identity_lock(group_id)``
-        hold, and eta performs no locking of its own.
-
-        One repair shape is deliberately NOT automated: a stale sentence still
-        carried by a genuinely VALID edge. ``refresh_entity_summary`` regenerates
-        a summary from the edges that remain, so it cannot remove a sentence
-        whose edge is correct; ``GraphitiBackend.set_entity_summary`` (task 2057)
-        stays the documented MANUAL escape hatch for that case. Overwriting a
-        summary verbatim is not a decision a write-time pass may take unattended.
-
-        ``_check_dependency_direction`` (task 3770) is the ninth and last. It
-        checks the direction of freshly-extracted dependency facts against live
-        Taskmaster edges, retiring an edge only when ground truth contradicts
-        it and never rewriting a fact. It reads only edge ``.fact`` text, so it
-        runs after eta and leaves zeta's and eta's ordering contracts alone.
-
-        Each sub-pass runs under its own best-effort guard: a generic
-        ``Exception`` is logged and recorded as that sub-pass's label in
-        ``ReconcileStats.errors`` (leaving its count at its default — ``0`` for
-        the six int passes, an empty ``ReferentStats`` for zeta, an empty
-        ``ReferentRepairStats`` for eta, and an empty list for the
-        dependency-direction check), and the remaining sub-passes still
-        run — a single sub-pass failure must never fail the already-committed
-        episode write. That guarantee is worth most at eta, the one pass that
-        WRITES: its failure is the likeliest to be real, and it arrives after
-        the episode is already durable.
-        ``CancelledError``/``KeyboardInterrupt``/``SystemExit`` are never
-        swallowed; they propagate immediately and skip any later sub-passes.
-
-        Args:
-            result: The value returned by ``add_episode`` (typically an
-                AddEpisodeResults object), forwarded verbatim to every
-                sub-pass.
-            group_id: The project graph this episode was written to.
-            referents: The referent set the write DECLARED itself to be about,
-                forwarded to the verification sub-pass. Defaults to empty, which
-                makes that pass a no-op — so every caller predating task 3671 is
-                unchanged.
-            ambiguous: The PRODUCER's ambiguity set, read off the wire and
-                forwarded verbatim to the verification sub-pass. ``None`` means
-                the row carried no such key, which that pass answers with a
-                permissive re-derivation; see it for why the distinction from
-                ``()`` is load-bearing.
-
-        Returns:
-            A ReconcileStats aggregating every sub-pass's count, the
-            verification pass's findings, the repair pass's structured records,
-            and any per-sub-pass failure labels.
+        *referents* is the set the write declared itself to be about; empty
+        makes verification a no-op. *ambiguous* is the producer's ambiguity
+        set; ``None`` (a row without one) makes verification re-derive it
+        from *content*.
         """
         if not self._graphiti.identity_lock_held(group_id):
             raise IdentityLockNotHeld(group_id)
