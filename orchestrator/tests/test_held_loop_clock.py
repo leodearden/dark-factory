@@ -80,7 +80,7 @@ async def test_a_step_runs_every_timer_it_made_due_before_returning():
             assert fired == ['six'], (
                 'a step to +7.5 must have run the +6 timer, and only it, by the time it returns'
             )
-            assert loop.time() - start == 7.5
+            assert loop.time() == start + 7.5
         finally:
             for handle in handles:
                 handle.cancel()
