@@ -40,12 +40,11 @@ from suite_census_evidence import (
     archived_junit_evidence,
     verify_modules,
 )
-from suite_census_outcomes import SourceTally, SourceWindow, TestCost, census_outcomes
+from suite_census_outcomes import SourceWindow, TestCost, census_outcomes
 
 from df_pytest_cost_class import CostClass
 from shared import safe_io
 
-SOURCE = 'archived-junit'
 TOP = 10
 SCHEMA_VERSION = 1
 
@@ -198,14 +197,6 @@ def _classes(priced: Sequence[_Priced]) -> MappingProxyType[CostClass, ClassCell
     })
 
 
-def _tally(sources: Iterable[SourceTally]) -> SourceTally:
-    return next(tally for tally in sources if tally.source == SOURCE)
-
-
-def _window(windows: Iterable[SourceWindow]) -> SourceWindow:
-    return next(window for window in windows if window.source == SOURCE)
-
-
 def measure(project_root: Path, tree_root: Path) -> Baseline:
     """Price *tree_root*'s tests by the junit archived under *project_root*."""
     measured_tree_sha = head_commit(tree_root)
@@ -218,9 +209,9 @@ def measure(project_root: Path, tree_root: Path) -> Baseline:
     ]
     declared, unlocated = _declared(tree_root, (function for _, function, _ in owned))
     priced = tuple(_Priced(module, declared[function], _pass_cost(cost)) for module, function, cost in owned)
-    tally = _tally(census.sources)
+    (window,), (tally,) = census.windows, census.sources
     return Baseline(
-        window=_window(census.windows),
+        window=window,
         measured_tree_sha=measured_tree_sha,
         runs=tally.runs,
         unresolved=tally.unresolved,
