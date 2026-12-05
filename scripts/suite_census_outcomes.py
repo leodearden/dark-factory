@@ -112,6 +112,7 @@ class OutcomeCensus:
     sources: tuple[SourceTally, ...]
     failed_floor: frozenset[TestId]
     failed_without_cost: tuple[TestId, ...]
+    costs: tuple[TestCost, ...]
     ranking: tuple[TestCost, ...]
     packages: tuple[PackageSummary, ...]
     never_failed_uncosted: tuple[TestId, ...]
@@ -240,15 +241,15 @@ def census_outcomes(evidence: Evidence) -> OutcomeCensus:
     fold.close()
     floor = frozenset(fold.failed)
     costs = {test: _test_cost(test, runs) for test, runs in fold.costs.items()}
+    ranked = tuple(sorted(costs.values(), key=_rank_key))
     never_failed_uncosted = tuple(sorted(evidence.uncosted_universe - floor))
     return OutcomeCensus(
         windows=evidence.windows,
         sources=tuple(tally.frozen(source) for source, tally in fold.tallies.items()),
         failed_floor=floor,
         failed_without_cost=tuple(sorted(floor.difference(costs))),
-        ranking=tuple(
-            sorted((cost for test, cost in costs.items() if test not in floor), key=_rank_key)
-        ),
+        costs=ranked,
+        ranking=tuple(cost for cost in ranked if cost.test not in floor),
         packages=_package_summaries(costs, floor, never_failed_uncosted),
         never_failed_uncosted=never_failed_uncosted,
     )
