@@ -735,6 +735,16 @@ class SeamRepo:
             self.repo, cache_config(self.repo, modes), self.modules, self.access, list(_SEAM_TASK_FILES),
         )
 
+    def garble_verdicts(self) -> None:
+        """Commit an alpha conftest that leaves an unparseable verdict beside every replay manifest."""
+        commit_edit(self.repo, 'alpha/tests/conftest.py', (
+            'import os\nfrom pathlib import Path\n\n\n'
+            'def pytest_sessionfinish(session):\n'
+            f"    manifest = os.environ.get('{per_test.REPLAY_ENV}')\n"
+            "    if manifest:\n"
+            "        Path(manifest).with_name('verdict-garbled.json').write_text('{')\n"
+        ))
+
     def corrupt_recordings(self, module: str) -> None:
         """Make every recordings row of *module* unreadable: its reads stop being JSON."""
         with closing(sqlite3.connect(self.registry.path)) as conn, conn:
@@ -962,14 +972,8 @@ class TestReplayAtTheVerifySeam:
         assert alpha == dict.fromkeys(('module:alpha:lint', 'module:alpha:test', 'module:alpha:type'), UnitOutcome.CACHE_HIT)
 
     @pytest.mark.asyncio
-    async def test_a_verdict_that_cannot_be_read_is_no_verdict_and_records_no_module_green(self, seam):
-        commit_edit(seam.repo, 'alpha/tests/conftest.py', (
-            'import os\nfrom pathlib import Path\n\n\n'
-            'def pytest_sessionfinish(session):\n'
-            f"    manifest = os.environ.get('{per_test.REPLAY_ENV}')\n"
-            "    if manifest:\n"
-            "        Path(manifest).with_name('verdict-garbled.json').write_text('{')\n"
-        ))
+    async def test_a_green_whose_verdict_cannot_be_read_is_no_verdict_and_records_no_module_green(self, seam):
+        seam.garble_verdicts()
         await seam.record(1, 2, 3)
 
         result = await seam.gate()
@@ -978,9 +982,24 @@ class TestReplayAtTheVerifySeam:
         assert is_no_verdict_summary(result.summary), result.summary
         assert 'verdict-garbled.json' in result.cause_hint
         assert result.cache_record is not None
+        assert _record_units(result.cache_record)[_MODULE_TEST].leg is None
         recorded = await record_greens(
             seam.registry, result.cache_record, flake_suppressed=False,
             evidence=VerifyEvidenceRef(_SEAM_EVIDENCE, 'r', head_of(seam.repo), False),
         )
         assert _MODULE_TEST not in {entry.unit_id for entry in recorded.recorded}, recorded.reason
-        assert f'{_MODULE_TEST}: test counts unknown' not in recorded.reason
+
+    @pytest.mark.asyncio
+    async def test_a_red_whose_verdict_cannot_be_read_keeps_its_failure_and_records_no_module_green(self, seam):
+        seam.garble_verdicts()
+        commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 3\n')
+        await seam.record(1, 2, 3)
+
+        result = await seam.gate()
+
+        assert not result.passed
+        assert not is_no_verdict_summary(result.summary), result.summary
+        assert (result.summary, result.category) == ('Failures: tests failed', 'test_failure')
+        assert 'test_t2' in result.test_output
+        assert result.cache_record is not None
+        assert _record_units(result.cache_record)[_MODULE_TEST].leg is None

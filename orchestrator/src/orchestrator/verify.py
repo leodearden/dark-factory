@@ -2905,10 +2905,10 @@ WORKER_DEATH_SUMMARY_MARKER = 'session aborted after worker death'
 UNCONSUMED_REPLAY_SUMMARY_MARKER = 'replayed verdict without a consumption record'
 
 # The FOURTH (task 5657): a module's tests were decided one by one, but what
-# the pytest plugin reported of them is unreadable or disagrees with those
-# decisions, so nothing says which of them ran. Same CONSTRAINT ON PRODUCERS
-# as above. See `_replay_verdict_result`.
-REPLAY_VERDICT_SUMMARY_MARKER = 'per-test replay verdict disagrees with its decisions'
+# the pytest plugin reported of them is unusable, being unreadable or at odds
+# with those decisions, so nothing says which of them ran. Same CONSTRAINT ON
+# PRODUCERS as above. See `_replay_verdict_result`.
+REPLAY_VERDICT_SUMMARY_MARKER = 'per-test replay verdict unusable'
 
 # Every marker that makes a summary fragment a no-verdict note.
 # `_aggregate_results` carries each such fragment through verbatim, so a new
@@ -2936,20 +2936,24 @@ def unconsumed_replay_result(result: 'VerifyResult', reason: str) -> 'VerifyResu
 
 
 def _replay_verdict_result(result: 'VerifyResult', unit_id: str, reason: str) -> 'VerifyResult':
-    """*result* failed as no verdict: the plugin's verdict on test unit *unit_id* is
-    unreadable or disagrees with its decisions. Which of its tests ran is unknown, so
-    its leg leaves the cache record and records no green."""
-    hint = f'{unit_id}: {reason}'
+    """*result* once the plugin's verdict on test unit *unit_id* proved unusable, for
+    *reason*. Which of its tests ran is unknown, so its leg leaves the cache record
+    and records no green. A red keeps its verdict, since a test that ran and failed
+    is evidence whatever replayed; a green fails as no verdict, since it may rest
+    on replays nothing confirms."""
     record = result.cache_record
+    unrecorded = replace(result, cache_record=None if record is None else replace(
+        record, legs=tuple(leg for leg in record.legs if leg.unit_id != unit_id),
+    ))
+    if not result.passed:
+        return unrecorded
+    hint = f'{unit_id}: {reason}'
     return replace(
-        result,
+        unrecorded,
         passed=False,
         summary=f'Failures: {REPLAY_VERDICT_SUMMARY_MARKER}: {_without_fragment_separator(hint)}',
         category='',
         cause_hint=hint,
-        cache_record=None if record is None else replace(
-            record, legs=tuple(leg for leg in record.legs if leg.unit_id != unit_id),
-        ),
     )
 
 
