@@ -2850,6 +2850,35 @@ class TestTransientRequeueBackoffConfig:
         assert getattr(OrchestratorConfig(), leaf) > 0.0
 
 
+class TestRequeueAndDispatchCooldownTier:
+    """The flat requeue/dispatch scheduler scalars beside the transient backoff pair (task 5309)."""
+
+    _NEW_VALUES = {
+        'requeue_cooldown_secs': 5.0,
+        'dispatch_cooldown_secs': 600.0,
+        'requeue_cap': 3,
+        'transient_requeue_cap': 4,
+    }
+
+    @pytest.mark.parametrize('leaf', sorted(_NEW_VALUES))
+    def test_leaves_are_green_tier_reloadable(self, leaf):
+        assert leaf in RELOADABLE_FIELDS, (
+            f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
+            'in the # Scheduler tuning slice alongside the transient backoff pair)'
+        )
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_apply_reload_applies_all_four_in_place(self):
+        live = OrchestratorConfig()
+        fresh = OrchestratorConfig(**self._NEW_VALUES)
+        report = apply_reload(live, fresh)
+        assert report['reloaded'] is True
+        assert report['restart_required'] == {}
+        assert set(report['applied']) == set(self._NEW_VALUES)
+        for leaf, value in self._NEW_VALUES.items():
+            assert getattr(live, leaf) == value
+
+
 class TestVerifyInfraRetryConfig:
     """Tests for verify_infra_retry_* config fields (step-5)."""
 
