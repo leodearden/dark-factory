@@ -7586,21 +7586,30 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'steward_session_mode',
         # Scheduler tuning
         'fairness.skip_threshold',
-        # Transient-requeue jittered backoff (task 3317 / PRD contract C3,
-        # open question 2 decided GREEN).  Explicit literals, not a
-        # _submodel_leaf_paths group: these are FLAT top-level fields.  No
-        # reload hook is needed — ``Scheduler.release()`` reads
-        # ``self.config.<knob>`` at ARM time and ``apply_reload``/``_set_leaf``
-        # mutates the same object the Scheduler holds, so a retune lands on
-        # the NEXT arming.  ONE CAVEAT, identical to the existing
-        # ``requeue_cooldown_secs`` behaviour: an ALREADY-ARMED absolute
-        # deadline in ``Scheduler._requeue_until`` keeps its old window; the
-        # new values apply from the next arming onward.  Green-tier on
-        # purpose — retuning the backoff mid-outage is precisely when an
-        # operator needs it, and a restart-only tier would make the knob
-        # useless at the moment it matters.
+        # Requeue cooldown and the transient-requeue jittered backoff (task
+        # 3317 / PRD contract C3, open question 2 decided GREEN; flat cooldown
+        # added by task 5309).  Explicit literals, not a _submodel_leaf_paths
+        # group: these are FLAT top-level fields.  No reload hook is needed —
+        # ``Scheduler.release()`` reads ``self.config.<knob>`` at ARM time and
+        # ``apply_reload``/``_set_leaf`` mutates the same object the Scheduler
+        # holds, so a retune lands on the NEXT arming.  ONE CAVEAT: an
+        # ALREADY-ARMED absolute deadline in ``Scheduler._requeue_until``
+        # keeps its old window.  Green-tier on purpose — retuning the backoff
+        # mid-outage is precisely when an operator needs it, and a
+        # restart-only tier would make the knob useless at the moment it
+        # matters.  Task 5309 adds three more read off the same live object:
+        # dispatch_cooldown_secs is compared on each eligibility check against
+        # a relative last-dispatch time, so a retune re-times every open window
+        # at once (a window already expired and swept is not revived by a
+        # raise); the two caps are compared by the Harness at each REQUEUED
+        # outcome, so a lowered cap fires at a task's next requeue, never
+        # retroactively, and the counters stay process-local.
+        'requeue_cooldown_secs',
         'transient_requeue_backoff_base_secs',
         'transient_requeue_backoff_cap_secs',
+        'dispatch_cooldown_secs',
+        'requeue_cap',
+        'transient_requeue_cap',
         # Merge-phase re-verify rollback switch (task 6580).  Flat field read
         # by TaskWorkflow._rebase_before_enqueue at each merge attempt from
         # the shared live config object, so a flip applies from the next
