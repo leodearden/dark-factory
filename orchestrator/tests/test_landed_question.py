@@ -24,6 +24,8 @@ from orchestrator.landed_question import (
     answer_landed_question,
 )
 
+pytestmark = pytest.mark.medium
+
 _F_LINES = tuple('abcdefghij')
 _NO_OBJECT = 'deadbeef' * 5
 

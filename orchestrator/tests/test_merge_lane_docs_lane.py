@@ -26,6 +26,8 @@ from orchestrator.merge_lane import ClockPort, MergeLane, MergeOutcome, intake, 
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch, TerminalOutcomeRetention
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
+pytestmark = pytest.mark.medium
+
 DOCS_PATHS = ['*.md', 'docs/**']
 _GIT = GitConfig(main_branch='main', branch_prefix='task/', worktree_dir='.worktrees')
 _PY = 'pkg/mod.py'

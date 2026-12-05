@@ -29,6 +29,8 @@ from orchestrator.verify_cache import keys, recording, registry, toolchain, tree
 from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_plan import PlannedRun, ScopeKind
 
+pytestmark = pytest.mark.medium
+
 _NOW = datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
 _SHA = 's' * 40
 _TOOLCHAIN = toolchain.ToolchainFingerprint(
@@ -471,6 +473,7 @@ async def _keys_at(round_trip: _RoundTrip, store: registry.Registry, tree_name: 
 
 
 class TestRoundTrip:
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_the_green_unmarked_keyable_tests_key_at_their_recorded_tree(self, round_trip, store):
         keyed = await _keys_at(round_trip, store, 'base')
@@ -478,6 +481,7 @@ class TestRoundTrip:
         assert set(keyed) == {f'{_T}1', f'{_T}2', f'{_T}6'}
         assert None not in keyed.values()
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_an_unkeyable_a_marked_and_a_skipped_test_have_no_recording(self, round_trip, store):
         await _keys_at(round_trip, store, 'base')
@@ -486,10 +490,12 @@ class TestRoundTrip:
 
         assert recorded == {}
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_a_branch_edit_to_the_test_file_ignores_the_recording(self, round_trip, store):
         assert (await _keys_at(round_trip, store, 'test'))[f'{_T}1'] is None
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_an_edit_to_code_one_test_ran_moves_only_that_tests_key(self, round_trip, store):
         before = await _keys_at(round_trip, store, 'base')
@@ -498,6 +504,7 @@ class TestRoundTrip:
         assert after[f'{_T}1'] != before[f'{_T}1']
         assert after[f'{_T}2'] == before[f'{_T}2']
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_an_edit_to_a_file_one_test_read_moves_its_key(self, round_trip, store):
         before = await _keys_at(round_trip, store, 'code')
@@ -506,6 +513,7 @@ class TestRoundTrip:
         assert after[f'{_T}2'] != before[f'{_T}2']
         assert after[f'{_T}1'] == before[f'{_T}1']
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_an_edit_to_a_body_one_test_read_the_source_of_moves_its_key(self, round_trip, store):
         before = await _keys_at(round_trip, store, 'data')
@@ -542,12 +550,14 @@ async def _moved(round_trip: _RoundTrip, store: registry.Registry, before: str, 
 
 
 class TestImportTimeRoundTrip:
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_a_body_only_edit_to_a_function_no_test_ran_moves_no_key(self, import_round_trip, store):
         moved = await _moved(import_round_trip, store, 'base', 'cbody')
 
         assert (moved[_LIMIT], moved[_D]) == (False, False)
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_a_body_only_edit_to_a_function_a_shared_fixture_ran_moves_the_keys_of_the_tests_seeing_it(
         self, import_round_trip, store,
@@ -556,6 +566,7 @@ class TestImportTimeRoundTrip:
 
         assert (moved[_A], moved[_B], moved[_LIMIT]) == (True, True, False)
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_an_edit_to_a_file_a_shared_fixture_read_moves_only_the_keys_of_the_tests_seeing_it(
         self, import_round_trip, store,
@@ -564,6 +575,7 @@ class TestImportTimeRoundTrip:
 
         assert (moved[_A], moved[_LIMIT]) == (True, False)
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_the_tests_of_an_unkeyable_shared_fixture_have_no_recording(self, import_round_trip, store):
         await _keys_at(import_round_trip, store, 'base')
@@ -571,18 +583,21 @@ class TestImportTimeRoundTrip:
         nodeids = ['tests/test_shared_git.py::test_g1', 'tests/test_shared_git.py::test_g2']
         assert await store.test_recordings('fixture', nodeids=nodeids) == {}
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_an_edit_to_a_module_level_line_moves_the_key_of_a_test_whose_session_imported_it(
         self, import_round_trip, store,
     ):
         assert (await _moved(import_round_trip, store, 'cbody', 'limit'))[_LIMIT]
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_an_edit_to_a_function_body_that_ran_at_import_moves_every_key(self, import_round_trip, store):
         moved = await _moved(import_round_trip, store, 'limit', 'dbody')
 
         assert (moved[_LIMIT], moved[_D]) == (True, True)
 
+    @pytest.mark.large
     @pytest.mark.asyncio
     async def test_an_edit_to_a_file_read_at_collection_moves_every_key(self, import_round_trip, store):
         moved = await _moved(import_round_trip, store, 'dbody', 'yaml')

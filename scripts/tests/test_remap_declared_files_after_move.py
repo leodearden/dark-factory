@@ -20,7 +20,7 @@ from shared.scheduler_state import SchedulerStateSnapshot
 from shared.task_text_fingerprint import task_text_fingerprint
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 @pytest.fixture

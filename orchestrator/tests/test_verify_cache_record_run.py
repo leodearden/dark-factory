@@ -27,6 +27,8 @@ from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.verify_cache import record_run, recording, registry
 
+pytestmark = pytest.mark.medium
+
 _FAKE_SESSION = '''\
 import json, os, pathlib, sys, time
 module = pathlib.Path(sys.argv[1])

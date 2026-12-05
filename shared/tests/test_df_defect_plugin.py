@@ -365,6 +365,7 @@ class TestNoInstalledPluginButXdistLoads:
     That holds even when the parent names another plugin in ``PYTEST_PLUGINS``.
     """
 
+    @pytest.mark.large
     @pytest.mark.parametrize('xdist', [(), ('-n', '2')], ids=['serial', 'xdist'])
     def test_in_every_process_the_plugin_runs_in(self, tmp_path, monkeypatch, item_deadline, xdist):
         project = _write_project(
@@ -684,6 +685,7 @@ class TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor:
 
 
 class TestEveryRunEndsInsideItsItemsWallBudget:
+    @pytest.mark.large
     @pytest.mark.timing(reason='a run fails at the wall time its pytest item has left')
     def test_a_run_with_no_wall_time_left_fails_through_its_own_time_wait(self, tmp_path):
         """The child's one test sleeps for an hour, so it cannot exit before the wait's first wall check.
