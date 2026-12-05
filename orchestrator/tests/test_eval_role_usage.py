@@ -8,8 +8,10 @@ import pytest
 
 from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import PriceEntry
+from orchestrator.evals.composite_report import build_composite_report, format_composite_table
 from orchestrator.evals.metrics import (
     CANDIDATE_WORKFLOW_ROLES,
+    EvalMetrics,
     RoleUnderTest,
     RoleUsage,
     candidate_usage,
@@ -18,6 +20,7 @@ from orchestrator.evals.metrics import (
     sum_role_usage,
     summarize_cost_sources,
 )
+from orchestrator.evals.results import EvalResult
 from orchestrator.routing import DispatchedRoute, RoutingDecision
 from orchestrator.workflow import InvocationUsage
 
@@ -275,3 +278,49 @@ class TestSummarizeCostSources:
     ])
     def test_one_distinct_source_passes_through_and_several_read_mixed(self, sources, label):
         assert summarize_cost_sources(sources) == label
+
+
+def _workflow_cell(config_name: str, *, by_role: dict[str, RoleUsage] | None, cost_source: str) -> EvalResult:
+    """A persisted implementer cell; *by_role* None is a cell written before task 9968."""
+    metrics = EvalMetrics(
+        tests_pass=True,
+        composite_score=1.0,
+        workflow_duration_ms=1_000,
+        role_under_test=RoleUnderTest.IMPLEMENTER,
+        cost_usd=2.5,
+        cost_source=cost_source,
+        role_usage=by_role,
+        candidate_usage=None if by_role is None else candidate_usage(by_role, RoleUnderTest.IMPLEMENTER),
+    )
+    return EvalResult(
+        task_id='f1', config_name=config_name, outcome='done',
+        metrics=metrics.to_dict(), worktree_path='/tmp/eval', trial=1,
+    )
+
+
+class TestTheCompositeRowLabelsTheCandidatesPricing:
+    _UNPRICED_CANDIDATE_BESIDE_CLAUDE_ROLES = {
+        'implementer': _record(invocations=1, cost_usd=2.0, cost_source='unpriced_proxy'),
+        'judge': _record(invocations=1, cost_usd=0.5),
+    }
+
+    def test_an_unpriced_candidate_shows_its_marker_beside_native_claude_roles(self):
+        by_role = self._UNPRICED_CANDIDATE_BESIDE_CLAUDE_ROLES
+        cell = _workflow_cell(
+            'C', by_role=by_role, cost_source=sum_role_usage(by_role.values())['cost_source'],
+        )
+
+        report = build_composite_report([cell])
+
+        [row] = report['configs']
+        assert cell.metrics['cost_source'] == 'mixed'
+        assert row['cost_source'] == 'unpriced_proxy'
+        assert row['cost_usd'] == pytest.approx(2.5)
+        assert 'unpriced_proxy' in format_composite_table(report)
+
+    def test_a_cell_without_a_candidate_record_keeps_its_cell_label(self):
+        cell = _workflow_cell('L', by_role=None, cost_source='price_table')
+
+        [row] = build_composite_report([cell])['configs']
+
+        assert row['cost_source'] == 'price_table'

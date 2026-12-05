@@ -1217,7 +1217,13 @@ implementer's spend as the judge candidate's.
 **The composite cost axis is unchanged.** It still reads `cost_usd` through
 `cell_admission.py::candidate_cost_usd`: per task 3848 (see "The composite
 report (task 3099)" below), a workflow cell keeps its completion-judge spend.
-Moving that axis to `candidate_usage` would need its own decision.
+Moving that axis to `candidate_usage` would need its own decision. The row's
+`cost_source` label does read the candidate: a cell's
+`candidate_usage['cost_source']` where recorded, else its `cost_source`
+(`composite_report.py::_candidate_cost_source`). Otherwise the pinned Claude
+roles' `cli` would turn every listed or proxied candidate's row into `mixed`,
+and a candidate priced at `unpriced_proxy` would never show on the report.
+`compare.py`'s cost line still prints the cell-wide label.
 `judge_cost_usd` keeps its source, the workflow's CLI figure. The eval judge
 seats an unlisted Claude model, so that figure equals the judge's
 `role_usage` cost.
