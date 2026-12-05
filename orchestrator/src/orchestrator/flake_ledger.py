@@ -1522,6 +1522,12 @@ _DEFLAKE_TASK_TEXT: Final[
 }
 
 
+#: The de-flake owner's origin keys, read back by flake_health.py.
+DEBT_CALL_SITE_KEY: Final = 'flake_debt_call_site'
+DEBT_TRIGGER_KEY: Final = 'flake_debt_trigger'
+DEBT_COMMAND_KEY: Final = 'flake_debt_command'
+
+
 def _deflake_metadata(row: DebtRow, ctx: DebtContext | None) -> dict[str, Any]:
     metadata: dict[str, Any] = {
         'spawn_context': 'flake_ledger_debt',
@@ -1530,10 +1536,10 @@ def _deflake_metadata(row: DebtRow, ctx: DebtContext | None) -> dict[str, Any]:
         'flake_debt_opened_at': row.opened_at,
     }
     if ctx is not None:
-        metadata['flake_debt_call_site'] = ctx.call_site.value
-        metadata['flake_debt_trigger'] = ctx.trigger.value
+        metadata[DEBT_CALL_SITE_KEY] = ctx.call_site.value
+        metadata[DEBT_TRIGGER_KEY] = ctx.trigger.value
         if ctx.command is not None:
-            metadata['flake_debt_command'] = ctx.command
+            metadata[DEBT_COMMAND_KEY] = ctx.command
     return metadata
 
 
@@ -1703,7 +1709,7 @@ class FlakeLedgerTaskClient(Protocol):
 
 
 @dataclass(frozen=True)
-class _OwnerRead:
+class OwnerRead:
     """One SUCCESSFUL live ``get_task`` read of the owner *owner_task_id*.  *task* is
     ``None`` when the server answered that no such task exists: a corroborated absence.
 
@@ -1790,7 +1796,7 @@ def _write_owner_task_id(
 
 
 async def _owner_status(
-    task_client: FlakeLedgerTaskClient, owner_task_id: str, owner_read: _OwnerRead | None,
+    task_client: FlakeLedgerTaskClient, owner_task_id: str, owner_read: OwnerRead | None,
 ) -> tuple[str | None, Exception | None]:
     """*owner_task_id*'s LIVE status as a ``(status, error)`` pair, the status ``None``
     for a corroborated absence.
@@ -1869,7 +1875,7 @@ async def _ensure_owner_task(
     row: DebtRow,
     *,
     task_client: FlakeLedgerTaskClient | None,
-    owner_read: _OwnerRead | None = None,
+    owner_read: OwnerRead | None = None,
     context: DebtContext | None = None,
 ) -> DebtRow:
     """Enforce §5.9's invariant for *row*, returning the row as it stands afterwards.
@@ -2268,7 +2274,7 @@ class _CloseVerdict:
     :func:`open_debt` returns at once, with no upsert and no owner filing."""
 
     closed: bool
-    owner_read: _OwnerRead | None
+    owner_read: OwnerRead | None
     halt: DebtRow | None = None
 
 
@@ -2405,7 +2411,7 @@ async def open_debt(
         )
         return None
 
-    owner_read: _OwnerRead | None = None
+    owner_read: OwnerRead | None = None
     if task_client is not None:
         # Outside the upsert's guard, and safe there: the close never raises and its
         # read is bounded, so a failed or slow resolution costs only the resolution.
@@ -2512,7 +2518,7 @@ async def open_debt(
 
 async def _read_owner(
     task_client: FlakeLedgerTaskClient, test_id: str, owner_task_id: str, *, budget_secs: float,
-) -> _OwnerRead | None:
+) -> OwnerRead | None:
     """*owner_task_id*'s task, read LIVE; ``None`` when the read FAILED, which is logged
     and is evidence of nothing.
 
@@ -2536,10 +2542,10 @@ async def _read_owner(
             exc_info=error,
         )
         return None
-    return _OwnerRead(owner_task_id, task)
+    return OwnerRead(owner_task_id, task)
 
 
-def _finished_task(owner: _OwnerRead, test_id: str) -> dict | None:
+def _finished_task(owner: OwnerRead, test_id: str) -> dict | None:
     """*owner*'s task if and only if it reads back ``done``, the one status that closes
     a cycle; ``None`` otherwise, the reason logged at the level it deserves."""
     if owner.task is None:
@@ -2671,11 +2677,43 @@ async def resolve_debt(
     that outlives it is a failed read.  Never raises (B12): a failure logs with
     ``exc_info`` and returns ``False``.
     """
+    attempt = await attempt_resolve_debt(
+        db_path, project_id, test_id, task_client=task_client, now=now,
+    )
+    return attempt.closed
+
+
+@dataclass(frozen=True)
+class ResolveAttempt:
+    """What one :func:`attempt_resolve_debt` call found.  *owner_read* is the live owner
+    read the decision was taken on, and ``None`` when no read succeeded: the read failed,
+    the ledger faulted, or the row held no open owned cycle.  So a cycle left open is
+    never mistaken for evidence about its owner."""
+
+    closed: bool
+    owner_read: OwnerRead | None
+
+
+async def attempt_resolve_debt(
+    db_path: Path,
+    project_id: str,
+    test_id: str,
+    *,
+    task_client: FlakeLedgerTaskClient,
+    now: datetime | None = None,
+) -> ResolveAttempt:
+    """:func:`resolve_debt`, also returning the owner read it acted on.
+
+    For a caller that must act on the owner as well (the health sweep,
+    ``orchestrator/src/orchestrator/flake_health.py``): it reads the owner once, here,
+    because a second read can fail where this one succeeded and make a done owner's
+    unclosed cycle look like a stuck one.  Never raises.
+    """
     close = await _resolve(
         db_path, project_id, test_id,
         task_client=task_client, now=now, read_budget_secs=_RESOLVE_BUDGET_SECS,
     )
-    return close.closed
+    return ResolveAttempt(close.closed, close.owner_read)
 
 
 async def _resolve(

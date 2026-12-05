@@ -570,14 +570,21 @@ flake_ledger:
 1. **`flake_occurrence` growth.** Unbounded, exactly like `events` (§4: nothing in `runs.db` is
    pruned). **Suggested resolution:** ship unbounded and consistent; revisit repo-wide when `events`
    retention is addressed, not as a bespoke policy for one table. Decide during θ if the row rate
-   surprises.
+   surprises. **Decided by θ (task 3792):** `flake_occurrence` ships unbounded, consistent with
+   `events`; retention is revisited repo-wide. The health sweep
+   (`orchestrator/src/orchestrator/flake_health.py::FlakeHealthSweep`) reads occurrences only inside
+   its windows and under the report's row cap, so the table's growth does not grow a pass.
 2. **`test_id` normalisation across producers.** A pytest node-id and a reify script-suite test name
    are both `test_id`s. **Suggested resolution:** store verbatim as observed; normalise only if the
    recurrence trigger is observed to miss a chain. Decide during κ. A renamed test is the limiting case
    of this question; §5.9's 2026-12-04 amendment applies the same rule to it.
 3. **Exact gate-blind window/threshold.** The §10 defaults are first estimates with a
    minimum-observations floor. **Suggested resolution:** ship, then re-derive from real
-   `unconfirmable` counts after ~30 days, alongside T's own re-derivation (§5.6).
+   `unconfirmable` counts after ~30 days, alongside T's own re-derivation (§5.6). **Decided by θ
+   (task 3792):** the §10 defaults ship as written, minimum-observations floor included, in
+   `orchestrator/src/orchestrator/config.py::FlakeLedgerConfig`; every leaf is green-tier, and they
+   are re-derived after ~30 days live alongside T. The sweep that acts on them is
+   `orchestrator/src/orchestrator/flake_health.py::FlakeHealthSweep`.
 4. **Whether `ChronicFlakeConfig.ledger_relpath` is deleted or deprecated-in-place.** **Suggested
    resolution:** deprecate in place (leave the field, stop reading it) so no client project's config
    fails validation on upgrade. Decide during κ.
