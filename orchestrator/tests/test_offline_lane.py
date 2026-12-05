@@ -65,7 +65,12 @@ from orchestrator.offline_lane_records import (
     RunRecord,
 )
 from orchestrator.offline_lane_runs import ConfirmRunner
-from orchestrator.pytest_temp_root import PYTEST_TEMP_ROOT_ENV, private_roots_dir
+from orchestrator.pytest_temp_root import (
+    KEEP_EVERY_SESSION_ADDOPTS,
+    PYTEST_ADDOPTS_ENV,
+    PYTEST_TEMP_ROOT_ENV,
+    private_roots_dir,
+)
 
 # ---------------------------------------------------------------------------
 # Shared test helpers
@@ -993,7 +998,12 @@ def _assert_lane_env(env: dict[str, str]) -> None:
     assert Path(env[PYTEST_TEMP_ROOT_ENV]).parent == private_roots_dir(), (
         'every lane run gets its own private pytest temp root (task 10939)'
     )
-    overridden = {'DF_VERIFY_ROLE', PYTEST_TEMP_ROOT_ENV}
+    addopts = shlex.split(env[PYTEST_ADDOPTS_ENV])
+    retention = list(KEEP_EVERY_SESSION_ADDOPTS)
+    assert any(addopts[i:i + len(retention)] == retention for i in range(len(addopts))), (
+        f'every pytest session in a lane run keeps its tree until the run ends (task 11079): {addopts!r}'
+    )
+    overridden = {'DF_VERIFY_ROLE', PYTEST_TEMP_ROOT_ENV, PYTEST_ADDOPTS_ENV}
     altered = sorted(
         k for k in os.environ
         if k not in overridden and not k.startswith('CLAUDE_OAUTH_TOKEN_') and env.get(k) != os.environ[k]
