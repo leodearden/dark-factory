@@ -61,7 +61,7 @@ def test_the_run_lookup_wins_over_a_conflicting_declared_origin():
     stamped = _stamp('Work', {'_causation_id': 'run-reify', FILED_FROM_PROJECT_KEY: 'autotrade'})
 
     assert stamped.metadata[FILED_FROM_PROJECT_KEY] == 'reify'
-    assert stamped.description.startswith(cross_project_line('reify', 'dark_factory'))
+    assert stamped.description == cross_project_line('reify', 'dark_factory') + '\n\nWork'
 
 
 @pytest.mark.parametrize('metadata', [
@@ -79,7 +79,7 @@ def test_a_root_outside_known_projects_resolves_its_target_by_basename():
     stamped = _stamp('Work', {'_causation_id': 'run-reify'}, project_root='/x/Some-Proj')
 
     assert stamped.metadata[FILED_FROM_PROJECT_KEY] == 'reify'
-    assert stamped.description.startswith(cross_project_line('reify', 'some_proj'))
+    assert stamped.description == cross_project_line('reify', 'some_proj') + '\n\nWork'
     assert 'some_proj' in cross_project_line('reify', 'some_proj')
 
 
