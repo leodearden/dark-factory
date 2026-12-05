@@ -37,18 +37,23 @@ _PYTEST_SESSION_OWN_TIME_BUDGET_SECS = 120.0
 _OUTER_SESSION_PREFIXES = ('DF_VERIFY_', 'PYTEST_', 'COV_CORE_', 'COVERAGE_')
 
 
+def plugin_seed_files() -> dict[str, str]:
+    """The files every plugin-armed fixture repository needs: a copy of
+    df_verify_cache_plugin, a root conftest arming it, and a pytest.ini."""
+    return {
+        'df_verify_cache_plugin.py': Path(df_verify_cache_plugin.__file__).read_text(encoding='utf-8'),
+        'pytest.ini': '[pytest]\n',
+        'conftest.py': _ROOT_CONFTEST,
+    }
+
+
 @dataclass(frozen=True)
 class PluginRepo:
     root: Path
 
     @classmethod
     def create(cls, root: Path, files: Mapping[str, str]) -> PluginRepo:
-        seeded = {
-            'df_verify_cache_plugin.py': Path(df_verify_cache_plugin.__file__).read_text(encoding='utf-8'),
-            'pytest.ini': '[pytest]\n',
-            'conftest.py': _ROOT_CONFTEST,
-            **files,
-        }
+        seeded = {**plugin_seed_files(), **files}
         build_repo(root, RepoSeed(files=tuple(seeded.items()), message='fixture'))
         return cls(root)
 
