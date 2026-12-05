@@ -144,7 +144,6 @@ def _files(count: int) -> list[str]:
 # Row 20 (stamp half): every task filed through submit_task carries the stamp, on both paths.
 
 
-@pytest.mark.host
 @pytest.mark.asyncio
 async def test_a_fileless_normal_submission_is_stamped_undeclared(
     stack: Stack, curator_creates: None,
@@ -164,7 +163,6 @@ async def test_a_fileless_normal_submission_is_stamped_undeclared(
     }
 
 
-@pytest.mark.host
 @pytest.mark.asyncio
 async def test_a_normal_submission_counts_its_declared_files(
     stack: Stack, curator_creates: None,
@@ -187,7 +185,6 @@ async def test_a_planning_mode_submission_is_stamped_on_the_deferred_row(stack: 
     assert (stamp['band'], stamp['files'], stamp['basis']) == ('narrow', 1, 'submit')
 
 
-@pytest.mark.host
 @pytest.mark.asyncio
 async def test_a_submission_without_metadata_is_stamped_undeclared(
     stack: Stack, curator_creates: None,
@@ -197,7 +194,6 @@ async def test_a_submission_without_metadata_is_stamped_undeclared(
     assert (await stack.metadata(task_id))['declared_scope']['band'] == 'undeclared'
 
 
-@pytest.mark.host
 @pytest.mark.asyncio
 async def test_only_tasks_filed_after_the_stamp_carry_it(stack: Stack, curator_creates: None) -> None:
     pre_deploy = await stack.seed('filed before the stamp existed', {'files': _files(2)})
