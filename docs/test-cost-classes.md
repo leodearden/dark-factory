@@ -173,6 +173,23 @@ as `unmeasured`, never as small, and `apply` lists it. Read what each one spawns
 before leaving it unmarked: an environment skip, such as a sandbox with no
 writable `/var/tmp`, hides a cost the gate host will see.
 
+## Measuring what each class costs
+
+`scripts/cost_class_baseline.py` prices every verify module's tests by class
+from the archived verify junit. It writes
+`orchestrator/tests/cost_class_baseline.json` and a dated one-page summary,
+`plans/quality-metrics/cost-class-baseline-<date>.md`. The archive lives only
+in the main checkout's `data/verify-logs`, so point `--root` there from any
+checkout:
+
+```bash
+uv run --project shared python scripts/cost_class_baseline.py --root <main checkout> --tree <checkout> [--date YYYY-MM-DD]
+```
+
+The baseline is a report: nothing enforces it. How it is measured, the shape a
+future ratchet would freeze and the questions that ratchet needs ruled are in
+the JSON's `_README`.
+
 ## Not built yet
 
 - Task-role re-selection of touched large files. The taxonomy runs a `large`
