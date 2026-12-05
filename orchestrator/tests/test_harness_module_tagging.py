@@ -16,10 +16,12 @@ from shared.testing import make_gate_mock
 
 import orchestrator.harness as harness_module
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.prompt_digest import digest_for_role
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
 from orchestrator.module_charter import sanitize_files_for_persist
+from orchestrator.module_tagger_prompt import TAGGER_SYSTEM_PROMPT
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_status import ACTIVE_TASK_STATUSES
 
@@ -269,6 +271,7 @@ async def test_tag_task_modules_adopts_resolve_route(harness, config):
     # applied to the invoke.
     assert data['effort'] == config.effort.module_tagger
     assert data['inputs_digest']
+    assert data['prompt_digest'] == digest_for_role('module_tagger', TAGGER_SYSTEM_PROMPT)
     # Batch tag → no single task_id on the event.
     assert entries[0]['task_id'] is None
 
