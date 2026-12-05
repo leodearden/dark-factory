@@ -656,7 +656,7 @@ class TestClassifyEdge:
     """The Class-A detector: an endpoint the fact does not name.
 
     Mirrors the write-time guard's ``set-membership`` check
-    (``memory_service.py::MemoryService._verify_episode_referents``)
+    (``episode_identity.py::EpisodeIdentityReconciler._verify_episode_referents``)
     deliberately, so the retrospective and live views of one defect cannot
     drift into two different verdicts.
     """

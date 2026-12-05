@@ -3,7 +3,7 @@
 rename_entity_node deterministically corrects a mis-cased/mis-pluralized
 task-entity node name (e.g. 'task 132' -> 'Task 132') minted by graphiti-core's
 LLM entity extraction. It is the shared primitive behind both the write-path
-post-add_episode normalization hook (MemoryService._normalize_task_node_names,
+post-add_episode normalization hook (EpisodeIdentityReconciler._normalize_task_node_names,
 see test_memory_service.py) and the operator-facing rename_entity MCP tool
 (task 2110) that corrects pre-existing bad nodes an episode may never re-touch.
 

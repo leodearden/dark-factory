@@ -1064,7 +1064,7 @@ class TestTheFourthConditionOnTheCleanup:
       that guard BY CONSTRUCTION, since it is exactly a canonical task label.
 
     `_invalidate_stale_superseded_ttl_edges` is sub-pass FOUR of the same
-    `_reconcile_episode_identity` chain and this cleanup is sub-pass EIGHT. So a
+    `EpisodeIdentityReconciler.run` chain and this cleanup is sub-pass EIGHT. So a
     real, project-owned `Task N` node whose facts were TTL-invalidated at pass 4
     reads as "empty" at pass 8 the moment eta moves its one remaining valid edge
     away — and is deleted with its full history, inside one critical section.

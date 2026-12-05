@@ -164,7 +164,7 @@ class TestSweepDegenerateTaskNodesCore:
 class TestSweepDegenerateTaskNodesBestEffort:
     """A transient backend error scanning or deleting one task id/name must not
     abort the sweep for the remaining ids — it is tallied into stats['errors']
-    and the loop continues (mirrors MemoryService._dedup_episode_nodes)."""
+    and the loop continues (mirrors EpisodeIdentityReconciler._dedup_episode_nodes)."""
 
     @pytest.mark.asyncio
     async def test_delete_failure_is_swallowed_and_second_delete_still_attempted(self):
