@@ -1181,6 +1181,7 @@ class _DriftScene:
     remote: MagicMock
     allocator: HostAllocator
     event_store: _RecordingEventStore
+    throwaway_worktree: Path
     quarantined: list[str] = dataclasses.field(default_factory=list)
 
     @classmethod
@@ -1192,7 +1193,8 @@ class _DriftScene:
         registry: Iterable[ModuleConfig] = (),
         **config: Any,
     ) -> _DriftScene:
-        git_ops = _no_pool_git_ops(tmp_path / '_throwaway')
+        throwaway_worktree = tmp_path / '_throwaway'
+        git_ops = _no_pool_git_ops(throwaway_worktree)
         req = MagicMock()
         req.task_id = 'task-6648-drift'
         req.module_configs = []
@@ -1213,7 +1215,7 @@ class _DriftScene:
         remote.is_local = False
         remote.run_merge_verify = remote_verify or AsyncMock(return_value=_PASS)
         allocator = HostAllocator([remote], quarantine=set())
-        return cls(git_ops, req, remote, allocator, _RecordingEventStore())
+        return cls(git_ops, req, remote, allocator, _RecordingEventStore(), throwaway_worktree)
 
     def run(self, verifier: FakeVerifier, **options: Any) -> Coroutine[Any, Any, None]:
         return _run_drift_check(
@@ -1748,18 +1750,22 @@ def _full_breadth_scene(tmp_path: Path, touched: list[ModuleConfig]) -> _DriftSc
         tmp_path, registry=_DRIFT_REGISTRY, merge_verify_breadth='full',
     )
     scene.req.module_configs = list(touched)
-    flake_file = tmp_path / '_throwaway' / 'orchestrator' / _OBSERVED_FLAKE_FILE
+    flake_file = scene.throwaway_worktree / 'orchestrator' / _OBSERVED_FLAKE_FILE
     flake_file.parent.mkdir(parents=True, exist_ok=True)
     flake_file.write_text('def test_x():\n    pass\n')
     return scene
 
 
-async def _run_with_isolated_rerun(scene: _DriftScene, rerun: VerifyResult) -> FakeVerifier:
-    """Run the drift check with a local red naming the observed id, re-run as *rerun*."""
+async def _run_with_isolated_rerun(scene: _DriftScene, rerun: VerifyResult) -> AsyncMock:
+    """Run the drift check with a local red naming the observed id, re-run as *rerun*.
+
+    Returns the isolated re-run engine, so a caller can see which module it ran.
+    """
     verifier = FakeVerifier(VerifyScript(result=_failing_local_result(_OBSERVED_FLAKE_ID)))
-    with patch.object(verify, 'run_verification', new=AsyncMock(return_value=rerun)):
+    rerun_engine = AsyncMock(return_value=rerun)
+    with patch.object(verify, 'run_verification', new=rerun_engine):
         await scene.run(verifier)
-    return verifier
+    return rerun_engine
 
 
 @pytest.mark.asyncio
@@ -1799,7 +1805,9 @@ class TestDriftLegsMapFlakesAgainstTheEffectiveModuleSet:
         self, tmp_path: Path,
     ) -> None:
         scene = _full_breadth_scene(tmp_path, [_ESCALATION_MC])
-        await _run_with_isolated_rerun(scene, _GENUINE_RERUN_RED)
+        rerun_engine = await _run_with_isolated_rerun(scene, _GENUINE_RERUN_RED)
 
+        rerun_modules = [awaited.args[2].prefix for awaited in rerun_engine.await_args_list]
+        assert rerun_modules == ['orchestrator'], 'the isolated re-run must decide the verdict'
         assert scene.parity_events() == 0
         assert scene.quarantined == ['laptop']
