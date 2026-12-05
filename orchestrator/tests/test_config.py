@@ -2916,10 +2916,9 @@ class TestVerifyInfraRetryConfig:
         config = OrchestratorConfig()
         assert config.verify_infra_retry_max_backoff_secs == 60.0
 
-    def test_verify_infra_retry_max_signature_repeat_default(self, monkeypatch, tmp_path):
+    @pytest.mark.usefixtures("code_default_config")
+    def test_verify_infra_retry_max_signature_repeat_default(self):
         """verify_infra_retry_max_signature_repeat defaults to 2."""
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setenv('ORCH_CONFIG_PATH', '')
         config = OrchestratorConfig()
         assert config.verify_infra_retry_max_signature_repeat == 2
 
@@ -2931,12 +2930,9 @@ class TestVerifyInfraRetryConfig:
         with pytest.raises(ValidationError):
             OrchestratorConfig(verify_infra_retry_max_signature_repeat=1)
 
-    def test_verify_infra_retry_max_signature_repeat_from_defaults_yaml(
-        self, monkeypatch, tmp_path,
-    ):
+    @pytest.mark.usefixtures("code_default_config")
+    def test_verify_infra_retry_max_signature_repeat_from_defaults_yaml(self):
         """The defaults.yaml stanza and the Field default agree (expected 2)."""
-        monkeypatch.chdir(tmp_path)
-        monkeypatch.setenv('ORCH_CONFIG_PATH', '')
         config = OrchestratorConfig()
         defaults = load_packaged_defaults()
         assert (
