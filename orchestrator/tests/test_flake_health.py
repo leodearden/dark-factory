@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _flake_ledger_seed import seed_occurrence
+from _flake_ledger_seed import seed_debt, seed_occurrence
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
@@ -146,6 +146,30 @@ def _gate_blind_bucket_after(now: datetime, window_hours: int) -> datetime:
     return datetime.fromtimestamp(start, UTC) + timedelta(hours=1)
 
 
+def _seed_spike(
+    db_path: Path,
+    test_ids: list[str],
+    *,
+    start: datetime,
+    step_minutes: int = 2,
+    call_site: str = FlakeCallSite.merge_gate,
+    psi_on_first: float | None = None,
+) -> None:
+    """One ``passes_in_isolation`` suppression per test, *step_minutes* apart from *start*."""
+    for i, test_id in enumerate(test_ids):
+        seed_occurrence(
+            db_path,
+            test_id=test_id,
+            observed_at=(start + timedelta(minutes=step_minutes * i)).isoformat(),
+            call_site=call_site,
+            psi=psi_on_first if i == 0 else None,
+        )
+
+
+def _tests(count: int, prefix: str = 'spike') -> list[str]:
+    return [f'orchestrator/tests/test_{prefix}.py::test_{i}' for i in range(count)]
+
+
 class _SweepFixture:
     """One sweep instance over one ledger and one queue, ticked as the harness would."""
 
@@ -179,6 +203,8 @@ def fx(tmp_path: Path) -> _SweepFixture:
 
 
 GATE_BLIND = EscalationCategory.FLAKE_LEDGER_GATE_BLIND
+SYSTEMIC = EscalationCategory.FLAKE_LEDGER_SYSTEMIC
+NON_CONVERGENCE = EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE
 
 
 @pytest.mark.asyncio
@@ -295,3 +321,105 @@ class TestTickGating:
 
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert any('merge_gate' in m and GATE_BLIND in m for m in warnings), warnings
+
+
+@pytest.mark.asyncio
+class TestSystemic:
+    async def test_four_distinct_tests_in_an_hour_file_one_record_quoting_psi(self, fx):
+        start = NOW - timedelta(minutes=50)
+        _seed_spike(fx.db_path, _tests(4), start=start, step_minutes=10, psi_on_first=72.5)
+
+        await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue)
+        assert record.category == SYSTEMIC
+        assert record.level == 2
+        assert record.severity == 'critical'
+        assert 'merge_gate' in record.summary
+        assert '4 distinct' in record.summary
+        assert 'threshold 4' in record.detail
+        assert start.isoformat() in record.detail
+        assert '72.5' in record.detail
+        assert record.id.startswith(f'esc-{record.task_id}-')
+
+    async def test_an_unmeasured_psi_neither_trips_nor_blocks_the_alarm(self, fx):
+        _seed_spike(fx.db_path, _tests(4), start=NOW - timedelta(minutes=30))
+
+        await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, SYSTEMIC)
+        assert 'not measured' in record.detail
+
+    async def test_three_distinct_tests_file_nothing(self, fx):
+        _seed_spike(fx.db_path, _tests(3), start=NOW - timedelta(minutes=30))
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue) == []
+
+    async def test_one_test_suppressed_six_times_is_not_systemic(self, fx):
+        _seed_spike(fx.db_path, _tests(1) * 6, start=NOW - timedelta(minutes=30))
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue, SYSTEMIC) == []
+
+    async def test_one_spike_files_once_across_passes_and_a_bucket_boundary(self, fx):
+        # Peak start 11:50 at the first pass; at 12:55 five more tests make the window
+        # starting 12:51 the peak, in the next hour bucket.  Still one episode.
+        _seed_spike(fx.db_path, _tests(4), start=NOW - timedelta(minutes=10))
+        await fx.tick(_cfg())
+        fx.clock.advance(seconds=901)
+        await fx.tick(_cfg())
+        assert len(_pending(fx.queue, SYSTEMIC)) == 1
+
+        _seed_spike(fx.db_path, _tests(5, 'later'), start=NOW + timedelta(minutes=51), step_minutes=1)
+        fx.clock.now = NOW + timedelta(minutes=55)
+        report = await fx.tick(_cfg())
+
+        assert len(_pending(fx.queue, SYSTEMIC)) == 1
+        assert report is not None
+        assert report.filed == ()
+
+    async def test_a_spike_older_than_the_recent_horizon_files_nothing(self, fx):
+        horizon_hours = math.ceil((60 * 60 + 900) / 3600)
+        _seed_spike(
+            fx.db_path, _tests(4), start=NOW - timedelta(hours=horizon_hours, minutes=30),
+        )
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue, SYSTEMIC) == []
+
+    async def test_an_old_large_spike_does_not_mask_a_new_small_one(self, fx):
+        _seed_spike(fx.db_path, _tests(8, 'old'), start=NOW - timedelta(days=3))
+        fresh = NOW - timedelta(minutes=20)
+        _seed_spike(fx.db_path, _tests(4), start=fresh)
+
+        await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, SYSTEMIC)
+        assert fresh.isoformat() in record.detail
+
+    async def test_fresh_debt_on_the_spiking_tests_is_systemic_not_non_convergence(self, fx):
+        spiking = _tests(4)
+        for test_id in spiking:
+            seed_debt(fx.db_path, test_id=test_id,
+                      opened_at=(NOW - timedelta(minutes=10)).isoformat())
+        fx.tasks.tasks['3552'] = {'status': 'pending'}
+        _seed_spike(fx.db_path, spiking, start=NOW - timedelta(minutes=30))
+
+        await fx.tick(_cfg())
+
+        assert len(_pending(fx.queue, SYSTEMIC)) == 1
+        assert _pending(fx.queue, NON_CONVERGENCE) == []
+
+    async def test_call_sites_are_judged_apart(self, fx):
+        _seed_spike(fx.db_path, _tests(4), start=NOW - timedelta(minutes=30),
+                    call_site=FlakeCallSite.offline_lane)
+
+        await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, SYSTEMIC)
+        assert 'offline_lane' in record.summary
+        assert 'merge_gate' not in record.summary
