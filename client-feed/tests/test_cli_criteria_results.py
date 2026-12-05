@@ -210,6 +210,7 @@ def test_end_to_end_the_suites_own_marked_test_reaches_the_feed(
         [
             sys.executable, '-m', 'pytest', 'tests/test_criteria.py', '-m', 'criterion',
             '-p', '_df_defect_plugin', '-p', 'no:cacheprovider', '-q', f'--junitxml={junit}',
+            f'--basetemp={tmp_path / "child-basetemp"}',
         ],
         cwd=CLIENT_FEED,
         env=_pytest_env(),
