@@ -52,6 +52,7 @@ class EscalationCategory(StrEnum):
     FLAKE_LEDGER_SYSTEMIC = 'flake_ledger_systemic'
     FOLLOWUP_PROMOTION_FAILED = 'followup_promotion_failed'
     GATE_REAPER_STALE = 'gate_reaper_stale'
+    HOST_HALF_SUCCESSOR_FAILED = 'host_half_successor_failed'
     ILLEGAL_DEPLOY_TRANSITION = 'illegal_deploy_transition'
     INFRA_ISSUE = 'infra_issue'
     INTEGRATION_SKEW = 'integration_skew'
