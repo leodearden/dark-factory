@@ -24,6 +24,7 @@ from unittest.mock import ANY, AsyncMock
 from unittest.mock import call as mock_call
 
 import pytest
+from _landing_commit_shape import merge_marker_net_diff
 from _landing_verdicts import stub_landing_producer
 from _merge_tool_calls import call_merge_request, call_merge_status
 from _rebased_landing_git import (
@@ -94,7 +95,7 @@ def _stub_git_ops(**overrides) -> types.SimpleNamespace:
         is_ancestor=AsyncMock(return_value=False),
         find_merge_marker=AsyncMock(return_value=None),
         find_task_citation_commit=AsyncMock(return_value=None),
-        net_diff_is_empty=AsyncMock(return_value=False),
+        net_diff_is_empty=merge_marker_net_diff(),
         is_ancestor_checked=AsyncMock(return_value=True),
     )
     for name, fn in overrides.items():
@@ -930,7 +931,7 @@ class TestMergeStatusGitAuthority:
             resolve_branch_sha=AsyncMock(return_value=None),   # branch ref gone
             is_ancestor=AsyncMock(return_value=marker_predates_base),
             find_merge_marker=AsyncMock(return_value=marker),
-            net_diff_is_empty=AsyncMock(return_value=net_diff_empty),
+            net_diff_is_empty=merge_marker_net_diff(net_diff_empty),
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(

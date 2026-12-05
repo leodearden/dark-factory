@@ -25,6 +25,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from _landing_commit_shape import merge_marker_net_diff
 from _landing_verdicts import stub_landing_producer
 from _rebased_landing_git import (
     add_main_merged_branch,
@@ -370,7 +371,7 @@ def _probe_git_ops(**overrides: Any) -> types.SimpleNamespace:
         is_ancestor=AsyncMock(return_value=False),
         find_merge_marker=AsyncMock(return_value=None),
         find_task_citation_commit=AsyncMock(return_value=None),
-        net_diff_is_empty=AsyncMock(return_value=False),
+        net_diff_is_empty=merge_marker_net_diff(),
         is_ancestor_checked=AsyncMock(return_value=True),
     )
     for name, fn in overrides.items():
@@ -401,7 +402,7 @@ def _marker_git_ops(
         resolve_branch_sha=AsyncMock(return_value=None),   # branch ref gone
         is_ancestor=AsyncMock(return_value=predates_base),
         find_merge_marker=AsyncMock(return_value=marker),
-        net_diff_is_empty=AsyncMock(return_value=net_diff_empty),
+        net_diff_is_empty=merge_marker_net_diff(net_diff_empty),
     )
 
 

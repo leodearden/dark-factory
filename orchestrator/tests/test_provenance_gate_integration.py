@@ -555,12 +555,9 @@ class TestAlreadyLandedGateSurvivalSemantics:
     async def test_deletion_deliverable_is_accepted_when_it_holds(
         self, mock_orch_config, git_repo,
     ) -> None:
-        """(d) A deliverable that is a FILE DELETION adds no lines at all, so
-        an added-lines-survive test is trivially true for it.
-
-        Reached through the REAL gate, not just the unit tests: the vacuous
-        arm must decide it by the mechanism that applies — is the file still
-        absent at main — and accept.
+        """(d) A deliverable that is a FILE DELETION adds no lines, yet the
+        marker's own change is non-empty and the marker is in main's history,
+        so the REAL gate stamps the task done on the marker sha.
         """
         task_id = '3717'
         (git_repo / 'obsolete.py').write_text(_lines('obsolete', 20))

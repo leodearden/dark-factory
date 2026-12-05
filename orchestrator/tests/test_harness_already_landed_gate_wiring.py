@@ -613,7 +613,7 @@ class TestAlreadyLandedDispatchGateMarkerPath:
             branch_base_sha=branch_base_sha,
             marker_is_ancestor_of_base=False,
         )
-        h.git_ops.net_diff_is_empty = AsyncMock(return_value=True)
+        stub_landing_commit_check(h.git_ops, merge=True, net_diff_empty=True)
 
         result = await h._already_landed_dispatch_gate('42')
 
@@ -1666,7 +1666,7 @@ class TestAlreadyLandedGateDeliveredChecksGuard:
         h, _meta = _arm_harness(mock_orch_config, arm)
         guard = AsyncMock(return_value=None)
         landing_producer.return_value = _refused_verdict(LandingReason.no_attribution)
-        h.git_ops.net_diff_is_empty = AsyncMock(return_value=True)
+        stub_landing_commit_check(h.git_ops, merge=True, net_diff_empty=True)
 
         with patch(_GATE_TARGET, guard):
             result = await h._already_landed_dispatch_gate('42')
