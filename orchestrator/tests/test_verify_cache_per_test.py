@@ -6,7 +6,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -49,7 +49,7 @@ from _verify_cache_units import (
 from orchestrator.config import VerifyCacheConfig
 from orchestrator.event_store import EventStore
 from orchestrator.verify import VerifyResult, is_no_verdict_summary, run_scoped_verification
-from orchestrator.verify_cache import per_test, policy, recording, toolchain, tree_objects
+from orchestrator.verify_cache import per_test, policy, recording, registry, toolchain, tree_objects
 from orchestrator.verify_cache.decisions import UnitDecision
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.policy import Decision
@@ -792,6 +792,18 @@ class SeamRepo:
         return merge_pool(self.repo, cache_config(self.repo), self.modules, self.registry, self.store)
 
 
+class _CountedRecordingReads(Registry):
+    """A registry naming each module whose test recordings it was asked for."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self.read_modules: list[str] = []
+
+    async def test_recordings(self, module: str, nodeids: Iterable[str] | None = None) -> Mapping[str, registry.TestRecording]:
+        self.read_modules.append(module)
+        return await super().test_recordings(module, nodeids)
+
+
 @pytest.fixture
 def seam(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SeamRepo:
     return SeamRepo(tmp_path, monkeypatch)
@@ -997,6 +1009,39 @@ class TestReplayAtTheVerifySeam:
         assert result.passed, result.summary
         assert seam.ran() == _SEAM_TESTS
         assert _alpha_test(result).tests is None
+
+    @pytest.mark.asyncio
+    async def test_a_module_whose_test_unit_replays_keys_none_of_its_recorded_tests(self, seam):
+        await seam.record(1, 2, 3)
+        await seam.recorded_gate()
+        counted = _CountedRecordingReads(seam.registry.path)
+        seam.access = CacheAccess(registry=counted, orchestrator_code=TEST_CODE)
+        commit_edit(seam.repo, 'beta/src/beta/__init__.py', 'B = 2\n')
+
+        result = await seam.gate()
+
+        assert result.passed, result.summary
+        assert _alpha_test(result).outcome is UnitOutcome.CACHE_HIT
+        assert counted.read_modules == ['beta']
+
+    @pytest.mark.asyncio
+    async def test_the_kill_switch_keys_no_recorded_test(self, seam):
+        await seam.record(1, 2, 3)
+        await seam.recorded_gate()
+        counted = _CountedRecordingReads(seam.registry.path)
+        seam.access = CacheAccess(registry=counted, orchestrator_code=TEST_CODE)
+        commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
+        now = datetime.now(UTC)
+        await counted.write_policy_state(PolicyState(
+            disabled_until=now + timedelta(days=1), reason='two attributable leaks', streak=2,
+            leaks=('leak-1', 'leak-2'), updated_at=now,
+        ))
+
+        result = await seam.gate()
+
+        assert result.passed, result.summary
+        assert seam.ran() == _SEAM_TESTS
+        assert counted.read_modules == []
 
     @pytest.mark.asyncio
     async def test_a_corrupt_recording_turns_off_only_its_module_s_per_test_tier_and_says_why(self, seam):

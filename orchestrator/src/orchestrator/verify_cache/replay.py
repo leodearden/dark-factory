@@ -302,21 +302,23 @@ async def _decide_all(
     tree_key = keys.tree_unit_key(tree, executed_spec_hash(plan_dict, modules), base)
     module_keys = await _module_keys(worktree, tree, plan, executed, base, leg_env)
     now = access.clock()
-    test_keys = await _test_keys(access.registry, worktree, tree, plan, executed, module_keys, base, leg_env, now)
     source = access.registry if access.registry is not None else access.shipped
-    view = await policy.consult(
-        source, [tree_key, *module_keys.values(), *(key for keyed in test_keys for key in keyed.keys.values())],
-    )
+    view = await policy.consult(source, [tree_key, *module_keys.values()])
     never = {mc.prefix for mc in executed if mc is not None and mc.verify_cache == 'never'}
     decide = functools.partial(policy.decide, modes, role, view=view, now=now)
     tree_decision = UnitDecision(tree_key, decide(tree_key, never_cache=bool(never)))
     module_decisions = _module_decisions(modules, module_keys, tree_decision, never, decide)
+    one_by_one = [
+        mc for mc in executed
+        if mc is not None and mc.verify_cache != 'never'
+        and _tests_decided_one_by_one(module_decisions.get(module_leg_name(mc.prefix, Leg.TEST)))
+    ]
+    tests = await _test_decisions(
+        access.registry, worktree, tree, plan, one_by_one, base, leg_env, modes=modes, role=role, now=now,
+    )
     return ReplayPlan(
         role=role, modes=modes, tree=tree_decision, modules=MappingProxyType(module_decisions),
-        tests=MappingProxyType({
-            keyed.module: per_test.decide_module_tests(keyed, modes, role, view, now)
-            for keyed in test_keys if _tests_decided_one_by_one(module_decisions.get(module_leg_name(keyed.module, Leg.TEST)))
-        }),
+        tests=MappingProxyType(tests),
     )
 
 
@@ -372,37 +374,43 @@ def _module_fingerprint(
     return dataclasses.replace(base, verify_env=tuple(leg_env(mc).items()))
 
 
-async def _test_keys(
+async def _test_decisions(
     registry: Registry | None,
     worktree: Path,
     tree: str,
     plan: VerifyPlan | None,
-    executed: Sequence[ModuleConfig | None],
-    module_keys: Mapping[str, UnitKey],
+    one_by_one: Sequence[ModuleConfig],
     base: toolchain.ToolchainFingerprint,
     leg_env: LegEnv,
+    *,
+    modes: VerifyCacheConfig,
+    role: VerifyRole,
     now: datetime,
-) -> tuple[per_test.ModuleTestKeys, ...]:
-    """The recorded tests of each executed module whose test run is keyed, keyed under
-    that module's own leg env. Only a dispatcher holds recordings (A5.3), and a
-    never-cache module has no test decided one by one."""
-    if registry is None or plan is None:
-        return ()
-    keyed = [
+) -> dict[str, PerTestDecisions]:
+    """The recorded tests of each module of *one_by_one*, keyed under that module's own
+    leg env and decided against one batched read of every key, by module prefix.
+    Keying costs grow with a module's recordings, so only a module whose test leg
+    runs with every test at stake pays them. Only a dispatcher holds recordings (A5.3)."""
+    if registry is None or plan is None or not one_by_one:
+        return {}
+    keyed = await asyncio.gather(*(
         per_test.key_module_tests(registry, worktree, tree, mc.prefix, run, _module_fingerprint(base, leg_env, mc), now)
-        for mc in executed
-        if mc is not None and mc.verify_cache != 'never' and module_leg_name(mc.prefix, Leg.TEST) in module_keys
+        for mc in one_by_one
         for run in plan.runs
         if run.module_prefix == mc.prefix and run.cmd is not None and verify_plan.planned_run_leg(run) is Leg.TEST
-    ]
-    return tuple(await asyncio.gather(*keyed))
+    ))
+    view = await policy.consult(registry, [key for module in keyed for key in module.keys.values()])
+    return {module.module: per_test.decide_module_tests(module, modes, role, view, now) for module in keyed}
 
 
 def _tests_decided_one_by_one(module_test: UnitDecision | None) -> bool:
-    """Whether a module whose test unit decided *module_test* runs its test leg with
-    every test of it at stake: a HIT replays the leg, and DISABLED or UNAVAILABLE
-    already run every test."""
-    return module_test is not None and module_test.decision.decision in (Decision.MISS, Decision.WOULD_HIT)
+    """Whether a module whose test unit decided *module_test* runs its keyed test leg
+    with every test of it at stake: a HIT replays the leg, and DISABLED or
+    UNAVAILABLE already run every test."""
+    return (
+        module_test is not None and module_test.key is not None
+        and module_test.decision.decision in (Decision.MISS, Decision.WOULD_HIT)
+    )
 
 
 def _module_decisions(
