@@ -6,7 +6,7 @@ import json
 import sqlite3
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 from orchestrator.delivered_checks import DeliveredCheckResult
 from orchestrator.event_store import EventStore, EventType
@@ -36,13 +36,13 @@ async def differential_confirms(
 
 
 def stub_landing_commit_check(
-    git_ops: MagicMock, *, net_diff_empty: bool | None = False, on_main: bool | None = True,
-) -> MagicMock:
+    git_ops: Any, *, net_diff_empty: bool | None = False, on_main: bool | None = True,
+) -> None:
     """Stub the two GitOps ports the patch-id commit check reads (task 12742).
 
     ``net_diff_empty`` answers the no-op guard on the commit's own change and
     ``on_main`` its containment on main; ``None`` is git failing to answer.
+    *git_ops* is a ``MagicMock`` or a real ``GitOps`` whose ports are replaced.
     """
     git_ops.net_diff_is_empty = AsyncMock(return_value=net_diff_empty)
     git_ops.is_ancestor_checked = AsyncMock(return_value=on_main)
-    return git_ops

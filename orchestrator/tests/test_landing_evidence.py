@@ -3990,10 +3990,9 @@ class TestValidateAttributedLanding:
     SHA = 'b' * 40
 
     def _ops(self, **check: bool | None) -> MagicMock:
-        return stub_landing_commit_check(
-            _git_ops(citation='must-never-be-discovered', is_ancestor_map={}, effect_present=False),
-            **check,
-        )
+        git_ops = _git_ops(citation='must-never-be-discovered', is_ancestor_map={}, effect_present=False)
+        stub_landing_commit_check(git_ops, **check)
+        return git_ops
 
     async def _validate(self, git_ops: Any, *, branch_tip_sha: str | None = None) -> LandingVerdict:
         return await validate_attributed_landing(

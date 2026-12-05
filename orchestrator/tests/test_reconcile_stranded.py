@@ -16,7 +16,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _harness_store_paths import point_harness_stores_at
-from _landing_evidence_helpers import differential_confirms, landing_reject_rows
+from _landing_evidence_helpers import landing_reject_rows, stub_landing_commit_check
 from _orch_helpers import (
     mock_lock_table,
     pydantic_spec,
@@ -28,13 +28,12 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.artifacts import TaskArtifacts
-from orchestrator.config import DeliveredChecksConfig, GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
     DeliveredChecksVerdict,
 )
 from orchestrator.event_store import EventStore
-from orchestrator.git_ops import CommitEffectProbe
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.recovery_emission import RecoverySweepTally
@@ -284,11 +283,11 @@ def harness(tmp_path: Path, mock_orch_config, scheduler_double: MagicMock):
     # to exercise the primitive-degenerate fallback path.
     h.git_ops.warm_lane_ref_is_degenerate = AsyncMock(return_value=False)
 
-    # Default: commit_effect_present_in_main returns True (task 2500 FIX 1)
-    # so existing found_on_main mark-done tests reach the flip unchanged.
-    # Individual tests may override with AsyncMock(return_value=False) to
-    # exercise the post-hoc-revert blind-spot guard.
-    h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=True)
+    # Default: the patch-id commit check reads a healthy landing (a
+    # non-empty change, on main; task 12742) so found_on_main mark-done tests
+    # reach the flip.  Individual tests override net_diff_is_empty /
+    # is_ancestor_checked to exercise its rejects.
+    stub_landing_commit_check(h.git_ops)
 
     return h
 
@@ -371,76 +370,63 @@ class TestReconcileOneStrandedGroundTruthMarkDone:
 
 
 # ---------------------------------------------------------------------------
-# task 2500 FIX 1 — the found_on_main post-hoc-revert blind spot.
-#
-# A cited ON_MAIN commit remains an ancestor of main forever (ancestry is
-# immutable history) even after a LATER commit on main reverts exactly the
-# paths it touched. TaskGroundTruth's resolver only ever sees is_ancestor,
-# so it still classifies MARK_DONE_WITH_PROVENANCE; the sweep-side
-# effect-present refinement (mirroring the existing degenerate-branch
-# refinement) is the only place this blind spot gets caught.
-#
-# task 2678 extends this refinement to the GONE_WITH_MERGE_MARKER sub-case
-# too (routed through validate_landing_evidence in CANDIDATE mode on
-# report.branch_state.sha, applied uniformly to both sub-cases): previously
-# the inline check here was gated on ``on_main``, so the marker sub-case
-# skipped the guard and an empty-net-diff merge marker was stamped done —
-# the task-1175 shape, a re-derivation clobber rather than a revert.
+# task 12742 — the MARK_DONE arm judges the ground-truth sha by the patch-id
+# commit check (validate_attributed_landing), applied uniformly to the ON_MAIN
+# and GONE_WITH_MERGE_MARKER sub-cases: the commit's own change must be
+# non-empty (an empty marker is the task-1175 shape) and the commit must be in
+# main's history.  Line survival at main HEAD is never asked.
 # ---------------------------------------------------------------------------
 
+def _marker_landing(harness: Harness, tid: str, marker_sha: str, status: str) -> None:
+    """A stranded *status* task whose branch ref is gone and whose merge marker is *marker_sha*."""
+    harness.scheduler.get_statuses.return_value = ({tid: status}, None)  # type: ignore[attr-defined]
+    harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
+        return_value={'status': status, 'metadata': {}},
+    )
+    harness.git_ops.resolve_branch_sha = AsyncMock(return_value=None)  # type: ignore[attr-defined]
+    harness.git_ops.find_merge_marker = AsyncMock(return_value=marker_sha)  # type: ignore[attr-defined]
+
+
 @pytest.mark.asyncio
-class TestReconcileOneStrandedEffectPresentGuard:
-    async def test_on_main_effect_absent_reverts_instead_of_marking_done(
+class TestReconcileOneStrandedLandingCommitCheck:
+    async def test_on_main_empty_commit_reverts_instead_of_marking_done(
         self, harness: Harness,
     ):
-        """Git-fallback ON_MAIN evidence (is_ancestor True) whose effect was
-        reverted at current main HEAD must NOT be marked done — it reverts
-        to pending like the degenerate-branch case, so the scheduler
-        re-dispatches it."""
+        """Git-fallback ON_MAIN evidence (is_ancestor True) whose own change
+        is empty must NOT be marked done — it reverts to pending like the
+        degenerate-branch case, so the scheduler re-dispatches it."""
         tid = '9010'
         recovered_sha = 'deadbeef' + 'a' * 32
         harness.scheduler.get_statuses.return_value = ({tid: 'in-progress'}, None)  # type: ignore[attr-defined]
         harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
             return_value={'status': 'in-progress', 'metadata': {}},
         )
-        # Git-fallback ON_MAIN: is_ancestor(branch, main) True, resolve_branch_sha
-        # returns the recovered sha (non-degenerate: no branch_base_sha in metadata).
         harness.git_ops.is_ancestor = AsyncMock(return_value=True)  # type: ignore[attr-defined]
         harness.git_ops.resolve_branch_sha = AsyncMock(return_value=recovered_sha)  # type: ignore[attr-defined]
-        # The cited commit's effect was reverted at current main HEAD.
-        harness.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)  # type: ignore[attr-defined]
+        stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
 
         result = await harness._reconcile_stranded_in_progress()
 
         harness.scheduler.mark_done.assert_not_called()  # type: ignore[attr-defined]
-        harness.git_ops.commit_effect_present_in_main.assert_awaited_once_with(  # type: ignore[attr-defined]
-            recovered_sha, )
+        harness.git_ops.net_diff_is_empty.assert_awaited_once_with(  # type: ignore[attr-defined]
+            f'{recovered_sha}^1', recovered_sha, probe=ANY,
+        )
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
             tid, 'pending',
         )
         assert result == 1
 
-    async def test_marker_effect_present_marks_done_and_effect_check_consulted(
+    async def test_marker_landing_marks_done_whatever_survival_would_say(
         self, harness: Harness,
     ):
-        """Branch-deleted merge-marker evidence (GONE_WITH_MERGE_MARKER)
-        whose effect IS present at current main HEAD still marks done —
-        exactly like before task 2678 — but now commit_effect_present_in_main
-        is actually CONSULTED for this sub-case (previously it was gated on
-        ``on_main`` and never reached the marker sha at all)."""
+        """A branch-deleted merge marker whose own change is non-empty and on
+        main is marked done on the marker sha, even when the survival check
+        would reject it: the check judges the marker itself, which a later
+        main edit cannot unland."""
         tid = '9011'
         marker_sha = 'c3' * 20
-        harness.scheduler.get_statuses.return_value = ({tid: 'in-progress'}, None)  # type: ignore[attr-defined]
-        harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
-            return_value={'status': 'in-progress', 'metadata': {}},
-        )
-        # Git-fallback marker sub-case: is_ancestor(branch, main) False
-        # (fixture default), resolve_branch_sha None (branch ref gone),
-        # find_merge_marker returns the marker sha.
-        harness.git_ops.resolve_branch_sha = AsyncMock(return_value=None)  # type: ignore[attr-defined]
-        harness.git_ops.find_merge_marker = AsyncMock(return_value=marker_sha)  # type: ignore[attr-defined]
-        # commit_effect_present_in_main defaults True (fixture) — a healthy
-        # marker landing.
+        _marker_landing(harness, tid, marker_sha, 'in-progress')
+        harness.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)  # type: ignore[attr-defined]
 
         result = await harness._reconcile_stranded_in_progress()
 
@@ -452,56 +438,43 @@ class TestReconcileOneStrandedEffectPresentGuard:
                 'note': ANY,
             },
         )
-        harness.git_ops.commit_effect_present_in_main.assert_awaited_once_with(  # type: ignore[attr-defined]
-            marker_sha, )
+        harness.git_ops.net_diff_is_empty.assert_awaited_once_with(  # type: ignore[attr-defined]
+            f'{marker_sha}^1', marker_sha, probe=ANY,
+        )
+        harness.git_ops.commit_effect_present_in_main.assert_not_awaited()  # type: ignore[attr-defined]
         assert result == 1
 
-    async def test_marker_effect_absent_in_progress_reverts_instead_of_marking_done(
+    async def test_empty_marker_in_progress_reverts_instead_of_marking_done(
         self, harness: Harness,
     ):
         """The task-1175 shape reproduced inside the sweep: a branch-deleted
-        merge marker on main whose effect was reverted at current main HEAD
-        (commit_effect_present_in_main False) must NOT be marked done. An
+        merge marker whose own change is empty must NOT be marked done.  An
         in-progress task with no live claimant reverts to pending instead —
-        symmetric with the ON_MAIN effect-absent case above."""
+        symmetric with the ON_MAIN case above."""
         tid = '9012'
-        marker_sha = 'c4' * 20
-        harness.scheduler.get_statuses.return_value = ({tid: 'in-progress'}, None)  # type: ignore[attr-defined]
-        harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
-            return_value={'status': 'in-progress', 'metadata': {}},
-        )
-        harness.git_ops.resolve_branch_sha = AsyncMock(return_value=None)  # type: ignore[attr-defined]
-        harness.git_ops.find_merge_marker = AsyncMock(return_value=marker_sha)  # type: ignore[attr-defined]
-        harness.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)  # type: ignore[attr-defined]
+        _marker_landing(harness, tid, 'c4' * 20, 'in-progress')
+        stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
 
         result = await harness._reconcile_stranded_in_progress()
 
         harness.scheduler.mark_done.assert_not_called()  # type: ignore[attr-defined]
-        harness.git_ops.commit_effect_present_in_main.assert_awaited_once_with(  # type: ignore[attr-defined]
-            marker_sha, )
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
             tid, 'pending',
         )
         assert result == 1
 
-    async def test_marker_effect_absent_blocked_leaves_task_untouched(
+    async def test_empty_marker_blocked_leaves_task_untouched(
         self, harness: Harness,
     ):
         """Same task-1175 shape but for a stranded 'blocked' task reaching
         MARK_DONE_WITH_PROVENANCE via the R4 sweep-side upgrade: blocked
         discipline forbids a silent blocked->pending revert (mirrors
         TestReconcileOneStrandedDegenerateBranchParity's blocked-degenerate
-        case), so an effect-absent marker must resolve to no action at all
-        rather than a phantom mark_done."""
+        case), so an empty marker must resolve to no action at all rather
+        than a phantom mark_done."""
         tid = '9013'
-        marker_sha = 'c5' * 20
-        harness.scheduler.get_statuses.return_value = ({tid: 'blocked'}, None)  # type: ignore[attr-defined]
-        harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
-            return_value={'status': 'blocked', 'metadata': {}},
-        )
-        harness.git_ops.resolve_branch_sha = AsyncMock(return_value=None)  # type: ignore[attr-defined]
-        harness.git_ops.find_merge_marker = AsyncMock(return_value=marker_sha)  # type: ignore[attr-defined]
-        harness.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)  # type: ignore[attr-defined]
+        _marker_landing(harness, tid, 'c5' * 20, 'blocked')
+        stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
 
         result = await harness._reconcile_stranded_in_progress()
 
@@ -526,34 +499,34 @@ def _bind_event_store(harness: Harness, tmp_path: Path) -> EventStore:
 _RECOVERED_SHA = 'deadbeef' + 'a' * 32
 
 
-def _on_main_effect_absent(
+def _on_main_landing(
     harness: Harness, tid: str, monkeypatch: pytest.MonkeyPatch,
-    *, metadata: dict | None = None,
+    *, net_diff_empty: bool | None = True,
 ) -> None:
+    """An in-progress ON_MAIN task whose commit's own change is *net_diff_empty*.
+
+    ``commit_effect_present_in_main`` would ACCEPT, so a reject can only come
+    from the patch-id commit check.
+    """
     scheduler = cast(MagicMock, harness.scheduler)
     scheduler.get_statuses.return_value = ({tid: 'in-progress'}, None)
     scheduler.get_task = AsyncMock(
-        return_value={'status': 'in-progress', 'metadata': metadata or {}},
+        return_value={'status': 'in-progress', 'metadata': {}},
     )
     monkeypatch.setattr(harness.git_ops, 'is_ancestor', AsyncMock(return_value=True))
     monkeypatch.setattr(
         harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=_RECOVERED_SHA),
     )
     monkeypatch.setattr(
-        harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=False),
+        harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=True),
     )
-    monkeypatch.setattr(
-        harness.git_ops, 'describe_commit_effect_in_main',
-        AsyncMock(return_value=CommitEffectProbe(
-            present=False, diverged_paths=('src/y.py',), anchor_sha=_RECOVERED_SHA,
-            failure='effect_not_survived', aggregate_survival=0.3, added_lines_total=40,
-        )),
-    )
+    stub_landing_commit_check(harness.git_ops, net_diff_empty=net_diff_empty)
 
 
-def _blocked_marker_effect_absent(
+def _blocked_empty_marker(
     harness: Harness, tid: str, marker_sha: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A blocked task whose branch ref is gone and whose merge marker's own change is empty."""
     scheduler = cast(MagicMock, harness.scheduler)
     scheduler.get_statuses.return_value = ({tid: 'blocked'}, None)
     scheduler.get_task = AsyncMock(
@@ -562,25 +535,19 @@ def _blocked_marker_effect_absent(
     monkeypatch.setattr(harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=None))
     monkeypatch.setattr(harness.git_ops, 'find_merge_marker', AsyncMock(return_value=marker_sha))
     monkeypatch.setattr(
-        harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=False),
+        harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=True),
     )
-    monkeypatch.setattr(
-        harness.git_ops, 'describe_commit_effect_in_main',
-        AsyncMock(return_value=CommitEffectProbe(
-            present=False, diverged_paths=('src/z.py',), anchor_sha=marker_sha,
-            failure='effect_not_survived', aggregate_survival=0.2, added_lines_total=30,
-        )),
-    )
+    stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
 
 
 @pytest.mark.asyncio
 class TestReconcileOneStrandedLandingRejectEmission:
-    async def test_on_main_effect_absent_reject_is_recorded_and_still_reverts(
+    async def test_on_main_no_op_reject_is_recorded_and_still_reverts(
         self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         tid = '9020'
         store = _bind_event_store(harness, tmp_path)
-        _on_main_effect_absent(harness, tid, monkeypatch)
+        _on_main_landing(harness, tid, monkeypatch)
 
         await harness._reconcile_stranded_in_progress()
 
@@ -592,19 +559,37 @@ class TestReconcileOneStrandedLandingRejectEmission:
         data = row['data']
         assert data['site'] == 'reconcile_sweep'
         assert data['task_status'] == 'in-progress'
-        assert data['reason'] == 'effect_absent'
+        assert data['reason'] == 'no_op_landing'
+        assert data['net_diff_is_empty'] is True
         assert data['citation'] == _RECOVERED_SHA
         assert data['effect_check_sha'] == _RECOVERED_SHA
         assert data['branch_tip_sha'] == _RECOVERED_SHA
-        assert data['diverged_paths'] == ['src/y.py']
-        assert data['aggregate_survival'] == 0.3
+
+    async def test_a_git_error_is_recorded_and_neither_marks_nor_reverts(
+        self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Git failing to answer is no claim either way: the revert would
+        reap the worktree and re-dispatch landed work, so the task is left
+        for the next sweep, as an 'errored' delivered-checks block is."""
+        tid = '9027'
+        store = _bind_event_store(harness, tmp_path)
+        _on_main_landing(harness, tid, monkeypatch, net_diff_empty=None)
+
+        await _reconcile_stranded(harness, tid, 'in-progress')
+
+        scheduler = cast(MagicMock, harness.scheduler)
+        scheduler.mark_done.assert_not_called()
+        cast(AsyncMock, scheduler.set_task_status).assert_not_awaited()
+        [row] = landing_reject_rows(store)
+        assert row['data']['reason'] == 'git_error'
+        assert row['data']['git_error_stage'] == 'net_diff_is_empty'
 
     async def test_the_row_exists_before_the_revert_begins(
         self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         tid = '9021'
         store = _bind_event_store(harness, tmp_path)
-        _on_main_effect_absent(harness, tid, monkeypatch)
+        _on_main_landing(harness, tid, monkeypatch)
         scheduler = cast(MagicMock, harness.scheduler)
         rows_at_write: list[int] = []
 
@@ -618,13 +603,13 @@ class TestReconcileOneStrandedLandingRejectEmission:
 
         assert rows_at_write == [1, 1]
 
-    async def test_blocked_marker_effect_absent_reject_is_recorded(
+    async def test_blocked_empty_marker_reject_is_recorded(
         self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         tid = '9022'
         marker_sha = 'c6' * 20
         store = _bind_event_store(harness, tmp_path)
-        _blocked_marker_effect_absent(harness, tid, marker_sha, monkeypatch)
+        _blocked_empty_marker(harness, tid, marker_sha, monkeypatch)
 
         await harness._reconcile_stranded_in_progress()
 
@@ -639,7 +624,7 @@ class TestReconcileOneStrandedLandingRejectEmission:
     ):
         tid = '9023'
         store = _bind_event_store(harness, tmp_path)
-        _blocked_marker_effect_absent(harness, tid, 'c7' * 20, monkeypatch)
+        _blocked_empty_marker(harness, tid, 'c7' * 20, monkeypatch)
 
         await harness._reconcile_stranded_in_progress()
         await harness._reconcile_stranded_in_progress()
@@ -647,74 +632,16 @@ class TestReconcileOneStrandedLandingRejectEmission:
         assert len(landing_reject_rows(store)) == 1
 
 
-    async def test_a_task_declaring_no_checks_is_recorded_as_none_declared(
-        self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ):
-        tid = '9024'
-        store = _bind_event_store(harness, tmp_path)
-        _on_main_effect_absent(harness, tid, monkeypatch, metadata={})
 
-        await harness._reconcile_stranded_in_progress()
-
-        [row] = landing_reject_rows(store)
-        assert row['data']['delivered_checks_state'] == 'none_declared'
-
-    async def test_a_differential_rescue_marks_done_and_discloses_it(
-        self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ):
-        tid = '9025'
-        store = _bind_event_store(harness, tmp_path)
-        _on_main_effect_absent(harness, tid, monkeypatch, metadata={'delivered_checks': [
-            {'name': 'cap-x', 'kind': 'grep', 'pattern': 'P', 'expect': 'present'},
-        ]})
-
-        with patch('orchestrator.delivered_checks.run_delivered_check', differential_confirms), \
-             patch('orchestrator.harness.gate_mark_done_on_delivered_checks',
-                   AsyncMock(return_value=None)):
-            await harness._reconcile_stranded_in_progress()
-
-        set_task_status = cast(AsyncMock, harness.scheduler.set_task_status)
-        set_task_status.assert_awaited_once()
-        call = set_task_status.await_args
-        assert call is not None
-        assert call.args == (tid, 'done')
-        provenance = call.kwargs['done_provenance']
-        assert provenance['kind'] == 'found_on_main'
-        assert provenance['commit'] == _RECOVERED_SHA
-        assert 'cap-x' in provenance['note']
-        assert landing_reject_rows(store) == []
-
-    async def test_a_disarmed_kill_switch_stops_the_rescue_and_reverts(
-        self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ):
-        tid = '9026'
-        store = _bind_event_store(harness, tmp_path)
-        _on_main_effect_absent(harness, tid, monkeypatch, metadata={'delivered_checks': [
-            {'name': 'cap-x', 'kind': 'grep', 'pattern': 'P', 'expect': 'present'},
-        ]})
-        harness.config.delivered_checks = DeliveredChecksConfig(enabled=False)
-        runner = AsyncMock(side_effect=differential_confirms)
-
-        with patch('orchestrator.delivered_checks.run_delivered_check', runner):
-            await _reconcile_stranded(harness, tid, 'in-progress')
-
-        runner.assert_not_awaited()
-        scheduler = cast(MagicMock, harness.scheduler)
-        scheduler.mark_done.assert_not_called()
-        cast(AsyncMock, scheduler.set_task_status).assert_awaited_once_with(tid, 'pending')
-        [row] = landing_reject_rows(store)
-        assert row['data']['delivered_checks_outcome'] == 'disabled'
-
-
-_ArrangeEffectAbsent = Callable[[Harness, str, pytest.MonkeyPatch], None]
+_ArrangeEmptyCommit = Callable[[Harness, str, pytest.MonkeyPatch], None]
 
 
 @pytest.mark.asyncio
-class TestReconcileSweepKeepsTheMergeMarkerPolicy:
+class TestReconcileSweepDecidesByThePatchIdCommitCheck:
     @pytest.mark.parametrize(('arrange', 'status'), [
-        pytest.param(_on_main_effect_absent, 'in-progress', id='on_main'),
+        pytest.param(_on_main_landing, 'in-progress', id='on_main'),
         pytest.param(
-            lambda harness, tid, monkeypatch: _blocked_marker_effect_absent(
+            lambda harness, tid, monkeypatch: _blocked_empty_marker(
                 harness, tid, 'c8' * 20, monkeypatch,
             ),
             'blocked',
@@ -723,14 +650,13 @@ class TestReconcileSweepKeepsTheMergeMarkerPolicy:
     ])
     async def test_the_reject_row_names_the_merge_marker_method(
         self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        arrange: _ArrangeEffectAbsent, status: str,
+        arrange: _ArrangeEmptyCommit, status: str,
     ):
-        """Both sub-cases keep ``validate_landing_evidence`` CANDIDATE (task 4648).
+        """Both sub-cases judge their sha by ``validate_attributed_landing`` (task 12742).
 
-        Task 4648 moved the dispatch gate's live-branch arms to
-        ``branch_work_landed``; this sweep deliberately keeps the legacy
-        effect-present policy, so its verdict's method is ``merge_marker``,
-        never ``patch_id``.  The ruling and its reason are recorded in
+        The ground-truth report attributes the sha, so the verdict's method
+        is ``merge_marker``, never ``patch_id``, and line survival is never
+        asked.  The ruling and its reason are recorded in
         ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7.
         """
         tid = '9030'
@@ -742,6 +668,8 @@ class TestReconcileSweepKeepsTheMergeMarkerPolicy:
         [row] = landing_reject_rows(store)
         assert row['data']['site'] == 'reconcile_sweep'
         assert row['data']['method'] == 'merge_marker'
+        assert row['data']['reason'] == 'no_op_landing'
+        cast(AsyncMock, harness.git_ops.commit_effect_present_in_main).assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
