@@ -640,7 +640,7 @@ class TestCountForeignRelationships:
         node's degree, namely nothing.
 
         Zero is the single value that AUTHORISES the destructive
-        ``delete_entity`` in ``MemoryService._cleanup_emptied_nodes``, so an
+        ``delete_entity`` in ``EpisodeIdentityReconciler._cleanup_emptied_nodes``, so an
         arm that quietly returned it would be the one FAIL-OPEN branch in a
         guard whose whole purpose is to prevent irreversible loss of a real
         entity's temporal history.  Two of these arms used to do exactly that,

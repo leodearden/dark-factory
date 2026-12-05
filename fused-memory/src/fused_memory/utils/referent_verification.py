@@ -9,11 +9,11 @@ endpoint plus one declared referent set into a candidate target, a reason it
 has none, or a reason a determined one is implausible.
 
 THE BEHAVIOUR DELIBERATELY STAYS BEHIND. ``_verify_episode_referents`` remains
-a method on :class:`~fused_memory.services.memory_service.MemoryService`,
+a method on :class:`~fused_memory.services.episode_identity.EpisodeIdentityReconciler`,
 because it is not pure: it walks a live episode's edges, scans each fact, and
-runs inside the per-group ``_identity_lock_for`` critical section. Splitting
+runs inside the per-group ``identity_lock`` critical section. Splitting
 the decisions out from the walk is what makes every rule below directly
-unit-testable without constructing a service, and it is the reason this module
+unit-testable without constructing a reconciler, and it is the reason this module
 imports nothing from ``services/`` — a leaf, with no cycle back.
 
 It sits alongside ``utils/referent_resolution.py``, the same shape one axis
@@ -21,9 +21,9 @@ over: that module decides WHICH referents a write is about, this one decides
 whether an edge LANDED on one of them. Both are policy over the single label
 vocabulary in ``utils/canonical_labels.py`` and neither compiles a regex.
 
-The REPAIR layer (PRD leaf eta — ``REFERENT_REPAIR_OUTCOMES``,
+The REPAIR layer (PRD leaf eta — ``RepairOutcome``,
 ``ReferentRepair``, ``ReferentRepairStats``) is NOT here. It is the WRITING
-consumer of these records and stays with the service that performs the writes;
+consumer of these records and stays with the reconciler that performs the writes;
 it imports :func:`_implausible_target_reason` back from this module rather than
 re-deriving it.
 """
@@ -54,13 +54,13 @@ REFERENT_CHECKS: tuple[str, ...] = ('set-membership', 'per-edge-pairing')
 
 #: THE closed vocabulary of finding AXES — the counter buckets that are not
 #: check names (task 3671, PRD leaf zeta). Registered here for the reason
-#: :data:`REFERENT_CHECKS` and :data:`REFERENT_REPAIR_OUTCOMES` are: leaf iota
+#: :data:`REFERENT_CHECKS` and :class:`~fused_memory.services.episode_identity.RepairOutcome` are: leaf iota
 #: keys a rate off these names, so a bucket must be REGISTERED rather than
 #: spelled as a bare string at the construction site and again at every reader.
 #:
 #: An AXIS answers an independent question ABOUT a finding; a CHECK names which
 #: rule produced it. Axes increment ALONGSIDE whichever check fired, so
-#: :meth:`MemoryService.referent_finding_counts` deliberately does not sum to
+#: :attr:`EpisodeIdentityReconciler.counts` (``findings``) deliberately does not sum to
 #: the finding total. The two:
 #:
 #: * ``'unresolvable'`` — no correct target could be determined, so the finding
@@ -87,7 +87,7 @@ REFERENT_FINDING_AXES: tuple[str, ...] = ('unresolvable', 'corroborated')
 #: Per-EPISODE ceiling on INDIVIDUALLY logged verification findings, after which
 #: the operator log emits one aggregate line instead (task 3671, PRD leaf zeta).
 #:
-#: TEN, taken from the sibling :data:`_REFERENT_REPAIR_STREAK_THRESHOLD` in this
+#: TEN, taken from the sibling :data:`~fused_memory.services.episode_identity.REFERENT_REPAIR_STREAK_THRESHOLD` in this
 #: same subsystem rather than invented: both answer the same operator question
 #: ("how many of these do I need to see before I have the picture?"), and two
 #: unrelated magic numbers in one subsystem is a tuning surface nobody can hold
@@ -109,7 +109,7 @@ REFERENT_FINDING_AXES: tuple[str, ...] = ('unresolvable', 'corroborated')
 #: IT BOUNDS THE WARN-LEVEL HALF ONLY, and the INFO half is uncapped ON PURPOSE.
 #: A corroborated finding is demoted below WARNING *before* this budget is
 #: applied (see the finding loop in
-#: :meth:`MemoryService._verify_episode_referents`), so it never consumes it and
+#: :meth:`EpisodeIdentityReconciler._verify_episode_referents`), so it never consumes it and
 #: is never suppressed by it. What this constant protects is the ALERT channel —
 #: the level an operator is expected to read every line of — from being buried
 #: by the dominant legitimate ``source='metadata'`` shape. INFO is the OPT-IN
@@ -198,7 +198,7 @@ class ReferentFinding:
     #: Kept as its own field anyway, for a reason that is about the DURABLE row
     #: rather than the in-memory record: this payload is written verbatim to
     #: ``write_journal``'s ``referent_findings`` table and read back by a later
-    #: process. :meth:`MemoryService._reconcile_episode_identity`'s own
+    #: process. :meth:`EpisodeIdentityReconciler.run`'s own
     #: docstring already anticipates task 3335's cross-project split, after
     #: which the two need not agree — and a row that had carried only
     #: ``group_id`` would by then be permanently ambiguous about which of the
@@ -215,7 +215,7 @@ class ReferentFinding:
     #: result reported it, PRE-NORMALIZATION. Recorded for the operator log,
     #: with the same caveat :attr:`old_endpoint_name` carries one field down and
     #: for the same reason: this pass is the EIGHTH sub-pass of
-    #: ``_reconcile_episode_identity``, running after
+    #: ``EpisodeIdentityReconciler.run``, running after
     #: ``_normalize_task_node_names`` and ``_dedup_episode_nodes``, both of which
     #: call ``graphiti.merge_entities``. A node that LOST such a merge no longer
     #: exists in the graph, so an operator following this uuid out of a warning
@@ -271,7 +271,7 @@ class ReferentFinding:
     #: the first from being folded in with them.
     #:
     #: WHO ACTS ON IT. zeta produces this flag and does not act on it. eta
-    #: (``fused_memory/services/memory_service.py::MemoryService._repair_edge_findings``)
+    #: (``fused_memory/services/episode_identity.py::EpisodeIdentityReconciler._repair_edge_findings``)
     #: DEFERS a degraded finding, recording it as ``'failed'`` with nothing
     #: written, rather than resolving-or-minting off a lookup that could not
     #: look. Read as "absent", it would book ``minted=True`` for a node nobody
@@ -364,7 +364,7 @@ class ReferentFinding:
 
         ITS CONSUMER is the repair pass's TARGET-PLAUSIBILITY guard
         (:func:`_implausible_target_reason`, applied in
-        :meth:`MemoryService._repair_edge_findings`), which acts ONLY on the
+        :meth:`EpisodeIdentityReconciler._repair_edge_findings`), which acts ONLY on the
         fallback arm: a fact that NAMES the target is materially stronger
         evidence than the whole declared set, so the intersection arm is out of
         scope by ratified decision.
@@ -543,7 +543,7 @@ def _candidate_pool(
     destructive repair surgery. Tested FIRST, ahead of even the corroboration
     guard, because it is the strongest "do not touch this" signal available and
     must hold whatever the fact happens to cite. WHERE the set comes from is ζ's
-    concern, documented at :meth:`MemoryService._verify_episode_referents`; this
+    concern, documented at :meth:`EpisodeIdentityReconciler._verify_episode_referents`; this
     function only needs it to be the PRODUCER's set, already through
     :func:`~fused_memory.utils.referent_resolution.local_referent`.
 
@@ -598,7 +598,7 @@ def _candidate_pool(
             is there evidence for", not "which targets survive".
         ambiguous: The referents the EPISODE CONTENT was ambiguous about — the
             PRODUCER's set, recovered by
-            :meth:`MemoryService._verify_episode_referents`; see there for how.
+            :meth:`EpisodeIdentityReconciler._verify_episode_referents`; see there for how.
             Already through
             :func:`~fused_memory.utils.referent_resolution.local_referent`, so it
             compares equal to *endpoint* on a self-qualified spelling.
@@ -610,7 +610,7 @@ def _candidate_pool(
     says the declared set may SUPPLY a target; it never said the target it
     supplies is plausible. The repair pass now tests the nominated target before
     acting on it — :func:`_implausible_target_reason`, applied by
-    :meth:`MemoryService._repair_edge_findings` on the fallback arm only — and
+    :meth:`EpisodeIdentityReconciler._repair_edge_findings` on the fallback arm only — and
     records a refusal instead of repairing when it fails.
 
     That guard lives THERE, not here, and this function is unchanged by it: no
@@ -735,7 +735,7 @@ def _candidate_targets(
         processes under hash randomization — and a finding must be stable across
         runs and diffable in eta's audit. Through the shared key rather than an
         inline ``lambda`` because the ``cited`` rendering in
-        :meth:`MemoryService._verify_episode_referents` sorts for this exact
+        :meth:`EpisodeIdentityReconciler._verify_episode_referents` sorts for this exact
         reason and must not drift from it.
     """
     # `other_endpoint` may be None; None is simply not a member of a
@@ -931,7 +931,7 @@ class ReferentStats:
     The in-process half of INV-2's structured record: leaf eta reads
     :attr:`findings` off the return value, inside the same identity-lock
     critical section, and acts on it. (The process-lifetime half leaf iota
-    reads is ``MemoryService.referent_finding_counts``.)
+    reads is ``EpisodeIdentityReconciler.counts.findings``.)
 
     The three summary counts are ``@property`` comprehensions over
     :attr:`findings` rather than fields precisely so they CANNOT drift from the

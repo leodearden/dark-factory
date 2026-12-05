@@ -6,7 +6,7 @@ primitives and adds no new Cypher:
   * ``identity_lock`` — the per-group_id write-time-identity lock, held with
     the BOUNDED wait ``identity_lock.acquire_timeout_seconds`` (guard 1). Its
     one unbounded holder is ``MemoryService._execute_graphiti_write``, which
-    holds it across a full LLM extraction plus ``_reconcile_episode_identity``;
+    holds it across a full LLM extraction plus ``EpisodeIdentityReconciler.run``;
     on expiry the mint raises ``IdentityLockBusy`` instead of blocking an MCP
     request for tens of seconds.
   * ``get_nodes_by_exact_name`` — the exact-name PRE-READ under that lock

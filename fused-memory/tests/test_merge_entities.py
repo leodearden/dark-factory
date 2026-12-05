@@ -735,7 +735,7 @@ class TestDuplicateEdgeUuids:
 
     def test_fact_normalized_for_case_and_whitespace(self):
         """Facts differing only by case/whitespace are treated as duplicates
-        (mirrors MemoryService._normalize_fact / graphiti-core's
+        (mirrors EpisodeIdentityReconciler._normalize_fact / graphiti-core's
         _normalize_string_exact). Fails until fact normalization is applied
         to the grouping key."""
         rows = [

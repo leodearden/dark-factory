@@ -12,7 +12,7 @@ hashable ``Referent`` carrying the digits verbatim — and
 ``canonicalize_task_node_name`` returns that identity's canonical NAME. The
 name view is expressed in terms of the identity view, so the two can never
 disagree about what is a task node. The post-write normalization hook
-(MemoryService._normalize_task_node_names) needs both halves: the identity to
+(EpisodeIdentityReconciler._normalize_task_node_names) needs both halves: the identity to
 key a family on and to probe the backend with, the name to rename onto.
 
 ``group_task_node_families`` lifts the identity view to a BATCH of nodes,
@@ -134,7 +134,7 @@ def group_task_node_families(nodes: Iterable[_NodeT]) -> dict[Referent, list[_No
     is a named function. Two consumers need exactly this operation and must
     agree on it:
 
-    - ``MemoryService._normalize_task_node_names`` narrows a backend substring
+    - ``EpisodeIdentityReconciler._normalize_task_node_names`` narrows a backend substring
       probe down to one family with it. The probe is a deliberately dumb
       ``CONTAINS`` match, so it also returns 'Task 6051', 'Task 1605' and
       'reify:605'; this function is where that recall is turned back into

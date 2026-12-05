@@ -260,7 +260,7 @@ def local_referent(referent: Referent, *, group_id: str) -> Referent:
 
     PUBLIC, unlike its :func:`_local_project` collaborator, because the rule has
     a FOURTH consumer outside this module: the verification sub-pass
-    (``memory_service._verify_episode_referents``, PRD leaf ζ) parses edge
+    (``episode_identity.EpisodeIdentityReconciler._verify_episode_referents``, PRD leaf ζ) parses edge
     ENDPOINT NODE NAMES with :func:`~fused_memory.utils.canonical_labels.parse_node_name`
     and compares the result against referents that came through this module. A
     bare parse keeps the qualifier, so in group ``'dark_factory'`` an endpoint

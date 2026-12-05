@@ -286,9 +286,9 @@ CREATE TABLE IF NOT EXISTS idempotent_ops (
 );
 
 -- referent_findings: the durable half of leaf zeta's diagnosis (task 4984).
--- `_verify_episode_referents` returns its findings in-process and they are then
--- gone, so an episode whose edges were fully diagnosed with no path to repair
--- left nothing a later pass could act on.
+-- `EpisodeIdentityReconciler._verify_episode_referents` returns its findings
+-- in-process and they are then gone, so an episode whose edges were fully
+-- diagnosed with no path to repair left nothing a later pass could act on.
 --
 -- A DIAGNOSIS LOG, NOT A WORK QUEUE. There is deliberately no status/claimed
 -- column: a row records what was TRUE of the graph at one moment, not an

@@ -1498,6 +1498,25 @@ leaves a pointer `plans/review-all-s26-memory-service-write-path-and-graph-clien
 - Pass order (ε/ζ): referent verification runs after node dedup and name normalisation because it indexes
   the nodes those passes produce; repair runs after verification because it consumes its findings;
   dependency-direction check runs last because it reads repaired edges (task 3671 "leaf zeta", task 5262).
+- Pass order, first six (ε): the passes run in one reconcile under the identity lock because, run
+  unlocked, they raced a concurrent same-group write (task 2202). The sibling restore skips dependency
+  facts, which the dependency restore owns, so the two never write one edge twice (task 2111). Node dedup
+  precedes task-name normalisation because normalisation's merge-then-rename assumes exact-name
+  duplicates are already collapsed (task 2110). The stale TTL pass is the under-invalidation counterpart of
+  the sibling restore and sits beside it (tasks 2319, 2351).
+- Task-name normalisation's probe (ε): a `CONTAINS` prefilter on the task number, with precision from
+  `task_naming`'s acceptance rule in Python, so no second copy of the task-label vocabulary lives in a
+  Cypher string (task 5264).
+- What repair does not automate (ε): a stale sentence carried by a VALID edge. `refresh_entity_summary`
+  regenerates a summary from the edges that remain, so it cannot remove it; `set_entity_summary` stays the
+  manual escape hatch (task 2057).
+- Repair-storm streak (ε): `REFERENT_REPAIR_STREAK_THRESHOLD` is ten consecutive episodes that moved an
+  endpoint, against a measured ~0.22% of live task-mentioning edges carrying a conflated endpoint at random:
+  lower pages on an ordinary burst of writes about one task family, higher buys nothing because a producer
+  regression does not self-heal (task 3672, `plans/memory-referent-fidelity-prd.md` open question 1). Only a
+  pass that checked an endpoint and moved none resets the streak, the asymmetry of
+  `orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine._record_runner_recovered`:
+  most episodes check nothing, and resetting on them would make ten unreachable.
 - Verification resolved decisions 7 and 8 (ζ): two nodes minted microseconds apart for the same label are
   a mint race, not two referents — the later one is the duplicate; a degraded target lookup defers the
   repair rather than minting off it (task 5191).

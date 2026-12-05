@@ -23,12 +23,12 @@ task 6164's ruling.
 
 Detection, and its exact relationship to the LIVE write-time guard
 ------------------------------------------------------------------
-``fused_memory/services/memory_service.py::MemoryService._verify_episode_referents``
+``fused_memory/services/episode_identity.py::EpisodeIdentityReconciler._verify_episode_referents``
 already performs this check post-write, as a ``set-membership`` test: an
 endpoint whose name is a task label must be among the referents its fact
 names. It computes the correction and records it, but writes nothing itself;
-leaf ETA -- ``MemoryService._repair_episode_referents`` ->
-``MemoryService._repair_edge_findings`` ->
+leaf ETA -- ``EpisodeIdentityReconciler._repair_episode_referents`` ->
+``EpisodeIdentityReconciler._repair_edge_findings`` ->
 ``fused_memory/backends/graphiti_client.py::GraphitiBackend.ensure_entity_node``
 -> ``reassign_edge`` -> ``refresh_entity_summary`` -- is the WRITER that acts
 on those findings, and it IS wired: it runs as a sub-pass of the
@@ -455,7 +455,7 @@ def classify_edge(
     """Every endpoint of one edge that the *fact* fails to name.
 
     THE RULE, mirroring the write-time guard's ``set-membership`` check in
-    ``memory_service.py::MemoryService._verify_episode_referents``
+    ``episode_identity.py::EpisodeIdentityReconciler._verify_episode_referents``
     deliberately, so the retrospective and live views of one defect cannot
     drift into two different verdicts: for
     EACH endpoint whose name parses as a task label, if the fact names at

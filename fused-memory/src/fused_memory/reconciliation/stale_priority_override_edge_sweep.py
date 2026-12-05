@@ -89,7 +89,7 @@ logger = logging.getLogger(__name__)
 # words, so LLM-generated free text with double spaces/newlines still
 # matches). A fact without this phrase is not a priority-override edge this
 # sweep concerns itself with at all. Source of truth for the phrase grammar:
-# services/memory_service.py::_PRIORITY_OVERRIDE_TTL_FACT_RE (the write-time
+# services/episode_identity.py::_PRIORITY_OVERRIDE_TTL_FACT_RE (the write-time
 # guard anchors on the identical "priority[-\s]+override" phrase).
 _PRIORITY_OVERRIDE_GATE_RE: re.Pattern[str] = re.compile(
     r'\bpriority[-\s]+override\b',
@@ -138,7 +138,7 @@ def extract_priority_override_task_id(fact: str) -> int | None:
 # Requires BOTH a "priority[-\s]+override" phrase AND a "TTL" token, in either
 # order (re.I | re.S so the two tokens may be separated by newlines and the
 # phrase's own separator tolerates double spaces / newlines). Parallel matcher
-# to — source of truth — services/memory_service.py::_PRIORITY_OVERRIDE_TTL_FACT_RE
+# to — source of truth — services/episode_identity.py::_PRIORITY_OVERRIDE_TTL_FACT_RE
 # (the write-time under-invalidation guard). Kept as a module-local mirror
 # rather than cross-importing the private service helper into reconciliation,
 # so the TTL-fact grammar stays consistent with the write-time guard without a

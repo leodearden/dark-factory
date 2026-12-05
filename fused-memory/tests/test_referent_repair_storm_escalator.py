@@ -1,7 +1,7 @@
 """The INV-4 repair-storm alarm (task 3672, PRD leaf eta).
 
 The FIRE half of the storm escape whose counter half is reported by the
-`MemoryService.referent_repair_counts()['streaks']` gauge.  When a project's repair pass has
+`EpisodeIdentityReconciler.counts.repair_streaks` gauge.  When a project's repair pass has
 moved at least one edge endpoint in ten CONSECUTIVE episodes, the scanner or
 the resolver has regressed — the measured base rate is ~0.22% of live
 task-mentioning edges, so a sustained streak is anomalous by construction —
@@ -217,7 +217,8 @@ class TestTheFiledEscalation:
 
         assert 'canonical_labels' in action, 'the scanner'
         assert 'referent_resolution' in action, 'the resolver'
-        assert 'referent_repair_counts' in action, 'the read side'
+        assert 'EpisodeIdentityReconciler.counts' in action, 'the read side'
+        assert 'repair_streaks' in action, 'the live gauge, not the totals'
 
 
 class TestDedupeFold:

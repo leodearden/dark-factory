@@ -1,23 +1,19 @@
-"""The write-time referent REPAIR path (task 3672, PRD leaf eta of
-plans/memory-referent-fidelity-prd.md).
+"""The referent repair pass of services/episode_identity.py::EpisodeIdentityReconciler.
 
-Leaf zeta (task 3671) detects and records: it walks a committed episode's edges
-and produces structured `ReferentFinding`s naming every edge END that landed on
-a node the write was not about.  It performs no writes at all.  This leaf is the
-only WRITER: it consumes zeta's `ReferentStats` inside the same identity-lock
-critical section and repairs each resolvable finding with
+Every test drives ``run()`` over an episode whose verification records known
+findings (tests/_episode_identity_fixtures.py), so the repair acts on nothing
+but what verification found. Per resolvable finding the repair is
 
     ensure_entity_node  ->  reassign_edge  ->  refresh_entity_summary
 
-plus two harvested edge cases (a degenerate both-ends-on-one-node edge is
-skipped WHOLE; a node this pass emptied and that parses as a canonical task
-label is deleted), and the INV-4 consecutive-repair-streak escalation.
+plus two edge cases (a degenerate both-ends-on-one-node edge is skipped WHOLE;
+a node the repair emptied that parses as a canonical task label is deleted),
+and the INV-4 consecutive-repair-streak escalation.
 
-NEVER GUESS is the structural default, inherited from zeta: a finding whose
-correct target could not be determined is RECORDED and LEFT ALONE.  `'failed'`
-is a THIRD disposition, distinct from both — "we tried and the backend did not
-cooperate" is an infrastructure signal, not a refusal to guess, and conflating
-them would let a FalkorDB outage read as a scanner regression.
+NEVER GUESS is the structural default: a finding whose correct target could
+not be determined is RECORDED and LEFT ALONE. ``'failed'`` is a third
+disposition, distinct from both: "we tried and the backend did not cooperate"
+is an infrastructure signal, not a refusal to guess.
 """
 
 from __future__ import annotations
@@ -30,45 +26,48 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _fm_helpers import MockNode, install_identity_mocks
-from _queued_write_fixtures import queued
-from test_referent_verification import (
-    _WRITE_PRIMITIVES,
-    _edge,
-    _episode,
+from _episode_identity_fixtures import (
+    EpisodeShape,
     assert_never_repaired,
+    both_ends_misattached,
+    build_reconciler,
+    correctly_attached_edge,
+    edge,
+    episode_result,
+    junk_fallback_edge,
+    misattached_pairing_edge,
+    misattached_task_edge,
+    one_episode,
+    quiet_graphiti,
+    run_locked,
+    task_node,
+    unary_fact_on_the_other_end,
 )
+from _fm_helpers import MockNode
+from _queued_write_fixtures import queued
 
 from fused_memory.backends.graphiti_client import (
     ActiveEdgesError,
     AmbiguousEntityError,
     EdgeNotFoundError,
 )
-from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.services.memory_service import (
-    REFERENT_REPAIR_OUTCOMES,
+from fused_memory.services.episode_identity import (
+    REFERENT_REPAIR_STREAK_THRESHOLD,
     ReconcileStats,
     ReferentRepair,
     ReferentRepairStats,
+    RepairOutcome,
 )
-from fused_memory.utils import canonical_labels
 from fused_memory.utils.canonical_labels import Referent
-from fused_memory.utils.referent_verification import (
-    ReferentFinding,
-    ReferentStats,
-    _implausible_target_reason,
-)
+from fused_memory.utils.referent_verification import _implausible_target_reason
 
 #: The module logger the success-line assertions below scope their
 #: `caplog.at_level` to, so an unrelated logger's INFO cannot leak in.
-_MEMORY_SERVICE_LOGGER = 'fused_memory.services.memory_service'
+_EPISODE_IDENTITY_LOGGER = 'fused_memory.services.episode_identity'
 
 
-def _repair(**overrides) -> ReferentRepair:
+def _record(**overrides) -> ReferentRepair:
     """A minimally-valid repair record; overrides tune whichever field a test pins."""
-    # Annotated because the literal below is all-str: without it the inferred
-    # `dict[str, str]` rejects the `**fields` unpack for `ReferentRepair`'s
-    # bool and tuple fields, which only ever arrive via *overrides*.
     fields: dict[str, Any] = {
         'edge_uuid': 'e1',
         'which_end': 'source',
@@ -85,12 +84,12 @@ class TestReferentRepairRecordVocabulary:
 
     def test_outcome_vocabulary_is_closed_and_exactly_the_four_dispositions(self):
         """The single normative site for "what happened to this finding"."""
-        assert REFERENT_REPAIR_OUTCOMES == (
+        assert tuple(RepairOutcome) == (
             'repaired', 'unrepairable', 'degenerate', 'failed',
         )
 
     def test_required_fields_construct_and_defaults_are_inert(self):
-        record = _repair()
+        record = _record()
 
         assert record.edge_uuid == 'e1'
         assert record.which_end == 'source'
@@ -116,7 +115,7 @@ class TestReferentRepairRecordVocabulary:
     def test_is_frozen(self):
         """A repair record is evidence for DESTRUCTIVE edge surgery — a
         consumer must not be able to rewrite which edge end it names."""
-        record = _repair()
+        record = _record()
         with pytest.raises(dataclasses.FrozenInstanceError):
             record.outcome = 'unrepairable'  # type: ignore[misc]
 
@@ -124,25 +123,25 @@ class TestReferentRepairRecordVocabulary:
         """`frozen=True` blocks attribute REBINDING only — a list field would
         leave `record.summaries_refreshed.append(...)` open, letting a consumer
         quietly widen the evidence of what this pass actually refreshed."""
-        record = _repair(summaries_refreshed=('n-3129', 'n-3127'))
+        record = _record(summaries_refreshed=('n-3129', 'n-3127'))
         assert isinstance(record.summaries_refreshed, tuple)
 
-    @pytest.mark.parametrize('outcome', list(REFERENT_REPAIR_OUTCOMES))
+    @pytest.mark.parametrize('outcome', list(RepairOutcome))
     def test_every_registered_outcome_constructs(self, outcome):
-        assert _repair(outcome=outcome).outcome == outcome
+        assert _record(outcome=outcome).outcome == outcome
 
     def test_an_unregistered_outcome_raises_naming_the_vocabulary(self):
         """Exactly as `ReferentFinding.__post_init__` does for `check`: a
         disposition no consumer can key off must not be recordable."""
         with pytest.raises(ValueError) as exc:
-            _repair(outcome='partially-repaired')
+            _record(outcome='partially-repaired')
         message = str(exc.value)
         assert 'partially-repaired' in message
-        for registered in REFERENT_REPAIR_OUTCOMES:
+        for registered in RepairOutcome:
             assert registered in message
 
     def test_to_dict_is_json_safe_and_keyed_by_field_names(self):
-        record = _repair(
+        record = _record(
             new_endpoint_uuid='n-3127',
             intended_referent='Task 3127',
             minted=True,
@@ -167,6 +166,7 @@ class TestReferentRepairRecordVocabulary:
             'deleted_emptied_node': 'n-3129',
             'reason': '',
         }
+        assert type(payload['outcome']) is str
         # The tuple renders as a LIST — the escalation detail carries this
         # verbatim through `json.dumps`, and a tuple is not JSON.
         assert isinstance(payload['summaries_refreshed'], list)
@@ -193,8 +193,8 @@ class TestReferentRepairStats:
         acting no-op — the edge was ALREADY correct, which is the opposite of a
         repair, and must never feed the storm streak."""
         stats = ReferentRepairStats(repairs=[
-            _repair(edge_uuid='e1', moved=True),
-            _repair(edge_uuid='e2', moved=False),
+            _record(edge_uuid='e1', moved=True),
+            _record(edge_uuid='e2', moved=False),
         ])
         assert stats.repaired == 1
 
@@ -203,9 +203,9 @@ class TestReferentRepairStats:
         recorded and left alone — so the operator reads one number for
         "we refused to act"."""
         stats = ReferentRepairStats(repairs=[
-            _repair(edge_uuid='e1', outcome='unrepairable'),
-            _repair(edge_uuid='e2', outcome='degenerate'),
-            _repair(edge_uuid='e2', outcome='degenerate'),
+            _record(edge_uuid='e1', outcome='unrepairable'),
+            _record(edge_uuid='e2', outcome='degenerate'),
+            _record(edge_uuid='e2', outcome='degenerate'),
         ])
         assert stats.flagged_unrepairable == 3
 
@@ -213,10 +213,10 @@ class TestReferentRepairStats:
         """A degenerate edge produces one record per END; the operator's
         question is "how many edges did we skip whole"."""
         stats = ReferentRepairStats(repairs=[
-            _repair(edge_uuid='e1', which_end='source', outcome='degenerate'),
-            _repair(edge_uuid='e1', which_end='target', outcome='degenerate'),
-            _repair(edge_uuid='e2', which_end='source', outcome='degenerate'),
-            _repair(edge_uuid='e2', which_end='target', outcome='degenerate'),
+            _record(edge_uuid='e1', which_end='source', outcome='degenerate'),
+            _record(edge_uuid='e1', which_end='target', outcome='degenerate'),
+            _record(edge_uuid='e2', which_end='source', outcome='degenerate'),
+            _record(edge_uuid='e2', which_end='target', outcome='degenerate'),
         ])
         assert stats.degenerate_edges == 2
         assert stats.flagged_unrepairable == 4
@@ -225,8 +225,8 @@ class TestReferentRepairStats:
         """"We tried and the backend did not cooperate" is an infrastructure
         signal — never folded into the NEVER-GUESS bucket."""
         stats = ReferentRepairStats(repairs=[
-            _repair(edge_uuid='e1', outcome='failed', reason='falkor down'),
-            _repair(edge_uuid='e2', outcome='unrepairable'),
+            _record(edge_uuid='e1', outcome='failed', reason='falkor down'),
+            _record(edge_uuid='e2', outcome='unrepairable'),
         ])
         assert stats.failed == 1
         assert stats.flagged_unrepairable == 1
@@ -234,9 +234,9 @@ class TestReferentRepairStats:
 
     def test_nodes_minted_and_nodes_deleted_are_derived_from_the_records(self):
         stats = ReferentRepairStats(repairs=[
-            _repair(edge_uuid='e1', minted=True, moved=True,
+            _record(edge_uuid='e1', minted=True, moved=True,
                     deleted_emptied_node='n-3129'),
-            _repair(edge_uuid='e2', minted=False, moved=True),
+            _record(edge_uuid='e2', minted=False, moved=True),
         ])
         assert stats.nodes_minted == 1
         assert stats.nodes_deleted == 1
@@ -245,8 +245,8 @@ class TestReferentRepairStats:
         """Two repairs moving endpoints off the same node produce one
         deletion, stamped onto both records."""
         stats = ReferentRepairStats(repairs=[
-            _repair(edge_uuid='e1', moved=True, deleted_emptied_node='n-3129'),
-            _repair(edge_uuid='e2', moved=True, deleted_emptied_node='n-3129'),
+            _record(edge_uuid='e1', moved=True, deleted_emptied_node='n-3129'),
+            _record(edge_uuid='e2', moved=True, deleted_emptied_node='n-3129'),
         ])
         assert stats.nodes_deleted == 1
 
@@ -265,7 +265,7 @@ class TestReconcileStatsCarriesTheRepairRecord:
         repairs show up on another's audit record."""
         first = ReconcileStats()
         second = ReconcileStats()
-        first.repair_stats.repairs.append(_repair())
+        first.repair_stats.repairs.append(_record())
         assert second.repair_stats.repairs == []
 
 
@@ -274,108 +274,70 @@ class TestReconcileStatsCarriesTheRepairRecord:
 # ---------------------------------------------------------------------------
 
 
-@pytest.fixture
-def service(mock_config, build_memory_service):
-    """MemoryService with fully-mocked backends.
-
-    `install_identity_mocks` is REQUIRED, not decorative: the end-to-end wiring
-    test drives `_execute_graphiti_write`, which wraps its critical section in
-    `async with self.graphiti._identity_lock_for(...)`, which a bare MagicMock
-    cannot satisfy — and alpha's `ensure_entity_node` LOCK CONTRACT is the
-    thing that section exists to honour.
-    """
-    return _lean_service(mock_config, build_memory_service)
+async def _every_task_node_exists(name: str, *, group_id: str) -> list[dict[str, str]]:
+    """``get_nodes_by_exact_name``: one row 'n-N' for any 'Task N', so a target resolves rather than mints."""
+    if name.startswith('Task '):
+        return [{'uuid': 'n-' + name.removeprefix('Task ')}]
+    return []
 
 
 @pytest.fixture
-def make_service(mock_config, build_memory_service):
-    """Factory: the ``service`` fixture's service, built with *collaborators*."""
+def graphiti():
+    """A cooperative backend: every target exists, and every repair primitive succeeds."""
+    double = quiet_graphiti()
+    double.get_nodes_by_exact_name = AsyncMock(side_effect=_every_task_node_exists)
+    double.ensure_entity_node = AsyncMock(return_value='n-3127')
+    double.reassign_edge = AsyncMock(return_value=_reassigned())
+    double.refresh_entity_summary = AsyncMock(return_value={})
+    double.delete_entity = AsyncMock(return_value={})
+    return double
+
+
+@pytest.fixture
+def reconciler(graphiti):
+    return build_reconciler(graphiti)
+
+
+@pytest.fixture
+def make_reconciler(graphiti):
+    """Factory: a reconciler over the ``graphiti`` fixture, built with *collaborators*."""
     def _build(**collaborators):
-        return _lean_service(mock_config, build_memory_service, **collaborators)
+        return build_reconciler(graphiti, **collaborators)
     return _build
 
 
-def _lean_service(config, build_memory_service, **collaborators):
-    svc = build_memory_service(config, graphiti=MagicMock(), **collaborators)
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti._require_client = MagicMock()
-    svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-    for name in _WRITE_PRIMITIVES:
-        setattr(svc.graphiti, name, AsyncMock(return_value=None))
-    svc.graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
-    svc.graphiti.reassign_edge = AsyncMock(return_value=_reassigned())
-    svc.graphiti.refresh_entity_summary = AsyncMock(return_value={})
-    svc.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-    # `0` keeps the established positive path deleting exactly as it did before
-    # the fourth condition existed. It must be an explicit AsyncMock: without
-    # it the attribute autospecs to a truthy MagicMock that cannot be awaited,
-    # and every deletion test in this file breaks on the await rather than on
-    # anything it means to assert.
-    svc.graphiti.count_foreign_relationships = AsyncMock(return_value=0)
-    svc.graphiti.delete_entity = AsyncMock(return_value={})
-    install_identity_mocks(svc.graphiti)
-    return svc
-
-
-def _finding(**overrides) -> ReferentFinding:
-    """A RESOLVABLE finding — eta's common case. Overrides tune what a test pins."""
-    fields = {
-        'edge_uuid': 'e1',
-        'which_end': 'source',
-        'check': 'set-membership',
-        'old_endpoint_uuid': 'n-3129',
-        'old_endpoint_name': 'Task 3129',
-        'endpoint_referent': Referent(number='3129'),
-        'referent_set': ('Task 3127',),
-        'intended_referent': Referent(number='3127'),
-        'new_endpoint_uuid': 'n-3127',
-        'resolvable': True,
-        # DELIBERATELY not the `group_id='dark_factory'` these tests pass to
-        # `_repair_episode_referents`: eta is told its scope by its caller, so
-        # anything that reads the scope off a FINDING instead reads 'reify'
-        # here and is visible rather than silently agreeing.
-        'group_id': 'reify',
-        'project_id': 'reify',
-    }
-    fields.update(overrides)
-    return ReferentFinding(**fields)
-
-
-def _junk_fallback_finding(**overrides) -> ReferentFinding:
-    """ROUTE 1: the whole-set fallback with a junk target — the live defect.
-
-    A paraphrased fact citing no task number at all, a derived referent set
-    holding only 'redis:6379', and an edge on a 'Task 1251' node.
-    """
-    fields = {
-        'old_endpoint_uuid': 'n-1251',
-        'old_endpoint_name': 'Task 1251',
-        'endpoint_referent': Referent(number='1251'),
-        'cited': (),
-        'referent_set': ('redis:6379',),
-        'intended_referent': Referent(number='6379', project_id='redis'),
-        'new_endpoint_uuid': None,
-        'resolvable': True,
-    }
-    fields.update(overrides)
-    return _finding(**fields)
-
-
-def _stats(*findings, endpoints_checked: int | None = None) -> ReferentStats:
-    """zeta's return value, carrying *findings*.
-
-    `endpoints_checked` defaults to the finding count so the INV-4 "did we
-    actually look" question has a truthful answer without every test spelling
-    it; a test pinning the checked-nothing arm passes 0 explicitly.
-    """
-    stats = ReferentStats(
-        edges_scanned=len({f.edge_uuid for f in findings}),
-        endpoints_checked=(
-            len(findings) if endpoints_checked is None else endpoints_checked
-        ),
+async def _reconcile(
+    reconciler, graphiti, *shapes: EpisodeShape,
+    group_id: str = 'dark_factory', episode_uuid: str | None = None,
+    referent_source: str = 'derived',
+) -> ReconcileStats:
+    """run() over one episode carrying *shapes*."""
+    result, referents = one_episode(*shapes, episode_uuid=episode_uuid)
+    return await run_locked(
+        reconciler, graphiti, result, group_id=group_id, referents=referents,
+        referent_source=referent_source,
     )
-    stats.findings.extend(findings)
-    return stats
+
+
+async def _repairs_of(
+    reconciler, graphiti, *shapes: EpisodeShape,
+    group_id: str = 'dark_factory', episode_uuid: str | None = None,
+) -> ReferentRepairStats:
+    """What run()'s repair pass did over one episode carrying *shapes*."""
+    stats = await _reconcile(
+        reconciler, graphiti, *shapes, group_id=group_id, episode_uuid=episode_uuid,
+    )
+    return stats.repair_stats
+
+
+class _Unreadable:
+    """A malformed ``reassign_edge`` result field: any truth test raises *exc*."""
+
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+
+    def __bool__(self) -> bool:
+        raise self._exc
 
 
 def _reassigned(**overrides) -> dict:
@@ -408,59 +370,52 @@ def _repair_success_lines(caplog) -> list[logging.LogRecord]:
     ]
 
 
-def _streaks(service) -> dict[str, int]:
-    """The storm gauge as an operator reads it: the public counters'
-    ``'streaks'`` entry."""
-    return service.referent_repair_counts()['streaks']
+def _repair_warnings(caplog) -> list[logging.LogRecord]:
+    """The repair pass's WARNINGs, not the verification pass's finding lines."""
+    return [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING
+        and isinstance(r.msg, str)
+        and r.msg.startswith('Referent repair')
+    ]
+
+
+def _streaks(reconciler) -> dict[str, int]:
+    """The storm gauge as an operator reads it."""
+    return dict(reconciler.counts.repair_streaks)
 
 
 async def _run_repairing_passes(
-    service, count: int, *, group_id: str = 'dark_factory',
+    reconciler, graphiti, count: int, *, group_id: str = 'dark_factory',
 ) -> None:
     """Build a real streak of *count*: one episode per pass, each repairing one
     endpoint against the fixture's cooperative backend."""
     for _ in range(count):
-        await service._repair_episode_referents(_stats(_finding()), group_id=group_id)
+        await _repairs_of(reconciler, graphiti, misattached_task_edge(), group_id=group_id)
 
 
-class TestTheEpisodeIdentityParameter:
-    """`episode_uuid` is keyword-only and defaults to `''` — the fail-closed one.
-
-    The pass needs the identity of the episode whose write is in flight because
-    the emptied-node cleanup's guard claims to distinguish "MINTED by this very
-    episode out of the mis-resolved reference alone" from "the project GENUINELY
-    OWNS the task", and until now it had no datum capable of making that
-    distinction — it inferred mintedness from valid-edge emptiness, a different
-    and much weaker proposition.
-
-    Keyword-only and DEFAULTED so the change is additive: every direct-call test
-    in this file keeps working unchanged, and anything that forgets to thread it
-    degrades to the STRICTER predicate, never a looser one.
-    """
+class TestTheEpisodeUuidReachesTheCleanupGuard:
+    """The emptied-node cleanup's foreign-relationship guard excludes only the
+    in-flight episode's own MENTIONS, and the uuid it excludes is the one
+    ``EpisodeWriteResult`` read off ``result.episode.uuid``. An episode whose
+    uuid cannot be read excludes nothing: ``''`` is the fail-closed value."""
 
     @pytest.mark.asyncio
-    async def test_positional_misuse_is_rejected(self, service):
-        """Keyword-only-ness pinned EXECUTABLY, not by reading the signature
-        object: a caller that tries to pass the identity positionally is
-        refused outright rather than silently binding it to ``group_id``."""
-        with pytest.raises(TypeError):
-            await service._repair_episode_referents(
-                _stats(_finding()), 'dark_factory', 'ep-1',
-            )
+    async def test_the_written_episodes_uuid_is_the_one_excluded(self, graphiti, reconciler):
+        await _repairs_of(
+            reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1',
+        )
+
+        graphiti.count_foreign_relationships.assert_awaited_once_with(
+            'n-3129', group_id='dark_factory', episode_uuid='ep-1',
+        )
 
     @pytest.mark.asyncio
-    async def test_omitting_it_still_repairs_exactly_as_before(self, service):
-        """The additive-ness pinned directly: the repair sequence is unchanged
-        by the new parameter's absence."""
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+    async def test_an_unreadable_episode_uuid_excludes_nothing(self, graphiti, reconciler):
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.ensure_entity_node.assert_awaited_once_with(
-            'Task 3127', group_id='dark_factory', merge_duplicates=False,
-        )
-        service.graphiti.reassign_edge.assert_awaited_once_with(
-            'e1', 'n-3127', which_end='source', group_id='dark_factory',
+        graphiti.count_foreign_relationships.assert_awaited_once_with(
+            'n-3129', group_id='dark_factory', episode_uuid='',
         )
         assert stats.repaired == 1
 
@@ -470,22 +425,20 @@ class TestTheRepairSequence:
 
     @pytest.mark.asyncio
     async def test_ensure_then_reassign_in_order_with_the_contract_arguments(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """The mint step graphiti_core will never do for us, then the lossless
         endpoint move — ORDER pinned, not just arguments."""
         manager = MagicMock()
-        manager.attach_mock(service.graphiti.ensure_entity_node, 'ensure_entity_node')
-        manager.attach_mock(service.graphiti.reassign_edge, 'reassign_edge')
+        manager.attach_mock(graphiti.ensure_entity_node, 'ensure_entity_node')
+        manager.attach_mock(graphiti.reassign_edge, 'reassign_edge')
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.ensure_entity_node.assert_awaited_once_with(
+        graphiti.ensure_entity_node.assert_awaited_once_with(
             'Task 3127', group_id='dark_factory', merge_duplicates=False,
         )
-        service.graphiti.reassign_edge.assert_awaited_once_with(
+        graphiti.reassign_edge.assert_awaited_once_with(
             'e1', 'n-3127', which_end='source', group_id='dark_factory',
         )
         assert [c[0] for c in manager.mock_calls] == [
@@ -495,39 +448,38 @@ class TestTheRepairSequence:
 
     @pytest.mark.asyncio
     async def test_the_reassign_target_comes_from_ensure_entity_node_not_from_zeta(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """THE assertion that keeps a stale zeta lookup from becoming the repair
         target.  `ensure_entity_node` re-reads under the lock and COLLAPSES a
         duplicate-name group; `finding.new_endpoint_uuid` is audit metadata its
         own docstring already calls "an audit convenience"."""
-        service.graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
-        service.graphiti.reassign_edge = AsyncMock(return_value=_reassigned())
+        graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[{'uuid': 'n-stale'}])
+        graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned())
 
-        await service._repair_episode_referents(
-            _stats(_finding(new_endpoint_uuid='n-stale')), group_id='dark_factory',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.reassign_edge.assert_awaited_once_with(
+        graphiti.reassign_edge.assert_awaited_once_with(
             'e1', 'n-3127', which_end='source', group_id='dark_factory',
         )
 
     @pytest.mark.asyncio
     async def test_ensure_entity_node_is_called_even_when_zeta_already_resolved_a_uuid(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """UNCONDITIONALLY, not only on zeta's None branch: it is idempotent
         (the resolve path mints nothing), and branching would create a second
         site that can disagree about what the edge should point at."""
-        await service._repair_episode_referents(
-            _stats(_finding(new_endpoint_uuid='n-3127')), group_id='dark_factory',
-        )
-        service.graphiti.ensure_entity_node.assert_awaited_once()
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
+
+        assert stats.repairs[0].minted is False
+        graphiti.ensure_entity_node.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_the_repair_record_carries_every_contract_field(self, service):
-        stats = await service._repair_episode_referents(
-            _stats(_finding(check='per-edge-pairing')), group_id='dark_factory',
+    async def test_the_repair_record_carries_every_contract_field(self, graphiti, reconciler):
+        stats = await _repairs_of(
+            reconciler, graphiti, misattached_pairing_edge(landed='3129', cited='3127'),
         )
 
         assert len(stats.repairs) == 1
@@ -546,45 +498,37 @@ class TestTheRepairSequence:
 
     @pytest.mark.asyncio
     async def test_the_old_endpoint_is_read_from_reassign_edge_not_from_the_finding(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """INV-3 corroborate-before-acting, preserved by DELEGATION:
         `reassign_edge` re-reads BOTH endpoints from topology, so its report of
         what the edge actually hung off outranks zeta's in-memory snapshot."""
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             return_value=_reassigned(old_endpoint_uuid='n-actually-3130'),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.repairs[0].old_endpoint_uuid == 'n-actually-3130'
 
     @pytest.mark.asyncio
-    async def test_a_resolvable_finding_with_no_intended_referent_is_unrepairable(
-        self, service,
-    ):
-        """A shape zeta forbids but the TYPE permits.  Fail closed — record it,
-        do not crash, and above all do not guess a target."""
-        stats = await service._repair_episode_referents(
-            _stats(_finding(resolvable=True, intended_referent=None)),
-            group_id='dark_factory',
-        )
+    async def test_the_repair_writes_in_the_group_run_was_given(self, graphiti, reconciler):
+        """Findings carry run()'s group, so every repair write lands there."""
+        await _repairs_of(reconciler, graphiti, misattached_task_edge(), group_id='reify')
 
-        assert_never_repaired(service)
-        assert len(stats.repairs) == 1
-        assert stats.repairs[0].outcome == 'unrepairable'
-        assert stats.repaired == 0
+        graphiti.ensure_entity_node.assert_awaited_once_with(
+            'Task 3127', group_id='reify', merge_duplicates=False,
+        )
+        graphiti.reassign_edge.assert_awaited_once_with(
+            'e1', 'n-3127', which_end='source', group_id='reify',
+        )
 
     @pytest.mark.asyncio
-    async def test_no_findings_costs_nothing(self, service):
+    async def test_no_findings_costs_nothing(self, graphiti, reconciler):
         """The ~99.8% clean path must issue ZERO backend calls inside the
         per-group identity lock."""
-        stats = await service._repair_episode_referents(
-            _stats(), group_id='dark_factory',
-        )
-        assert_never_repaired(service)
+        stats = await _repairs_of(reconciler, graphiti)
+        assert_never_repaired(graphiti)
         assert stats.repairs == []
 
 
@@ -603,79 +547,71 @@ class TestTheRefreshBackstop:
 
     @pytest.mark.asyncio
     async def test_the_backstop_fires_for_both_endpoints_when_the_internal_refresh_failed(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """`refreshed_nodes == []` is reassign_edge reporting that its own
         best-effort refresh was swallowed.  This is what makes the PRD's
         observable signal a GUARANTEE rather than a best effort."""
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             return_value=_reassigned(refreshed_nodes=[]),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         refreshed = {
-            c.args[0] for c in service.graphiti.refresh_entity_summary.await_args_list
+            c.args[0] for c in graphiti.refresh_entity_summary.await_args_list
         }
         assert refreshed == {'n-3129', 'n-3127'}
-        for call in service.graphiti.refresh_entity_summary.await_args_list:
+        for call in graphiti.refresh_entity_summary.await_args_list:
             assert call.kwargs == {'group_id': 'dark_factory'}
         assert set(stats.repairs[0].summaries_refreshed) == {'n-3129', 'n-3127'}
 
     @pytest.mark.asyncio
     async def test_no_double_work_when_reassign_edge_already_refreshed_both(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """The happy path costs ZERO extra round-trips inside the identity
         lock — and the record still reports both, because it says what is true
         of the GRAPH, not what this method happened to call."""
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             return_value=_reassigned(refreshed_nodes=['n-3129', 'n-3127']),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.refresh_entity_summary.assert_not_awaited()
+        graphiti.refresh_entity_summary.assert_not_awaited()
         assert set(stats.repairs[0].summaries_refreshed) == {'n-3129', 'n-3127'}
 
     @pytest.mark.asyncio
     async def test_a_partial_internal_refresh_re_refreshes_only_the_remainder(
-        self, service,
+        self, graphiti, reconciler,
     ):
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             return_value=_reassigned(refreshed_nodes=['n-3127']),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.refresh_entity_summary.assert_awaited_once_with(
+        graphiti.refresh_entity_summary.assert_awaited_once_with(
             'n-3129', group_id='dark_factory',
         )
         assert set(stats.repairs[0].summaries_refreshed) == {'n-3129', 'n-3127'}
 
     @pytest.mark.asyncio
     async def test_the_inv3_no_op_arm_refreshes_nothing_and_is_not_a_repair(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """`moved=False` is `reassign_edge`'s own corroborate-before-acting
         guard: the edge had ALREADY been repointed, so no summary can have
         changed and no repair happened.  A corroborated no-op must not later
         feed the storm streak."""
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             return_value=_reassigned(moved=False, refreshed_nodes=[]),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.refresh_entity_summary.assert_not_awaited()
+        graphiti.refresh_entity_summary.assert_not_awaited()
         assert stats.repairs[0].outcome == 'repaired'
         assert stats.repairs[0].moved is False
         assert stats.repairs[0].summaries_refreshed == ()
@@ -683,22 +619,20 @@ class TestTheRefreshBackstop:
 
     @pytest.mark.asyncio
     async def test_a_failing_backstop_refresh_is_swallowed_and_the_repair_stands(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
         """The topology move ALREADY COMMITTED.  Un-counting it because the
         cosmetic summary regeneration failed would report zero repairs for an
         episode that performed one."""
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             return_value=_reassigned(refreshed_nodes=['n-3127']),
         )
-        service.graphiti.refresh_entity_summary = AsyncMock(
+        graphiti.refresh_entity_summary = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
         with caplog.at_level(logging.WARNING):
-            stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.repairs[0].outcome == 'repaired'
         assert stats.repairs[0].moved is True
@@ -712,22 +646,20 @@ class TestTheRefreshBackstop:
     @pytest.mark.parametrize(
         'exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit],
     )
-    async def test_the_backstop_never_swallows_cancellation(self, service, exc_type):
-        service.graphiti.reassign_edge = AsyncMock(
+    async def test_the_backstop_never_swallows_cancellation(self, graphiti, reconciler, exc_type):
+        graphiti.reassign_edge = AsyncMock(
             return_value=_reassigned(refreshed_nodes=[]),
         )
-        service.graphiti.refresh_entity_summary = AsyncMock(
+        graphiti.refresh_entity_summary = AsyncMock(
             side_effect=exc_type('interrupted'),
         )
 
         with pytest.raises(exc_type):
-            await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
     @pytest.mark.asyncio
     async def test_a_wholesale_backstop_failure_never_downgrades_a_committed_move(
-        self, service, caplog, monkeypatch,
+        self, graphiti, reconciler, caplog,
     ):
         """THE GUARD SPLIT AT THE COMMIT POINT, pinned.
 
@@ -741,15 +673,12 @@ class TestTheRefreshBackstop:
         `stats.repaired`, its streak increment is suppressed, and the node it
         emptied drops out of the cleanup's candidate set.
         """
-        async def _boom(*_a, **_kw):
-            raise TypeError('malformed reassign_edge result')
-
-        monkeypatch.setattr(service, '_backstop_endpoint_summaries', _boom)
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned(
+            new_endpoint_uuid=_Unreadable(TypeError('malformed reassign_edge result')),
+        ))
 
         with caplog.at_level(logging.WARNING):
-            stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory', episode_uuid='ep-1',
-            )
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1')
 
         assert stats.repairs[0].outcome == 'repaired'
         assert stats.repairs[0].moved is True
@@ -758,8 +687,8 @@ class TestTheRefreshBackstop:
         # recovery path reports the graph, and cannot itself raise.
         assert stats.repairs[0].summaries_refreshed == ('n-3129', 'n-3127')
         # The three downstream consequences of a wrong `'failed'`, all absent.
-        assert _streaks(service)['dark_factory'] == 1
-        service.graphiti.delete_entity.assert_awaited_once()
+        assert _streaks(reconciler)['dark_factory'] == 1
+        graphiti.delete_entity.assert_awaited_once()
         assert any('committed' in r.getMessage() for r in caplog.records)
 
     @pytest.mark.asyncio
@@ -767,17 +696,14 @@ class TestTheRefreshBackstop:
         'exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit],
     )
     async def test_the_wholesale_backstop_guard_never_swallows_cancellation(
-        self, service, monkeypatch, exc_type,
+        self, graphiti, reconciler, exc_type,
     ):
-        async def _interrupted(*_a, **_kw):
-            raise exc_type('interrupted')
-
-        monkeypatch.setattr(service, '_backstop_endpoint_summaries', _interrupted)
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned(
+            new_endpoint_uuid=_Unreadable(exc_type('interrupted')),
+        ))
 
         with pytest.raises(exc_type):
-            await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
 
 class TestNeverGuess:
@@ -790,49 +716,30 @@ class TestNeverGuess:
     `resolvable=False` and a reason, and eta must not invent one.
     """
 
-    UNARY_REASON = (
-        'no candidate target could be determined from the declared referents'
-    )
-
-    def _unary_finding(self, **overrides) -> ReferentFinding:
-        fields = {
-            'edge_uuid': 'e-2520',
-            'old_endpoint_uuid': 'n-2520',
-            'old_endpoint_name': 'Task 2520',
-            'endpoint_referent': Referent(number='2520'),
-            'referent_set': ('Task 2519',),
-            'intended_referent': None,
-            'new_endpoint_uuid': None,
-            'resolvable': False,
-            'reason': self.UNARY_REASON,
-        }
-        fields.update(overrides)
-        return _finding(**fields)
-
     @pytest.mark.asyncio
-    async def test_no_write_primitive_is_awaited_at_all(self, service):
+    async def test_no_write_primitive_is_awaited_at_all(self, graphiti, reconciler):
         """Not "attempted and rolled back" — never attempted.  The refusal is
         decided before any backend call."""
-        await service._repair_episode_referents(
-            _stats(self._unary_finding()), group_id='dark_factory',
-        )
-        assert_never_repaired(service)
+        await _repairs_of(reconciler, graphiti, unary_fact_on_the_other_end('e-2520'))
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
-    async def test_the_record_carries_zetas_own_reason_verbatim(self, service):
+    async def test_the_record_carries_zetas_own_reason_verbatim(self, graphiti, reconciler):
         """The operator must see zeta's explanation, not an eta-authored
         paraphrase — a paraphrase is a second site that can drift from the rule
         that actually fired."""
-        stats = await service._repair_episode_referents(
-            _stats(self._unary_finding()), group_id='dark_factory',
+        reconciled = await _reconcile(
+            reconciler, graphiti, unary_fact_on_the_other_end('e-2520'),
         )
+        stats = reconciled.repair_stats
 
         assert len(stats.repairs) == 1
         record = stats.repairs[0]
         assert record.outcome == 'unrepairable'
-        assert record.reason == self.UNARY_REASON
+        assert record.reason
+        assert record.reason == reconciled.referent_stats.findings[0].reason
         assert record.edge_uuid == 'e-2520'
-        assert record.which_end == 'source'
+        assert record.which_end == 'target'
         assert record.old_endpoint_uuid == 'n-2520'
         assert record.check == 'set-membership'
         # Nothing was targeted, minted, moved or refreshed.
@@ -845,10 +752,10 @@ class TestNeverGuess:
 
     @pytest.mark.asyncio
     async def test_it_lands_in_the_flagged_bucket_and_never_in_repaired(
-        self, service,
+        self, graphiti, reconciler,
     ):
-        stats = await service._repair_episode_referents(
-            _stats(self._unary_finding()), group_id='dark_factory',
+        stats = await _repairs_of(
+            reconciler, graphiti, unary_fact_on_the_other_end('e-2520'),
         )
         assert stats.flagged_unrepairable == 1
         assert stats.repaired == 0
@@ -856,20 +763,22 @@ class TestNeverGuess:
 
     @pytest.mark.asyncio
     async def test_a_mixed_batch_repairs_the_resolvable_one_and_records_both(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """Different EDGES, so the degenerate-edge guard is not what is being
         exercised here — one finding refusing to be guessed at must not stop
-        an unrelated edge's repair."""
-        stats = await service._repair_episode_referents(
-            _stats(_finding(edge_uuid='e1'), self._unary_finding()),
-            group_id='dark_factory',
+        an unrelated edge's repair. e1's fact cites its target, so the second
+        declared referent leaves it resolvable."""
+        stats = await _repairs_of(
+            reconciler, graphiti,
+            misattached_task_edge('e1', fact='Task 3127 was verified'),
+            unary_fact_on_the_other_end('e-2520'),
         )
 
-        service.graphiti.ensure_entity_node.assert_awaited_once_with(
+        graphiti.ensure_entity_node.assert_awaited_once_with(
             'Task 3127', group_id='dark_factory', merge_duplicates=False,
         )
-        service.graphiti.reassign_edge.assert_awaited_once_with(
+        graphiti.reassign_edge.assert_awaited_once_with(
             'e1', 'n-3127', which_end='source', group_id='dark_factory',
         )
         assert len(stats.repairs) == 2
@@ -891,38 +800,22 @@ class TestDegenerateEdges:
 
     @pytest.mark.asyncio
     async def test_case_a_a_self_loop_on_the_wrong_node_is_skipped_whole(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
         """The LITERAL shape: one edge whose source and target are the SAME
         node, producing two findings that share an `old_endpoint_uuid`.
         Reachable, not hypothetical — `get_valid_edges_for_node`'s own
         docstring documents that an A->A RELATES_TO edge exists in this graph
         and double-matches its undirected query."""
-        findings = (
-            _finding(
-                edge_uuid='e1', which_end='source',
-                old_endpoint_uuid='n-2520', old_endpoint_name='Task 2520',
-                endpoint_referent=Referent(number='2520'),
-                intended_referent=Referent(number='2519'),
-                new_endpoint_uuid='n-2519',
-            ),
-            _finding(
-                edge_uuid='e1', which_end='target',
-                old_endpoint_uuid='n-2520', old_endpoint_name='Task 2520',
-                endpoint_referent=Referent(number='2520'),
-                intended_referent=Referent(number='2519'),
-                new_endpoint_uuid='n-2519',
-            ),
-        )
-
         with caplog.at_level(logging.WARNING):
-            stats = await service._repair_episode_referents(
-                _stats(*findings), group_id='dark_factory',
+            stats = await _repairs_of(
+                reconciler, graphiti,
+                both_ends_misattached('e1', source='2520', target='2520'),
             )
 
         # Decided BEFORE any write, not by catching the ValueError after one
         # end has already moved.
-        assert_never_repaired(service)
+        assert_never_repaired(graphiti)
         assert len(stats.repairs) == 2
         for record in stats.repairs:
             assert record.outcome == 'degenerate'
@@ -932,16 +825,13 @@ class TestDegenerateEdges:
         assert stats.degenerate_edges == 1
         assert stats.repaired == 0
 
-        warnings = [
-            r for r in caplog.records
-            if r.levelno >= logging.WARNING and 'e1' in r.getMessage()
-        ]
+        warnings = [r for r in _repair_warnings(caplog) if 'e1' in r.getMessage()]
         assert len(warnings) == 1
         assert 'n-2520' in warnings[0].getMessage()
 
     @pytest.mark.asyncio
     async def test_case_b_two_ends_converging_on_one_target_is_skipped_whole(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
         """The PROJECTED shape: different `old_endpoint_uuid`s, but the SAME
         `intended_referent`, so applying both would leave `source == target` —
@@ -949,157 +839,40 @@ class TestDegenerateEdges:
         through zeta's rules: `_candidate_targets` subtracts `endpoint` and
         `other_endpoint`, neither of which removes a THIRD referent both ends
         would move onto."""
-        findings = (
-            _finding(
-                edge_uuid='e2', which_end='source',
-                old_endpoint_uuid='n-2520', old_endpoint_name='Task 2520',
-                endpoint_referent=Referent(number='2520'),
-                intended_referent=Referent(number='2519'),
-            ),
-            _finding(
-                edge_uuid='e2', which_end='target',
-                old_endpoint_uuid='n-2521', old_endpoint_name='Task 2521',
-                endpoint_referent=Referent(number='2521'),
-                intended_referent=Referent(number='2519'),
-            ),
-        )
-
         with caplog.at_level(logging.WARNING):
-            stats = await service._repair_episode_referents(
-                _stats(*findings), group_id='dark_factory',
-            )
+            stats = await _repairs_of(reconciler, graphiti, both_ends_misattached('e2'))
 
-        assert_never_repaired(service)
+        assert_never_repaired(graphiti)
         assert [r.outcome for r in stats.repairs] == ['degenerate', 'degenerate']
         assert stats.degenerate_edges == 1
         assert stats.repaired == 0
 
-        warnings = [
-            r for r in caplog.records
-            if r.levelno >= logging.WARNING and 'e2' in r.getMessage()
-        ]
+        warnings = [r for r in _repair_warnings(caplog) if 'e2' in r.getMessage()]
         assert len(warnings) == 1
         assert 'n-2520' in warnings[0].getMessage()
         assert 'n-2521' in warnings[0].getMessage()
 
     @pytest.mark.asyncio
-    async def test_case_c_a_legitimate_both_ends_repair_is_not_swallowed(
-        self, service,
-    ):
-        """THE negative that keeps the guard from eating real work: different
-        old endpoints AND different intended referents is a legitimate
-        both-ends repair, and both ends must be repaired."""
-        service.graphiti.ensure_entity_node = AsyncMock(
-            side_effect=['n-2519', 'n-2518'],
-        )
-        service.graphiti.reassign_edge = AsyncMock(side_effect=[
-            _reassigned(
-                uuid='e3', which_end='source',
-                old_endpoint_uuid='n-2520', new_endpoint_uuid='n-2519',
-                refreshed_nodes=['n-2520', 'n-2519'],
-            ),
-            _reassigned(
-                uuid='e3', which_end='target',
-                old_endpoint_uuid='n-2521', new_endpoint_uuid='n-2518',
-                refreshed_nodes=['n-2521', 'n-2518'],
-            ),
-        ])
-        findings = (
-            _finding(
-                edge_uuid='e3', which_end='source',
-                old_endpoint_uuid='n-2520', old_endpoint_name='Task 2520',
-                endpoint_referent=Referent(number='2520'),
-                intended_referent=Referent(number='2519'),
-            ),
-            _finding(
-                edge_uuid='e3', which_end='target',
-                old_endpoint_uuid='n-2521', old_endpoint_name='Task 2521',
-                endpoint_referent=Referent(number='2521'),
-                intended_referent=Referent(number='2518'),
-            ),
-        )
-
-        stats = await service._repair_episode_referents(
-            _stats(*findings), group_id='dark_factory',
-        )
-
-        assert service.graphiti.ensure_entity_node.await_count == 2
-        assert service.graphiti.reassign_edge.await_count == 2
-        assert stats.repaired == 2
-        assert stats.degenerate_edges == 0
-        assert stats.flagged_unrepairable == 0
-
-    @pytest.mark.asyncio
     async def test_an_unresolvable_second_finding_does_not_make_an_edge_degenerate(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """The converging-target arm compares RESOLVABLE findings only: a
-        finding eta will never act on cannot converge with anything."""
-        findings = (
-            _finding(edge_uuid='e4', which_end='source'),
-            _finding(
-                edge_uuid='e4', which_end='target',
-                old_endpoint_uuid='n-other', old_endpoint_name='Task 9999',
-                endpoint_referent=Referent(number='9999'),
-                intended_referent=None, new_endpoint_uuid=None,
-                resolvable=False, reason='no candidate target',
-            ),
+        finding eta will never act on cannot converge with anything. The fact
+        cites the target end's own task, which corroborates that end and leaves
+        it unresolvable, while the source end resolves to the cited Task 3127."""
+        landed, cited = task_node('3129'), task_node('9999')
+        shape = EpisodeShape(
+            edges=(edge('e4', fact='Task 9999 was reviewed alongside Task 3127',
+                        source=landed.uuid, target=cited.uuid),),
+            nodes=(landed, cited),
+            referents=(Referent(number='3127'),),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(*findings), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, shape)
 
         assert stats.degenerate_edges == 0
         assert stats.repaired == 1
         assert stats.flagged_unrepairable == 1
-
-    @pytest.mark.asyncio
-    async def test_convergence_is_decided_by_the_rendered_name_not_Referent_identity(
-        self, service, monkeypatch,
-    ):
-        """The projected arm must compare what `ensure_entity_node` KEYS ON.
-
-        `Referent.node_name` returns `f'{project_id}:{number}'` whenever
-        `project_id` is non-empty, IGNORING `kind` — so two `Referent`s
-        differing only in `kind` render the SAME node name while comparing
-        unequal as frozen dataclasses.  Comparing the objects would let both
-        ends converge onto one node with the pre-write gate seeing nothing,
-        leaving `reassign_edge`'s ValueError to arrive after the first end had
-        already committed — precisely the half-attributed edge the gate exists
-        to prevent.
-
-        `KIND_LABELS` has exactly one entry today, which is the ONLY reason
-        the object comparison was not already observably wrong; registering a
-        second kind is what this monkeypatch simulates, so the guarantee does
-        not silently depend on that registry's size.
-        """
-        monkeypatch.setattr(
-            canonical_labels, 'KIND_LABELS', {'task': 'Task', 'ticket': 'Ticket'},
-        )
-        first = Referent(number='3127', kind='task', project_id='reify')
-        second = Referent(number='3127', kind='ticket', project_id='reify')
-        assert first != second, 'distinct Referents, or the test proves nothing'
-        assert first.node_name == second.node_name == 'reify:3127'
-
-        findings = (
-            _finding(edge_uuid='e5', which_end='source', intended_referent=first),
-            _finding(
-                edge_uuid='e5', which_end='target',
-                old_endpoint_uuid='n-other', old_endpoint_name='Task 9999',
-                endpoint_referent=Referent(number='9999'),
-                intended_referent=second,
-            ),
-        )
-
-        stats = await service._repair_episode_referents(
-            _stats(*findings), group_id='dark_factory',
-        )
-
-        assert stats.degenerate_edges == 1
-        assert stats.repaired == 0
-        assert [r.outcome for r in stats.repairs] == ['degenerate', 'degenerate']
-        service.graphiti.reassign_edge.assert_not_awaited()
 
 
 class TestEmptiedNodeCleanup:
@@ -1119,7 +892,7 @@ class TestEmptiedNodeCleanup:
     """
 
     @pytest.mark.asyncio
-    async def test_positive_an_emptied_canonical_task_node_is_deleted(self, service):
+    async def test_positive_an_emptied_canonical_task_node_is_deleted(self, graphiti, reconciler):
         """`force=False` SPECIFICALLY: it guards a genuine RACE on valid edges
         — a node that gains a live edge between our read and the delete — and
         `force=True` would discard that.
@@ -1130,16 +903,14 @@ class TestEmptiedNodeCleanup:
         what condition 4 exists to see. See
         `TestTheFourthConditionOnTheCleanup`.
         """
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.get_valid_edges_for_node.assert_awaited_once_with(
+        graphiti.get_valid_edges_for_node.assert_awaited_once_with(
             'n-3129', group_id='dark_factory',
         )
-        service.graphiti.delete_entity.assert_awaited_once_with(
+        graphiti.delete_entity.assert_awaited_once_with(
             'n-3129', group_id='dark_factory', force=False,
         )
         assert stats.repairs[0].deleted_emptied_node == 'n-3129'
@@ -1147,130 +918,101 @@ class TestEmptiedNodeCleanup:
 
     @pytest.mark.asyncio
     async def test_negative_1_a_node_the_project_genuinely_owns_is_never_deleted(
-        self, service,
+        self, graphiti, reconciler,
     ):
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        graphiti.get_valid_edges_for_node = AsyncMock(
             return_value=[{'uuid': 'e-other', 'fact': 'unrelated', 'name': 'X'}],
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
         assert stats.repairs[0].deleted_emptied_node == ''
         assert stats.nodes_deleted == 0
         assert stats.repaired == 1
 
     @pytest.mark.asyncio
-    async def test_negative_2_a_name_that_is_not_a_canonical_task_label_is_never_deleted(
-        self, service,
+    async def test_negative_2_a_node_verification_never_named_is_never_deleted(
+        self, graphiti, reconciler,
     ):
-        """`parse_node_name` is the single normative label vocabulary and is
-        ANCHORED by design, so 'merge worker' — and 'Task 42 orchestrator' —
-        are never deletion candidates however empty they look."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.reassign_edge = AsyncMock(
-            return_value=_reassigned(old_endpoint_uuid='n-worker'),
+        """Only a node the finding named, under a name `parse_node_name`
+        accepts, is a deletion candidate. When `reassign_edge`'s re-read reports
+        a different old endpoint (here the edge's non-task end), no name is
+        known for it, and no name means no deletion."""
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.reassign_edge = AsyncMock(
+            return_value=_reassigned(old_endpoint_uuid='n-x-e1'),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding(
-                old_endpoint_uuid='n-worker', old_endpoint_name='merge worker',
-                endpoint_referent=Referent(number='3129'),
-            )),
-            group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
         assert stats.repairs[0].deleted_emptied_node == ''
 
     @pytest.mark.asyncio
-    async def test_negative_3i_a_no_op_move_is_not_even_a_candidate(self, service):
+    async def test_negative_3i_a_no_op_move_is_not_even_a_candidate(self, graphiti, reconciler):
         """`moved=False` means no endpoint LEFT the node — this pass emptied
         nothing, so it has no business asking whether the node is empty."""
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             return_value=_reassigned(moved=False, refreshed_nodes=[]),
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.get_valid_edges_for_node.assert_not_awaited()
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.get_valid_edges_for_node.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
         assert stats.repairs[0].deleted_emptied_node == ''
 
     @pytest.mark.asyncio
     async def test_negative_3ii_the_node_that_GAINED_the_edge_is_never_a_candidate(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """Only the OLD endpoint lost an edge.  Deleting the repair TARGET
         would undo the repair."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
 
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        deleted = [c.args[0] for c in service.graphiti.delete_entity.await_args_list]
+        deleted = [c.args[0] for c in graphiti.delete_entity.await_args_list]
         assert 'n-3127' not in deleted
         assert deleted == ['n-3129']
 
     @pytest.mark.asyncio
-    async def test_negative_4_a_node_only_flagged_is_never_a_candidate(self, service):
+    async def test_negative_4_a_node_only_flagged_is_never_a_candidate(self, graphiti, reconciler):
         """Nothing moved off a node whose finding was recorded 'unrepairable'
         or 'degenerate' — by definition, since eta refused to act on it."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        unresolvable = _finding(
-            edge_uuid='e-u', old_endpoint_uuid='n-2520',
-            old_endpoint_name='Task 2520',
-            endpoint_referent=Referent(number='2520'),
-            intended_referent=None, new_endpoint_uuid=None,
-            resolvable=False, reason='no candidate target',
-        )
-        degenerate = (
-            _finding(
-                edge_uuid='e-d', which_end='source', old_endpoint_uuid='n-2521',
-                old_endpoint_name='Task 2521',
-                endpoint_referent=Referent(number='2521'),
-            ),
-            _finding(
-                edge_uuid='e-d', which_end='target', old_endpoint_uuid='n-2521',
-                old_endpoint_name='Task 2521',
-                endpoint_referent=Referent(number='2521'),
-            ),
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        stats = await _repairs_of(
+            reconciler, graphiti,
+            unary_fact_on_the_other_end('e-u'),
+            both_ends_misattached('e-d', source='2521', target='2521'),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(unresolvable, *degenerate), group_id='dark_factory',
-        )
-
-        service.graphiti.get_valid_edges_for_node.assert_not_awaited()
-        service.graphiti.delete_entity.assert_not_awaited()
+        assert [r.outcome for r in stats.repairs] == [
+            'unrepairable', 'degenerate', 'degenerate',
+        ]
+        graphiti.get_valid_edges_for_node.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
         assert stats.nodes_deleted == 0
 
     @pytest.mark.asyncio
-    async def test_the_candidate_set_is_deduplicated(self, service):
+    async def test_the_candidate_set_is_deduplicated(self, graphiti, reconciler):
         """Two repairs moving endpoints off the SAME node produce exactly ONE
         emptiness check and ONE delete — the check is a query inside the
         identity lock, and the delete is irreversible."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
-        service.graphiti.reassign_edge = AsyncMock(side_effect=[
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
+        graphiti.reassign_edge = AsyncMock(side_effect=[
             _reassigned(uuid='e1'), _reassigned(uuid='e2'),
         ])
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding(edge_uuid='e1'), _finding(edge_uuid='e2')),
-            group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge('e1'), misattached_task_edge('e2'))
 
-        service.graphiti.get_valid_edges_for_node.assert_awaited_once_with(
+        graphiti.get_valid_edges_for_node.assert_awaited_once_with(
             'n-3129', group_id='dark_factory',
         )
-        service.graphiti.delete_entity.assert_awaited_once_with(
+        graphiti.delete_entity.assert_awaited_once_with(
             'n-3129', group_id='dark_factory', force=False,
         )
         # Stamped onto BOTH records — each one is evidence for the same delete.
@@ -1279,21 +1021,19 @@ class TestEmptiedNodeCleanup:
 
     @pytest.mark.asyncio
     async def test_a_lost_race_is_a_clean_skip_not_a_destroyed_entity(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
         """`ActiveEdgesError` means the node GAINED an edge between our check
         and the delete.  `force=False` is exactly what turns that lost race
         into a refusal — and a refusal must not un-count the repair that
         already committed."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.delete_entity = AsyncMock(
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.delete_entity = AsyncMock(
             side_effect=ActiveEdgesError('Entity n-3129 has 1 valid active edge(s)'),
         )
 
         with caplog.at_level(logging.INFO):
-            stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.repairs[0].outcome == 'repaired'
         assert stats.repairs[0].deleted_emptied_node == ''
@@ -1325,7 +1065,7 @@ class TestTheFourthConditionOnTheCleanup:
       that guard BY CONSTRUCTION, since it is exactly a canonical task label.
 
     `_invalidate_stale_superseded_ttl_edges` is sub-pass FOUR of the same
-    `_reconcile_episode_identity` chain and this cleanup is sub-pass EIGHT. So a
+    `EpisodeIdentityReconciler.run` chain and this cleanup is sub-pass EIGHT. So a
     real, project-owned `Task N` node whose facts were TTL-invalidated at pass 4
     reads as "empty" at pass 8 the moment eta moves its one remaining valid edge
     away — and is deleted with its full history, inside one critical section.
@@ -1333,7 +1073,7 @@ class TestTheFourthConditionOnTheCleanup:
 
     @pytest.mark.asyncio
     async def test_a_node_whose_history_is_merely_INVALIDATED_is_never_deleted(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """THE CONFIRMED DEFECT, pinned. `Task 3129` is a real task the project
         owns; sub-pass four TTL-invalidated its facts earlier in this very
@@ -1345,14 +1085,12 @@ class TestTheFourthConditionOnTheCleanup:
         committed: the endpoint move is the correctness fix, the deletion is
         opportunistic hygiene, and their outcomes are independent.
         """
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.count_foreign_relationships = AsyncMock(return_value=2)
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.count_foreign_relationships = AsyncMock(return_value=2)
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory', episode_uuid='ep-1',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1')
 
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
         assert stats.repairs[0].deleted_emptied_node == ''
         assert stats.nodes_deleted == 0
         assert stats.repairs[0].outcome == 'repaired'
@@ -1360,27 +1098,25 @@ class TestTheFourthConditionOnTheCleanup:
 
     @pytest.mark.asyncio
     async def test_a_node_mentioned_by_a_DIFFERENT_episode_is_never_deleted(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """`(ep:Episodic)-[:MENTIONS]->(n:Entity)` provenance from any episode
         other than the one in flight proves the node pre-existed this write.
         Those links are load-bearing content — `maintenance/cross_graph_move.py`
         recreates them precisely because losing them loses provenance — and are
         invisible to every RELATES_TO-typed query in the backend."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.count_foreign_relationships = AsyncMock(return_value=1)
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.count_foreign_relationships = AsyncMock(return_value=1)
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory', episode_uuid='ep-1',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1')
 
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
         assert stats.repairs[0].deleted_emptied_node == ''
         assert stats.nodes_deleted == 0
         assert stats.repaired == 1
 
     @pytest.mark.asyncio
-    async def test_the_exclusion_is_LIVE_not_dead_code(self, service):
+    async def test_the_exclusion_is_LIVE_not_dead_code(self, graphiti, reconciler):
         """THE PHANTOM THE CLEANUP EXISTS TO REMOVE still gets removed.
 
         graphiti_core's extraction mints the mis-resolved node AND its
@@ -1391,17 +1127,15 @@ class TestTheFourthConditionOnTheCleanup:
         this episode's own MENTIONS is what makes the guard both safe and
         useful.
         """
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.count_foreign_relationships = AsyncMock(return_value=0)
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.count_foreign_relationships = AsyncMock(return_value=0)
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory', episode_uuid='ep-live-1',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-live-1')
 
-        service.graphiti.count_foreign_relationships.assert_awaited_once_with(
+        graphiti.count_foreign_relationships.assert_awaited_once_with(
             'n-3129', group_id='dark_factory', episode_uuid='ep-live-1',
         )
-        service.graphiti.delete_entity.assert_awaited_once_with(
+        graphiti.delete_entity.assert_awaited_once_with(
             'n-3129', group_id='dark_factory', force=False,
         )
         assert stats.repairs[0].deleted_emptied_node == 'n-3129'
@@ -1409,7 +1143,7 @@ class TestTheFourthConditionOnTheCleanup:
 
     @pytest.mark.asyncio
     async def test_FAIL_CLOSED_an_unknown_episode_costs_a_deletion_never_grants_one(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """With `episode_uuid=''` the exclusion is dropped, so the node's own
         in-flight MENTIONS now COUNTS and the delete is refused.
@@ -1418,126 +1152,108 @@ class TestTheFourthConditionOnTheCleanup:
         is the whole reason the parameter defaults to `''` rather than to
         something permissive.
         """
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.count_foreign_relationships = AsyncMock(return_value=1)
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.count_foreign_relationships = AsyncMock(return_value=1)
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.count_foreign_relationships.assert_awaited_once_with(
+        graphiti.count_foreign_relationships.assert_awaited_once_with(
             'n-3129', group_id='dark_factory', episode_uuid='',
         )
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
         assert stats.nodes_deleted == 0
         assert stats.repaired == 1
 
     # ---- call shape and ORDER --------------------------------------------
 
     @pytest.mark.asyncio
-    async def test_it_is_consulted_with_the_candidate_uuid_and_group(self, service):
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+    async def test_it_is_consulted_with_the_candidate_uuid_and_group(self, graphiti, reconciler):
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
 
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory', episode_uuid='ep-1',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1')
 
-        service.graphiti.count_foreign_relationships.assert_awaited_once_with(
+        graphiti.count_foreign_relationships.assert_awaited_once_with(
             'n-3129', group_id='dark_factory', episode_uuid='ep-1',
         )
 
     @pytest.mark.asyncio
     async def test_a_node_with_a_surviving_valid_edge_is_never_even_queried(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """THE CHEAP GUARDS STAY FIRST. Condition 3 is the cheap typed query;
         condition 4 is a new UNTYPED degree query, and both run inside the
         per-group identity lock where every avoidable round-trip is contention
         every other writer pays for. The new query is an ADDITION to the
         existing conditions, never a substitute for them."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        graphiti.get_valid_edges_for_node = AsyncMock(
             return_value=[{'uuid': 'e-other', 'fact': 'unrelated', 'name': 'X'}],
         )
 
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory', episode_uuid='ep-1',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1')
 
-        service.graphiti.count_foreign_relationships.assert_not_awaited()
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.count_foreign_relationships.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_non_canonical_name_is_never_even_queried(self, service):
-        """Condition 2 is a free local check and stays ahead of both queries."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.reassign_edge = AsyncMock(
-            return_value=_reassigned(old_endpoint_uuid='n-worker'),
+    async def test_an_unnamed_old_endpoint_is_never_even_queried(self, graphiti, reconciler):
+        """Condition 2 is a free local check and stays ahead of both queries:
+        an old endpoint the findings never named has no name to parse."""
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.reassign_edge = AsyncMock(
+            return_value=_reassigned(old_endpoint_uuid='n-x-e1'),
         )
 
-        await service._repair_episode_referents(
-            _stats(_finding(
-                old_endpoint_uuid='n-worker', old_endpoint_name='merge worker',
-                endpoint_referent=Referent(number='3129'),
-            )),
-            group_id='dark_factory', episode_uuid='ep-1',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1')
 
-        service.graphiti.count_foreign_relationships.assert_not_awaited()
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.count_foreign_relationships.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_no_op_move_is_never_even_queried(self, service):
+    async def test_a_no_op_move_is_never_even_queried(self, graphiti, reconciler):
         """Condition 1 is a free local check: nothing left the node, so it has
         no business asking anything about the node's degree."""
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             return_value=_reassigned(moved=False, refreshed_nodes=[]),
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
 
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory', episode_uuid='ep-1',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1')
 
-        service.graphiti.count_foreign_relationships.assert_not_awaited()
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.count_foreign_relationships.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_exactly_one_call_per_deduplicated_candidate(self, service):
+    async def test_exactly_one_call_per_deduplicated_candidate(self, graphiti, reconciler):
         """Two repairs moving endpoints off the SAME node produce ONE degree
         query, matching the existing one-emptiness-check-per-candidate pin."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.reassign_edge = AsyncMock(side_effect=[
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.reassign_edge = AsyncMock(side_effect=[
             _reassigned(uuid='e1'), _reassigned(uuid='e2'),
         ])
 
-        await service._repair_episode_referents(
-            _stats(_finding(edge_uuid='e1'), _finding(edge_uuid='e2')),
-            group_id='dark_factory', episode_uuid='ep-1',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge('e1'), misattached_task_edge('e2'), episode_uuid='ep-1')
 
-        service.graphiti.count_foreign_relationships.assert_awaited_once_with(
+        graphiti.count_foreign_relationships.assert_awaited_once_with(
             'n-3129', group_id='dark_factory', episode_uuid='ep-1',
         )
 
     # ---- guarded exactly like its neighbours ------------------------------
 
     @pytest.mark.asyncio
-    async def test_a_raise_is_a_clean_per_candidate_skip(self, service, caplog):
+    async def test_a_raise_is_a_clean_per_candidate_skip(self, graphiti, reconciler, caplog):
         """It shares the SAME per-candidate try/except as the other two cleanup
         primitives — no new guard is introduced. A degree query that cannot be
         read is a refusal to delete, which is the safe direction, and it must
         not touch the reassignment that already committed."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.count_foreign_relationships = AsyncMock(
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.count_foreign_relationships = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
         with caplog.at_level(logging.WARNING):
-            stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory', episode_uuid='ep-1',
-            )
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1')
 
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
         assert stats.repairs[0].outcome == 'repaired'
         assert stats.repairs[0].deleted_emptied_node == ''
         assert stats.repaired == 1
@@ -1545,28 +1261,24 @@ class TestTheFourthConditionOnTheCleanup:
         assert any(r.exc_info for r in caplog.records)
 
     @pytest.mark.asyncio
-    async def test_one_unreadable_candidate_does_not_strand_the_rest(self, service):
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.reassign_edge = AsyncMock(side_effect=[
+    async def test_one_unreadable_candidate_does_not_strand_the_rest(self, graphiti, reconciler):
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.reassign_edge = AsyncMock(side_effect=[
             _reassigned(uuid='e1', old_endpoint_uuid='n-3129'),
             _reassigned(uuid='e2', old_endpoint_uuid='n-3130',
                         refreshed_nodes=['n-3130', 'n-3127']),
         ])
-        service.graphiti.count_foreign_relationships = AsyncMock(
+        graphiti.count_foreign_relationships = AsyncMock(
             side_effect=[RuntimeError('falkor down'), 0],
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(
-                _finding(edge_uuid='e1'),
-                _finding(edge_uuid='e2', old_endpoint_uuid='n-3130',
-                         old_endpoint_name='Task 3130',
-                         endpoint_referent=Referent(number='3130')),
-            ),
-            group_id='dark_factory', episode_uuid='ep-1',
+        stats = await _repairs_of(
+            reconciler, graphiti,
+            misattached_task_edge('e1'), misattached_task_edge('e2', landed='3130'),
+            episode_uuid='ep-1',
         )
 
-        service.graphiti.delete_entity.assert_awaited_once_with(
+        graphiti.delete_entity.assert_awaited_once_with(
             'n-3130', group_id='dark_factory', force=False,
         )
         assert stats.repaired == 2
@@ -1576,16 +1288,14 @@ class TestTheFourthConditionOnTheCleanup:
     @pytest.mark.parametrize(
         'exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit],
     )
-    async def test_it_never_swallows_cancellation(self, service, exc_type):
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
-        service.graphiti.count_foreign_relationships = AsyncMock(
+    async def test_it_never_swallows_cancellation(self, graphiti, reconciler, exc_type):
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.count_foreign_relationships = AsyncMock(
             side_effect=exc_type('interrupted'),
         )
 
         with pytest.raises(exc_type):
-            await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory', episode_uuid='ep-1',
-            )
+            await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1')
 
 
 class TestCleanupIsGuardedIndependently:
@@ -1605,19 +1315,17 @@ class TestCleanupIsGuardedIndependently:
         'get_valid_edges_for_node', 'count_foreign_relationships', 'delete_entity',
     ])
     async def test_a_cleanup_failure_leaves_every_reassignment_intact(
-        self, service, caplog, failing,
+        self, graphiti, reconciler, caplog, failing,
     ):
         setattr(
-            service.graphiti, failing,
+            graphiti, failing,
             AsyncMock(side_effect=RuntimeError('falkor down')),
         )
         if failing != 'get_valid_edges_for_node':
-            service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+            graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
 
         with caplog.at_level(logging.WARNING):
-            stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         # Returns NORMALLY, with a POPULATED stats — proving the guard is the
         # cleanup's own, not `_run_pass`'s empty-default substitution.
@@ -1637,46 +1345,39 @@ class TestCleanupIsGuardedIndependently:
         'exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit],
     )
     async def test_cleanup_never_swallows_cancellation(
-        self, service, failing, exc_type,
+        self, graphiti, reconciler, failing, exc_type,
     ):
         setattr(
-            service.graphiti, failing, AsyncMock(side_effect=exc_type('interrupted')),
+            graphiti, failing, AsyncMock(side_effect=exc_type('interrupted')),
         )
         if failing != 'get_valid_edges_for_node':
-            service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+            graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
 
         with pytest.raises(exc_type):
-            await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
     @pytest.mark.asyncio
     async def test_one_bad_candidate_does_not_stop_the_remaining_candidates(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """Per-CANDIDATE, so a single node whose emptiness cannot be read does
         not leave every other phantom node behind."""
-        service.graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
-        service.graphiti.reassign_edge = AsyncMock(side_effect=[
+        graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
+        graphiti.reassign_edge = AsyncMock(side_effect=[
             _reassigned(uuid='e1', old_endpoint_uuid='n-3129'),
             _reassigned(uuid='e2', old_endpoint_uuid='n-3130',
                         refreshed_nodes=['n-3130', 'n-3127']),
         ])
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        graphiti.get_valid_edges_for_node = AsyncMock(
             side_effect=[RuntimeError('falkor down'), []],
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(
-                _finding(edge_uuid='e1'),
-                _finding(edge_uuid='e2', old_endpoint_uuid='n-3130',
-                         old_endpoint_name='Task 3130',
-                         endpoint_referent=Referent(number='3130')),
-            ),
-            group_id='dark_factory',
+        stats = await _repairs_of(
+            reconciler, graphiti,
+            misattached_task_edge('e1'), misattached_task_edge('e2', landed='3130'),
         )
 
-        service.graphiti.delete_entity.assert_awaited_once_with(
+        graphiti.delete_entity.assert_awaited_once_with(
             'n-3130', group_id='dark_factory', force=False,
         )
         assert stats.repaired == 2
@@ -1701,21 +1402,18 @@ class TestPerFindingFailureContainment:
 
     @pytest.mark.asyncio
     async def test_a_failing_ensure_entity_node_contains_to_that_finding(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
-        service.graphiti.ensure_entity_node = AsyncMock(
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=[RuntimeError('falkor down'), 'n-3127'],
         )
-        service.graphiti.reassign_edge = AsyncMock(return_value=_reassigned(uuid='e2'))
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned(uuid='e2'))
 
         with caplog.at_level(logging.WARNING):
-            stats = await service._repair_episode_referents(
-                _stats(_finding(edge_uuid='e1'), _finding(edge_uuid='e2')),
-                group_id='dark_factory',
-            )
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge('e1'), misattached_task_edge('e2'))
 
         # No reassign for the failed finding; the OTHER one is fully repaired.
-        service.graphiti.reassign_edge.assert_awaited_once_with(
+        graphiti.reassign_edge.assert_awaited_once_with(
             'e2', 'n-3127', which_end='source', group_id='dark_factory',
         )
         failed = [r for r in stats.repairs if r.outcome == 'failed']
@@ -1733,18 +1431,15 @@ class TestPerFindingFailureContainment:
         ValueError('reassign_edge: refusing to create a self-referential edge'),
     ])
     async def test_a_failing_reassign_edge_contains_to_that_finding(
-        self, service, exc,
+        self, graphiti, reconciler, exc,
     ):
         """`EdgeNotFoundError` = the edge was tombstoned between zeta and eta.
         `ValueError` = the self-loop refusal.  Both contain identically."""
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             side_effect=[exc, _reassigned(uuid='e2')],
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding(edge_uuid='e1'), _finding(edge_uuid='e2')),
-            group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge('e1'), misattached_task_edge('e2'))
 
         assert stats.failed == 1
         assert stats.repaired == 1
@@ -1752,34 +1447,30 @@ class TestPerFindingFailureContainment:
 
     @pytest.mark.asyncio
     async def test_a_failed_reassign_leaves_the_node_out_of_the_cleanup_candidates(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """Nothing moved off it, so there is nothing to clean up — and a node
         deleted on the strength of a move that did not happen would be the
         most damaging possible outcome of this pass."""
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             side_effect=ValueError('refusing to create a self-referential edge'),
         )
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.get_valid_edges_for_node.assert_not_awaited()
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.get_valid_edges_for_node.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
         assert stats.nodes_deleted == 0
 
     @pytest.mark.asyncio
-    async def test_a_failed_record_never_counts_as_a_repair(self, service):
+    async def test_a_failed_record_never_counts_as_a_repair(self, graphiti, reconciler):
         """A broken backend must not masquerade as a repair storm."""
-        service.graphiti.ensure_entity_node = AsyncMock(
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.repaired == 0
         assert stats.flagged_unrepairable == 0, (
@@ -1795,16 +1486,14 @@ class TestPerFindingFailureContainment:
         'exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit],
     )
     async def test_the_per_finding_guard_never_swallows_cancellation(
-        self, service, primitive, exc_type,
+        self, graphiti, reconciler, primitive, exc_type,
     ):
         setattr(
-            service.graphiti, primitive, AsyncMock(side_effect=exc_type('interrupted')),
+            graphiti, primitive, AsyncMock(side_effect=exc_type('interrupted')),
         )
 
         with pytest.raises(exc_type):
-            await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
 
 class TestADegradedTargetLookupDefersTheRepair:
@@ -1818,17 +1507,20 @@ class TestADegradedTargetLookupDefersTheRepair:
     because the backend did not cooperate. It is never a refusal.
     """
 
-    @staticmethod
-    def _degraded(**overrides) -> ReferentFinding:
-        return _finding(new_endpoint_uuid=None, uuid_lookup_degraded=True, **overrides)
+    @pytest.fixture(autouse=True)
+    def _the_lookup_of_task_3127_raises(self, graphiti):
+        async def lookup(name, *, group_id):
+            if name == 'Task 3127':
+                raise RuntimeError('falkor down')
+            return await _every_task_node_exists(name, group_id=group_id)
+
+        graphiti.get_nodes_by_exact_name = AsyncMock(side_effect=lookup)
 
     @pytest.mark.asyncio
-    async def test_a_degraded_finding_writes_nothing_and_books_failed(self, service):
-        stats = await service._repair_episode_referents(
-            _stats(self._degraded()), group_id='dark_factory',
-        )
+    async def test_a_degraded_finding_writes_nothing_and_books_failed(self, graphiti, reconciler):
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        assert_never_repaired(service)
+        assert_never_repaired(graphiti)
         assert len(stats.repairs) == 1
         record = stats.repairs[0]
         assert record.outcome == 'failed'
@@ -1846,61 +1538,54 @@ class TestADegradedTargetLookupDefersTheRepair:
         )
 
     @pytest.mark.asyncio
-    async def test_the_deferral_is_contained_to_that_finding(self, service):
-        service.graphiti.reassign_edge = AsyncMock(return_value=_reassigned(uuid='e2'))
+    async def test_the_deferral_is_contained_to_that_finding(self, graphiti, reconciler):
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned(uuid='e2'))
 
-        stats = await service._repair_episode_referents(
-            _stats(
-                self._degraded(edge_uuid='e1'),
-                _finding(
-                    edge_uuid='e2',
-                    intended_referent=Referent(number='3128'),
-                    new_endpoint_uuid='n-3128',
-                ),
-            ),
-            group_id='dark_factory',
+        stats = await _repairs_of(
+            reconciler, graphiti,
+            misattached_task_edge('e1', fact='Task 3127 was verified'),
+            misattached_task_edge('e2', intended='3128', fact='Task 3128 was verified'),
         )
 
-        service.graphiti.ensure_entity_node.assert_awaited_once_with(
+        graphiti.ensure_entity_node.assert_awaited_once_with(
             'Task 3128', group_id='dark_factory', merge_duplicates=False,
         )
-        service.graphiti.reassign_edge.assert_awaited_once_with(
+        graphiti.reassign_edge.assert_awaited_once_with(
             'e2', 'n-3127', which_end='source', group_id='dark_factory',
         )
         assert [r.outcome for r in stats.repairs] == ['failed', 'repaired']
 
     @pytest.mark.asyncio
     async def test_the_deferral_warns_once_naming_the_edge_and_announces_no_repair(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
-        with caplog.at_level(logging.INFO, logger=_MEMORY_SERVICE_LOGGER):
-            await service._repair_episode_referents(
-                _stats(self._degraded()), group_id='dark_factory',
-            )
+        with caplog.at_level(logging.INFO, logger=_EPISODE_IDENTITY_LOGGER):
+            await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        warnings = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING and r.msg.startswith('Referent repair')
+        ]
         assert len(warnings) == 1
         assert 'e1' in warnings[0].getMessage()
         assert _repair_success_lines(caplog) == []
 
     @pytest.mark.asyncio
     async def test_a_degraded_fallback_target_is_deferred_not_refused_as_implausible(
-        self, make_service,
+        self, graphiti, make_reconciler,
     ):
         """The plausibility guard reads target existence off the same lookup.
         Reading a degraded answer as "absent" would refuse with a reason saying
         no node of that name exists, a claim that lookup never checked."""
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
+        graphiti.get_nodes_by_exact_name = AsyncMock(side_effect=RuntimeError('falkor down'))
+        reconciler = make_reconciler(known_projects={'dark_factory': '/tmp/df-root'})
 
-        stats = await service._repair_episode_referents(
-            _stats(_junk_fallback_finding(uuid_lookup_degraded=True)),
-            group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, junk_fallback_edge())
 
         record = stats.repairs[0]
         assert record.outcome == 'failed'
         assert stats.flagged_unrepairable == 0
-        service.graphiti.ensure_entity_node.assert_not_awaited()
+        graphiti.ensure_entity_node.assert_not_awaited()
 
 
 class TestAnExecutedRepairEmitsOneStructuredSuccessLine:
@@ -1929,12 +1614,10 @@ class TestAnExecutedRepairEmitsOneStructuredSuccessLine:
 
     @pytest.mark.asyncio
     async def test_one_info_line_carries_the_whole_repair_as_structured_data(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
-        with caplog.at_level(logging.INFO, logger=_MEMORY_SERVICE_LOGGER):
-            stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+        with caplog.at_level(logging.INFO, logger=_EPISODE_IDENTITY_LOGGER):
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.repaired == 1
         lines = _repair_success_lines(caplog)
@@ -1950,12 +1633,8 @@ class TestAnExecutedRepairEmitsOneStructuredSuccessLine:
         assert payload['intended_referent'] == 'Task 3127'
         assert payload['check'] == 'set-membership'
         assert payload['minted'] is False
-        # THE SCOPE THE CALLER NAMED, not the one the finding happens to
-        # carry: nine projects interleave in one log, and eta is told its
-        # scope by its caller. `_finding()` stamps 'reify' precisely so a
-        # line that read scope off the record would be visible here.
+        # The scope run() was called with: nine projects interleave in one log.
         assert payload['group_id'] == 'dark_factory'
-        assert _finding().group_id == 'reify'
         # The payload IS the audit record, MINUS the one field that is not yet
         # determined when the line is emitted, PLUS exactly the two facts the
         # record does not hold.
@@ -1969,7 +1648,7 @@ class TestAnExecutedRepairEmitsOneStructuredSuccessLine:
 
     @pytest.mark.asyncio
     async def test_the_line_omits_the_field_that_is_not_settled_yet(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
         """`deleted_emptied_node` is stamped onto the record by
         `_cleanup_emptied_nodes` STRICTLY AFTER this line is emitted, so on the
@@ -1978,12 +1657,10 @@ class TestAnExecutedRepairEmitsOneStructuredSuccessLine:
         construction is worse than a missing one: it invites a consumer to
         aggregate over it and it contradicts the delete's own INFO line.
         """
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
 
-        with caplog.at_level(logging.INFO, logger=_MEMORY_SERVICE_LOGGER):
-            stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+        with caplog.at_level(logging.INFO, logger=_EPISODE_IDENTITY_LOGGER):
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         # The cleanup really did fire for this repair — otherwise the omission
         # below would be pinning the uninteresting half of the case.
@@ -1999,21 +1676,18 @@ class TestAnExecutedRepairEmitsOneStructuredSuccessLine:
 
     @pytest.mark.asyncio
     async def test_the_old_endpoint_uuid_is_the_reread_not_the_findings_copy(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
         """`reassign_edge` re-reads the edge under the lock. The finding's copy
         is this episode's PRE-NORMALIZATION view and can name a node that lost
         a merge — so the line must say where the edge actually came FROM."""
-        service.graphiti.reassign_edge = AsyncMock(
+        graphiti.reassign_edge = AsyncMock(
             return_value=_reassigned(old_endpoint_uuid='n-reread'),
         )
 
-        with caplog.at_level(logging.INFO, logger=_MEMORY_SERVICE_LOGGER):
-            stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+        with caplog.at_level(logging.INFO, logger=_EPISODE_IDENTITY_LOGGER):
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        assert _finding().old_endpoint_uuid == 'n-3129'
         assert self._payload(_repair_success_lines(caplog)[0])[
             'old_endpoint_uuid'
         ] == 'n-reread'
@@ -2021,7 +1695,7 @@ class TestAnExecutedRepairEmitsOneStructuredSuccessLine:
 
     @pytest.mark.asyncio
     async def test_the_line_count_equals_repair_stats_repaired(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
         """Four records, ONE executed repair, one line.
 
@@ -2030,29 +1704,21 @@ class TestAnExecutedRepairEmitsOneStructuredSuccessLine:
         repair" and that property agree BY CONSTRUCTION rather than by two
         sites staying in lockstep.
         """
-        service.graphiti.ensure_entity_node = AsyncMock(
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=['n-3127', 'n-3127', RuntimeError('falkor down')],
         )
-        service.graphiti.reassign_edge = AsyncMock(side_effect=[
+        graphiti.reassign_edge = AsyncMock(side_effect=[
             _reassigned(uuid='e-moved'),
             _reassigned(uuid='e-noop', moved=False),
         ])
 
-        with caplog.at_level(logging.INFO, logger=_MEMORY_SERVICE_LOGGER):
-            stats = await service._repair_episode_referents(
-                _stats(
-                    _finding(edge_uuid='e-moved'),
-                    _finding(edge_uuid='e-noop'),
-                    _finding(edge_uuid='e-failed'),
-                    _finding(
-                        edge_uuid='e-unrepairable',
-                        intended_referent=None,
-                        new_endpoint_uuid=None,
-                        resolvable=False,
-                        reason='no candidate target could be determined',
-                    ),
-                ),
-                group_id='dark_factory',
+        with caplog.at_level(logging.INFO, logger=_EPISODE_IDENTITY_LOGGER):
+            stats = await _repairs_of(
+                reconciler, graphiti,
+                misattached_task_edge('e-moved', fact='Task 3127 was verified'),
+                misattached_task_edge('e-noop', fact='Task 3127 was verified'),
+                misattached_task_edge('e-failed', fact='Task 3127 was verified'),
+                unary_fact_on_the_other_end('e-unrepairable'),
             )
 
         assert [r.outcome for r in stats.repairs] == [
@@ -2074,16 +1740,16 @@ class TestAnExecutedRepairEmitsOneStructuredSuccessLine:
         [('n-3127', False), (None, True)],
     )
     async def test_minted_on_the_line_agrees_with_the_audit_record(
-        self, service, caplog, new_endpoint_uuid, expected_minted,
+        self, graphiti, reconciler, caplog, new_endpoint_uuid, expected_minted,
     ):
         """`minted` is the one field an operator cannot re-derive from the
         graph afterwards, so the line must carry the RECORD's value rather than
         re-compute a second one that can drift from it."""
-        with caplog.at_level(logging.INFO, logger=_MEMORY_SERVICE_LOGGER):
-            stats = await service._repair_episode_referents(
-                _stats(_finding(new_endpoint_uuid=new_endpoint_uuid)),
-                group_id='dark_factory',
-            )
+        if new_endpoint_uuid is None:
+            graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+
+        with caplog.at_level(logging.INFO, logger=_EPISODE_IDENTITY_LOGGER):
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.repairs[0].minted is expected_minted
         assert self._payload(
@@ -2092,45 +1758,40 @@ class TestAnExecutedRepairEmitsOneStructuredSuccessLine:
 
     @pytest.mark.asyncio
     async def test_a_failed_finding_warns_exactly_as_before_and_announces_nothing(
-        self, service, caplog,
+        self, graphiti, reconciler, caplog,
     ):
         """ADDITIVE: the new line neither displaces nor duplicates the
         existing failure WARNING."""
-        service.graphiti.ensure_entity_node = AsyncMock(
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
-        with caplog.at_level(logging.INFO, logger=_MEMORY_SERVICE_LOGGER):
-            stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+        with caplog.at_level(logging.INFO, logger=_EPISODE_IDENTITY_LOGGER):
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.failed == 1
         assert stats.repaired == 0
         assert _repair_success_lines(caplog) == []
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        warnings = _repair_warnings(caplog)
         assert len(warnings) == 1
         assert 'e1' in warnings[0].getMessage()
 
     @pytest.mark.asyncio
     async def test_a_committed_move_whose_backstop_failed_still_announces_itself(
-        self, service, caplog, monkeypatch,
+        self, graphiti, reconciler, caplog,
     ):
         """BOTH lines, at their own levels: the WARNING that the summary
         regeneration is in doubt, and the INFO that the move stands."""
-        async def _boom(*_a, **_kw):
-            raise TypeError('malformed reassign_edge result')
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned(
+            new_endpoint_uuid=_Unreadable(TypeError('malformed reassign_edge result')),
+        ))
 
-        monkeypatch.setattr(service, '_backstop_endpoint_summaries', _boom)
-
-        with caplog.at_level(logging.INFO, logger=_MEMORY_SERVICE_LOGGER):
-            stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory', episode_uuid='ep-1',
-            )
+        with caplog.at_level(logging.INFO, logger=_EPISODE_IDENTITY_LOGGER):
+            stats = await _repairs_of(reconciler, graphiti, misattached_task_edge(), episode_uuid='ep-1')
 
         assert stats.repaired == 1
         assert len(_repair_success_lines(caplog)) == 1
-        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        warnings = _repair_warnings(caplog)
         assert len(warnings) == 1
         assert 'committed' in warnings[0].getMessage()
 
@@ -2149,310 +1810,233 @@ class TestReferentRepairStreakSemantics:
     carry no referent set at all.
     """
 
-    async def test_the_streak_map_is_constructed_unconditionally(self, service):
+    async def test_the_streak_map_is_constructed_unconditionally(self, graphiti, reconciler):
         """Like the three storm counters already in `__init__`: an alarm bound
         to a conditionally-constructed component goes dark in exactly the
         degraded configuration where a repair storm is least likely to be
         noticed any other way."""
-        assert _streaks(service) == {}
+        assert _streaks(reconciler) == {}
 
     async def test_a_pass_that_repaired_increments_the_streak_by_exactly_one(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """The streak counts consecutive EPISODES; the per-episode repair count
         rides separately, so three repairs in one pass is still +1."""
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
-        assert _streaks(service)['dark_factory'] == 1
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
+        assert _streaks(reconciler)['dark_factory'] == 1
 
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
-        assert _streaks(service)['dark_factory'] == 2
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
+        assert _streaks(reconciler)['dark_factory'] == 2
 
-    async def test_many_repairs_in_one_pass_still_increment_by_one(self, service):
-        service.graphiti.reassign_edge = AsyncMock(side_effect=[
+    async def test_many_repairs_in_one_pass_still_increment_by_one(self, graphiti, reconciler):
+        graphiti.reassign_edge = AsyncMock(side_effect=[
             _reassigned(uuid='e1'), _reassigned(uuid='e2'), _reassigned(uuid='e3'),
         ])
 
-        stats = await service._repair_episode_referents(
-            _stats(
-                _finding(edge_uuid='e1'),
-                _finding(edge_uuid='e2'),
-                _finding(edge_uuid='e3'),
-            ),
-            group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge('e1'), misattached_task_edge('e2'), misattached_task_edge('e3'))
 
         assert stats.repaired == 3
-        assert _streaks(service)['dark_factory'] == 1
+        assert _streaks(reconciler)['dark_factory'] == 1
 
     async def test_a_pass_that_checked_and_repaired_nothing_resets_the_streak(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """The POSITIVE health signal — we looked, the graph was clean. The
         run ends, so the group drops out of the gauge."""
-        await _run_repairing_passes(service, 7)
+        await _run_repairing_passes(reconciler, graphiti, 7)
 
-        await service._repair_episode_referents(
-            ReferentStats(edges_scanned=4, endpoints_checked=8),
-            group_id='dark_factory',
-        )
+        await _repairs_of(reconciler, graphiti, correctly_attached_edge())
 
-        assert 'dark_factory' not in _streaks(service)
+        assert 'dark_factory' not in _streaks(reconciler)
 
     async def test_a_pass_that_checked_nothing_leaves_the_streak_unchanged(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """"We did not look" is not evidence of health."""
-        await _run_repairing_passes(service, 7)
+        await _run_repairing_passes(reconciler, graphiti, 7)
 
-        await service._repair_episode_referents(
-            ReferentStats(edges_scanned=0, endpoints_checked=0),
-            group_id='dark_factory',
-        )
+        await _repairs_of(reconciler, graphiti)
 
-        assert _streaks(service)['dark_factory'] == 7
+        assert _streaks(reconciler)['dark_factory'] == 7
 
     async def test_a_checked_nothing_pass_does_not_even_create_the_key(
-        self, service,
+        self, graphiti, reconciler,
     ):
-        await service._repair_episode_referents(
-            ReferentStats(endpoints_checked=0), group_id='reify',
-        )
-        assert 'reify' not in _streaks(service)
+        await _repairs_of(reconciler, graphiti, group_id='reify')
+        assert 'reify' not in _streaks(reconciler)
 
-    async def test_an_unrepairable_only_pass_does_not_increment(self, service):
-        await _run_repairing_passes(service, 3)
+    async def test_an_unrepairable_only_pass_does_not_increment(self, graphiti, reconciler):
+        await _run_repairing_passes(reconciler, graphiti, 3)
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding(resolvable=False, intended_referent=None)),
-            group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, unary_fact_on_the_other_end())
 
         assert stats.repaired == 0
-        assert 'dark_factory' not in _streaks(service), (
+        assert 'dark_factory' not in _streaks(reconciler), (
             'it CHECKED an endpoint and performed no repair — that is the '
             'reset arm, not the unchanged arm'
         )
 
-    async def test_a_degenerate_only_pass_does_not_increment(self, service):
-        await _run_repairing_passes(service, 3)
+    async def test_a_degenerate_only_pass_does_not_increment(self, graphiti, reconciler):
+        await _run_repairing_passes(reconciler, graphiti, 3)
 
-        stats = await service._repair_episode_referents(
-            _stats(
-                _finding(which_end='source', old_endpoint_uuid='n-2520'),
-                _finding(which_end='target', old_endpoint_uuid='n-2520'),
-            ),
-            group_id='dark_factory',
+        stats = await _repairs_of(
+            reconciler, graphiti, both_ends_misattached(source='2520', target='2520'),
         )
 
         assert stats.degenerate_edges == 1
         assert stats.repaired == 0
-        assert 'dark_factory' not in _streaks(service)
+        assert 'dark_factory' not in _streaks(reconciler)
 
-    async def test_a_failed_only_pass_leaves_the_streak_unchanged(self, service):
+    async def test_a_failed_only_pass_leaves_the_streak_unchanged(self, graphiti, reconciler):
         """A backend fault is no evidence either way. It must not masquerade
         as a storm, and it must not pass as the positive health signal the
         reset arm needs: "we looked and none needed moving" is false for an
         episode whose repair the backend refused."""
-        await _run_repairing_passes(service, 2)
-        service.graphiti.ensure_entity_node = AsyncMock(
+        await _run_repairing_passes(reconciler, graphiti, 2)
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.failed == 1
-        assert _streaks(service)['dark_factory'] == 2
+        assert _streaks(reconciler)['dark_factory'] == 2
 
     async def test_a_degraded_deferral_only_pass_leaves_the_streak_unchanged(
-        self, service,
+        self, graphiti, reconciler,
     ):
-        await _run_repairing_passes(service, 2)
+        await _run_repairing_passes(reconciler, graphiti, 2)
+        graphiti.get_nodes_by_exact_name = AsyncMock(side_effect=RuntimeError('falkor down'))
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding(new_endpoint_uuid=None, uuid_lookup_degraded=True)),
-            group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.failed == 1
-        assert _streaks(service)['dark_factory'] == 2
+        assert _streaks(reconciler)['dark_factory'] == 2
 
-    async def test_a_failed_only_pass_does_not_create_the_streak_key(self, service):
+    async def test_a_failed_only_pass_does_not_create_the_streak_key(self, graphiti, reconciler):
         """No conclusion has been drawn about that group, exactly as on the
         checked-nothing arm."""
-        service.graphiti.ensure_entity_node = AsyncMock(
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='reify',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge(), group_id='reify')
 
-        assert 'reify' not in _streaks(service)
+        assert 'reify' not in _streaks(reconciler)
 
-    async def test_a_pass_that_repaired_and_failed_still_increments(self, service):
+    async def test_a_pass_that_repaired_and_failed_still_increments(self, graphiti, reconciler):
         """A real repair outranks a co-occurring failure."""
-        await _run_repairing_passes(service, 2)
-        service.graphiti.ensure_entity_node = AsyncMock(
+        await _run_repairing_passes(reconciler, graphiti, 2)
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=[RuntimeError('falkor down'), 'n-3127'],
         )
-        service.graphiti.reassign_edge = AsyncMock(return_value=_reassigned(uuid='e2'))
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned(uuid='e2'))
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding(edge_uuid='e1'), _finding(edge_uuid='e2')),
-            group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge('e1'), misattached_task_edge('e2'))
 
         assert stats.repaired == 1
         assert stats.failed == 1
-        assert _streaks(service)['dark_factory'] == 3
+        assert _streaks(reconciler)['dark_factory'] == 3
 
-    async def test_a_moved_false_no_op_pass_does_not_increment(self, service):
+    async def test_a_moved_false_no_op_pass_does_not_increment(self, graphiti, reconciler):
         """`reassign_edge`'s corroborate-before-acting no-op: the edge was
         ALREADY correct, so the graph is healthy, not storming."""
-        await _run_repairing_passes(service, 3)
-        service.graphiti.reassign_edge = AsyncMock(return_value=_reassigned(
+        await _run_repairing_passes(reconciler, graphiti, 3)
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned(
             moved=False, old_endpoint_uuid='n-3127', refreshed_nodes=[],
         ))
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.repaired == 0
-        assert 'dark_factory' not in _streaks(service)
+        assert 'dark_factory' not in _streaks(reconciler)
 
-    async def test_streaks_are_independent_per_group_id(self, service):
+    async def test_streaks_are_independent_per_group_id(self, graphiti, reconciler):
         """The escalation queue is per-project: a regression in one project's
         graph must not be masked by another project's clean writes."""
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
-        assert _streaks(service)['dark_factory'] == 2
-        assert 'reify' not in _streaks(service)
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
+        assert _streaks(reconciler)['dark_factory'] == 2
+        assert 'reify' not in _streaks(reconciler)
 
         # A clean pass in `reify` must not touch dark_factory's streak.
-        await service._repair_episode_referents(
-            ReferentStats(endpoints_checked=4), group_id='reify',
-        )
-        assert 'reify' not in _streaks(service)
-        assert _streaks(service)['dark_factory'] == 2
+        await _repairs_of(reconciler, graphiti, correctly_attached_edge(), group_id='reify')
+        assert 'reify' not in _streaks(reconciler)
+        assert _streaks(reconciler)['dark_factory'] == 2
 
         # ...and a repair in `reify` does not increment dark_factory's.
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='reify',
-        )
-        assert _streaks(service)['reify'] == 1
-        assert _streaks(service)['dark_factory'] == 2
+        await _repairs_of(reconciler, graphiti, misattached_task_edge(), group_id='reify')
+        assert _streaks(reconciler)['reify'] == 1
+        assert _streaks(reconciler)['dark_factory'] == 2
 
 
 @pytest.mark.asyncio
-class TestReferentRepairCountsAccessor:
-    """The read side leaf IOTA consumes."""
+class TestTheRepairCounts:
+    """``EpisodeIdentityReconciler.counts``: the repair totals, and the live
+    streaks as their own field."""
 
-    async def test_every_bucket_exists_from_construction(self, service):
+    async def test_every_bucket_exists_from_construction(self, graphiti, reconciler):
         """A reader never has to distinguish "zero" from "absent"."""
-        counts = service.referent_repair_counts()
-        assert counts == {
+        counts = reconciler.counts
+        assert dict(counts.repairs) == {
             'repaired': 0,
             'flagged_unrepairable': 0,
             'failed': 0,
             'nodes_minted': 0,
             'nodes_deleted': 0,
-            'streaks': {},
         }
+        assert dict(counts.repair_streaks) == {}
 
-    async def test_totals_are_process_lifetime_not_per_episode(self, service):
-        service.graphiti.reassign_edge = AsyncMock(side_effect=[
+    async def test_totals_are_process_lifetime_not_per_episode(self, graphiti, reconciler):
+        graphiti.reassign_edge = AsyncMock(side_effect=[
             _reassigned(uuid='e1'), _reassigned(uuid='e2'),
         ])
 
-        await service._repair_episode_referents(
-            _stats(_finding(edge_uuid='e1')), group_id='dark_factory',
-        )
-        await service._repair_episode_referents(
-            _stats(
-                _finding(edge_uuid='e2'),
-                _finding(edge_uuid='e9', resolvable=False, intended_referent=None),
-            ),
-            group_id='dark_factory',
+        await _repairs_of(reconciler, graphiti, misattached_task_edge('e1'))
+        await _repairs_of(
+            reconciler, graphiti,
+            misattached_task_edge('e2', fact='Task 3127 was verified'),
+            unary_fact_on_the_other_end('e9'),
         )
 
-        counts = service.referent_repair_counts()
+        counts = reconciler.counts.repairs
         assert counts['repaired'] == 2
         assert counts['flagged_unrepairable'] == 1
 
-    async def test_totals_accumulate_across_group_ids(self, service):
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='reify',
-        )
+    async def test_totals_accumulate_across_group_ids(self, graphiti, reconciler):
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
+        await _repairs_of(reconciler, graphiti, misattached_task_edge(), group_id='reify')
 
-        assert service.referent_repair_counts()['repaired'] == 2
+        assert reconciler.counts.repairs['repaired'] == 2
 
-    async def test_minted_and_deleted_are_reported(self, service):
+    async def test_minted_and_deleted_are_reported(self, graphiti, reconciler):
         """`new_endpoint_uuid is None` is zeta reporting no pre-existing node,
         so `ensure_entity_node` took the MINT path; the emptied old endpoint is
         then a canonical task label with no valid edges left."""
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[])
+        graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
 
-        await service._repair_episode_referents(
-            _stats(_finding(new_endpoint_uuid=None)), group_id='dark_factory',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        counts = service.referent_repair_counts()
+        counts = reconciler.counts.repairs
         assert counts['nodes_minted'] == 1
         assert counts['nodes_deleted'] == 1
 
-    async def test_failed_is_reported_separately_from_flagged(self, service):
-        service.graphiti.ensure_entity_node = AsyncMock(
+    async def test_failed_is_reported_separately_from_flagged(self, graphiti, reconciler):
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        counts = service.referent_repair_counts()
+        counts = reconciler.counts.repairs
         assert counts['failed'] == 1
         assert counts['flagged_unrepairable'] == 0
 
-    async def test_live_streaks_ride_alongside_the_totals(self, service):
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+    async def test_live_streaks_ride_alongside_the_totals(self, graphiti, reconciler):
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        counts = service.referent_repair_counts()
-        assert counts['streaks'] == {'dark_factory': 1}
-
-    async def test_returns_a_copy_the_caller_cannot_use_to_mutate_state(
-        self, service,
-    ):
-        """A read-only escape hatch a consumer can write through is not an
-        escape hatch."""
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
-
-        counts = service.referent_repair_counts()
-        counts['repaired'] = 9999
-        counts['streaks']['dark_factory'] = 9999
-        counts['streaks']['injected'] = 1
-
-        fresh = service.referent_repair_counts()
-        assert fresh['repaired'] == 1
-        assert fresh['streaks'] == {'dark_factory': 1}
-        assert _streaks(service) == {'dark_factory': 1}
+        assert dict(reconciler.counts.repair_streaks) == {'dark_factory': 1}
 
 
 @pytest.fixture
@@ -2461,8 +2045,7 @@ def to_thread_spy(monkeypatch):
 
     Patching the real hop rather than the escalator seam is deliberate: the
     thing under test is that the blocking escalation I/O leaves the event loop
-    at all (`memory_service.py`'s "ASYNC ON PURPOSE — do not re-inline the
-    escalation hop"), which a mock on the escalator alone cannot observe.
+    at all, which a mock on the escalator alone cannot observe.
     """
     calls: list[tuple] = []
     completed: list[tuple] = []
@@ -2499,60 +2082,49 @@ class TestTheStormGate:
     async def test_the_threshold_constant_is_ten(self):
         """The resolution of PRD Open Question 1, chosen against the measured
         ~0.22% base rate. Pinned so a silent retune is a test failure."""
-        from fused_memory.services import memory_service as ms_mod
-
-        assert ms_mod._REFERENT_REPAIR_STREAK_THRESHOLD == 10
+        assert REFERENT_REPAIR_STREAK_THRESHOLD == 10
 
     async def test_below_the_threshold_nothing_is_escalated(
-        self, make_service, to_thread_spy, monkeypatch,
+        self, graphiti, make_reconciler, to_thread_spy, monkeypatch,
     ):
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 3,
+        reconciler = make_reconciler(
+            known_projects={'dark_factory': '/tmp/df-root'}, repair_streak_threshold=3,
         )
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         for _ in range(2):
-            await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert _escalations(to_thread_spy) == []
 
     async def test_the_predicate_is_ge_not_eq_so_every_breach_fires(
-        self, make_service, to_thread_spy, monkeypatch,
+        self, graphiti, make_reconciler, to_thread_spy, monkeypatch,
     ):
         """Single-firing is the ESCALATOR's dedupe-fold job, not the counter's
         — the merge_liveness division of labour. A counter that fired only on
         the exact boundary would go permanently silent the moment one breach
         was missed."""
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 3,
+        reconciler = make_reconciler(
+            known_projects={'dark_factory': '/tmp/df-root'}, repair_streak_threshold=3,
         )
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         for _ in range(5):
-            await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         fired = _escalations(to_thread_spy)
         assert [kwargs['streak'] for _, kwargs in fired] == [3, 4, 5]
 
     async def test_the_escalator_is_dispatched_off_the_event_loop_and_awaited(
-        self, make_service, to_thread_spy, monkeypatch,
+        self, graphiti, make_reconciler, to_thread_spy, monkeypatch,
     ):
         """`EscalationQueue` construction, a directory scan and an fsync'd
         write would otherwise block the loop — inside the per-group identity
         lock, no less. Awaited rather than fire-and-forgotten so it can never
         outlive the write or be dropped by task GC."""
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
+        reconciler = make_reconciler(
+            known_projects={'dark_factory': '/tmp/df-root'}, repair_streak_threshold=1,
         )
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert len(_escalations(to_thread_spy)) == 1
         assert len(to_thread_spy.completed) == 1, (
@@ -2560,16 +2132,13 @@ class TestTheStormGate:
         )
 
     async def test_the_dispatch_carries_the_root_positionally_and_the_payload(
-        self, make_service, to_thread_spy, monkeypatch,
+        self, graphiti, make_reconciler, to_thread_spy, monkeypatch,
     ):
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
+        reconciler = make_reconciler(
+            known_projects={'dark_factory': '/tmp/df-root'}, repair_streak_threshold=1,
         )
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
-        repair_stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        repair_stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         (args, kwargs), = _escalations(to_thread_spy)
         assert args == ('/tmp/df-root',)
@@ -2582,32 +2151,28 @@ class TestTheStormGate:
         )
 
     async def test_repairs_continue_while_the_alarm_fires(
-        self, make_service, to_thread_spy, monkeypatch,
+        self, graphiti, make_reconciler, to_thread_spy, monkeypatch,
     ):
         """The escalation is the ALARM, NOT A HALT."""
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
-        )
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
-
-        repair_stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
+        reconciler = make_reconciler(
+            known_projects={'dark_factory': '/tmp/df-root'}, repair_streak_threshold=1,
         )
 
-        service.graphiti.reassign_edge.assert_awaited_once()
+        repair_stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
+
+        graphiti.reassign_edge.assert_awaited_once()
         assert repair_stats.repaired == 1
         assert [r.outcome for r in repair_stats.repairs] == ['repaired']
 
     async def test_an_escalator_failure_is_caught_logged_and_never_propagates(
-        self, make_service, monkeypatch, caplog,
+        self, graphiti, make_reconciler, monkeypatch, caplog,
     ):
         """Belt to the escalator's own never-raise braces: a raise here would
         fail an already-committed episode's reconcile chain because the
         COMPLAINT about the write failed."""
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
+        reconciler = make_reconciler(
+            known_projects={'dark_factory': '/tmp/df-root'}, repair_streak_threshold=1,
         )
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         async def _boom(*_a, **_kw):
             raise OSError('queue exploded')
@@ -2615,9 +2180,7 @@ class TestTheStormGate:
         monkeypatch.setattr(asyncio, 'to_thread', _boom)
 
         with caplog.at_level(logging.WARNING):
-            repair_stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            repair_stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert repair_stats.repaired == 1
         assert [r.outcome for r in repair_stats.repairs] == ['repaired']
@@ -2627,12 +2190,11 @@ class TestTheStormGate:
         'exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit],
     )
     async def test_the_gate_guard_never_swallows_cancellation(
-        self, make_service, monkeypatch, exc_type,
+        self, graphiti, make_reconciler, monkeypatch, exc_type,
     ):
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
+        reconciler = make_reconciler(
+            known_projects={'dark_factory': '/tmp/df-root'}, repair_streak_threshold=1,
         )
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         async def _interrupted(*_a, **_kw):
             raise exc_type('interrupted')
@@ -2640,67 +2202,56 @@ class TestTheStormGate:
         monkeypatch.setattr(asyncio, 'to_thread', _interrupted)
 
         with pytest.raises(exc_type):
-            await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
     async def test_a_reset_restarts_the_streak_so_the_next_alarm_needs_a_fresh_one(
-        self, make_service, to_thread_spy, monkeypatch,
+        self, graphiti, make_reconciler, to_thread_spy, monkeypatch,
     ):
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 3,
+        reconciler = make_reconciler(
+            known_projects={'dark_factory': '/tmp/df-root'}, repair_streak_threshold=3,
         )
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
         for _ in range(3):
-            await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            await _repairs_of(reconciler, graphiti, misattached_task_edge())
         assert len(_escalations(to_thread_spy)) == 1
 
         # A pass that LOOKED and found nothing — the positive health signal.
-        await service._repair_episode_referents(
-            ReferentStats(endpoints_checked=6), group_id='dark_factory',
-        )
-        assert 'dark_factory' not in _streaks(service)
+        await _repairs_of(reconciler, graphiti, correctly_attached_edge())
+        assert 'dark_factory' not in _streaks(reconciler)
 
         for _ in range(2):
-            await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
-        assert _streaks(service)['dark_factory'] == 2
+            await _repairs_of(reconciler, graphiti, misattached_task_edge())
+        assert _streaks(reconciler)['dark_factory'] == 2
         assert len(_escalations(to_thread_spy)) == 1, (
             'the streak restarted at 1, so the next alarm needs a full fresh '
             'run to the threshold'
         )
 
     async def test_a_backend_blip_mid_storm_neither_pages_nor_disarms_the_alarm(
-        self, make_service, to_thread_spy, monkeypatch,
+        self, graphiti, make_reconciler, to_thread_spy, monkeypatch,
     ):
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 3,
+        reconciler = make_reconciler(
+            known_projects={'dark_factory': '/tmp/df-root'}, repair_streak_threshold=3,
         )
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
 
-        await _run_repairing_passes(service, 2)
-        assert _streaks(service)['dark_factory'] == 2
+        await _run_repairing_passes(reconciler, graphiti, 2)
+        assert _streaks(reconciler)['dark_factory'] == 2
         assert _escalations(to_thread_spy) == []
 
-        await service._repair_episode_referents(
-            _stats(_finding(new_endpoint_uuid=None, uuid_lookup_degraded=True)),
-            group_id='dark_factory',
-        )
-        assert _streaks(service)['dark_factory'] == 2
+        graphiti.get_nodes_by_exact_name = AsyncMock(side_effect=RuntimeError('falkor down'))
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
+        assert _streaks(reconciler)['dark_factory'] == 2
         assert _escalations(to_thread_spy) == []
 
-        await _run_repairing_passes(service, 1)
-        assert _streaks(service)['dark_factory'] == 3
+        graphiti.get_nodes_by_exact_name = AsyncMock(side_effect=_every_task_node_exists)
+        await _run_repairing_passes(reconciler, graphiti, 1)
+        assert _streaks(reconciler)['dark_factory'] == 3
         fired = _escalations(to_thread_spy)
         assert len(fired) == 1
         assert fired[0][1]['streak'] == 3
 
     async def test_a_checked_nothing_pass_never_re_pages_an_already_breached_streak(
-        self, make_service, to_thread_spy, monkeypatch,
+        self, graphiti, make_reconciler, to_thread_spy, monkeypatch,
     ):
         """THE UNCHANGED ARM, which is not the reset arm.
 
@@ -2711,26 +2262,22 @@ class TestTheStormGate:
         checked nothing performs no repair and leaves a breached streak exactly
         where it was, so it has produced no evidence and must not re-page the
         alarm.  A gate rewritten as `if self._referent_repair_streaks.count(
-        group_id) >= _REFERENT_REPAIR_STREAK_THRESHOLD:` would fire on every
+        group_id) >= self._repair_streak_threshold:` would fire on every
         such no-op episode — and, without this test, would pass the whole
         suite: the reset arm above exercises `endpoints_checked > 0`, which
         zeroes the streak and therefore cannot distinguish them.
         """
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
-        # Driven past the lowered threshold before it is lowered, so the run
-        # itself files nothing.
-        await _run_repairing_passes(service, 5)
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 3,
+        reconciler = make_reconciler(
+            known_projects={'dark_factory': '/tmp/df-root'}, repair_streak_threshold=3,
         )
+        await _run_repairing_passes(reconciler, graphiti, 5)
+        assert len(_escalations(to_thread_spy)) == 3
 
         # Looked at nothing: no referents declared, no edges, no findings.
-        await service._repair_episode_referents(
-            ReferentStats(endpoints_checked=0), group_id='dark_factory',
-        )
+        await _repairs_of(reconciler, graphiti)
 
-        assert _escalations(to_thread_spy) == []
-        assert _streaks(service)['dark_factory'] == 5, (
+        assert len(_escalations(to_thread_spy)) == 3
+        assert _streaks(reconciler)['dark_factory'] == 5, (
             'a pass that checked nothing is no evidence of health either — it '
             'leaves the streak alone rather than resetting it'
         )
@@ -2741,36 +2288,30 @@ class TestTheStormGateProjectRoot:
     """Where the alarm is FILED, and the fallback that must not exist."""
 
     async def test_the_root_is_resolved_from_known_projects(
-        self, make_service, to_thread_spy, monkeypatch,
+        self, graphiti, make_reconciler, to_thread_spy, monkeypatch,
     ):
         """graphiti `group_id == project_id` (models/scope.py), so the map
-        the service is constructed with is the correct resolution."""
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
-        )
-        service = make_service(known_projects={
+        the reconciler is constructed with is the correct resolution."""
+        reconciler = make_reconciler(
+            known_projects={
             'dark_factory': '/tmp/df-root', 'reify': '/tmp/reify-root',
-        })
-
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='reify',
+        }, repair_streak_threshold=1,
         )
+
+        await _repairs_of(reconciler, graphiti, misattached_task_edge(), group_id='reify')
 
         (args, _kwargs), = _escalations(to_thread_spy)
         assert args == ('/tmp/reify-root',)
 
     async def test_an_unknown_group_escalates_nothing_and_warns_structurally(
-        self, make_service, to_thread_spy, monkeypatch, caplog,
+        self, graphiti, make_reconciler, to_thread_spy, monkeypatch, caplog,
     ):
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
+        reconciler = make_reconciler(
+            known_projects={'reify': '/tmp/reify-root'}, repair_streak_threshold=1,
         )
-        service = make_service(known_projects={'reify': '/tmp/reify-root'})
 
         with caplog.at_level(logging.WARNING):
-            repair_stats = await service._repair_episode_referents(
-                _stats(_finding()), group_id='dark_factory',
-            )
+            repair_stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert _escalations(to_thread_spy) == []
         message = '\n'.join(record.getMessage() for record in caplog.records)
@@ -2780,24 +2321,16 @@ class TestTheStormGateProjectRoot:
         # heads-up, never a lost repair.
         assert repair_stats.repaired == 1
 
-    async def test_the_taskmaster_project_root_is_never_used_as_a_fallback(
-        self, make_service, to_thread_spy, monkeypatch,
+    async def test_no_known_root_files_nothing(
+        self, graphiti, make_reconciler, to_thread_spy,
     ):
-        """`config.taskmaster.project_root` defaults to '.', so a fallback
-        would file into the SERVER CWD — where no operator is watching — and
-        report success doing it. Explicitly forbidden by the mem0 escalator's
-        docstring."""
-        monkeypatch.setattr(
-            'fused_memory.services.memory_service._REFERENT_REPAIR_STREAK_THRESHOLD', 1,
-        )
-        service = make_service(known_projects={})
-        # Plant the whole section so the trap doesn't depend on whatever
-        # `taskmaster` section the test config happens to carry.
-        service.config.taskmaster = TaskmasterConfig(project_root='/tmp/server-cwd-trap')
+        """The reconciler holds no config, so the registry is its only root:
+        with none, no alarm is filed anywhere, and no root is guessed (the
+        server's taskmaster project_root defaults to the server CWD, where no
+        operator is watching)."""
+        reconciler = make_reconciler(known_projects={}, repair_streak_threshold=1)
 
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert _escalations(to_thread_spy) == [], (
             'no root is a REFUSAL to file, never a guess at one'
@@ -2811,9 +2344,13 @@ class TestEndToEndThroughTheWritePath:
     A write about Task 3127 whose edge landed on the `Task 3129` node: after
     the episode commits, the edge hangs off `Task 3127` and the `Task 3129`
     node's summary no longer carries the sentence. Every earlier test in this
-    file drives `_repair_episode_referents` directly; this one is the only
+    file drives `run()` directly; this one is the only
     proof that the chain actually reaches it, under the lock, on a real payload.
     """
+
+    @pytest.fixture
+    def service(self, mock_config, build_memory_service, graphiti):
+        return build_memory_service(mock_config, graphiti=graphiti)
 
     @staticmethod
     def _payload() -> dict:
@@ -2847,28 +2384,28 @@ class TestEndToEndThroughTheWritePath:
         result.entity_edges = []
         return result
 
-    async def test_the_whole_path_repairs_the_conflated_endpoint(self, service):
-        service.graphiti.add_episode = AsyncMock(return_value=self._result())
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-        service.graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
-        service.graphiti.reassign_edge = AsyncMock(return_value=_reassigned(
+    async def test_the_whole_path_repairs_the_conflated_endpoint(self, graphiti, service):
+        graphiti.add_episode = AsyncMock(return_value=self._result())
+        graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+        graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned(
             refreshed_nodes=[],
         ))
-        service.graphiti.get_valid_edges_for_node = AsyncMock(return_value=[
+        graphiti.get_valid_edges_for_node = AsyncMock(return_value=[
             {'uuid': 'e-other'},
         ])
 
         await service._execute_graphiti_write(queued('add_episode', self._payload()))
 
-        service.graphiti.ensure_entity_node.assert_awaited_once_with(
+        graphiti.ensure_entity_node.assert_awaited_once_with(
             'Task 3127', group_id='dark_factory', merge_duplicates=False,
         )
-        service.graphiti.reassign_edge.assert_awaited_once_with(
+        graphiti.reassign_edge.assert_awaited_once_with(
             'e1', 'n-3127', which_end='source', group_id='dark_factory',
         )
         refreshed = {
             call.args[0]
-            for call in service.graphiti.refresh_entity_summary.await_args_list
+            for call in graphiti.refresh_entity_summary.await_args_list
         }
         assert 'n-3129' in refreshed, (
             "the PRD's observable signal: the Task 3129 summary is regenerated "
@@ -2876,23 +2413,23 @@ class TestEndToEndThroughTheWritePath:
         )
 
     async def test_the_repair_is_structurally_recorded_on_the_aggregate(
-        self, service,
+        self, graphiti, service, monkeypatch,
     ):
         """INV-2 all the way out to the caller, not just inside the pass."""
         recorded: list[ReconcileStats] = []
-        real_reconcile = service._reconcile_episode_identity
+        real_run = service.identity.run
 
         async def _capture(*args, **kwargs):
-            stats = await real_reconcile(*args, **kwargs)
+            stats = await real_run(*args, **kwargs)
             recorded.append(stats)
             return stats
 
-        service._reconcile_episode_identity = _capture
-        service.graphiti.add_episode = AsyncMock(return_value=self._result())
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-        service.graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
-        service.graphiti.reassign_edge = AsyncMock(return_value=_reassigned())
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        monkeypatch.setattr(service.identity, 'run', _capture)
+        graphiti.add_episode = AsyncMock(return_value=self._result())
+        graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+        graphiti.ensure_entity_node = AsyncMock(return_value='n-3127')
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned())
+        graphiti.get_valid_edges_for_node = AsyncMock(
             return_value=[{'uuid': 'e-other'}],
         )
 
@@ -2910,12 +2447,12 @@ class TestEndToEndThroughTheWritePath:
         assert record.intended_referent == 'Task 3127'
 
     async def test_the_identity_lock_is_held_while_ensure_entity_node_runs(
-        self, service,
+        self, graphiti, service,
     ):
         """ALPHA'S LOCK CONTRACT, checked rather than assumed.
 
         `ensure_entity_node`'s docstring states that callers MUST hold
-        `_identity_lock_for(group_id)` — it performs no locking of its own, and
+        `identity_lock(group_id)` — it performs no locking of its own, and
         a concurrent same-group writer between its resolve and its mint
         produces exactly the duplicate-name pair the identity gate exists to
         prevent. eta satisfies that by PLACEMENT, which is precisely the kind
@@ -2925,14 +2462,14 @@ class TestEndToEndThroughTheWritePath:
         held: list[bool] = []
 
         async def _observe_lock(_name, *, group_id, **_kw):
-            held.append(service.graphiti._identity_lock_for(group_id).locked())
+            held.append(graphiti.identity_lock_held(group_id))
             return 'n-3127'
 
-        service.graphiti.add_episode = AsyncMock(return_value=self._result())
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-        service.graphiti.ensure_entity_node = AsyncMock(side_effect=_observe_lock)
-        service.graphiti.reassign_edge = AsyncMock(return_value=_reassigned())
-        service.graphiti.get_valid_edges_for_node = AsyncMock(
+        graphiti.add_episode = AsyncMock(return_value=self._result())
+        graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+        graphiti.ensure_entity_node = AsyncMock(side_effect=_observe_lock)
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned())
+        graphiti.get_valid_edges_for_node = AsyncMock(
             return_value=[{'uuid': 'e-other'}],
         )
 
@@ -2972,24 +2509,20 @@ class TestTheDuplicateNameRefusal:
         )
 
     @pytest.mark.asyncio
-    async def test_the_repair_pass_forbids_the_collapse_at_the_call(self, service):
+    async def test_the_repair_pass_forbids_the_collapse_at_the_call(self, graphiti, reconciler):
         """(1) The refusal is WIRED, not merely available: merge_duplicates=False
         is on the awaited call."""
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
-        _, kwargs = service.graphiti.ensure_entity_node.await_args
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
+        _, kwargs = graphiti.ensure_entity_node.await_args
         assert kwargs['merge_duplicates'] is False
 
     @pytest.mark.asyncio
-    async def test_a_refusal_is_recorded_as_unrepairable_naming_the_group(self, service):
+    async def test_a_refusal_is_recorded_as_unrepairable_naming_the_group(self, graphiti, reconciler):
         """(2) The record names the duplicate-name group — both uuids and the
         name — so an operator can adjudicate it by hand without the log."""
-        service.graphiti.ensure_entity_node = AsyncMock(side_effect=self._ambiguous())
+        graphiti.ensure_entity_node = AsyncMock(side_effect=self._ambiguous())
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert len(stats.repairs) == 1
         record = stats.repairs[0]
@@ -2999,62 +2532,53 @@ class TestTheDuplicateNameRefusal:
         assert 'u-a' in record.reason and 'u-b' in record.reason
 
     @pytest.mark.asyncio
-    async def test_a_refusal_writes_absolutely_nothing(self, service):
+    async def test_a_refusal_writes_absolutely_nothing(self, graphiti, reconciler):
         """(2) No edge moved, nothing merged, no summary touched."""
-        service.graphiti.ensure_entity_node = AsyncMock(side_effect=self._ambiguous())
+        graphiti.ensure_entity_node = AsyncMock(side_effect=self._ambiguous())
 
-        await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
-        service.graphiti.reassign_edge.assert_not_awaited()
-        service.graphiti.merge_entities.assert_not_awaited()
-        service.graphiti.refresh_entity_summary.assert_not_awaited()
+        graphiti.reassign_edge.assert_not_awaited()
+        graphiti.merge_entities.assert_not_awaited()
+        graphiti.refresh_entity_summary.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_it_counts_as_flagged_unrepairable_not_failed(self, service):
+    async def test_it_counts_as_flagged_unrepairable_not_failed(self, graphiti, reconciler):
         """(3) The disposition must read as "we refused", so a FalkorDB outage
         and a duplicate-name group stay distinguishable in leaf iota's rate."""
-        service.graphiti.ensure_entity_node = AsyncMock(side_effect=self._ambiguous())
+        graphiti.ensure_entity_node = AsyncMock(side_effect=self._ambiguous())
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.flagged_unrepairable == 1
         assert stats.failed == 0
         assert stats.repaired == 0
 
     @pytest.mark.asyncio
-    async def test_the_refusal_contains_to_that_finding(self, service):
+    async def test_the_refusal_contains_to_that_finding(self, graphiti, reconciler):
         """(4) Per-finding containment, not a batch abort: a sibling finding on
         a DIFFERENT edge still repairs."""
-        service.graphiti.ensure_entity_node = AsyncMock(
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=[self._ambiguous(), 'n-3127'],
         )
-        service.graphiti.reassign_edge = AsyncMock(return_value=_reassigned(uuid='e2'))
+        graphiti.reassign_edge = AsyncMock(return_value=_reassigned(uuid='e2'))
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding(edge_uuid='e1'), _finding(edge_uuid='e2')),
-            group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge('e1'), misattached_task_edge('e2'))
 
         assert stats.repaired == 1
         assert stats.flagged_unrepairable == 1
-        service.graphiti.reassign_edge.assert_awaited_once_with(
+        graphiti.reassign_edge.assert_awaited_once_with(
             'e2', 'n-3127', which_end='source', group_id='dark_factory',
         )
 
     @pytest.mark.asyncio
-    async def test_any_other_exception_still_records_failed(self, service):
+    async def test_any_other_exception_still_records_failed(self, graphiti, reconciler):
         """(5) The new arm narrowed NOTHING: a backend fault is still 'failed'."""
-        service.graphiti.ensure_entity_node = AsyncMock(
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, misattached_task_edge())
 
         assert stats.repairs[0].outcome == 'failed'
         assert 'falkor down' in stats.repairs[0].reason
@@ -3169,100 +2693,87 @@ class TestTheTargetPlausibilityGuard:
     """
 
     @pytest.fixture
-    def service(self, make_service):
-        return make_service(
+    def reconciler(self, make_reconciler):
+        return make_reconciler(
             known_projects={'dark_factory': '/tmp/df-root', 'reify': '/tmp/reify-root'},
         )
 
     @pytest.mark.asyncio
-    async def test_route_1_a_junk_fallback_target_mints_nothing(self, service):
+    async def test_route_1_a_junk_fallback_target_mints_nothing(self, graphiti, reconciler):
         """(1) THE HEADLINE. Nothing is minted, nothing is moved, no summary is
         touched, and the refusal is recorded naming the target."""
-        stats = await service._repair_episode_referents(
-            _stats(_junk_fallback_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, junk_fallback_edge())
 
         assert len(stats.repairs) == 1
         record = stats.repairs[0]
         assert record.outcome == 'unrepairable'
         assert 'redis:6379' in record.reason
-        service.graphiti.ensure_entity_node.assert_not_awaited()
-        service.graphiti.reassign_edge.assert_not_awaited()
-        service.graphiti.refresh_entity_summary.assert_not_awaited()
+        graphiti.ensure_entity_node.assert_not_awaited()
+        graphiti.reassign_edge.assert_not_awaited()
+        graphiti.refresh_entity_summary.assert_not_awaited()
         assert stats.nodes_minted == 0
         assert stats.flagged_unrepairable == 1
         assert stats.repaired == 0
 
     @pytest.mark.asyncio
-    async def test_route_2_the_intersection_arm_still_repairs(self, service):
+    async def test_route_2_the_intersection_arm_still_repairs(self, graphiti, reconciler):
         """(2) A fact that NAMES the target is materially stronger evidence than
         the whole declared set, and that arm is out of scope by ratified
         decision. It must repair exactly as it does today."""
-        stats = await service._repair_episode_referents(
-            _stats(_finding(cited=('Task 3127',), intended_referent=Referent(number='3127'))),
-            group_id='dark_factory',
+        stats = await _repairs_of(
+            reconciler, graphiti, misattached_task_edge(fact='Task 3127 was verified'),
         )
 
-        service.graphiti.ensure_entity_node.assert_awaited_once()
-        service.graphiti.reassign_edge.assert_awaited_once()
+        graphiti.ensure_entity_node.assert_awaited_once()
+        graphiti.reassign_edge.assert_awaited_once()
         assert stats.repairs[0].outcome == 'repaired'
         assert stats.repairs[0].moved is True
 
     @pytest.mark.asyncio
-    async def test_fallback_plus_a_registered_qualifier_still_repairs(self, service):
+    async def test_fallback_plus_a_registered_qualifier_still_repairs(self, graphiti, reconciler):
         """(3) Condition (i): the fallback arm is not closed wholesale — a
         qualified target whose project IS registered is a real cross-project
         reference."""
-        stats = await service._repair_episode_referents(
-            _stats(_junk_fallback_finding(
-                referent_set=('reify:132',),
-                intended_referent=Referent(number='132', project_id='reify'),
-            )),
-            group_id='dark_factory',
+        stats = await _repairs_of(
+            reconciler, graphiti,
+            junk_fallback_edge(declared=Referent(number='132', project_id='reify')),
         )
 
-        service.graphiti.ensure_entity_node.assert_awaited_once()
+        graphiti.ensure_entity_node.assert_awaited_once()
         assert stats.repairs[0].outcome == 'repaired'
 
     @pytest.mark.asyncio
-    async def test_fallback_plus_a_bare_own_project_target_still_repairs(self, service):
+    async def test_fallback_plus_a_bare_own_project_target_still_repairs(self, graphiti, reconciler):
         """(4) Condition (ii). THE DOMINANT LIVE SHAPE — this is what the
         referent-fidelity PRD exists to repair, and it must not regress."""
-        stats = await service._repair_episode_referents(
-            _stats(_junk_fallback_finding(
-                referent_set=('Task 3127',),
-                intended_referent=Referent(number='3127'),
-            )),
-            group_id='dark_factory',
+        stats = await _repairs_of(
+            reconciler, graphiti, junk_fallback_edge(declared=Referent(number='3127')),
         )
 
-        service.graphiti.ensure_entity_node.assert_awaited_once()
+        graphiti.ensure_entity_node.assert_awaited_once()
         assert stats.repairs[0].outcome == 'repaired'
 
     @pytest.mark.asyncio
-    async def test_fallback_onto_an_existing_node_still_repairs(self, service):
+    async def test_fallback_onto_an_existing_node_still_repairs(self, graphiti, reconciler):
         """(5) Condition (iii): zeta found exactly one node already carrying
         that name, so repointing onto it mints nothing."""
-        stats = await service._repair_episode_referents(
-            _stats(_junk_fallback_finding(new_endpoint_uuid='n-redis')),
-            group_id='dark_factory',
-        )
+        graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[{'uuid': 'n-redis'}])
 
-        service.graphiti.ensure_entity_node.assert_awaited_once()
+        stats = await _repairs_of(reconciler, graphiti, junk_fallback_edge())
+
+        graphiti.ensure_entity_node.assert_awaited_once()
         assert stats.repairs[0].outcome == 'repaired'
         assert stats.repairs[0].minted is False
 
     @pytest.mark.asyncio
-    async def test_the_guard_runs_ahead_of_the_write_guard(self, service):
+    async def test_the_guard_runs_ahead_of_the_write_guard(self, graphiti, reconciler):
         """(6) A junk target produces no 'failed' record even when the write
         would have raised — because the write is never reached."""
-        service.graphiti.ensure_entity_node = AsyncMock(
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
-        stats = await service._repair_episode_referents(
-            _stats(_junk_fallback_finding()), group_id='dark_factory',
-        )
+        stats = await _repairs_of(reconciler, graphiti, junk_fallback_edge())
 
         assert stats.repairs[0].outcome == 'unrepairable'
         assert 'redis:6379' in stats.repairs[0].reason
@@ -3270,45 +2781,33 @@ class TestTheTargetPlausibilityGuard:
         assert stats.failed == 0
 
     @pytest.mark.asyncio
-    async def test_the_never_guess_arm_is_untouched(self, service):
+    async def test_the_never_guess_arm_is_untouched(self, graphiti, reconciler):
         """(7) The new guard ADDED a disposition; it did not re-route the old
         one. An unresolvable finding still carries zeta's own reason verbatim."""
-        stats = await service._repair_episode_referents(
-            _stats(_finding(
-                resolvable=False,
-                intended_referent=None,
-                reason="zeta's own words",
-            )),
-            group_id='dark_factory',
-        )
+        reconciled = await _reconcile(reconciler, graphiti, unary_fact_on_the_other_end())
+        stats = reconciled.repair_stats
 
         assert stats.repairs[0].outcome == 'unrepairable'
-        assert stats.repairs[0].reason == "zeta's own words"
+        assert stats.repairs[0].reason == reconciled.referent_stats.findings[0].reason
+        assert 'not plausible' not in stats.repairs[0].reason
         assert stats.repairs[0].intended_referent == ''
 
 
 class TestTheUserObservableSignalEndToEnd:
-    """THE TASK'S HEADLINE, driven through the REAL zeta then the REAL eta.
-
-    Every other class in this file hand-builds a `ReferentFinding` and feeds it
-    to eta alone. That is the right unit for a disposition rule, but it cannot
-    catch a pipeline defect: a guard that reads a field zeta never populates the
-    way the test assumed would pass every one of those tests and still mint a
-    phantom node in production. So these rows build an EPISODE, run
-    `_verify_episode_referents` on it, and hand ITS OUTPUT — unmodified — to
-    `_repair_episode_referents`.
+    """THE TASK'S HEADLINE: one run(), whose verification output reaches the
+    repair pass unmodified.
 
     The pipeline property being pinned is a DIVISION OF LABOUR, not just an
-    outcome: zeta's detect-and-record contract is UNCHANGED by this task (it
-    still records the junk row as `resolvable=True`), and eta is what refuses.
-    A future change that "fixed" the defect by making zeta stop recording would
-    pass an outcome-only test while silently deleting the detection leaf iota's
+    outcome: verification's detect-and-record contract still records the junk
+    row as `resolvable=True`, and the repair pass is what refuses. A change
+    that "fixed" the defect by making verification stop recording would pass
+    an outcome-only test while silently deleting the detection the declaration
     rate is computed from.
     """
 
     @pytest.fixture
-    def service(self, make_service):
-        return make_service(known_projects={'dark_factory': '/tmp/df-root'})
+    def reconciler(self, make_reconciler):
+        return make_reconciler(known_projects={'dark_factory': '/tmp/df-root'})
 
     @staticmethod
     def _paraphrased(endpoint_name='Task 1251', endpoint_uuid='n-1251'):
@@ -3318,32 +2817,28 @@ class TestTheUserObservableSignalEndToEnd:
         `_candidate_pool` has no citations to intersect with, so it falls back
         to the whole declared set and nominates whatever is in it.
         """
-        return _episode(
-            edges=[_edge('e1', fact='The deploy pipeline was retried.',
-                         source=endpoint_uuid, target='n-x')],
+        return episode_result(
+            edges=[edge('e1', fact='The deploy pipeline was retried.',
+                        source=endpoint_uuid, target='n-x')],
             nodes=[MockNode(name=endpoint_name, uuid=endpoint_uuid),
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-    async def _pipeline(self, service, *, referents, source='derived',
+    async def _pipeline(self, reconciler, graphiti, *, referents, source='derived',
                         endpoint_name='Task 1251', endpoint_uuid='n-1251'):
-        found = await service._verify_episode_referents(
-            self._paraphrased(endpoint_name, endpoint_uuid),
-            group_id='dark_factory', referents=referents,
-            referent_source=source,
+        stats = await run_locked(
+            reconciler, graphiti, self._paraphrased(endpoint_name, endpoint_uuid),
+            group_id='dark_factory', referents=referents, referent_source=source,
         )
-        repaired = await service._repair_episode_referents(
-            found, group_id='dark_factory',
-        )
-        return found, repaired
+        return stats.referent_stats, stats.repair_stats
 
     @pytest.mark.asyncio
-    async def test_the_headline_row_records_and_mints_nothing(self, service):
+    async def test_the_headline_row_records_and_mints_nothing(self, graphiti, reconciler):
         """(1) referents={redis:6379}, cited={}, endpoint=Task 1251 — executed
         live, and pre-fix this minted 'redis:6379' and repointed a real edge
         onto it."""
         found, stats = await self._pipeline(
-            service, referents=(Referent(number='6379', project_id='redis'),),
+            reconciler, graphiti, referents=(Referent(number='6379', project_id='redis'),),
         )
 
         # zeta is UNCHANGED: it still detects, and still calls it resolvable.
@@ -3363,27 +2858,27 @@ class TestTheUserObservableSignalEndToEnd:
         assert stats.flagged_unrepairable == 1
 
         # No new node, no edge moved, nothing merged, nothing deleted.
-        service.graphiti.ensure_entity_node.assert_not_awaited()
-        service.graphiti.reassign_edge.assert_not_awaited()
-        service.graphiti.merge_entities.assert_not_awaited()
-        service.graphiti.delete_entity.assert_not_awaited()
+        graphiti.ensure_entity_node.assert_not_awaited()
+        graphiti.reassign_edge.assert_not_awaited()
+        graphiti.merge_entities.assert_not_awaited()
+        graphiti.delete_entity.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_declared_behaves_identically_to_derived(self, service):
+    async def test_declared_behaves_identically_to_derived(self, graphiti, reconciler):
         """(2a) The whole-set fallback is licensed for BOTH sources, so the
         guard that refuses its output must cover both."""
         _, stats = await self._pipeline(
-            service, referents=(Referent(number='6379', project_id='redis'),),
+            reconciler, graphiti, referents=(Referent(number='6379', project_id='redis'),),
             source='declared',
         )
 
         assert stats.repairs[0].outcome == 'unrepairable'
         assert 'redis:6379' in stats.repairs[0].reason
         assert stats.nodes_minted == 0
-        service.graphiti.ensure_entity_node.assert_not_awaited()
+        graphiti.ensure_entity_node.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_metadata_still_stops_at_the_pre_existing_veto(self, service):
+    async def test_metadata_still_stops_at_the_pre_existing_veto(self, graphiti, reconciler):
         """(2b) The new guard did not SHADOW an existing one.
 
         `source='metadata'` never reaches the plausibility rule at all: veto 2
@@ -3394,7 +2889,7 @@ class TestTheUserObservableSignalEndToEnd:
         row booked under the wrong cause.
         """
         found, stats = await self._pipeline(
-            service, referents=(Referent(number='6379', project_id='redis'),),
+            reconciler, graphiti, referents=(Referent(number='6379', project_id='redis'),),
             source='metadata',
         )
 
@@ -3406,34 +2901,34 @@ class TestTheUserObservableSignalEndToEnd:
         assert stats.nodes_minted == 0
 
     @pytest.mark.asyncio
-    async def test_the_control_route_still_repairs_end_to_end(self, service):
+    async def test_the_control_route_still_repairs_end_to_end(self, graphiti, reconciler):
         """(3) THE CONTROL. The guards refuse the junk route without closing the
         legitimate one — a bare own-project Task-N target is plausible on the
         fallback arm (condition ii), which is the dominant live shape."""
         _, stats = await self._pipeline(
-            service, referents=(Referent(number='3127'),),
+            reconciler, graphiti, referents=(Referent(number='3127'),),
             endpoint_name='Task 3129', endpoint_uuid='n-3129',
         )
 
         assert stats.repaired == 1
         assert stats.repairs[0].outcome == 'repaired'
-        service.graphiti.ensure_entity_node.assert_awaited_once_with(
+        graphiti.ensure_entity_node.assert_awaited_once_with(
             'Task 3127', group_id='dark_factory', merge_duplicates=False,
         )
-        service.graphiti.reassign_edge.assert_awaited_once()
-        service.graphiti.merge_entities.assert_not_awaited()
+        graphiti.reassign_edge.assert_awaited_once()
+        graphiti.merge_entities.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_degraded_zeta_lookup_defers_the_repair_end_to_end(self, service):
+    async def test_a_degraded_zeta_lookup_defers_the_repair_end_to_end(self, graphiti, reconciler):
         """The control route with zeta's target lookup failing. zeta still
         records the finding and flags the lookup degraded; eta branches on
         that flag as zeta actually populates it, and writes nothing."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
         found, stats = await self._pipeline(
-            service, referents=(Referent(number='3127'),),
+            reconciler, graphiti, referents=(Referent(number='3127'),),
             endpoint_name='Task 3129', endpoint_uuid='n-3129',
         )
 
@@ -3442,17 +2937,17 @@ class TestTheUserObservableSignalEndToEnd:
         assert stats.repairs[0].outcome == 'failed'
         assert stats.nodes_minted == 0
         assert stats.repaired == 0
-        service.graphiti.ensure_entity_node.assert_not_awaited()
-        service.graphiti.reassign_edge.assert_not_awaited()
+        graphiti.ensure_entity_node.assert_not_awaited()
+        graphiti.reassign_edge.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_duplicate_name_target_refuses_and_merges_nothing(
-        self, service,
+        self, graphiti, reconciler,
     ):
         """(4) The third pin, end to end: the legitimate route reaches the
         backend, and the backend REFUSES because the target name resolves to two
         nodes. A refusal is not a fault — it must not read as one."""
-        service.graphiti.ensure_entity_node = AsyncMock(
+        graphiti.ensure_entity_node = AsyncMock(
             side_effect=AmbiguousEntityError(
                 "2 nodes named 'Task 3127'",
                 name='Task 3127', group_id='dark_factory',
@@ -3461,7 +2956,7 @@ class TestTheUserObservableSignalEndToEnd:
         )
 
         _, stats = await self._pipeline(
-            service, referents=(Referent(number='3127'),),
+            reconciler, graphiti, referents=(Referent(number='3127'),),
             endpoint_name='Task 3129', endpoint_uuid='n-3129',
         )
 
@@ -3472,5 +2967,5 @@ class TestTheUserObservableSignalEndToEnd:
         assert stats.failed == 0
         assert stats.repaired == 0
         assert stats.flagged_unrepairable == 1
-        service.graphiti.merge_entities.assert_not_awaited()
-        service.graphiti.reassign_edge.assert_not_awaited()
+        graphiti.merge_entities.assert_not_awaited()
+        graphiti.reassign_edge.assert_not_awaited()

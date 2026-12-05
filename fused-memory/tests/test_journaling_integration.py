@@ -1263,9 +1263,10 @@ async def started_service(
     config = mock_config.model_copy(update={
         'queue': mock_config.queue.model_copy(update={'retry_base_seconds': 0.0}),
     })
-    svc = mock_memory_backends(build_memory_service(
+    svc = build_memory_service(
         config, write_journal=terminal_journal, known_projects={'test': str(tmp_path)},
-    ))
+        **mock_memory_backends(),
+    )
     svc.classifier.classify = AsyncMock(return_value=ClassificationResult(
         primary=MemoryCategory.preferences_and_norms, confidence=0.95,
     ))

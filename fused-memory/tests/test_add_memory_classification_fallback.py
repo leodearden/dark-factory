@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+from _fm_helpers import mock_memory_backends
 from _fm_polling import poll_until
 from _sdk_client_stubs import completion_client, raising_client
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
@@ -47,10 +48,11 @@ def _journal() -> MagicMock:
 
 def _queued_service(
     config, build_memory_service, journal: MagicMock, openai_client: MagicMock | None,
-    *, known_projects: dict[str, str] | None = None,
+    *, known_projects: dict[str, str] | None = None, graphiti: MagicMock | None = None,
 ) -> MemoryService:
     svc = build_memory_service(
-        config, mem0=MagicMock(), write_journal=journal, known_projects=known_projects,
+        config, graphiti=graphiti, mem0=MagicMock(), write_journal=journal,
+        known_projects=known_projects,
     )
     svc.mem0.add = AsyncMock(return_value={'results': [{'id': 'mem0-1'}]})
     svc.mem0.count_by_metadata = AsyncMock(return_value=0)
@@ -165,13 +167,8 @@ async def queued_service(llm_config, build_memory_service, journal, failing_clie
     llm_config.queue.write_timeout_seconds = _DRAIN_BUDGET_S
     svc = _queued_service(
         llm_config, build_memory_service, journal, failing_client,
-        known_projects={'p1': str(tmp_path)},
+        known_projects={'p1': str(tmp_path)}, graphiti=mock_memory_backends()['graphiti'],
     )
-    svc.graphiti = MagicMock()
-    svc.graphiti.initialize = AsyncMock()
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti.close = AsyncMock()
-    svc.graphiti._require_client = MagicMock()
     svc.mem0.close = AsyncMock()
     await svc.initialize()
     await svc.start()

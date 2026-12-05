@@ -31,6 +31,7 @@ from shared.async_sqlite_base import (
 from fused_memory.backends.graphiti_client import build_llm_client
 from fused_memory.config.schema import FusedMemoryConfig, OverreachGuardConfig
 from fused_memory.models.enums import MemoryCategory
+from fused_memory.services.episode_identity import EpisodeWriteResult
 from fused_memory.services.overreach_guard import (
     OVERREACH,
     PROMPT_VERSION,
@@ -364,21 +365,16 @@ class EdgeReader(Protocol):
 def shadow_job_from_write(
     result: Any, *, group_id: str, content: str, category: MemoryCategory | None,
 ) -> ShadowJob | None:
-    """The job for a landed write, or None when the result names no episode.
-
-    Read defensively, as memory_service.py::_episode_uuid_of does: the write is
-    already durable, so an unreadable result must cost the judgement, never
-    the write.
-    """
-    episode_uuid = getattr(getattr(result, 'episode', None), 'uuid', None)
-    if not isinstance(episode_uuid, str) or not episode_uuid:
+    """The job for a landed write, or None when the result names no episode."""
+    write = EpisodeWriteResult.from_graphiti(result)
+    if write.episode_uuid is None:
         return None
     edge_uuids = tuple(
-        uuid for edge in (getattr(result, 'edges', None) or ())
+        uuid for edge in write.edges
         if isinstance(uuid := getattr(edge, 'uuid', None), str)
     )
     return ShadowJob(
-        graph=group_id, episode_uuid=episode_uuid, content=content, edge_uuids=edge_uuids,
+        graph=group_id, episode_uuid=write.episode_uuid, content=content, edge_uuids=edge_uuids,
         classifiers=matching_classifiers(category, content),
     )
 

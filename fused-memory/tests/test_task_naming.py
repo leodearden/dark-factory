@@ -132,7 +132,7 @@ class TestCanonicalizeTaskNodeNameVariantSpellings:
     the canonical 'Task 1153' node. It is one of the PRD's 53 measured
     task-node variant splits, and collapsing it is exactly what makes this
     extraction a fix rather than only a refactor: the single consumer,
-    MemoryService._normalize_task_node_names, now renames such a node onto the
+    EpisodeIdentityReconciler._normalize_task_node_names, now renames such a node onto the
     canonical form.
     """
 
@@ -273,7 +273,7 @@ class TestTaskNodeReferent:
 class TestGroupTaskNodeFamilies:
     """Partitioning nodes by family is THE operation both consumers need.
 
-    ``MemoryService._normalize_task_node_names`` uses it to filter the backend's
+    ``EpisodeIdentityReconciler._normalize_task_node_names`` uses it to filter the backend's
     substring candidates down to one family; ``maintenance/task_family_census``
     uses it to partition a whole graph. It is a named function rather than two
     inlined loops so the family rule stays at one site.

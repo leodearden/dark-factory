@@ -18,6 +18,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _episode_identity_fixtures import build_reconciler, quiet_graphiti, run_locked
 from _fm_helpers import MockAddEpisodeResult, MockEdge, install_identity_mocks
 from _queued_write_fixtures import envelope, episode_write
 
@@ -34,9 +35,10 @@ from fused_memory.middleware.dependency_direction_check import (
     extract_dependency_assertions,
     extract_dependency_facts,
 )
-from fused_memory.services.memory_service import MemoryService, ReconcileStats
+from fused_memory.services.episode_identity import EpisodeIdentityReconciler, ReconcileStats
+from fused_memory.services.memory_service import MemoryService
 
-_MS_LOGGER = 'fused_memory.services.memory_service'
+_EPISODE_IDENTITY_LOGGER = 'fused_memory.services.episode_identity'
 
 # The dark_factory dependency graph as of the bad extraction (2026-08-05). Keep
 # it FROZEN: the live graph has drifted (task 5020 now depends on both 3730 and
@@ -459,11 +461,39 @@ def _untasked_service(mock_config, build_memory_service) -> MemoryService:
     return svc
 
 
-def _tm(svc: MemoryService) -> AsyncMock:
+@dataclasses.dataclass(frozen=True)
+class _Rig:
+    """A reconciler and the backend doubles it was constructed over."""
+
+    reconciler: EpisodeIdentityReconciler
+    graphiti: MagicMock
+    taskmaster: AsyncMock | None
+
+
+def _rig(
+    *,
+    ground_truth: dict[int, list[int]] = LIVE_SHAPE_EDGES,
+    known_projects: dict[str, str] | None = None,
+    tasked: bool = True,
+) -> _Rig:
+    graphiti = quiet_graphiti()
+    graphiti.update_edge = AsyncMock(return_value={})
+    taskmaster = AsyncMock() if tasked else None
+    if taskmaster is not None:
+        taskmaster.get_dependency_edges = AsyncMock(return_value=ground_truth)
+    reconciler = build_reconciler(
+        graphiti,
+        taskmaster=taskmaster,
+        known_projects={GROUP: '/srv/dark-factory'} if known_projects is None else known_projects,
+    )
+    return _Rig(reconciler=reconciler, graphiti=graphiti, taskmaster=taskmaster)
+
+
+def _tm(svc: MemoryService | _Rig) -> AsyncMock:
     return cast(AsyncMock, svc.taskmaster)
 
 
-def _update_edge(svc: MemoryService) -> AsyncMock:
+def _update_edge(svc: MemoryService | _Rig) -> AsyncMock:
     return cast(AsyncMock, svc.graphiti.update_edge)
 
 
@@ -494,12 +524,12 @@ async def _write(
 
 
 async def _reconcile(
-    svc: MemoryService, facts: dict[str, str], *, group_id: str = GROUP
+    rig: _Rig, facts: dict[str, str], *, group_id: str = GROUP
 ) -> ReconcileStats:
-    return await svc._reconcile_episode_identity(_result(facts), group_id=group_id)
+    return await run_locked(rig.reconciler, rig.graphiti, _result(facts), group_id=group_id)
 
 
-def _retired(svc: MemoryService) -> set[str]:
+def _retired(svc: MemoryService | _Rig) -> set[str]:
     return {c.args[0] for c in _update_edge(svc).await_args_list}
 
 
@@ -554,7 +584,7 @@ class TestWritePath:
     async def test_each_contradiction_is_logged_at_warning(self, mock_config, caplog, build_memory_service):
         svc = _service(mock_config, build_memory_service)
 
-        with caplog.at_level(logging.WARNING, logger=_MS_LOGGER):
+        with caplog.at_level(logging.WARNING, logger=_EPISODE_IDENTITY_LOGGER):
             await _write(svc, BAD_FACTS)
 
         blob = _warnings(caplog)
@@ -569,7 +599,7 @@ class TestWritePath:
     ):
         svc = _service(mock_config, build_memory_service, ground_truth=UNMODELLED_EDGES)
 
-        with caplog.at_level(logging.WARNING, logger=_MS_LOGGER):
+        with caplog.at_level(logging.WARNING, logger=_EPISODE_IDENTITY_LOGGER):
             await _write(svc, UNMODELLED_FACTS)
 
         _update_edge(svc).assert_not_awaited()
@@ -589,7 +619,7 @@ class TestWritePath:
             known_projects={'some_other_project': '/srv/elsewhere'},
         )
 
-        with caplog.at_level(logging.WARNING, logger=_MS_LOGGER):
+        with caplog.at_level(logging.WARNING, logger=_EPISODE_IDENTITY_LOGGER):
             await _write(svc, BAD_FACTS)
 
         _tm(svc).get_dependency_edges.assert_not_awaited()
@@ -652,10 +682,10 @@ class TestWritePath:
 
 class TestReconcileStats:
     @pytest.mark.asyncio
-    async def test_findings_are_folded_into_reconcile_stats(self, mock_config, build_memory_service):
-        svc = _service(mock_config, build_memory_service)
+    async def test_findings_are_folded_into_reconcile_stats(self):
+        rig = _rig()
 
-        stats = await _reconcile(svc, {**BAD_FACTS, **CORRECT_FACTS})
+        stats = await _reconcile(rig, {**BAD_FACTS, **CORRECT_FACTS})
 
         assert stats.errors == []
         assert stats.dependency_direction_flagged == 3
@@ -665,12 +695,10 @@ class TestReconcileStats:
         } == {uuid: (fact, True) for uuid, fact in BAD_FACTS.items()}
 
     @pytest.mark.asyncio
-    async def test_unsupported_findings_are_recorded_as_not_contradicting(
-        self, mock_config, build_memory_service,
-    ):
-        svc = _service(mock_config, build_memory_service, ground_truth=UNMODELLED_EDGES)
+    async def test_unsupported_findings_are_recorded_as_not_contradicting(self):
+        rig = _rig(ground_truth=UNMODELLED_EDGES)
 
-        stats = await _reconcile(svc, UNMODELLED_FACTS)
+        stats = await _reconcile(rig, UNMODELLED_FACTS)
 
         assert {
             r['edge_uuid']: (r['classification'], r['contradicts_ground_truth'])
@@ -678,55 +706,46 @@ class TestReconcileStats:
         } == {uuid: (UNSUPPORTED, False) for uuid in UNMODELLED_FACTS}
 
     @pytest.mark.asyncio
-    async def test_a_contradiction_is_recorded_only_once_its_edge_is_retired(
-        self, mock_config, build_memory_service,
-    ):
-        svc = _service(mock_config, build_memory_service)
-        svc.graphiti.update_edge = AsyncMock(side_effect=[RuntimeError('boom'), {}, {}])
+    async def test_a_contradiction_is_recorded_only_once_its_edge_is_retired(self):
+        rig = _rig()
+        rig.graphiti.update_edge = AsyncMock(side_effect=[RuntimeError('boom'), {}, {}])
 
-        stats = await _reconcile(svc, BAD_FACTS)
+        stats = await _reconcile(rig, BAD_FACTS)
 
-        assert _update_edge(svc).await_count == 3
-        failed_uuid = _update_edge(svc).await_args_list[0].args[0]
+        assert _update_edge(rig).await_count == 3
+        failed_uuid = _update_edge(rig).await_args_list[0].args[0]
         assert stats.dependency_direction_flagged == 2
         assert failed_uuid not in {
             r['edge_uuid'] for r in stats.dependency_direction_findings
         }
 
     @pytest.mark.asyncio
-    async def test_a_raising_check_is_recorded_as_an_error_with_no_findings(
-        self, mock_config, build_memory_service,
-    ):
-        svc = _service(mock_config, build_memory_service)
-        _tm(svc).get_dependency_edges = AsyncMock(return_value={3727: 5})
+    async def test_a_raising_check_is_recorded_as_an_error_with_no_findings(self):
+        rig = _rig()
+        _tm(rig).get_dependency_edges = AsyncMock(return_value={3727: 5})
 
-        stats = await _reconcile(svc, BAD_FACTS)
+        stats = await _reconcile(rig, BAD_FACTS)
 
         assert stats.errors == ['_check_dependency_direction']
         assert stats.dependency_direction_findings == []
 
     @pytest.mark.asyncio
-    async def test_an_out_of_scope_episode_records_nothing(self, mock_config, build_memory_service):
-        svc = _service(mock_config, build_memory_service)
+    async def test_an_out_of_scope_episode_records_nothing(self):
+        rig = _rig()
 
         stats = await _reconcile(
-            svc, {'e1': 'Task 3727 and task 3619 were both filed today'}
+            rig, {'e1': 'Task 3727 and task 3619 were both filed today'}
         )
 
         assert stats.dependency_direction_findings == []
         assert stats.dependency_direction_flagged == 0
 
     @pytest.mark.asyncio
-    async def test_findings_never_leak_between_concurrently_reconciling_groups(
-        self, mock_config, build_memory_service,
-    ):
+    async def test_findings_never_leak_between_concurrently_reconciling_groups(self):
         # The identity lock is per group_id, so two groups reconcile
-        # concurrently on one service. Group A is held inside its ground-truth
+        # concurrently on one reconciler. Group A is held inside its ground-truth
         # read while group B runs a whole reconcile.
-        svc = _service(
-            mock_config, build_memory_service,
-            known_projects={'proj_a': '/srv/a', 'proj_b': '/srv/b'},
-        )
+        rig = _rig(known_projects={'proj_a': '/srv/a', 'proj_b': '/srv/b'})
         a_reading = asyncio.Event()
         release_a = asyncio.Event()
 
@@ -736,13 +755,13 @@ class TestReconcileStats:
                 await release_a.wait()
             return LIVE_SHAPE_EDGES
 
-        _tm(svc).get_dependency_edges = AsyncMock(side_effect=_edges)
+        _tm(rig).get_dependency_edges = AsyncMock(side_effect=_edges)
         facts_a = {f'a-{k}': v for k, v in BAD_FACTS.items()}
         facts_b = {f'b-{k}': v for k, v in BAD_FACTS.items()}
 
-        task_a = asyncio.create_task(_reconcile(svc, facts_a, group_id='proj_a'))
+        task_a = asyncio.create_task(_reconcile(rig, facts_a, group_id='proj_a'))
         await asyncio.wait_for(a_reading.wait(), 5)
-        stats_b = await _reconcile(svc, facts_b, group_id='proj_b')
+        stats_b = await _reconcile(rig, facts_b, group_id='proj_b')
         release_a.set()
         stats_a = await asyncio.wait_for(task_a, 5)
 
@@ -755,7 +774,7 @@ class TestReconcileStats:
 
 
 class TestAbsentTaskBackend:
-    """INV-11: a service built without a task backend says so once, never silently."""
+    """INV-11: a reconciler built without a task backend says so once, never silently."""
 
     @staticmethod
     def _skip_records(caplog) -> list[logging.LogRecord]:
@@ -766,28 +785,28 @@ class TestAbsentTaskBackend:
 
     @pytest.mark.asyncio
     async def test_dependency_facts_without_a_task_backend_are_logged_once(
-        self, mock_config, caplog, build_memory_service,
+        self, caplog,
     ):
-        svc = _untasked_service(mock_config, build_memory_service)
-        caplog.set_level(logging.INFO, logger=_MS_LOGGER)
+        rig = _rig(tasked=False)
+        caplog.set_level(logging.INFO, logger=_EPISODE_IDENTITY_LOGGER)
 
-        first = await _reconcile(svc, BAD_FACTS)
-        second = await _reconcile(svc, BAD_FACTS)
+        first = await _reconcile(rig, BAD_FACTS)
+        second = await _reconcile(rig, BAD_FACTS)
 
         assert first.dependency_direction_findings == []
         assert second.dependency_direction_findings == []
         (record,) = self._skip_records(caplog)
         assert 'no task backend wired' in record.getMessage()
-        _update_edge(svc).assert_not_awaited()
+        _update_edge(rig).assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_an_episode_without_dependency_facts_logs_nothing(
-        self, mock_config, caplog, build_memory_service,
+        self, caplog,
     ):
-        svc = _untasked_service(mock_config, build_memory_service)
-        caplog.set_level(logging.INFO, logger=_MS_LOGGER)
+        rig = _rig(tasked=False)
+        caplog.set_level(logging.INFO, logger=_EPISODE_IDENTITY_LOGGER)
 
-        stats = await _reconcile(svc, {'e1': 'Task 3727 and task 3619 were both filed today'})
+        stats = await _reconcile(rig, {'e1': 'Task 3727 and task 3619 were both filed today'})
 
         assert stats.dependency_direction_findings == []
         assert self._skip_records(caplog) == []
