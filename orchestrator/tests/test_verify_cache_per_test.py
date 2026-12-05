@@ -61,7 +61,14 @@ from orchestrator.verify_cache.recorder import (
     record_greens,
 )
 from orchestrator.verify_cache.recording import Outcome
-from orchestrator.verify_cache.registry import Candidate, Entry, PolicyState, Registry
+from orchestrator.verify_cache.registry import (
+    Candidate,
+    Entry,
+    KillSwitch,
+    PolicyState,
+    Registry,
+    RegistryView,
+)
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_evidence import (
@@ -234,6 +241,16 @@ class TestCheck:
 
         assert reason is not None
         assert f'{_A}1' in reason
+
+    def test_an_outcome_for_a_test_the_manifest_did_not_decide_names_the_test(self):
+        verdict = _verdict({}, {f'{_A}2': 'passed', f'{_A}9': 'passed'})
+
+        reason = per_test.check(_decisions(), verdict)
+
+        assert reason is not None
+        assert 'did not decide' in reason
+        assert f'{_A}9' in reason
+        assert f'{_A}2' not in reason
 
 
 _TEST_FILE = 'alpha/tests/test_a.py'
@@ -750,6 +767,20 @@ class SeamRepo:
         with closing(sqlite3.connect(self.registry.path)) as conn, conn:
             conn.execute("UPDATE recordings SET reads = '{' WHERE module = ?", (module,))
 
+    async def gate_as_runner(self) -> VerifyResult:
+        """A merge gate run as a remote runner runs it: no registry, deciding against
+        the module and test greens its dispatcher shipped."""
+        unit_ids = [
+            *(f'module:{prefix}:{leg}' for prefix in ('alpha', 'beta') for leg in Leg),
+            *(f'test:{_A}{n}' for n in sorted(_SEAM_OBSERVATIONS)),
+        ]
+        candidates = await self.registry.candidates(unit_ids, per_unit=4)
+        assert any(candidate.unit_id.startswith('test:') for candidate in candidates), candidates
+        shipped = RegistryView(MappingProxyType({(c.unit_id, c.key): c for c in candidates}), KillSwitch())
+        clear_markers(self.markers)
+        runner = CacheAccess(registry=None, orchestrator_code=TEST_CODE, shipped=shipped)
+        return await merge_gate(self.repo, cache_config(self.repo), self.modules, runner)
+
     async def recorded_gate(self, modes: VerifyCacheConfig = ON_MODES) -> dict[str, Entry]:
         return await record_run(self.registry, await self.gate(modes), event_id=_SEAM_EVIDENCE)
 
@@ -940,6 +971,32 @@ class TestReplayAtTheVerifySeam:
         assert {entry.unit_id for entry in consumed if entry.unit_id.startswith('test:')} == {
             f'test:{_A}1', f'test:{_A}3',
         }
+
+    @pytest.mark.asyncio
+    async def test_a_never_cache_module_runs_every_recorded_test(self, seam):
+        await seam.record(1, 2, 3)
+        assert _test_entries(await seam.recorded_gate()) == {'t1', 't2', 't3'}
+        seam.modules[0] = cache_module('alpha', seam.markers, verify_cache='never')
+
+        result = await seam.gate()
+
+        assert result.passed, result.summary
+        assert seam.ran() == _SEAM_TESTS
+        alpha = _alpha_test(result)
+        assert alpha.tests is None
+        assert 'per-test tier' not in (alpha.reason or '')
+
+    @pytest.mark.asyncio
+    async def test_a_runner_has_no_per_test_tier_and_runs_every_test(self, seam):
+        await seam.record(1, 2, 3)
+        await seam.recorded_gate()
+        commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
+
+        result = await seam.gate_as_runner()
+
+        assert result.passed, result.summary
+        assert seam.ran() == _SEAM_TESTS
+        assert _alpha_test(result).tests is None
 
     @pytest.mark.asyncio
     async def test_a_corrupt_recording_turns_off_only_its_module_s_per_test_tier_and_says_why(self, seam):
