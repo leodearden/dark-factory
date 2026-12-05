@@ -3104,6 +3104,8 @@ _THREE_GRAPH_SPECS = [
     _move_spec('n3', 'g_a', 'g_c'),
 ]
 
+_PATH_SHAPED_GRAPH = '-home-leo-src-dark-factory'
+
 _LOCKED_MUTATORS = [
     pytest.param(
         lambda g: create_moved_node(g, NODE_UUID_FIXTURE, SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE),
@@ -3155,6 +3157,46 @@ def _backend_over(make_backend, config, graphs: dict):
 def _every_lock_test_graph() -> dict:
     names = (SOURCE_GRAPH_FIXTURE, TARGET_GRAPH_FIXTURE, 'g_a', 'g_b', 'g_c')
     return {name: _untouched_graph() for name in names}
+
+
+_PATH_SHAPED_SOURCE_MUTATORS = [
+    pytest.param(
+        lambda g: create_moved_node(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory'),
+        id='create_moved_node',
+    ),
+    pytest.param(
+        lambda g: move_entity_across_graphs(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory'),
+        id='move_entity_across_graphs',
+    ),
+    pytest.param(
+        lambda g: create_moved_episode(
+            g, MOVED_EPISODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory',
+        ),
+        id='create_moved_episode',
+    ),
+    pytest.param(
+        lambda g: merge_foreign_duplicate(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory'),
+        id='merge_foreign_duplicate',
+    ),
+    pytest.param(
+        lambda g: recreate_subgraph_relationships(g, [
+            _move_spec('n1', 'g_a', 'dark_factory'),
+            _move_spec('n2', _PATH_SHAPED_GRAPH, 'dark_factory'),
+        ]),
+        id='recreate_subgraph_relationships',
+    ),
+]
+
+_PATH_SHAPED_SOURCE_DELETES = [
+    pytest.param(
+        lambda g: delete_source_node(g, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH),
+        id='delete_source_node',
+    ),
+    pytest.param(
+        lambda g: delete_source_episode(g, MOVED_EPISODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH),
+        id='delete_source_episode',
+    ),
+]
 
 
 class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
@@ -3252,3 +3294,61 @@ class TestEveryCrossGraphMutatorHoldsItsGraphsIdentityLocks:
 
         assert all(isinstance(r, CreateResult) for r in results)
         assert reaches == ['P', 'P', 'Q', 'Q']
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('call', _PATH_SHAPED_SOURCE_MUTATORS)
+    async def test_a_path_shaped_graph_leaves_the_canonical_graphs_lock_in_force(
+        self, mock_config, make_backend, call,
+    ):
+        graphs = {name: _untouched_graph() for name in (_PATH_SHAPED_GRAPH, 'dark_factory', 'g_a')}
+        backend = _backend_over(make_backend, mock_config, graphs)
+        backend.config.identity_lock.acquire_timeout_seconds = 0.01
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with identity_lock_held_by_another_task(backend, 'dark_factory'):
+                with pytest.raises(IdentityLockBusy) as exc_info:
+                    await call(backend)
+
+        assert exc_info.value.group_id == 'dark_factory'
+        for raw in graphs.values():
+            raw.query.assert_not_awaited()
+            raw.ro_query.assert_not_awaited()
+
+    @virtual_clock_test
+    async def test_a_move_out_of_a_path_shaped_graph_holds_its_canonical_target(
+        self, mock_config, make_backend,
+    ):
+        held_during_reads: list[bool] = []
+
+        async def already_moved(cypher, *_params):
+            held_during_reads.append(backend.identity_lock_held('dark_factory'))
+            if 'n.summary' in cypher:
+                return MagicMock(result_set=[])
+            return MagicMock(result_set=[[NODE_UUID_FIXTURE, 'Alice', '2026-01-01T00:00:00+00:00']])
+
+        graphs = {_PATH_SHAPED_GRAPH: _untouched_graph(), 'dark_factory': _untouched_graph()}
+        for raw in graphs.values():
+            raw.ro_query = AsyncMock(side_effect=already_moved)
+        backend = _backend_over(make_backend, mock_config, graphs)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            result = await create_moved_node(
+                backend, NODE_UUID_FIXTURE, _PATH_SHAPED_GRAPH, 'dark_factory',
+            )
+
+        assert isinstance(result, CreateResult)
+        assert held_during_reads and all(held_during_reads)
+
+    @virtual_clock_test
+    @pytest.mark.parametrize('call', _PATH_SHAPED_SOURCE_DELETES)
+    async def test_a_delete_from_a_path_shaped_graph_completes(
+        self, mock_config, make_backend, call,
+    ):
+        source = _untouched_graph()
+        backend = _backend_over(make_backend, mock_config, {_PATH_SHAPED_GRAPH: source})
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            await call(backend)
+
+        source.query.assert_awaited_once()
+        assert 'DETACH DELETE' in extract_cypher(source.query.call_args)
