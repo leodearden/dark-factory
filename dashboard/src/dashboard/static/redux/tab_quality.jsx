@@ -7,10 +7,8 @@
  * module. It is never polled, so nothing here reads a static DF_DATA.QUALITY.
  * The one other read is the selected snapshot point's instrument --diff text
  * (ON_DEMAND_KEYS.qualitySnapshotDiff, addressed by snapshotDiffQuery).
- * The decisions — layout, headline, rule, alarm and before/after text, chart
- * arrays and mark placement, and the snapshot axis, charts, marks, member
- * table and texts — are quality_view.js's; this file only wires them to
- * charts.jsx and does no arithmetic on a served series.
+ * Every render decision is quality_view.js's (its header lists them); this
+ * file only wires them to charts.jsx and does no arithmetic on a served series.
  *
  * The landing window is the tab's own (window_chip.js::WINDOW_SETS.landings),
  * not the global chip: an on-demand receipt is keyed by its query, so the
