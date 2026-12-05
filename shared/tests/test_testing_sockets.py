@@ -8,6 +8,8 @@ import pytest
 
 from shared.testing_sockets import refused_port
 
+pytestmark = pytest.mark.medium
+
 
 def _ipv4_rival() -> socket.socket:
     return socket.socket(socket.AF_INET)

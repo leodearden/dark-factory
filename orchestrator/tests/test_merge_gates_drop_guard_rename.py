@@ -52,6 +52,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane.gates import _check_plan_targets_in_tree
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures — the standard real-git fixture triple, copied verbatim from
 # test_merge_queue.py:88-122.  Per-file duplication (rather than promotion

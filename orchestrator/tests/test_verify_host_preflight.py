@@ -27,6 +27,8 @@ from orchestrator.verify_runner import (
     spec_from_json,
 )
 
+pytestmark = pytest.mark.medium
+
 ENSURE_SECS = 7.0
 VERIFY_SECS = 100.0
 

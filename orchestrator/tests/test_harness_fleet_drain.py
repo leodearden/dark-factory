@@ -29,7 +29,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.merge_lane import MergeRequest, QueuedBranch
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 UNIT = 'orchestrator-dark-factory.service'
 INVOCATION = 'caaef715c93445dbb0c1cc608a9f4ef8'

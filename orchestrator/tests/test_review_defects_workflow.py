@@ -61,6 +61,8 @@ from orchestrator.review_defects import RECORD_DEFECT_OUTCOME_TOOL
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 TASK_NUMBER = int(TASK_ID)
 LOCATION = 'lib.py:4'
 DESCRIPTION = 'farewell drops the trailing punctuation'

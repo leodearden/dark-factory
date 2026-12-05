@@ -28,6 +28,8 @@ import orchestrator.cli_config as cli_config
 from orchestrator.cli import main
 from orchestrator.config import OrchestratorConfig
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # flock probes for the knob-ON lock tests (Task 2306, Task 2830)
 # ---------------------------------------------------------------------------

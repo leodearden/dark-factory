@@ -24,6 +24,8 @@ from orchestrator.evals.runner import (
 from orchestrator.plan_decisions import supersede_decision
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 _TASK_ID = '4102'
 _PLAN_STEPS = [{'id': 'step-1', 'status': 'done'}, {'id': 'step-2', 'status': 'pending'}]
 _DECISIONS = [

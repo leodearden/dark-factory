@@ -20,7 +20,7 @@ from fused_memory.middleware.gitignored_deliverable_guard import (
     make_gitignore_probe,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def _require_git() -> None:

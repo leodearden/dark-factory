@@ -59,7 +59,7 @@ from systemd_unit_invariants import (
     logical_exec_start,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 

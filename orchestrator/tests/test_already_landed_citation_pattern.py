@@ -24,6 +24,8 @@ from orchestrator.merge_lane.gates import (
     resolve_already_landed_branch,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _matches(template: str, subject: str, tid: str) -> bool:
     """Apply *template* to one SUBJECT the way ``find_task_citation_commit`` does."""

@@ -25,6 +25,8 @@ from _git_fixtures import seed_repo
 from orchestrator import substrate_gate as gate
 from orchestrator.slot_lease import SlotLease
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared scaffolding (pre-1)
 # ---------------------------------------------------------------------------

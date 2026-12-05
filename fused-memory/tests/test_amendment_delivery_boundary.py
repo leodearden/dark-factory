@@ -35,7 +35,7 @@ from shared.task_text_fingerprint import task_text_fingerprint
 
 from fused_memory.middleware.curator_types import CuratorDecision, RewrittenTask
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 AGENT = 'claude-test'
 AUTHORED_AT = '2026-10-01T00:00:00+00:00'

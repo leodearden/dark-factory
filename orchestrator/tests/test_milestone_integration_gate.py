@@ -31,6 +31,8 @@ from orchestrator.deterministic_runner import DeterministicRunner
 from orchestrator.scheduler import Scheduler, TaskAssignment
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 SCRIPT_REL = 'scripts/check_merge_flakiness.sh'
 
 # ---------------------------------------------------------------------------

@@ -19,6 +19,8 @@ from df_pytest_child_env import workspace_child_env
 
 from escalation import archive
 
+pytestmark = pytest.mark.medium
+
 
 class TestArchiveDirForDate:
     """archive_dir_for_date() computes the archive subdirectory for a resolved_at timestamp."""

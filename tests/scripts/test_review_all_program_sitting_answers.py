@@ -18,7 +18,7 @@ from review_all_program_cli import RUN_ID
 from review_all_program_sitting_home import SITTING_FIXTURE, WAVE, SittingHome, sitting_home
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = 'sitting_answers.py'
 UNREADABLE, COULD_NOT_RUN = 1, 2

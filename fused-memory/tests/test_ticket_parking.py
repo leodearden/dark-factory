@@ -47,7 +47,7 @@ from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import FailOpenMode, TicketStatus, TicketStore
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 PROJECT_ROOT = '/project'
 RESOLVE_DEADLINE_SECONDS = 30.0

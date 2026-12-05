@@ -39,6 +39,8 @@ from shared.usage_gate import (
     UsageGate,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _make_gate(
     account_names: list[str],

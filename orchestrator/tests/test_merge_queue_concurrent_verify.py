@@ -80,6 +80,8 @@ from orchestrator.merge_lane.worker import (
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator, HostLease
 
+pytestmark = pytest.mark.medium
+
 # Liveness bound for waits on a verify's gate-entry event (task 6436); a hang
 # still fails, just later.  Deliberately departs from
 # _orch_helpers.py::MERGE_GATE_BARRIER_TIMEOUT for this hub: esc-6307-1

@@ -34,6 +34,8 @@ from orchestrator.startup_steps import (
     sentinel_task_id,
 )
 
+pytestmark = pytest.mark.medium
+
 _INJECTABLE = [
     ('2c', '_recover_crashed_tasks'),
     ('2c2', '_reconcile_lane_checkouts'),

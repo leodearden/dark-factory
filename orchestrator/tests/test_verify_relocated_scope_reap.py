@@ -41,6 +41,8 @@ from orchestrator.config import (
 )
 from orchestrator.verify import run_verification
 
+pytestmark = pytest.mark.medium
+
 _PROC = Path('/proc')
 
 
@@ -215,6 +217,7 @@ def _governed_exec(path: Path, slice_name: str) -> Path:
 @pytest.mark.usefixtures('code_default_config')
 class TestRealGovernedMergeLeg:
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_timed_out_governed_merge_leg_leaves_no_survivors(
         self, worktree, governed_slice, marker, tmp_path,

@@ -31,6 +31,8 @@ from fused_memory.reconciliation.summary_pool import (
     write_cycle_summary,
 )
 
+pytestmark = pytest.mark.medium
+
 _STAGE2 = 'task_knowledge_sync'
 _STAGE1 = 'memory_consolidator'
 _T0 = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)

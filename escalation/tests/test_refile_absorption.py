@@ -27,6 +27,8 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue, iter_all_escalation_paths
 from escalation.refile_absorption import AbsorptionReport, absorbing_resolutions, main
 
+pytestmark = pytest.mark.medium
+
 _CITATION = 'a' * 40
 
 

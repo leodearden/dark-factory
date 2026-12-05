@@ -31,6 +31,8 @@ from fused_memory.backends import mem0_client
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.models.scope import Scope
 
+pytestmark = pytest.mark.medium
+
 SCOPE = Scope(project_id='vector_store_client_probe')
 CONTENT = 'A slow Qdrant leg fails on its configured budget, never on a hidden one.'
 

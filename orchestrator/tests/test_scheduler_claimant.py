@@ -21,6 +21,8 @@ import pytest
 from orchestrator.config import OrchestratorConfig
 from orchestrator.scheduler import Scheduler
 
+pytestmark = pytest.mark.medium
+
 
 def _arguments_from(call_args) -> dict:
     """Extract the 'arguments' dict from a dispatch_tool(name, arguments, ...) call."""

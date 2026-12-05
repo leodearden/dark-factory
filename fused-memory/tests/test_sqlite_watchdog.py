@@ -16,6 +16,8 @@ from _fm_polling import poll_until
 
 from fused_memory.reconciliation.sqlite_watchdog import SqliteWatchdog
 
+pytestmark = pytest.mark.medium
+
 
 class _FakeEventQueue:
     """Test double matching the subset of EventQueue the watchdog consults."""

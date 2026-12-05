@@ -13,6 +13,8 @@ import pytest
 from script_virtual_clock import install_virtual_clock
 from shared.testing_own_time import run_on_own_time
 
+pytestmark = pytest.mark.medium
+
 _SHELL_BUDGET_S = 60.0  # own time; a shell running a few shims needs well under a second
 
 

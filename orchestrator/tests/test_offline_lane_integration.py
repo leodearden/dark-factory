@@ -100,6 +100,8 @@ from orchestrator.offline_lane_escalations import UNLANDED_RED_CATEGORY, sentine
 from orchestrator.offline_lane_records import LEGACY_NUMERIC_COMMAND
 from orchestrator.offline_lane_runs import RUN_OFFLINE_DEEP_SCRIPT
 
+pytestmark = pytest.mark.medium
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------

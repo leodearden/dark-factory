@@ -5,6 +5,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Tests for shared FalkorDB test scaffolding (task 3502)
 # ---------------------------------------------------------------------------

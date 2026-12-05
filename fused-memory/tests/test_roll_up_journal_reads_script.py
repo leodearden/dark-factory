@@ -32,6 +32,8 @@ from fused_memory.services.read_rollup import (
 from fused_memory.services.write_journal import SCHEMA_SQL, WriteJournal
 from fused_memory.services.write_ops_retention import prune_write_ops_pass
 
+pytestmark = pytest.mark.medium
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'roll_up_journal_reads.py'
 
 _script = load_script_module(SCRIPT_PATH, mod_name='roll_up_journal_reads')

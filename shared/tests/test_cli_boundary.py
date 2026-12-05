@@ -48,6 +48,8 @@ from shared.testing_streams import (
     closed_pipe_stdout,
 )
 
+pytestmark = pytest.mark.medium
+
 # Same src-root expression as shared/tests/conftest.py and
 # test_pure_stdlib_leaves.py — read the LOCAL tree, never an installed copy.
 _SRC = Path(__file__).resolve().parent.parent / 'src'

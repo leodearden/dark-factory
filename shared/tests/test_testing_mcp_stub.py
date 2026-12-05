@@ -17,6 +17,8 @@ from shared.mcp_post import MCP_POST_HEADERS, decode_mcp_response_body
 from shared.mcp_session import McpCallError, McpFailureKind, SyncMcpSession
 from shared.testing_mcp_stub import RecordedRequest, StubAnswer, StubMcpServer, tool_reply_body
 
+pytestmark = pytest.mark.medium
+
 PAYLOAD = {"success": True, "id": "7"}
 
 

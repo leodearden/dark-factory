@@ -24,6 +24,8 @@ from orchestrator.mcp.foreign_task_meta import (
     step_findings,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def wt(tmp_path: Path) -> Path:

@@ -6,7 +6,10 @@ import json
 import pathlib
 import subprocess
 
+import pytest
 from setup_host_sections import checker_repo, run_section, slice_section, usage_error_checker
+
+pytestmark = pytest.mark.medium
 
 SCRIPT_NAME = "user_timers.py"
 REPORT_TAG = "[user_timers]"

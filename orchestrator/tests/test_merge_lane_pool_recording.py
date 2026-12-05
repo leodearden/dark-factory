@@ -49,7 +49,7 @@ from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(HEAVY_BARRIER_TEST_TIMEOUT), pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', remote='origin',

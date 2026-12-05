@@ -37,6 +37,8 @@ from fused_memory.services.queued_writes import (
     QueuedEpisodeWrite,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class _UnserialisableWrite(QueuedEpisodeWrite):
     """A write that fails while the queue inserts it, to exercise batch rollback."""

@@ -44,6 +44,8 @@ from orchestrator.merge_lane.ports import VerifyPort
 from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeMetrics, MergeRequest
 
+pytestmark = pytest.mark.medium
+
 _STOP_TIMEOUT = 30.0
 
 

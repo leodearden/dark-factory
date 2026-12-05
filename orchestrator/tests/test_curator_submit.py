@@ -24,6 +24,8 @@ from orchestrator.curator_submit import (
     submit_task_batch,
 )
 
+pytestmark = pytest.mark.medium
+
 BASE_URL = 'http://127.0.0.1:8002'
 CONTEXT = 'curator submit_task for task 7165'
 LOGGER_NAME = 'orchestrator.curator_submit'

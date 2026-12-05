@@ -51,6 +51,8 @@ from orchestrator.offline_lane_runs import (
     require_current_pass,
 )
 
+pytestmark = pytest.mark.medium
+
 T0 = datetime(2026, 10, 1, 12, 30, 5, tzinfo=UTC)
 HEAD = 'abcdef0123456789'
 

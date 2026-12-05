@@ -23,6 +23,8 @@ from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
+pytestmark = pytest.mark.medium
+
 CLAIMANT = 'run-a/sess-1/pid=11'
 
 

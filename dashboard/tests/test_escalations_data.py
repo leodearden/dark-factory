@@ -18,6 +18,8 @@ import httpx
 import pytest
 from shared.testing_virtual_clock import virtual_clock_test
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

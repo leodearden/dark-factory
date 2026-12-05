@@ -43,6 +43,8 @@ from df_pytest_child_env import workspace_child_env
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 
+pytestmark = pytest.mark.medium
+
 _CHILD_SCRIPT = Path(__file__).parent / '_sqlite_chaos_child.py'
 
 

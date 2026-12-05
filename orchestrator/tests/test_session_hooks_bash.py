@@ -15,6 +15,8 @@ from _session_hook_fixtures import assert_hook_env_isolated, isolate_hook_env, o
 from orchestrator import session_hooks as sh
 from orchestrator import session_records
 
+pytestmark = pytest.mark.medium
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _HOOKS_DIR = _REPO_ROOT / 'skills' / 'spawn' / 'hooks'
 

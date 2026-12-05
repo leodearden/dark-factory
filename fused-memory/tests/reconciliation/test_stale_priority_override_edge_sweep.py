@@ -59,6 +59,8 @@ from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     sweep_stale_priority_override_edges,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _make_memory_service() -> MagicMock:
     """MagicMock memory_service with an AsyncMock

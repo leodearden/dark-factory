@@ -41,7 +41,7 @@ from _offline_lane_red_path_fixtures import (
 from orchestrator.offline_lane_episode_state import EPISODES_FILE, unconfirmable_node
 from orchestrator.offline_lane_filing import HEAD_PREFIX_CHARS, SPAWN_CONTEXT, EvidenceNote
 
-pytestmark = [pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 
 @pytest.mark.asyncio

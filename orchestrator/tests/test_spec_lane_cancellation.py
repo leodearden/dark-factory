@@ -33,6 +33,8 @@ from _seed_script_stubs import (
 from orchestrator.git_ops import GitOps, WorktreeMissing, _run
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 Interrupt = Callable[[Coroutine[Any, Any, object], SeedBlock], Awaitable[None]]
 
 

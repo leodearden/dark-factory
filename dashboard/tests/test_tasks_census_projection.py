@@ -444,6 +444,7 @@ def _census_client(mode: str, url: str = '', body: dict | None = None):
     return json.loads(result.stdout)
 
 
+@pytest.mark.large
 def test_the_census_the_client_polls_on_a_rowless_tab_is_the_census_the_rail_reads(two_root_app):
     (polled,) = _census_client('url')
     assert polled == _CENSUS, f'the Scheduler tab polls {polled}, not the census projection'

@@ -15,6 +15,8 @@ import logging
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 
 class TestDisplayTarget:
     def test_frozen_dataclass_with_defaults(self):

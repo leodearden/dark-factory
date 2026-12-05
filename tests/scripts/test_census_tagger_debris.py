@@ -86,6 +86,8 @@ from tasks_db_schema import columns_outside, introspect, introspect_ddl
 
 from shared import project_layout
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # The classification vocabulary and the pure three-axis classifier.
 #

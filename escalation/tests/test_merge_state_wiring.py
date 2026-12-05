@@ -42,6 +42,8 @@ from shared.merge_state import (
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Cross-package orchestrator imports — mirrors test_server.py's guard.
 # ---------------------------------------------------------------------------

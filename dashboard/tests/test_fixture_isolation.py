@@ -29,6 +29,8 @@ import pytest
 from _dashboard_helpers import apply_isolated_env, enable_samplers
 from starlette.testclient import TestClient
 
+pytestmark = pytest.mark.medium
+
 # tests/ -> dashboard/ -> repo root
 _DASHBOARD_DIR = Path(__file__).resolve().parents[1]
 _REPO_ROOT = Path(__file__).resolve().parents[2]

@@ -33,6 +33,8 @@ from orchestrator.merge_lane import (
 )
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
+pytestmark = pytest.mark.medium
+
 _CUSTODY_WAIT_S = 5.0
 
 

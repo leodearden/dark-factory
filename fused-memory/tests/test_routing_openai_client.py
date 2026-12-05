@@ -18,6 +18,8 @@ from fused_memory.routing.openai_client import (
     routing_endpoint,
 )
 
+pytestmark = pytest.mark.medium
+
 AMBIENT_URL = 'http://127.0.0.1:9/v1'
 UNROUTABLE_SENTINEL = 'http://127.0.0.1:1/v1'
 CONFIGURED_URL = 'https://configured.example/v1'

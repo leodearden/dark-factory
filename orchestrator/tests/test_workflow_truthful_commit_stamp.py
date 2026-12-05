@@ -46,6 +46,8 @@ from orchestrator.workflow import (
     _iteration_entry_is_work,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git harness — mirrors test_harness_plan_step_rederive.py /
 # test_workflow_verify_retry.py (real temp git repo + real worktree via

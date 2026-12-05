@@ -36,7 +36,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane, MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _SEED = RepoSeed(files=(('README.md', '# Test\n'),), message='Initial commit')
 

@@ -54,6 +54,8 @@ from fused_memory.reconciliation.reserve_step_aside import (
     StepAsideSite,
 )
 
+pytestmark = pytest.mark.medium
+
 _STEP_ASIDE_LOGGER = 'fused_memory.reconciliation.reserve_step_aside'
 _HARNESS_LOGGER = 'fused_memory.reconciliation.harness'
 _AFTER_THE_RELEASE = RELEASE_AT - PROTECTED + timedelta(minutes=1)

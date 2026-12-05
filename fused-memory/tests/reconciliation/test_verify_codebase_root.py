@@ -30,7 +30,7 @@ from fused_memory.models.reconciliation import VerificationVerdict
 from fused_memory.reconciliation.verify import CodebaseVerifier
 from fused_memory.utils.clip_disclosure import TRUNCATION_FACTS_KEY, elision_marker
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Helpers

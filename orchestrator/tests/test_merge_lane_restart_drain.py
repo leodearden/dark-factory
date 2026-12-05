@@ -41,7 +41,7 @@ from orchestrator.merge_lane import GroupMergeRequest, MergeLane, MergeRequest, 
 from orchestrator.merge_lane.types import TrainCallbacks
 from orchestrator.verify import merge_verify_command_budget_secs
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',

@@ -43,6 +43,8 @@ from orchestrator.git_ops import (
 from orchestrator.lane_lifecycle import LaneState as RecordLaneState
 from orchestrator.warm_lane_pool import LaneState as PoolLaneState
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Repo fixture (seeded through _git_fixtures.seed_repo)
 # ---------------------------------------------------------------------------

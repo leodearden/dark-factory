@@ -11,6 +11,8 @@ import pytest
 
 from shared.loop_stall import LoopStallMonitor
 
+pytestmark = pytest.mark.medium
+
 _LOGGER_NAME = 'shared.loop_stall'
 _WATCHDOG_NAME = 'loop-stall-watchdog'
 

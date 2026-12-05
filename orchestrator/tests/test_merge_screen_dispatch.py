@@ -51,7 +51,7 @@ from orchestrator.merge_lane.worker import (
     classify_and_merge,
 )
 
-pytestmark = pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT), pytest.mark.medium]
 
 FINDING = 'inline_suppressions: scripts/x.py:3 unowned suppression'
 

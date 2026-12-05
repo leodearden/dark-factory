@@ -47,6 +47,8 @@ from orchestrator.remote_gate import RunnerUnavailableKind
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostAllocator, HostLease, RemoteRunner, RunnerUnavailable
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

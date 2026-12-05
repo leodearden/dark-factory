@@ -55,6 +55,8 @@ from orchestrator.harness import Harness, _acquire_project_lock
 from orchestrator.mcp import markup_sink
 from orchestrator.verify_host_roster_file import ROSTER_FILE_ENV
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def relocated_layout(monkeypatch) -> None:

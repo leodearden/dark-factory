@@ -24,6 +24,8 @@ from fused_memory.backends.mem0_client import Mem0Backend
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.models.scope import Scope
 
+pytestmark = pytest.mark.medium
+
 SCOPE = Scope(project_id='provisioning_probe')
 MEMORY_ID = '00000000-0000-4000-8000-000000000001'
 

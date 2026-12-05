@@ -23,6 +23,8 @@ from client_feed.policy import (
     matches_any,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def minimal(tmp_path: Path) -> dict[str, Any]:

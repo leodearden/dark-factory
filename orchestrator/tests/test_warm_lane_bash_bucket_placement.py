@@ -50,6 +50,10 @@ from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT, env_resolving_running_int
 from test_warm_lane_bash_suite import BASH_SUITES
 
 from orchestrator.config import LaneCommand, OrchestratorConfig
+from orchestrator.pytest_markers import (
+    expression_definitely_deselects,
+    expression_definitely_selects,
+)
 
 # Resolved from THIS FILE, never from the process CWD: the merge-verify harness
 # runs pytest from the ``orchestrator/`` cwd (orchestrator/orchestrator.yaml:5)
@@ -120,17 +124,13 @@ def _marker_expression(argv: Sequence[str]) -> str | None:
 
 
 def _deselects_bucket(expr: str | None) -> bool:
-    """Does ``expr`` exclude the bucket (``not warm_lane_bash``)?"""
-    if expr is None:
-        return False
-    return f'not {BUCKET}' in ' '.join(expr.split())
+    """Does ``expr`` definitely exclude an item carrying the bucket mark?"""
+    return expression_definitely_deselects(expr or '', frozenset({BUCKET}))
 
 
 def _selects_bucket(expr: str | None) -> bool:
-    """Does ``expr`` positively select the bucket?"""
-    if expr is None:
-        return False
-    return BUCKET in expr and not _deselects_bucket(expr)
+    """Does ``expr`` definitely select an item carrying the bucket mark?"""
+    return expression_definitely_selects(expr or '', frozenset({BUCKET}))
 
 
 def _orchestrator_addopts() -> list[str]:
@@ -232,6 +232,7 @@ def test_bucket_coverage_is_relocated_never_dropped(monkeypatch: pytest.MonkeyPa
     )
 
 
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 def test_the_configured_lane_command_actually_collects_the_bucket(
     monkeypatch: pytest.MonkeyPatch,

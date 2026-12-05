@@ -36,6 +36,8 @@ from fused_memory.server.write_triage_judge import judge_write
 from fused_memory.services.memory_service import SearchResults
 from server.write_triage_harness import T_HIGH, T_LOW, search_candidate
 
+pytestmark = pytest.mark.medium
+
 _RESTATES = '{"verdict": "restates", "candidate_id": "m1"}'
 _DISTINCT = '{"verdict": "distinct", "candidate_id": null}'
 _ERROR_BODY = {'error': {'message': 'boom', 'type': 'server_error'}}

@@ -11,6 +11,8 @@ from shared.declared_scope import derive_declared_scope
 
 from orchestrator.declared_scope_outcome import DeclaredScopeOutcome, declared_scope_outcome
 
+pytestmark = pytest.mark.medium
+
 _SRC_LINES, _TEST_LINES, _DOC_LINES = 7, 4, 3
 _TASK_ID = '8419'
 _LOGGER = 'orchestrator.declared_scope_outcome'

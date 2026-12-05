@@ -62,6 +62,8 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import markup_journal, markup_sink, verdict_tools
 from orchestrator.mcp.verdict_tools import _SINGLETON_ROLE_TOOLS, create_server
 
+pytestmark = pytest.mark.medium
+
 #: Recovers the REQUIRED list-typed ``issues`` — PRD boundary row B14's shape.
 #: The parameter is absent from the wire entirely, so the call works only
 #: because ``on_call_tool`` runs BEFORE pydantic validation.

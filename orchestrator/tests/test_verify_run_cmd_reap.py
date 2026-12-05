@@ -25,6 +25,8 @@ from df_pytest_isolation import wait_pids_exited
 
 from orchestrator.verify import _run_cmd
 
+pytestmark = pytest.mark.medium
+
 _DEV_FULL = Path('/dev/full')
 # A tag of the shape shared.verify_scope_tag builds; _run_cmd refuses any other.
 _SCOPE_TAG = 't6595-00006595'

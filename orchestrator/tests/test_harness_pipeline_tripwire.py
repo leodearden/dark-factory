@@ -24,6 +24,8 @@ import pytest
 
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.medium
+
 
 class _FakeEscalationQueue:
     """Minimal fake escalation queue — see test_merge_skew_tripwire.py's

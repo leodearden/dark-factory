@@ -26,6 +26,8 @@ from escalation.classify import resolver_tier
 from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, RESOLUTION_CLASSES
 from escalation.queue import EscalationQueue
 
+pytestmark = pytest.mark.medium
+
 _SKILL = Path(__file__).resolve().parents[2] / 'skills' / 'escalation-watcher' / 'SKILL.md'
 _CALL_NAME = 'mcp__escalation__resolve_issue'
 _CALL_TOKEN = f'{_CALL_NAME}('

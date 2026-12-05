@@ -5,6 +5,8 @@ from pathlib import Path
 import pytest
 from _import_closure import SRC, modules_loaded_by_importing
 
+pytestmark = pytest.mark.medium
+
 _PACKAGE = SRC / 'fused_memory'
 
 

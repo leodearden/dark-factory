@@ -42,6 +42,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 
 class TestAgentRoleCapabilityFields:
     """AgentRole gains mcp_families/sandboxed fields with safe defaults."""

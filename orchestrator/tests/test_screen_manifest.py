@@ -23,6 +23,8 @@ from orchestrator.screen_manifest import (
     parse_screen_manifest_text,
 )
 
+pytestmark = pytest.mark.medium
+
 REGISTERED = frozenset({'orchestrator', 'scripts', 'tests/scripts'})
 SOURCE = 'fixture/merge_screen.yaml'
 

@@ -85,7 +85,7 @@ async def verify(
     )
 
 
-pytestmark = pytest.mark.usefixtures('code_default_config')
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 
 @pytest.mark.asyncio

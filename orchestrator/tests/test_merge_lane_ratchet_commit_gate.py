@@ -53,6 +53,8 @@ from _merge_lane_ratchet_fixtures import (
 
 from orchestrator.agents.roles import MERGER
 
+pytestmark = pytest.mark.medium
+
 _REPO_ROOT = Path(__file__).parents[2]
 _GATE = _REPO_ROOT / ratchet.COMMIT_GATE_RELPATH
 _SPLIT = _REPO_ROOT / 'scripts' / 'split_merge_lane_ratchet_ledger.py'

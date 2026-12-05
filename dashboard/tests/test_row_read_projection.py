@@ -31,7 +31,7 @@ from dashboard.app import app
 from dashboard.data.active_tasks import task_uid
 from dashboard.data.task_snapshot import ROW_READ_FIELDS
 
-pytestmark = pytest.mark.usefixtures('fresh_task_snapshot_state')
+pytestmark = [pytest.mark.usefixtures('fresh_task_snapshot_state'), pytest.mark.medium]
 
 ROOT = 'dark-factory'
 TASKS = '/api/v2/dashboard/tasks'

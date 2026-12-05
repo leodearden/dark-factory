@@ -107,6 +107,7 @@ from orchestrator.workflow_types import TerminalReport, WorkflowOutcome, Workflo
 pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.usefixtures('code_default_config', _derive_meta_root_like_production.__name__),
+    pytest.mark.medium,
 ]
 
 _CLI_TIMEOUT = pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)

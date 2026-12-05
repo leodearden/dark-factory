@@ -41,6 +41,8 @@ from orchestrator.ptodo_liveness_sweep import (
     run_ptodo_liveness_pass,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _finding_json(
     path: str, summary: str, *, severity: str = 'High', pattern: str = 'PTodo', evidence: list | None = None,

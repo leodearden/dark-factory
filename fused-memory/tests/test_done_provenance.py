@@ -23,7 +23,7 @@ from fused_memory.middleware.done_provenance import (
     validate_done_provenance,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # ── Layering of middleware/done_provenance.py (task 6236) ──
 

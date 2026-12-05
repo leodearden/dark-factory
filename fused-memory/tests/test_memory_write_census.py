@@ -28,7 +28,7 @@ from shared.testing_code_writer_contract import (
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # The family mark: shared/src/shared/whole_tree_guard_family.py::WHOLE_TREE_SCAN_TEST_TIMEOUT.
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 TESTS_DIR = Path(__file__).resolve().parent
 SRC_ROOT = TESTS_DIR.parent / 'src' / 'fused_memory'

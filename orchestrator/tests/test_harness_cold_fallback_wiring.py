@@ -22,6 +22,8 @@ from orchestrator.config import GitConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.medium
+
 
 def _build_harness(mock_orch_config) -> Harness:
     mock_orch_config.max_concurrent_tasks = 2

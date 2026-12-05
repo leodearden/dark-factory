@@ -32,6 +32,8 @@ from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 
+pytestmark = pytest.mark.medium
+
 _SETTLE_TIMEOUT = 30.0
 
 

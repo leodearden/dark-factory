@@ -22,6 +22,8 @@ from pathlib import Path
 import pytest
 from _mint_driver_loader import load_mint_driver
 
+pytestmark = pytest.mark.medium
+
 # Matches the parents[2] convention used by conftest.py and the sibling
 # evals tests (test_eval_bootstrap_smoke.py). Defined locally rather than
 # imported: the bare `conftest` module name collides across subprojects in

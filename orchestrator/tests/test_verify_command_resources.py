@@ -57,6 +57,8 @@ from orchestrator.verify_command_resources import (
     wrapped_command,
 )
 
+pytestmark = pytest.mark.medium
+
 UNREACHED_COMMAND_TIMEOUT_SECS = 120
 SYSTEMD_CALL_TIMEOUT_SECS = 60
 
@@ -953,6 +955,7 @@ ALLOCATE_200_MIB = (
 
 @pytest.mark.usefixtures('real_user_scopes')
 class TestRunCmdCapturesInItsRealScope:
+    @pytest.mark.host
     @pytest.mark.asyncio
     @pytest.mark.timeout(60)
     async def test_capture_at_exit(self, tmp_path, real_project_slice: RealProjectSlice):
@@ -973,6 +976,7 @@ class TestRunCmdCapturesInItsRealScope:
         assert record.scope_unit is not None
         assert parse_verify_scope_unit(record.scope_unit) is not None
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     @pytest.mark.timeout(60)
     async def test_capture_at_exit_keeps_a_failing_rc(
@@ -987,6 +991,7 @@ class TestRunCmdCapturesInItsRealScope:
         assert (rc, timed_out) == (3, False)
         assert record.capture is Capture.EXIT, record.capture_reason
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     @pytest.mark.timeout(60)
     @pytest.mark.timing(reason='the command must outlive its verify timeout to reach the kill path')
@@ -1005,6 +1010,7 @@ class TestRunCmdCapturesInItsRealScope:
         assert record.memory_peak_bytes is not None
         assert record.memory_peak_bytes > 0
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     @pytest.mark.timeout(60)
     @pytest.mark.timing(reason='the watcher must sample while the inner scope lives')
@@ -1024,6 +1030,7 @@ class TestRunCmdCapturesInItsRealScope:
         assert record.capture is Capture.RELOCATED, record.capture_reason
         assert inner_unit in record.relocated_scopes
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     @pytest.mark.timeout(60)
     @pytest.mark.timing(reason='the command must outlive its verify timeout to reach the kill path')
@@ -1110,6 +1117,7 @@ ALLOCATE_50_MIB = (
 class TestRunVerificationRecordsTheRealScope:
     """The task's observable signal in miniature: a real scoped verify's written summary."""
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     @pytest.mark.timeout(60)
     async def test_the_summary_records_cpu_and_peak_captured_at_exit(

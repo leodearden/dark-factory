@@ -62,6 +62,8 @@ from _roles_helpers import tool_is_granted
 
 from orchestrator.agents.roles import ROLES
 
+pytestmark = pytest.mark.medium
+
 _MCP_TOOL_RE = re.compile(r'mcp__[a-z0-9-]+__[a-z0-9_]+')
 
 

@@ -25,6 +25,8 @@ from dashboard.data.task_lookup import (
     lookup_tasks,
 )
 
+pytestmark = pytest.mark.medium
+
 NOW = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
 """The one injected instant every lookup is stamped against."""
 

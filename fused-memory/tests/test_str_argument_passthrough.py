@@ -26,6 +26,8 @@ from fused_memory.server.str_argument_passthrough import install_str_argument_pa
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
+pytestmark = pytest.mark.medium
+
 
 def _recording_server(received: dict[str, Any]) -> FastMCP:
     server = FastMCP('t')

@@ -27,7 +27,7 @@ from fused_memory.server.manifest_stamping import (
     stamping_action_required,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # Hand-written rather than built from _mechanical_sidecar_yaml below: this
 # fixture mixes grep + script + manual capabilities on a single label, and

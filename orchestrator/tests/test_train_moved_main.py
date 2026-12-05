@@ -43,7 +43,7 @@ from orchestrator.merge_lane.gates import note_queue_verified_main_tip
 from orchestrator.merge_lane.landed_outbox import LandedOutbox
 from orchestrator.verify import VerifyResult
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _CAS_DERAIL_REASON = 'Train merge advance failed: cas_failed'
 

@@ -55,6 +55,8 @@ from orchestrator.verify_cancel import (
 from orchestrator.warm_lane_pool import LaneState as PoolState
 from orchestrator.warm_lane_pool import WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 DEFECT = 'followup:10978:3c6dbba0936a5d19'
 
 #: Own-time budget for the SIGKILLed holder to exit; see shared/testing_own_time.py.

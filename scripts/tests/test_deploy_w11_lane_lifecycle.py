@@ -46,7 +46,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 # would bind a module-scoped copy that shadows the conftest's session-scoped one.
 from df_pytest_isolation import assert_synthetic_units, synthetic_unit
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / "deploy-w11-lane-lifecycle.sh"
 # SYNTHETIC (task 3950), replacing the real `orchestrator-dark-factory.service`

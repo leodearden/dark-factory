@@ -31,6 +31,8 @@ from client_feed.filer_tools import (
 )
 from client_feed.policy import FilerPolicy, Policy
 
+pytestmark = pytest.mark.medium
+
 REF = 'portal:acme-widgets:2:3'
 SECRET = 'SECRET-SERVER-TEXT'
 

@@ -19,6 +19,8 @@ from shared.mcp_session import (
 )
 from shared.testing_mcp_stub import RecordedRequest, StubAnswer, StubMcpServer
 
+pytestmark = pytest.mark.medium
+
 PAYLOAD = {'success': True, 'escalation_id': 'esc-1'}
 ARGUMENTS = {'task_id': '7', 'summary': 'disk nearly full'}
 

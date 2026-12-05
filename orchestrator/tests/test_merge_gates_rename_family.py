@@ -32,6 +32,8 @@ from orchestrator.merge_lane.gates import (
     _check_post_merge_equivalence,
 )
 
+pytestmark = pytest.mark.medium
+
 TASK = 'task-6412'
 LANE_LOGGER = 'orchestrator.merge_lane'
 

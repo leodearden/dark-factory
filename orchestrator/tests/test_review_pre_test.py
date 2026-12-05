@@ -18,6 +18,8 @@ from orchestrator.review_pre_test import (
     run_pre_test_commands,
 )
 
+pytestmark = pytest.mark.medium
+
 _LOGGER = 'orchestrator.review_pre_test'
 
 

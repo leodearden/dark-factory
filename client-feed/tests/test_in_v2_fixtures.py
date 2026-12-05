@@ -35,6 +35,8 @@ from client_feed.policy import Policy
 from client_feed.publisher import run_pass
 from client_feed.validate import validate_out_dir
 
+pytestmark = pytest.mark.medium
+
 FIXTURES = Path(__file__).parent / 'fixtures'
 PROJECT = 'demo-client'
 T0 = datetime(2026, 10, 23, 9, 0, tzinfo=UTC)

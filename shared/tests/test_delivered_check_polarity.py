@@ -54,7 +54,7 @@ from shared.delivered_check_polarity import (
 )
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # TestBuildGrepArgv (task 3500 — step-1 RED / step-2 GREEN)

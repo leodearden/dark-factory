@@ -37,6 +37,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 _PASSED = VerifyResult(
     passed=True, summary='OK', test_output='', lint_output='', type_output='',
 )

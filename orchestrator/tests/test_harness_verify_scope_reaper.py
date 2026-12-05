@@ -32,6 +32,8 @@ from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Test factory (mirrors test_harness_interactive_reaper._make_harness)
 # ---------------------------------------------------------------------------
@@ -291,6 +293,7 @@ def _wait_scope_pids(unit: str, timeout: float = 10.0) -> list[int]:
 class TestVerifyScopeReaperRealSystemd:
     """The task's mandated acceptance signal over REAL systemd --user."""
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_tagged_scope_reaped_sibling_survives(
         self, tmp_path: Path, caplog,

@@ -26,6 +26,8 @@ from orchestrator.proc_supervision import RestartDisposition, RestartOutcome, Re
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 RELATIVE_SCRIPT = 'data/ops/deploy.sh'
 _ABSENT = object()
 WRITE_CWD_TO_MARKER = '#!/bin/sh\npwd -P > "$MARKER"\n'

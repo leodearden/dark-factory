@@ -26,6 +26,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared git repo fixtures (same pattern as test_verify_phase_rebase.py)
 # ---------------------------------------------------------------------------

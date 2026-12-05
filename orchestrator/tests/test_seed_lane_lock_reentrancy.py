@@ -39,6 +39,8 @@ from _seed_script_stubs import (
 
 from orchestrator.git_ops import GitOps, SeedLaneLock, WorktreeKind, _run
 
+pytestmark = pytest.mark.medium
+
 # Mirrors the real script's lock stage: refuse (75) when ${LANE_DIR}.lock is
 # already held, UNLESS the caller asserts it holds the lock itself.
 _LOCKING_SEED_SCRIPT = """#!/usr/bin/env bash

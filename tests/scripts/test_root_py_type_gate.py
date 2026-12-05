@@ -137,6 +137,7 @@ def _errors(payload: dict[str, Any]) -> list[tuple[str, int, int, str, str]]:
     return sorted(rows)
 
 
+@pytest.mark.large
 def test_repo_root_py_is_pyright_clean() -> None:
     """Every repo-root ``*.py`` must type-check clean.
 

@@ -25,7 +25,7 @@ from shared.capability_manifest import load_capability_manifest
 from shared.delivered_check_polarity import CheckOutcome, evaluate_path_at_tree
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # Task 9538: task 8461's path gate, pinned below and behind the fixture-tree tests.
 _QUALITY_BOUNDARY = (

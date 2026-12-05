@@ -34,6 +34,8 @@ from orchestrator.dispatch_base import (
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.outcome_facts import ConflictEvidence
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:

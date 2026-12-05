@@ -45,6 +45,8 @@ from orchestrator.verify_cancel import (
     write_lock_holder_pgid,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git fixtures (adapted from test_inflight_verify_merge_lease.py:39-76)
 # ---------------------------------------------------------------------------

@@ -481,6 +481,7 @@ class TestTerminalWindow:
         )
         assert PER_CALL_TIMEOUT * len(PER_PROJECT_MCP_STAGES) <= TASKS_BUDGET.per_project
 
+    @pytest.mark.large
     def test_the_real_client_applies_the_window_this_endpoint_serves(
         self, client, monkeypatch, tmp_path
     ):

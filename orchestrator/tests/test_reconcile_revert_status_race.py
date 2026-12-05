@@ -24,6 +24,8 @@ from orchestrator.harness import Harness
 from orchestrator.scheduler import Scheduler, SetTaskStatusRejected, TerminalExitRejection
 from orchestrator.task_status import TERMINAL_STATUSES
 
+pytestmark = pytest.mark.medium
+
 TID = '42'
 DEAD_CLAIMANT = 'run-dead0000/42-x/pid=999999'
 STALE_HEARTBEAT = '2026-08-19T21:57:20+00:00'

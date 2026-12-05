@@ -51,6 +51,8 @@ from _orch_helpers import (
     git_env_with_ceiling,
 )
 
+pytestmark = pytest.mark.medium
+
 _SENTINEL_SEED = RepoSeed(files=(('README.md', '# sentinel\n'),), message='initial')
 
 

@@ -44,6 +44,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.lane_lifecycle import LaneState
 from orchestrator.task_runtime import build_task_runtime_snapshot
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Repo fixture — mirrors test_task_runtime.py's git_repo fixture (redefined
 # rather than cross-module-imported: conftest.py provides no shared git_repo

@@ -33,7 +33,11 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
+
 from orchestrator.agents.roles import MANDATED_STAGING_COMMAND, ROLES
+
+pytestmark = pytest.mark.medium
 
 # The 5 roles whose system_prompt carries a "## CRITICAL: Git Staging Rules"
 # section mandating a staging command -- see roles.py.

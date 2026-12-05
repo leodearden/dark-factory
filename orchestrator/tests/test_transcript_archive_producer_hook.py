@@ -39,6 +39,8 @@ from orchestrator.agents.roles import SIMPLE_TASK
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:

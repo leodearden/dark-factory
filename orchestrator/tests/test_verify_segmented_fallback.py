@@ -37,6 +37,8 @@ from orchestrator.verify_cmd import (
     with_defect_plugin,
 )
 
+pytestmark = pytest.mark.medium
+
 # Loaded from the COMMITTED config rather than hand-copied a third time.
 # ``test_verify_config_corpus.TestRootScalarsMatchLiveYaml`` already pins
 # this same file against its ``ROOT_TEST_COMMAND`` corpus constant, so

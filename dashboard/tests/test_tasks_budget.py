@@ -44,6 +44,7 @@ from dashboard.data import active_tasks, mcp_fanout, task_lookup, task_snapshot,
 _TASKS_ENDPOINT = '/api/v2/dashboard/tasks'
 
 
+@pytest.mark.large
 def test_tasks_budget_is_structurally_deliverable() -> None:
     """Every layer of the Tasks-tab budget must fit inside the layer above it.
 

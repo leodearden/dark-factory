@@ -28,6 +28,8 @@ from orchestrator.work_product import (
     read_branch_work,
 )
 
+pytestmark = pytest.mark.medium
+
 MAIN_TIP_AT = 1_760_000_000
 TASK_TIP_AT = 1_760_003_600
 

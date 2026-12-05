@@ -27,6 +27,8 @@ from fused_memory.reconciliation.cli_stage_runner import StageResult
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
 
+pytestmark = pytest.mark.medium
+
 SNAPSHOT_KIND = 'task_count_snapshot'
 PROJECT_ID = 'reify'
 STALE_SNAPSHOT_CATEGORY = 'recon_stale_task_count_snapshot'

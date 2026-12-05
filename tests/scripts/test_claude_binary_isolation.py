@@ -47,6 +47,7 @@ def _output(result: subprocess.CompletedProcess[str]) -> str:
     return result.stdout + result.stderr
 
 
+@pytest.mark.large
 def test_an_ambient_claude_binary_never_reaches_a_test_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -64,6 +65,7 @@ def test_an_ambient_claude_binary_never_reaches_a_test_body(
     assert '2 passed' in _output(result), _output(result)
 
 
+@pytest.mark.large
 def test_without_the_binding_the_ambient_value_does_reach_a_test_body(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

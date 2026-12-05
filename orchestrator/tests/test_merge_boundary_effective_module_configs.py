@@ -78,6 +78,8 @@ from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit, modu
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import build_merge_verify_spec
 
+pytestmark = pytest.mark.medium
+
 _MERGE_SHA = 'd' * 40
 
 # Real files in the merge worktree — `_group_node_ids_by_subproject` probes

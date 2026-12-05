@@ -23,6 +23,8 @@ from escalation.queue import EscalationQueue
 from orchestrator.harness import Harness
 from orchestrator.task_ground_truth import RecoveryAction
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixture
 # ---------------------------------------------------------------------------

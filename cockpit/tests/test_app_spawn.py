@@ -11,6 +11,8 @@ from orchestrator import session_records
 
 from cockpit.app import CockpitApp
 
+pytestmark = pytest.mark.medium
+
 
 class TestSpawnBar:
     @pytest.mark.timeout(10)

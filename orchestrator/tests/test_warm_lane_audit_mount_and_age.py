@@ -23,6 +23,8 @@ from test_warm_lane_scripts_shipped import (
 
 from orchestrator.lane_lifecycle import LANE_STATE_DIRNAME, LaneRecord, LaneState
 
+pytestmark = pytest.mark.medium
+
 AUDIT = WARM_LANE_SCRIPT_DIR / 'warm-lane-audit.sh'
 
 

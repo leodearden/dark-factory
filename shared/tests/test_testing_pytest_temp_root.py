@@ -7,8 +7,12 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 from shared.testing_own_time import run_on_own_time
 from shared.testing_pytest_temp_root import listing, seed_dead_session_dirs
+
+pytestmark = pytest.mark.large
 
 _CHILD_BUDGET_S = 120.0
 

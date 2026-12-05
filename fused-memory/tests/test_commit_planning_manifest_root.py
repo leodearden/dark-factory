@@ -17,7 +17,7 @@ from _fm_git_repos import _init_git_repo, git_stdout
 from _hermetic_task_stack import HermeticTaskStack, hermetic_task_stack
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+pytestmark = [pytest.mark.asyncio, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _PRD_PATH = 'plans/foo-prd.md'
 _SIDECAR_REL = 'plans/foo-prd.capability-manifest.yaml'

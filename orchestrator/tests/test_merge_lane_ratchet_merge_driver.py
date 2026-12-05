@@ -30,6 +30,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 
 import merge_lane_ratchet_merge as driver
 
+pytestmark = pytest.mark.medium
+
 _REPO_ROOT = Path(__file__).parents[2]
 
 

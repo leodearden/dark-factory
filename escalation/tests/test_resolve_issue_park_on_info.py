@@ -23,7 +23,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 def _seed(queue: EscalationQueue, *, level: int, task_id: str, **kw: Any) -> Escalation:

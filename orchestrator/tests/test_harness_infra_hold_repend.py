@@ -40,6 +40,8 @@ from _orch_helpers import (
 
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Harness fixture (mirrors test_reconcile_stranded.py)
 # ---------------------------------------------------------------------------

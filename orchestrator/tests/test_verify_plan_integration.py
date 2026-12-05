@@ -123,6 +123,8 @@ from orchestrator.verify_plan import (
     derive_verify_plan,
 )
 
+pytestmark = pytest.mark.medium
+
 # ── Fixtures (ported from test_merge_queue_two_layer_integration.py) ─────────
 
 
@@ -264,6 +266,7 @@ class TestVerifyCmdRoundTrip:
         assert shlex.split(render(cmd)) == shlex.split(raw)
 
     # ── scenario 1b / Row 1: producer<->runner scoped-pytest drive ──────────
+    @pytest.mark.large
     @pytest.mark.skipif(
         shutil.which('uv') is None,
         reason='requires uv on PATH (and a synced orchestrator venv) to exec the real scoped pytest command',

@@ -40,6 +40,8 @@ from orchestrator.artifacts import LanePlanFaultKind
 from orchestrator.event_store import EventStore
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 
 def _lane_plan(cwd: Path) -> Path:
     return cwd / '.task' / 'plan.json'

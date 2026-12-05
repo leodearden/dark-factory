@@ -30,6 +30,8 @@ from fused_memory.backends.paged_read import (
     PagedRead,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class _RecordingGraph:
     """A graph handle that records reads and refuses writes."""

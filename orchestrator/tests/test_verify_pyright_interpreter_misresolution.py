@@ -33,6 +33,8 @@ from _pyright_import_fixtures import PARTIALLY_PROVISIONED_TYPE_OUTPUT, unresolv
 from orchestrator import verify
 from orchestrator.config import OrchestratorConfig
 
+pytestmark = pytest.mark.medium
+
 TEST_CMD = 'echo TESTLEG'
 LINT_CMD = 'echo LINTLEG'
 TYPE_CMD = 'echo TYPELEG'

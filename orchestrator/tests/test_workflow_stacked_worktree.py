@@ -45,6 +45,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import TerminalReport
 
+pytestmark = pytest.mark.medium
+
 _GUARDED_REBASE_ABORT = '-c rerere.enabled=false rebase --abort'
 
 

@@ -17,6 +17,8 @@ from orchestrator.git_ops import (
     _run,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Repo fixture (mirrors test_git_ops.py pattern)
 # ---------------------------------------------------------------------------

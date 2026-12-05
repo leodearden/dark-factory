@@ -39,7 +39,7 @@ from orchestrator.task_status import TERMINAL_STATUSES
 from orchestrator.workflow import TerminalReport, WorkflowOutcome, WorkflowState
 
 # Autouse; named here so the agent-side doubles resolve the meta_root production does.
-pytestmark = pytest.mark.usefixtures(_derive_meta_root_like_production.__name__)
+pytestmark = [pytest.mark.usefixtures(_derive_meta_root_like_production.__name__), pytest.mark.medium]
 
 TASK_ID = '42'
 

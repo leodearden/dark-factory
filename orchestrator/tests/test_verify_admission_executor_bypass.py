@@ -28,6 +28,8 @@ from orchestrator import verify
 from orchestrator.config import OrchestratorConfig
 from orchestrator.verify_admission_gate import AdmissionPlan
 
+pytestmark = pytest.mark.medium
+
 # Post-fix the merge acquire enters in ~0.000s with the pool saturated, so this
 # is three orders of magnitude of headroom, not a tuned threshold.
 _ENTER_BUDGET_SECS = 1.0

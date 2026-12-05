@@ -35,6 +35,8 @@ from orchestrator.own_work_replay import (
 )
 from orchestrator.rebase_recovery import operation_still_in_progress
 
+pytestmark = pytest.mark.medium
+
 _D_BRANCH = 'task/D'
 
 

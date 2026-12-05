@@ -35,6 +35,8 @@ import pytest
 from orchestrator import verify, verify_plan
 from orchestrator.config import ModuleConfig, _discover_module_configs
 
+pytestmark = pytest.mark.medium
+
 # Repo root (dark-factory/) — two levels above orchestrator/tests/.
 _REPO_ROOT = Path(__file__).parents[2]
 

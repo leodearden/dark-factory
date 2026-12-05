@@ -45,6 +45,7 @@ from graphiti_core.llm_client import LLMClient
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_leaked_drain_process_guard,
     arm_test_root_isolation,
@@ -127,6 +128,7 @@ def pytest_configure(config):
     """
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
     arm_verify_cache_plugin(config)
     arm_leaked_drain_process_guard(config)
     from _fm_httpx_leaks import track_async_httpx_clients

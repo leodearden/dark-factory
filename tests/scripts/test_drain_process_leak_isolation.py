@@ -66,7 +66,7 @@ from df_pytest_isolation import (
     wait_proof_grace_secs,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # NOT `from df_pytest_isolation import _df_no_leaked_drain_processes`. Importing
 # a FIXTURE into a test module binds it as a module-scoped fixture that SHADOWS
@@ -1370,6 +1370,7 @@ def _assert_the_leak_failed_the_run(
 class TestTheGuardFailsTheRunEndToEnd:
     """A leak must cost the RUN, not merely log something."""
 
+    @pytest.mark.large
     def test_a_leaked_drain_process_fails_a_session_whose_tests_all_passed(
         self, tmp_path: Path,
     ) -> None:
@@ -1380,6 +1381,7 @@ class TestTheGuardFailsTheRunEndToEnd:
         finally:
             _reap_leaker(_read_pid_file(pidfile))
 
+    @pytest.mark.large
     def test_a_leaker_whose_exec_lands_late_still_fails_the_session(
         self, tmp_path: Path,
     ) -> None:
@@ -1402,6 +1404,7 @@ class TestTheGuardFailsTheRunEndToEnd:
         finally:
             _reap_leaker(_read_pid_file(pidfile))
 
+    @pytest.mark.large
     def test_the_same_harness_without_the_leak_exits_zero(self, tmp_path: Path) -> None:
         """Non-vacuity control: the identical nested tree, minus the spawn.
 
@@ -1462,6 +1465,7 @@ class TestArmLeakedDrainProcessGuard:
     is refused.
     """
 
+    @pytest.mark.large
     @pytest.mark.parametrize(
         'targets', [('suite_a',), ()], ids=['loaded-at-startup', 'found-mid-collection'],
     )
@@ -1478,6 +1482,7 @@ class TestArmLeakedDrainProcessGuard:
         finally:
             _reap_leaker(_read_pid_file(pidfile))
 
+    @pytest.mark.large
     def test_two_suites_arming_in_one_session_run_clean(self, tmp_path: Path) -> None:
         """Arming twice is a no-op, not pytest's duplicate-plugin error."""
         result = run_nested_pytest(tmp_path / 'two-roots', {

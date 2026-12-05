@@ -41,6 +41,8 @@ from orchestrator.mcp.plan_tools import (
     _update_plan_metadata,
 )
 
+pytestmark = pytest.mark.medium
+
 _FIXTURES = Path(__file__).parent / 'fixtures'
 
 _STEP = {'id': 'step-1', 'type': 'test', 'description': 'Write test', 'status': 'pending'}

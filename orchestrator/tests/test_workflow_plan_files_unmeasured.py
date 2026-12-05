@@ -43,7 +43,7 @@ from orchestrator.merge_lane.unmeasured_delivery import PLAN_DELIVERY_UNMEASURED
 from orchestrator.recut_ruling import ParkedIncarnation, RecutRuling, execution_record
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 @dataclass(frozen=True)

@@ -10,6 +10,8 @@ import pytest
 from orchestrator import session_records
 from orchestrator import session_registry as sr
 
+pytestmark = pytest.mark.medium
+
 _UNSET = object()
 
 

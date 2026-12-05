@@ -26,6 +26,8 @@ from orchestrator.work_product import (
     BranchWork,
 )
 
+pytestmark = pytest.mark.medium
+
 NOW = datetime(2026, 10, 12, 12, 0, 0, tzinfo=UTC)
 TTL = ScoringConfig().continuity_probe_ttl_secs
 MAX_AGE = ScoringConfig().continuity_credit_max_age_secs

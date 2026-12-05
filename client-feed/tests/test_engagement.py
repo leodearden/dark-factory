@@ -21,6 +21,8 @@ from client_feed.engagement import (
     read_engagement,
 )
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'acme'
 T0 = datetime(2026, 10, 22, 9, 0, tzinfo=UTC)
 IN_V1 = Path(__file__).parent / 'fixtures' / 'in-v1'

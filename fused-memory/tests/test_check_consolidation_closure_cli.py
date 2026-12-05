@@ -44,7 +44,7 @@ from fused_memory.reconciliation.consolidation_gate import (
 )
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = _ROOT / 'scripts' / 'check_consolidation_closure.py'

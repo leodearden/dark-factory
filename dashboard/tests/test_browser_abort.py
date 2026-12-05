@@ -9,6 +9,8 @@ from __future__ import annotations
 import pytest
 from _browser_abort import browser_abort_ms
 
+pytestmark = pytest.mark.large
+
 
 def test_a_windowed_endpoint_reports_a_positive_abort_delay() -> None:
     abort_ms = browser_abort_ms('/api/v2/dashboard/merge-queue')

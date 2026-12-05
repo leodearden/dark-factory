@@ -27,6 +27,8 @@ from orchestrator.task_runtime import (
     build_task_runtime_snapshot,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Repo fixture (mirrors test_lane_lifecycle_gitops.py)
 # ---------------------------------------------------------------------------

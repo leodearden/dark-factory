@@ -30,6 +30,8 @@ from dashboard.asset_build import (
     tree_identity,
 )
 
+pytestmark = pytest.mark.medium
+
 _PACKAGE_REDUX_DIR = Path(dashboard.__file__).parent / 'static' / 'redux'
 _CHEAP_ROUTE = '/api/v2/dashboard/memory-graphs'
 

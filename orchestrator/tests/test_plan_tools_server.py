@@ -37,6 +37,8 @@ from orchestrator.mcp.plan_tools import (
     _update_plan_metadata,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _clear_pending_refusals():

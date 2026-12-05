@@ -20,6 +20,8 @@ from shared.testing_sqlite_spill import (
     run_unable_to_write_files,
 )
 
+pytestmark = pytest.mark.medium
+
 _SORT_ON_AN_UNINDEXED_COLUMN = "SELECT pad FROM t ORDER BY k"
 
 

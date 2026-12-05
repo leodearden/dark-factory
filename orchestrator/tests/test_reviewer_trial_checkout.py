@@ -25,6 +25,8 @@ from orchestrator.evals.reviewer_trial.corpus import (
     FixtureTaskRecord,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _git(repo: Path, *args: str) -> str:
     done = subprocess.run(

@@ -39,6 +39,8 @@ from orchestrator.agents.invoke import (
 )
 from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, REVIEWER_COMPREHENSIVE
 
+pytestmark = pytest.mark.medium
+
 # Cap-retry path is now the unified shared loop; orchestrator callers
 # pass ``invoke_fn=invoke_agent`` to route through multi-backend dispatch.
 # Tests below patch that same function or pass an AsyncMock as ``invoke_fn``.

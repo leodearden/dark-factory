@@ -37,6 +37,8 @@ from orchestrator.verify_admission_gate import (
     report_pick,
 )
 
+pytestmark = pytest.mark.medium
+
 
 async def _until(
     predicate: Callable[[], bool], *, watching: asyncio.Task | None = None, timeout: float = 5.0,

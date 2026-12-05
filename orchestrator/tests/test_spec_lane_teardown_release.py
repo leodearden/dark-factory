@@ -33,6 +33,8 @@ from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.types import VerifyWorktreeHandle
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 _RED = fails(category='test_failure', summary='H is red').result
 
 #: What S's verify is doing when the teardown reaches it.

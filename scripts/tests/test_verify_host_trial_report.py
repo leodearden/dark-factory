@@ -24,6 +24,8 @@ from verify_host_trial_fixtures import (
 from verify_host_trial_measures import FIGURE_RULES, FigureId
 from verify_host_trial_report import main
 
+pytestmark = pytest.mark.medium
+
 SINCE = datetime(2026, 11, 11, tzinfo=UTC)
 UNTIL = datetime(2026, 11, 23, tzinfo=UTC)
 NOW = datetime(2026, 11, 25, tzinfo=UTC)

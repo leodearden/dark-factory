@@ -29,6 +29,8 @@ from orchestrator.verify_cancel import (
     write_worktree_path,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class TestWorktreePathRecord:
     def test_record_is_a_distinct_sibling_of_the_pgid_file(self, tmp_path: Path) -> None:

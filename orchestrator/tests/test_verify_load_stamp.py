@@ -32,6 +32,8 @@ from _serial_recovery_helpers import xdist_offenders
 from _verify_virtual_clock import virtual_clock_leg_io
 from shared.testing_virtual_clock import virtual_clock_test
 
+pytestmark = pytest.mark.medium
+
 
 def _sample(**overrides):
     """A healthy host sample; overrides degrade exactly the component under test."""

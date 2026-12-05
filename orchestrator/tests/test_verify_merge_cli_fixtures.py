@@ -6,6 +6,8 @@ import sys
 import pytest
 from _verify_merge_cli_fixtures import _wait_for_pgid_file_or_report_crash, _wait_pgid_gone
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Task 2733 step-1/2 — _wait_pgid_gone: bounded poll-for-ESRCH helper (leg c)
 # ---------------------------------------------------------------------------

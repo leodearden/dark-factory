@@ -12,12 +12,15 @@ from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
 
+import pytest
 from inline_suppression_classify import Ownership, Scope, SuppressionClass, classify
 from inline_suppression_consumers import ConsumerModel
 from inline_suppression_fixtures import RUFF_CONFIG, track_fixture_tree
 from inline_suppression_kinds import Kind
 from inline_suppression_scan import scan_tree
 from shared.governed_exceptions import INLINE_MARKER_FORMS, Policy
+
+pytestmark = pytest.mark.medium
 
 # ---------------------------------------------------------------------------
 # Layer 3 — classification: owned, ratified by class, or unowned.

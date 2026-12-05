@@ -48,6 +48,8 @@ from orchestrator.config import (
 )
 from orchestrator.offline_lane_names import LEGACY_COMMANDS
 
+pytestmark = pytest.mark.medium
+
 # Shared diagnostic phrase used by both lock_depth boundary tests.
 # Hoisted to module scope so both the positive and negative tests reference one
 # source of truth, and any future sibling tests can reuse it without duplication.

@@ -76,6 +76,8 @@ from orchestrator.verify import (
 from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ToolKind, render, split_and_chain_segments
 
+pytestmark = pytest.mark.medium
+
 
 class TestKillCgroupScope:
     """`_kill_cgroup_scope` SIGKILLs the scope cgroup, then stops the unit."""

@@ -31,6 +31,8 @@ from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server.grouped_read import SIGHTING_KIND
 
+pytestmark = pytest.mark.medium
+
 FUSED_MEMORY = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = FUSED_MEMORY / 'scripts' / 'eval_link_adjudicator.py'
 GATE_SCRIPT = FUSED_MEMORY.parent / 'scripts' / 'check_write_triage_readiness_gate.py'

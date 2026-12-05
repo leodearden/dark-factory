@@ -24,6 +24,8 @@ from orchestrator.merge_lane.landing_evidence import (
     validate_reported_landing,
 )
 
+pytestmark = pytest.mark.medium
+
 _NOTE = 'architect-reported task already on main; evidence: x'
 
 #: True from the scene's first main commit on, so no commit makes it true.

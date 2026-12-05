@@ -19,7 +19,7 @@ from cli_subprocess_timeout import cli_timeout_from_env
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from source_measures import PSEUDO_MEMBERS
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 LEGIBILITY = Path(__file__).resolve().parents[1] / "legibility"
 

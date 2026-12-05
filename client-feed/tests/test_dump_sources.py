@@ -13,6 +13,8 @@ from _stores import EscalationQueueDir, RunsDb, TasksDb
 
 from client_feed.cli import main
 
+pytestmark = pytest.mark.medium
+
 SHA = 'e' * 40
 X_PRD = '# X plan /home/leo/secret\n\nStatus: draft.\n\n## 1. Goal\n\nThe goal paragraph.\n'
 FORBIDDEN_KEYS = frozenset({'description', 'details', 'test_strategy', 'metadata'})

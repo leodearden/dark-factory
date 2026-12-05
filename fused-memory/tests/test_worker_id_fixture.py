@@ -81,6 +81,7 @@ def test_worker_id_matches_xdist_semantics(worker_id, pytestconfig):
     assert worker_id == expected
 
 
+@pytest.mark.large
 def test_worker_id_survives_the_lanes_serial_confirm_rerun(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ):

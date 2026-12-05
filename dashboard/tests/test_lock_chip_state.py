@@ -37,6 +37,8 @@ from _lock_chip_matrix import (
     lock_predicates_for,
 )
 
+pytestmark = pytest.mark.large
+
 # ---------------------------------------------------------------------------
 # lockChipStateFor across the precedence matrix (node-vm runtime)
 # ---------------------------------------------------------------------------

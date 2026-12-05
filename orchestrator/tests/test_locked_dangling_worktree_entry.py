@@ -36,6 +36,8 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.warm_lane_pool import WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 
 def _git(cwd: Path, *args: str) -> str:
     return subprocess.run(

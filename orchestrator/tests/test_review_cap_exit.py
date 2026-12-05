@@ -28,7 +28,7 @@ from orchestrator.review_suggestions.deferral import ReviewedTip
 from orchestrator.review_suggestions.disposition import SuggestionDisposition
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 TASK_ID = '3415'
 

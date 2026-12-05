@@ -44,7 +44,7 @@ from fused_memory.arm_harness.slate import (
     load_embedding_slate,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 EMBEDDING_RELATIVE = 'plans/local-memory-models-eval-embedding'
 EMBEDDING = REPO_ROOT / EMBEDDING_RELATIVE

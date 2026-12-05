@@ -27,6 +27,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import QueuedBranch
 
+pytestmark = pytest.mark.medium
+
 BRANCH = QueuedBranch.parse('42', 'task/')
 
 

@@ -54,6 +54,8 @@ from orchestrator import rebase_recovery
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git fixture scaffolding
 # ---------------------------------------------------------------------------

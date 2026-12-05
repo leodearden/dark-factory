@@ -42,7 +42,7 @@ from orchestrator.merge_lane.worker import MergeRequest, SpeculativeMergeWorker
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import MergeVerifySpec
 
-pytestmark = pytest.mark.usefixtures('code_default_config')
+pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', remote='origin',

@@ -32,6 +32,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.large
+
 TESTS_DIR = Path(__file__).resolve().parent
 COCKPIT_DIR = TESTS_DIR.parent
 COCKPIT_PYPROJECT = COCKPIT_DIR / 'pyproject.toml'

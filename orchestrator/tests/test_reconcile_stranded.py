@@ -41,6 +41,8 @@ from orchestrator.recovery_emission import RecoverySweepTally
 from orchestrator.startup_steps import EntryFailures
 from orchestrator.warm_lane_pool import WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 
 async def _reconcile_stranded(
     harness: Harness, tid: str, status: str, *, mid_run: bool = False,
@@ -2668,6 +2670,7 @@ class TestReconcileStrandedInProgress:
 # Harness.run() call-order test
 # ---------------------------------------------------------------------------
 
+@pytest.mark.host
 @pytest.mark.asyncio
 async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     tmp_path: Path,

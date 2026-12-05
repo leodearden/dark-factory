@@ -53,6 +53,8 @@ from legibility.trickle_state import (
     classify_run,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _counters(
     *,

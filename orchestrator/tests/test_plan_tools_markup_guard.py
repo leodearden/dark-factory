@@ -90,6 +90,8 @@ from orchestrator.mcp import (
 )
 from orchestrator.workflow import _is_gating_escalation
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Specimens — the measured plan-tools leak shapes.
 # ---------------------------------------------------------------------------

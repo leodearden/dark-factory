@@ -60,6 +60,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 # Resolved from THIS FILE (orchestrator/tests/ -> orchestrator/), never from the
 # process CWD: the merge-verify harness runs pytest from the ``orchestrator/``
 # cwd while a plain ``pytest orchestrator/tests`` runs from the repo root, and

@@ -26,7 +26,7 @@ from df_pytest_isolation import (
     wait_pids_exited,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 #: A child that renames its own comm to bytes that are not UTF-8, then waits.
 _UNDECODABLE_COMM_SLEEPER = (

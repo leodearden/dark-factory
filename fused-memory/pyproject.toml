@@ -38,6 +38,9 @@ markers = [
     "defect(ref): this test reproduces the declared defect <ref>; the binding is read statically by shared/src/shared/defect_enumerator.py (plans/defect-tests-prd.md decision 8). Not deselected by default.",
     "criterion(id): this test evidences acceptance criterion <id> (plans/client-feed-prd.md §7.7). Not deselected by default.",
     "timing(reason): a deadline, grace period or timeout is the behaviour under test, named by reason=; the timing-dependence lint (fused-memory/scripts/_timing_dependence.py) accepts a real sleep, an elapsed-vs-literal assert or a literal wait deadline only under it. Not deselected by default.",
+    "medium: test cost class medium; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "large: test cost class large; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "host: test cost class host; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
 ]
 pythonpath = ["src", "../orchestrator/src"]
 asyncio_mode = "strict"
@@ -46,7 +49,7 @@ asyncio_mode = "strict"
 # The reason, the recorded set that pins it (RESTART_DISABLED_CONFIGS), and an
 # executable reproduction of the unattributed INTERNALERROR abort that permitted
 # restarts produce, live in tests/scripts/test_xdist_worker_restart_policy.py.
-addopts = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not integration'"
+addopts = "-n auto --dist loadgroup --max-worker-restart=0 -m 'not integration and not large and not host'"
 # Default per-test timeout — see shared/pyproject.toml for the full rationale
 # (UsageGate mock hang, make_gate_mock, asyncio-sleep footguns, and why this
 # is large rather than the original 60: the cap is WALL-CLOCK, so a healthy test

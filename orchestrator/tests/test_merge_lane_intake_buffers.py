@@ -48,7 +48,7 @@ from orchestrator.merge_lane.types import (
 from orchestrator.narrow_gate_class import MissReason
 from orchestrator.suffix_graph import EMPTY_SUFFIX_CONFLICT_GRAPH
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',

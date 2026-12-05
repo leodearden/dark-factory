@@ -42,6 +42,8 @@ from orchestrator.task_priority import (
     tier_order,
 )
 
+pytestmark = pytest.mark.medium
+
 _ANCHOR = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
 _NOW = datetime(2026, 11, 2, 12, 0, tzinfo=UTC)
 _PERIOD = 3600.0

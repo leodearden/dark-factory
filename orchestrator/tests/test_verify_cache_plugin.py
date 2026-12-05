@@ -22,6 +22,8 @@ from _verify_cache_plugin_fixture import (
 
 from orchestrator.verify_cache import recording, tree_objects
 
+pytestmark = pytest.mark.medium
+
 ReadClass = plugin.ReadClass
 
 
@@ -360,6 +362,7 @@ def _message_line(output: str, nodeid: str) -> str:
 
 
 class TestEnforcement:
+    @pytest.mark.large
     def test_task_role_enforcement_fails_exactly_the_unmarked_unkeyable_tests(self, enforcement):
         done = enforcement.run('task', _ENFORCE)
 
@@ -372,22 +375,26 @@ class TestEnforcement:
             _CONNECT_NODE: 'FAILED',
         }, done.stdout + done.stderr
 
+    @pytest.mark.large
     def test_an_unmarked_subprocess_in_the_repo_names_its_cwd_and_the_marker(self, enforcement):
         line = _message_line(enforcement.run('task', _ENFORCE).stdout, _UNMARKED_GIT)
 
         assert f'subprocess {enforcement.repo.root}:' in line
         assert '@pytest.mark.repo_state' in line
 
+    @pytest.mark.large
     def test_an_untracked_existing_read_names_its_path(self, enforcement):
         line = _message_line(enforcement.run('task', _ENFORCE).stdout, _UNTRACKED_READ)
 
         assert 'data/state.json' in line
 
+    @pytest.mark.large
     def test_a_connection_to_a_port_it_did_not_bind_names_host_and_port(self, enforcement):
         line = _message_line(enforcement.run('task', _ENFORCE).stdout, _CONNECT_NODE)
 
         assert f'127.0.0.1:{enforcement.port}' in line
 
+    @pytest.mark.large
     @pytest.mark.parametrize(('name', 'env'), [
         ('merge', {plugin.ROLE_ENV: 'merge', plugin.ENFORCE_ENV: '1'}),
         ('inert', {}),
@@ -462,15 +469,18 @@ def recorded(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
 
 
 class TestRecordMode:
+    @pytest.mark.large
     def test_a_recording_session_passes_and_writes_shards_of_the_current_format(self, recorded):
         shards = recorded.shards('serial')
 
         assert shards
         assert {shard['format'] for _name, shard in shards} == {plugin.SHARD_FORMAT}
 
+    @pytest.mark.large
     def test_each_test_is_recorded_once_under_its_repo_nodeid(self, recorded):
         assert set(recorded.tests('serial')) == _RECORD_NODEIDS
 
+    @pytest.mark.large
     def test_each_test_covers_only_the_code_it_ran(self, recorded):
         tests = recorded.tests('serial')
 
@@ -479,9 +489,11 @@ class TestRecordMode:
         assert 'pkg/b.py' in tests[f'{_T}2']['covered']
         assert 'pkg/a.py' not in tests[f'{_T}2']['covered']
 
+    @pytest.mark.large
     def test_a_tracked_read_is_recorded(self, recorded):
         assert 'plans/x.yaml' in recorded.tests('serial')[f'{_T}2']['reads']
 
+    @pytest.mark.large
     def test_the_source_of_a_body_the_test_never_called_is_recorded_as_read(self, recorded):
         tests = recorded.tests('serial')
 
@@ -489,6 +501,7 @@ class TestRecordMode:
         assert 'pkg/src.py' not in tests[f'{_T}6']['covered']
         assert 'pkg/src.py' not in tests[f'{_T}1']['reads']
 
+    @pytest.mark.large
     def test_a_subprocess_in_the_repo_is_recorded_unkeyable_but_not_enforced(self, recorded):
         t3 = recorded.tests('serial')[f'{_T}3']
 
@@ -496,6 +509,7 @@ class TestRecordMode:
         assert str(recorded.repo.root) in t3['unkeyable'][0]
         assert t3['outcome'] == 'passed'
 
+    @pytest.mark.large
     def test_a_marked_test_and_a_skipped_test_say_so(self, recorded):
         tests = recorded.tests('serial')
 
@@ -503,11 +517,13 @@ class TestRecordMode:
         assert tests[f'{_T}1']['repo_state'] is False
         assert tests[f'{_T}5']['outcome'] == 'skipped'
 
+    @pytest.mark.large
     def test_each_test_names_its_file_and_conftest_chain(self, recorded):
         for record in recorded.tests('serial').values():
             assert record['test_file'] == 'tests/test_x.py'
             assert record['conftests'] == ['conftest.py', 'tests/conftest.py']
 
+    @pytest.mark.large
     def test_the_session_reads_name_the_root_plugin_and_the_ini_file(self, recorded):
         shards = recorded.shards('serial')
 
@@ -515,6 +531,7 @@ class TestRecordMode:
         for _name, shard in shards:
             assert {'df_verify_cache_plugin.py', 'pytest.ini'} <= set(shard['session_reads'])
 
+    @pytest.mark.large
     def test_each_xdist_worker_writes_its_own_shard_and_each_test_appears_once(self, recorded):
         shards = recorded.shards('xdist', '-p', 'xdist', '-n', '2')
 
@@ -522,6 +539,7 @@ class TestRecordMode:
         assert all(name.startswith(('shard-gw0-', 'shard-gw1-')) for name, _shard in shards), shards
         assert set(recorded.tests('xdist', '-p', 'xdist', '-n', '2')) == _RECORD_NODEIDS
 
+    @pytest.mark.large
     def test_recording_without_startup_coverage_is_a_usage_error_naming_its_variable(self, recorded, tmp_path):
         env = record_env(recorded.repo, tmp_path / 'record')
         del env[plugin.COVERAGE_ENV]
@@ -531,6 +549,7 @@ class TestRecordMode:
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert plugin.COVERAGE_ENV in done.stderr
 
+    @pytest.mark.large
     def test_recording_on_a_core_other_than_ctrace_is_a_usage_error_naming_both(self, recorded, tmp_path):
         env = record_env(recorded.repo, tmp_path / 'record')
         rc_path = Path(env[plugin.COVERAGE_ENV])
@@ -541,6 +560,7 @@ class TestRecordMode:
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert 'sysmon' in done.stderr and 'ctrace' in done.stderr
 
+    @pytest.mark.large
     def test_a_tree_git_cannot_list_ends_the_session_as_a_usage_error_not_a_red(self, tmp_path):
         repo = PluginRepo.create(tmp_path / 'repo', RECORD_FIXTURE_FILES)
         (repo.root / '.git').rename(tmp_path / 'git-away')
@@ -550,12 +570,14 @@ class TestRecordMode:
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert 'ls-files' in done.stderr
 
+    @pytest.mark.large
     def test_recording_without_a_record_dir_is_a_usage_error_naming_it(self, recorded):
         done = recorded.repo.run({plugin.RECORD_ENV: '1'})
 
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert plugin.RECORD_DIR_ENV in done.stderr
 
+    @pytest.mark.large
     def test_a_nested_pytest_session_records_nothing_into_the_parents_record_dir(self, tmp_path):
         repo = PluginRepo.create(tmp_path / 'repo', {**RECORD_FIXTURE_FILES, 'tests/test_nested.py': _NESTED_TEST})
         record_dir = tmp_path / 'record'
@@ -580,26 +602,31 @@ def session_recorded(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
 
 
 class TestSessionInputs:
+    @pytest.mark.large
     def test_import_time_names_imported_modules_and_conftests_but_no_collected_test_module(self, session_recorded):
         import_time = set(session_recorded.shard('serial', *_SERIAL)['import_time'])
 
         assert {'pkg/__init__.py', 'pkg/c.py', 'pkg/d.py', 'tests/conftest.py'} <= import_time, import_time
         assert 'tests/test_limit.py' not in import_time
 
+    @pytest.mark.large
     def test_session_reads_name_collection_reads_and_files_whose_function_bodies_ran(self, session_recorded):
         session_reads = set(session_recorded.shard('serial', *_SERIAL)['session_reads'])
 
         assert {'plans/y.yaml', 'pkg/d.py'} <= session_reads, session_reads
         assert 'pkg/c.py' not in session_reads
 
+    @pytest.mark.large
     def test_a_test_covers_none_of_the_code_its_session_ran(self, session_recorded):
         covered = set(session_recorded.tests('serial', *_SERIAL)[_LIMIT]['covered'])
 
         assert not covered & {'pkg/c.py', 'pkg/d.py'}, covered
 
+    @pytest.mark.large
     def test_a_session_with_no_unkeyable_access_at_collection_has_no_session_unkeyable(self, session_recorded):
         assert session_recorded.shard('serial', *_SERIAL)['session_unkeyable'] == []
 
+    @pytest.mark.large
     def test_every_xdist_worker_shard_has_the_same_import_time(self, session_recorded):
         shards = session_recorded.shards('xdist', 'tests', '-p', 'xdist', '-n', '2')
 
@@ -608,6 +635,7 @@ class TestSessionInputs:
         assert len(import_times) == 1, import_times
         assert 'pkg/c.py' in next(iter(import_times))
 
+    @pytest.mark.large
     def test_a_subprocess_in_the_repo_at_collection_is_session_unkeyable_for_every_test(self, session_recorded):
         shard = session_recorded.shard('git', 'tests/collect_git_check.py', '-n', '0')
         _done, record_dir = session_recorded.run('git')
@@ -616,6 +644,7 @@ class TestSessionInputs:
         (observed,) = recording.read_shards(record_dir)
         assert observed.unkeyable
 
+    @pytest.mark.large
     def test_an_import_of_an_untracked_repository_file_is_session_unkeyable_naming_it(self, session_recorded):
         shard = session_recorded.shard('untracked', 'tests/untracked_import_check.py', '-n', '0')
 
@@ -627,6 +656,7 @@ _G = 'tests/test_shared_git.py::test_g'
 
 
 class TestSharedFixtures:
+    @pytest.mark.large
     @pytest.mark.parametrize('name', ['a', 'b', 'plain'])
     def test_a_module_fixture_counts_for_every_test_of_its_file_whichever_set_it_up(self, session_recorded, name):
         record = session_recorded.tests('serial', *_SERIAL)[f'{_C}{name}']
@@ -634,18 +664,21 @@ class TestSharedFixtures:
         assert 'pkg/c.py' in record['covered'], record
         assert 'plans/z.yaml' in record['reads'], record
 
+    @pytest.mark.large
     def test_a_module_fixture_counts_for_no_test_of_another_file(self, session_recorded):
         record = session_recorded.tests('serial', *_SERIAL)[_LIMIT]
 
         assert 'pkg/c.py' not in record['covered'], record
         assert 'plans/z.yaml' not in record['reads'], record
 
+    @pytest.mark.large
     def test_a_session_fixture_of_a_conftest_counts_for_every_test_under_its_directory(self, session_recorded):
         tests = session_recorded.tests('serial', *_SERIAL)
 
         assert {f'{_C}a', _LIMIT} <= set(tests)
         assert [nodeid for nodeid, record in tests.items() if 'plans/s.yaml' not in record['reads']] == []
 
+    @pytest.mark.large
     def test_an_unkeyable_module_fixture_makes_every_test_of_its_file_unkeyable(self, session_recorded):
         tests = session_recorded.tests('serial', *_SERIAL)
 
@@ -794,21 +827,25 @@ def reached(tmp_path_factory: pytest.TempPathFactory) -> RecordRepo:
 
 
 class TestRecordModeReach:
+    @pytest.mark.large
     @pytest.mark.parametrize('name', ['python_child_in_tmp', 'git_dash_c_in_tmp'])
     def test_a_child_reaching_the_repo_from_tmp_is_recorded_unkeyable(self, reached, name):
         record = reached.tests('serial')[f'{_R}{name}']
 
         assert record['unkeyable'], record
 
+    @pytest.mark.large
     @pytest.mark.parametrize('name', ['repo_script_via_helper_in_repo', 'repo_script_via_helper_in_tmp'])
     def test_a_child_spawned_through_a_root_test_helper_is_the_tests(self, reached, name):
         record = reached.tests('serial')[f'{_R}{name}']
 
         assert record['unkeyable'], record
 
+    @pytest.mark.large
     def test_a_child_on_scratch_alone_is_not_unkeyable(self, reached):
         assert reached.tests('serial')[f'{_R}scratch_tool']['unkeyable'] == []
 
+    @pytest.mark.large
     def test_an_enumerated_tracked_directory_is_read_and_a_file_added_there_moves_its_oid(self, reached):
         record = reached.tests('serial')[f'{_R}glob_count']
         before = asyncio.run(tree_objects.tree_of(reached.repo.root, 'HEAD'))
@@ -820,22 +857,26 @@ class TestRecordModeReach:
         oids = [asyncio.run(tree_objects.keyed_ids(reached.repo.root, tree, ['pkg']))['pkg'] for tree in (before, after)]
         assert oids[0] != oids[1]
 
+    @pytest.mark.large
     def test_existence_probes_record_present_and_absent_paths(self, reached):
         record = reached.tests('serial')[f'{_R}probes']
 
         assert {'pkg/a.py', 'pkg/b.py'} <= set(record['reads'])
 
+    @pytest.mark.large
     def test_stat_class_probes_record_their_paths(self, reached):
         record = reached.tests('serial')[f'{_R}stat_probes']
 
         assert {'scripts/tool.sh', 'pkg/a.py', 'docs/stat.txt', 'scripts/tool.py'} <= set(record['reads'])
 
+    @pytest.mark.large
     def test_resolving_a_path_probes_neither_it_nor_its_ancestors(self, reached):
         record = reached.tests('serial')[f'{_R}resolve_only']
 
         assert record['unkeyable'] == []
         assert 'pkg/__init__.py' not in record['reads']
 
+    @pytest.mark.large
     def test_a_read_through_a_tracked_symlink_keys_the_link_and_its_target(self, reached):
         record = reached.tests('serial')[f'{_R}read_through_tracked_link']
         before = asyncio.run(tree_objects.tree_of(reached.repo.root, 'HEAD'))
@@ -849,18 +890,21 @@ class TestRecordModeReach:
         assert ids[0]['docs/link.md'] == ids[1]['docs/link.md']
         assert ids[0]['pkg/target.md'] != ids[1]['pkg/target.md']
 
+    @pytest.mark.large
     def test_a_read_through_a_tracked_symlink_leaving_the_repo_is_unkeyable(self, reached):
         record = reached.tests('serial')[f'{_R}read_through_link_leaving_the_repo']
 
         assert 'docs/passwd' in record['reads']
         assert any('/etc/passwd' in entry for entry in record['unkeyable']), record
 
+    @pytest.mark.large
     def test_a_read_through_a_scratch_symlink_into_the_repo_keys_the_file_it_reaches(self, reached):
         record = reached.tests('serial')[f'{_R}read_through_tmp_link_into_the_repo']
 
         assert 'docs/via_tmp.txt' in record['reads'], record
         assert record['unkeyable'] == []
 
+    @pytest.mark.large
     def test_reads_after_the_cwd_was_removed_pass_and_are_recorded(self, reached):
         record = reached.tests('serial')[f'{_R}reads_after_its_cwd_was_removed']
 
@@ -868,15 +912,18 @@ class TestRecordModeReach:
         assert {'docs/gone.txt', 'pkg/a.py', 'pkg'} <= set(record['reads']), record
         assert record['unkeyable'] == []
 
+    @pytest.mark.large
     def test_a_spawn_the_observer_cannot_place_passes_and_is_recorded_unkeyable(self, reached):
         record = reached.tests('serial')[f'{_R}spawns_after_its_cwd_was_removed']
 
         assert record['outcome'] == 'passed', record
         assert any('could not place' in entry for entry in record['unkeyable']), record
 
+    @pytest.mark.large
     def test_a_read_on_a_worker_thread_is_the_tests(self, reached):
         assert 'docs/thread.txt' in reached.tests('serial')[f'{_R}thread_read']['reads']
 
+    @pytest.mark.large
     @pytest.mark.parametrize('name', ['to_thread_git_in_repo', 'gathered_spawn_in_repo'])
     def test_a_spawn_in_the_repo_from_a_thread_or_a_loop_task_is_recorded_unkeyable(self, reached, name):
         record = reached.tests('serial')[f'{_R}{name}']

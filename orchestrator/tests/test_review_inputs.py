@@ -19,6 +19,8 @@ from orchestrator.review_inputs import (
     load_review_conventions,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _git(repo: Path, *args: str) -> str:
     done = subprocess.run(

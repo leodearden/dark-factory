@@ -18,6 +18,8 @@ from client_feed.contract import (
 from client_feed.policy import Policy, matches_any
 from client_feed.sources.tree import LineCounts, VisibleTree, visible_tree
 
+pytestmark = pytest.mark.medium
+
 T0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 T1 = datetime(2026, 1, 2, 12, 0, tzinfo=UTC)
 T2 = datetime(2026, 1, 3, 12, 0, tzinfo=UTC)

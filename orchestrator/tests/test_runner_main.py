@@ -5,7 +5,10 @@ from __future__ import annotations
 import subprocess
 import sys
 
+import pytest
 from df_pytest_child_env import workspace_child_env
+
+pytestmark = pytest.mark.medium
 
 
 def test_runner_module_invocable_as_main_help():

@@ -17,6 +17,8 @@ from pathlib import Path
 import pytest
 from review_all_program_seeded_run import FIXTURE_HOME, RUN_ID, SeededRun, seeded_run
 
+pytestmark = pytest.mark.medium
+
 SCRIPT = 'seam_scan.py'
 LISTED = 0
 UNSCANNED = 2

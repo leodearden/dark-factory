@@ -24,6 +24,8 @@ from shared.asyncio_tasks import (
 )
 from shared.testing_virtual_clock import virtual_clock_test
 
+pytestmark = pytest.mark.medium
+
 
 class _Boom(Exception):
     pass

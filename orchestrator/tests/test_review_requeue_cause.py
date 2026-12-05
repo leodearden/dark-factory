@@ -31,6 +31,7 @@ from orchestrator.workflow import WorkflowOutcome
 pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.usefixtures(_derive_meta_root_like_production.__name__),
+    pytest.mark.medium,
 ]
 
 

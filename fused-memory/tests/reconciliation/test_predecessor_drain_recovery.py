@@ -46,6 +46,8 @@ from reconciliation.harness_fixtures import (
 )
 from reconciliation.legacy_drains import drain_unattributed
 
+pytestmark = pytest.mark.medium
+
 PROJECT_P = 'project-p'
 PROJECT_Q = 'project-q'
 DEAD_INSTANCE = 'dead-predecessor'

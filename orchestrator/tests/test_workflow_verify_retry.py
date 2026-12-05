@@ -31,6 +31,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:
@@ -173,6 +175,7 @@ class TestOpaqueTimeoutFastFail:
             f'{verify_mock.await_count} times'
         )
 
+    @pytest.mark.large
     async def test_actionable_cause_hint_still_retries_to_global_cap(
         self, config, git_ops, task_assignment, monkeypatch,
     ):
@@ -201,6 +204,7 @@ class TestOpaqueTimeoutFastFail:
             f'got {verify_mock.await_count}'
         )
 
+    @pytest.mark.large
     async def test_mixed_timeout_then_actionable_does_not_fast_fail(
         self, config, git_ops, task_assignment, monkeypatch,
     ):

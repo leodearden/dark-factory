@@ -35,6 +35,8 @@ from dashboard.app import lifespan
 from dashboard.data.memory import mcp_tool_call, reset_sessions
 from dashboard.http_pool import PoolCensus, census
 
+pytestmark = pytest.mark.medium
+
 _TOOL_RESULT = {'ok': True}
 _QUIESCENCE_SECONDS = 5.0
 

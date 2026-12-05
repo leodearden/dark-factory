@@ -41,6 +41,8 @@ from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.routing.classifier import WriteClassifier
 from fused_memory.routing.router import ReadRouter
 
+pytestmark = pytest.mark.medium
+
 _LIFECYCLE_LOGGER = 'fused_memory.backends.sdk_client_lifecycle'
 
 

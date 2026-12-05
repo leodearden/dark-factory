@@ -23,6 +23,8 @@ from orchestrator.narrow_gate_delta import (
     train_exclusions,
 )
 
+pytestmark = pytest.mark.medium
+
 DOCS_PATHS = ['*.md', 'docs/**']
 _PY = 'pkg/mod.py'
 _PY_BASE = '"""Module."""\nx = 1\n'

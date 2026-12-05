@@ -32,6 +32,8 @@ from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 import orchestrator.mcp_lifecycle as _lcmod
 from orchestrator.mcp_lifecycle import plan_tools_mcp_server, verify_plan_tools_startup
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared fixtures
 # ---------------------------------------------------------------------------

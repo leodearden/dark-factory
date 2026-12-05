@@ -58,6 +58,8 @@ from orchestrator.verify_cancel import (
 )
 from orchestrator.verify_runner import is_flock_contention_failure, result_from_json
 
+pytestmark = pytest.mark.medium
+
 NONEXISTENT_PID = 2 ** 22  # no process can hold this pid: it is at pid_max
 
 

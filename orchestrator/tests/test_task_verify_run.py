@@ -36,6 +36,8 @@ from orchestrator.verify_evidence import UnitOutcome, module_leg_name
 from orchestrator.verify_runner import result_to_dict
 from orchestrator.verify_spec_shared import VerifyCommand
 
+pytestmark = pytest.mark.medium
+
 
 class TestPrepareTaskVerifyWorktree:
     def test_creates_an_empty_task_dir(self, tmp_path: Path) -> None:
@@ -144,6 +146,7 @@ def _real_pytest_spec(head_sha: str, *, modules: tuple[str, ...] = (VERIFY_MODUL
     )
 
 
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 @pytest.mark.asyncio
 async def test_a_runners_task_verify_ships_its_test_legs_timings(
@@ -172,6 +175,7 @@ async def test_a_runners_task_verify_ships_its_test_legs_timings(
         await git_ops.cleanup_merge_worktree(wt)
 
 
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 @pytest.mark.asyncio
 async def test_a_runners_green_task_verify_reports_its_test_legs_junit_count(
@@ -203,6 +207,7 @@ async def test_a_runners_green_task_verify_reports_its_test_legs_junit_count(
         await git_ops.cleanup_merge_worktree(wt)
 
 
+@pytest.mark.large
 @pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
 @pytest.mark.asyncio
 async def test_a_runners_task_verify_over_two_modules_ships_each_modules_timings(

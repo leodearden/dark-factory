@@ -44,7 +44,7 @@ from shared.testing_reserve import (
 
 from shared import usage_gate
 
-pytestmark = pytest.mark.timeout(60)
+pytestmark = [pytest.mark.timeout(60), pytest.mark.medium]
 
 
 _CLASSIFIER_STAGE = StageSpec(

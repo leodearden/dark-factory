@@ -65,6 +65,8 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache.registry import Registry
 from orchestrator.verify_cache.replay import CacheAccess
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # The façade
 # ---------------------------------------------------------------------------

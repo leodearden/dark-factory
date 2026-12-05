@@ -33,6 +33,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _reset_merge_provenance():

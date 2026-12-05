@@ -26,7 +26,7 @@ from orchestrator.harness import Harness
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
 from orchestrator.verify import VerifyResult
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.host]
 
 _UNIT = 'orchestrator-review-checkpoint-dispatch-test.service'
 _PHASE1_PASSED = VerifyResult(

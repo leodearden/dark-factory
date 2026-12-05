@@ -25,6 +25,8 @@ from orchestrator.harness import Harness
 from orchestrator.run_store import RunStore
 from orchestrator.slot_lease import SlotLease
 
+pytestmark = pytest.mark.medium
+
 GATE_ID = '11685'
 BELOW_ID = '11686'
 MISSING_FILE = 'ops/stray_audit.md'

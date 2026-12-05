@@ -35,6 +35,8 @@ from orchestrator.lane_lifecycle import LaneLifecycle, LaneRecord
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool, WarmLanePoolShrink
 
+pytestmark = pytest.mark.medium
+
 # ── Module-local fixtures + helpers ─────────────────────────────────────
 
 

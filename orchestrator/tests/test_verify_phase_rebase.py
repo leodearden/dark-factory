@@ -29,6 +29,8 @@ from orchestrator.workflow import (
     WorkflowOutcome,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures + helpers
 # ---------------------------------------------------------------------------
@@ -328,6 +330,7 @@ class TestVerifyPhaseRebaseInLoop:
             'Verify must run even when the pre-verify rebase returned None.'
         )
 
+    @pytest.mark.large
     async def test_rebase_fires_on_each_retry(
         self, config, git_ops, task_assignment, tmp_path, monkeypatch,
     ):

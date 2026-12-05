@@ -32,6 +32,8 @@ from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsoli
 from fused_memory.reconciliation.stages.task_knowledge_sync import IntegrityCheck
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'proj'
 HARNESS_LOGGER = 'fused_memory.reconciliation.harness'
 PLACEHOLDER_DROP = 'reconciliation.remediation_dropped_placeholder_finding'

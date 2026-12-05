@@ -19,6 +19,8 @@ from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def git_repo(tmp_path: Path) -> Path:

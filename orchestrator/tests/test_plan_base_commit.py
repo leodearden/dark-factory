@@ -28,6 +28,8 @@ from orchestrator.artifacts import PLAN_BASE_COMMIT_KEY, TaskArtifacts, plan_bas
 from orchestrator.scheduler import files_to_modules
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 
 def _one_step_plan() -> dict:
     return {

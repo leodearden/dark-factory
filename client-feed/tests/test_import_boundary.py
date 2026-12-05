@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 from df_pytest_child_env import workspace_child_env
 
+pytestmark = pytest.mark.medium
+
 FORBIDDEN_ROOTS = frozenset({'orchestrator', 'fused_memory', 'dashboard', 'escalation'})
 ALLOWED_SHARED_MODULES = ('shared.defects', 'shared.project_layout', 'shared.task_metadata')
 FILER_TOOLS_ONLY_MODULES = ('shared.mcp_session', 'httpx')

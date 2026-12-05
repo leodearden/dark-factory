@@ -38,6 +38,8 @@ from shared.account_reserve import ReserveEvent
 from shared.project_layout import runs_db
 from shared.testing_reserve import DEFAULT_RESERVE_BLOCK
 
+pytestmark = pytest.mark.medium
+
 
 class TestLocalCopies:
     def test_account_event_names_are_the_producers(self):

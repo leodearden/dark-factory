@@ -1298,6 +1298,7 @@ class TestReopenDecisionVerb:
 
         assert exited.value.code == 2
 
+    @pytest.mark.host
     def test_success_prints_the_id_and_exits_0(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         self._seed(tmp_path)
 

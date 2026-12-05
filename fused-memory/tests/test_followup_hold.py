@@ -38,6 +38,8 @@ from fused_memory.middleware.followup_hold import (
     waits_on_its_dependencies,
 )
 
+pytestmark = pytest.mark.medium
+
 _MARKER = {'project_id': 'dark_factory', 'minted_at': '2026-11-08T00:00:00+00:00'}
 
 

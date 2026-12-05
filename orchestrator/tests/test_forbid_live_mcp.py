@@ -19,6 +19,8 @@ from shared.mcp_session import McpSession
 from orchestrator.config import OrchestratorConfig
 from orchestrator.scheduler import Scheduler
 
+pytestmark = pytest.mark.medium
+
 _PROMPT_SECS = 5
 _WORKSPACE_PACKAGES = ('shared', 'orchestrator')
 _REAL_INITIALIZE = McpSession.initialize

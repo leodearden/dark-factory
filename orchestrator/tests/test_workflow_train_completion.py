@@ -41,6 +41,8 @@ from orchestrator.workflow import (
     WorkflowState,
 )
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _reset_merge_provenance():

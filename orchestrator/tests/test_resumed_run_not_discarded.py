@@ -30,6 +30,8 @@ from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 SID = '4aed993b-20c0-4b91-a8dd-60180e7db2e0'
 STEP_IDS = ['step-1', 'step-2']
 

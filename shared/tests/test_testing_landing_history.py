@@ -9,6 +9,8 @@ import pytest
 
 from shared.testing_landing_history import LandingRepo
 
+pytestmark = pytest.mark.medium
+
 _CEILING = 'GIT_CEILING_DIRECTORIES'
 
 

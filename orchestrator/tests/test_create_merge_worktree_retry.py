@@ -54,6 +54,8 @@ import orchestrator.verify_classify as verify_classify_mod
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-1: the single shared retry predicate
 # ---------------------------------------------------------------------------

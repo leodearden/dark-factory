@@ -64,6 +64,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — copied from
 # test_merge_queue_lifecycle_registry.py; there is no shared worker conftest).

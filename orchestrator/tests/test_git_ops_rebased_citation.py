@@ -17,6 +17,8 @@ from _git_fixtures import seed_repo
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, GitQueryFailed, _run
 
+pytestmark = pytest.mark.medium
+
 
 async def _git(repo: Path, *args: str) -> str:
     rc, out, err = await _run(['git', *args], cwd=repo)

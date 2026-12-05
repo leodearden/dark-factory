@@ -22,6 +22,8 @@ from shared.cli_invoke import resolve_claude_binary
 
 from orchestrator.agents.invoke import invoke_agent
 
+pytestmark = pytest.mark.medium
+
 _SUCCESS_JSON = json.dumps({
     'result': 'ok',
     'is_error': False,

@@ -33,6 +33,8 @@ from orchestrator.index_lock_liveness import (
     scan_index_lock_holders,
 )
 
+pytestmark = pytest.mark.medium
+
 _EXIT_TIMEOUT_S = 30.0
 
 

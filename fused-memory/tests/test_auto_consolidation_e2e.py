@@ -138,6 +138,8 @@ from fused_memory.reconciliation.task_filter import filter_task_tree
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 
+pytestmark = pytest.mark.medium
+
 if TYPE_CHECKING:
     from openai.types.responses import ResponseFormatTextConfigParam
 

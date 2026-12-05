@@ -46,6 +46,8 @@ from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures (per-file duplication convention — see
 # test_merge_queue_request_liveness.py)

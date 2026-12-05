@@ -27,6 +27,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _merge_lane_fakes import FakeVerifier
 
+pytestmark = pytest.mark.medium
+
 if TYPE_CHECKING:
     from orchestrator.merge_lane.worker import MergeRequest
 

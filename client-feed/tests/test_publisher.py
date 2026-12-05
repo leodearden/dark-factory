@@ -72,6 +72,8 @@ from client_feed.publisher import (
 )
 from client_feed.validate import validate_out_dir
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'acme'
 BASE = datetime(2026, 10, 21, 10, 0, tzinfo=UTC)
 NOW = BASE + timedelta(hours=1)

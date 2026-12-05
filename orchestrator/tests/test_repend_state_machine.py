@@ -59,6 +59,8 @@ from orchestrator.harness import Harness
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import WorkflowOutcome, _is_gating_escalation
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures — pre-2
 # ---------------------------------------------------------------------------

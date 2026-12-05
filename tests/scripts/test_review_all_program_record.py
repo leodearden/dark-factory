@@ -12,6 +12,8 @@ import pytest
 from review_all_program_cli import RUN_ID, ProgramEnv, load_program_module, wait_until_blocked_on
 from review_all_program_fixture import FIXTURE_DIR, FakeStore, load_state, running_fake_store
 
+pytestmark = pytest.mark.medium
+
 state = load_state()
 
 PROGRAM_JSON = FIXTURE_DIR / 'program.json'

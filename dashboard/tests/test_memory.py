@@ -26,6 +26,8 @@ from shared.write_queue_statuses import CLAIMABLE, WriteQueueStatus
 from dashboard.data.datum import Datum, DatumState, unknown_datum, validate_datum
 from dashboard.data.memory import get_curator_state
 
+pytestmark = pytest.mark.medium
+
 
 class _SessionAwareHandler:
     """Mock handler that responds to initialize, notify, and tools/call.

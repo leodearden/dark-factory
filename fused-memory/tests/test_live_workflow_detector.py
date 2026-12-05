@@ -40,7 +40,7 @@ from fused_memory.services.live_workflow_detector import (
     read_corroboration_inputs,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Helpers

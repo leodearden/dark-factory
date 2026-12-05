@@ -61,6 +61,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import PERSISTENT_MERGE_WORKTREE_NAME, GitOps
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
 # test_merge_queue_request_liveness.py)

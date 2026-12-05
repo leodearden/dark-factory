@@ -37,6 +37,8 @@ from orchestrator.verify_cache.replay import CacheAccess, ReplayPlan
 from orchestrator.verify_evidence import Leg, TipUnresolved, UnitTier
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 _TASK_LOG = VerifyCacheConfig(task_mode=CacheMode.LOG)
 _TASK_UNIT = 'module:alpha:test'
 

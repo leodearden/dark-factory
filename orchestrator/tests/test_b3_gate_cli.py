@@ -17,6 +17,8 @@ import pytest
 from _b3_gate_fixtures import diverged_repo
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # tasks.db and repo scene seeding
 # ---------------------------------------------------------------------------

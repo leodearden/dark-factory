@@ -44,7 +44,7 @@ from test_merge_queue_deep_unchained_mark import (
 from orchestrator.merge_lane import MergeLane, MergeRequest
 from orchestrator.verify import VerifyResult
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _MARKED = ('S', 'F1', 'F2', 'F3')
 

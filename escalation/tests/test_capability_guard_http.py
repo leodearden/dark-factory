@@ -46,6 +46,8 @@ from fastmcp.client.transports import StreamableHttpTransport
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Harness: a real escalation MCP server served over HTTP in a daemon thread.
 #

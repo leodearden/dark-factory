@@ -24,6 +24,8 @@ from orchestrator.verify_admission_gate import (
 )
 from orchestrator.verify_admission_watch import AdmissionWatch
 
+pytestmark = pytest.mark.medium
+
 _ONE_SLOT_ARRIVAL = AdmissionPolicy(slots=1, order='arrival', promote_after_secs=7200.0)
 
 

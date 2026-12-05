@@ -64,6 +64,8 @@ from orchestrator.task_ground_truth import (
     recovery_shape_str,
 )
 
+pytestmark = pytest.mark.medium
+
 
 async def _reconcile_stranded(
     harness: Harness, tid: str, status: str, *, mid_run: bool = False,

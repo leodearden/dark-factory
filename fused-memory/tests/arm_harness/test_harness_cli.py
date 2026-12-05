@@ -79,7 +79,7 @@ from fused_memory.backends.llm_token_usage import LlmTokenUsage
 from fused_memory.config.falkordb_endpoints import ProductionFalkorDBTarget
 from fused_memory.config.schema import FusedMemoryConfig
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 LME_DIR = Path(__file__).parents[2] / 'scripts' / 'local_memory_models_eval'
 STAMP = '20261005T120000Z'

@@ -81,6 +81,8 @@ from orchestrator.verify_runner import (
     result_to_json,
 )
 
+pytestmark = pytest.mark.medium
+
 FAKE_FINGERPRINT = 'a' * 64
 
 # ---------------------------------------------------------------------------

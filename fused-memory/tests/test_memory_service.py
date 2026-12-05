@@ -54,6 +54,8 @@ from fused_memory.services.queued_writes import (
 from fused_memory.services.write_journal import Mem0IntentStatus
 from fused_memory.utils.referent_verification import ReferentStats
 
+pytestmark = pytest.mark.medium
+
 # A realistic stored Qdrant point payload: the mem0-owned keys mem0's own
 # _update_memory recomputes-or-restores, plus this record's CUSTOM provenance
 # keys (the ones a naive content amend silently destroys).

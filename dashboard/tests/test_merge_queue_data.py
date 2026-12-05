@@ -23,6 +23,8 @@ from _dashboard_helpers import (
 from _runs_db_fixture import runs_db_path, write_runs_db
 from shared.testing_virtual_clock import virtual_clock_test
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Schema — events table from orchestrator/src/orchestrator/event_store.py
 # ---------------------------------------------------------------------------

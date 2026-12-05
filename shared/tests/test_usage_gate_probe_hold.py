@@ -23,6 +23,8 @@ from shared.cli_invoke import invoke_with_cap_retry
 from shared.config_models import UsageCapConfig
 from shared.invocation_outcome import CapHit
 
+pytestmark = pytest.mark.medium
+
 _SERVED_WITHIN_SECS = 5.0
 _STILL_BLOCKED_AFTER_SECS = 0.1
 

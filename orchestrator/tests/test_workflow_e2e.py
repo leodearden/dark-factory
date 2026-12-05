@@ -66,6 +66,8 @@ from orchestrator.workflow import (
 )
 from orchestrator.workflow_types import DryRunSpawn, PublishedStewardOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -711,6 +713,7 @@ class TestCompletionJudge:
 class TestVerifyDebugfixLoop:
     """Verification fails, debugger fixes, re-verify passes."""
 
+    @pytest.mark.large
     async def test_first_verify_fails_debugger_fixes(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -747,6 +750,7 @@ class TestVerifyDebugfixLoop:
         assert 'debugger' in stub.calls
         assert workflow.metrics.verify_attempts == 1
 
+    @pytest.mark.large
     async def test_debugger_receives_reify_debug_port(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -805,6 +809,7 @@ class TestVerifyDebugfixLoop:
         arch_env = stub.env_overrides_by_role.get('architect') or {}
         assert 'REIFY_DEBUG_PORT' not in arch_env
 
+    @pytest.mark.large
     async def test_verify_exhaustion_blocks(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -874,6 +879,7 @@ def _fail_then_pass_verify():
 class TestFailedInvocationsAreRecorded:
     """Every unsuccessful invocation reaches workflow.metrics with the backend it ran on."""
 
+    @pytest.mark.large
     async def test_a_refused_debugger_is_recorded_on_the_backend_it_ran_on(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -1670,6 +1676,7 @@ def _make_resolve_then_dismiss_chained_steward(
 class TestTaskFailureEscalation:
     """Blocked tasks create escalation entries in the queue."""
 
+    @pytest.mark.large
     async def test_blocked_task_creates_escalation(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
@@ -1753,6 +1760,7 @@ class TestTaskFailureEscalation:
         assert 'Planning failed' in esc.summary
         assert queue.has_open_l1('42')
 
+    @pytest.mark.large
     async def test_no_escalation_without_queue(
         self, config, git_ops, task_assignment, monkeypatch
     ):
@@ -1781,6 +1789,7 @@ class TestTaskFailureEscalation:
         assert outcome == WorkflowOutcome.BLOCKED
         assert scheduler.statuses['42'][-1] == 'blocked'
 
+    @pytest.mark.large
     async def test_verify_exhausted_escalation_carries_cause_hint(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
@@ -1824,6 +1833,7 @@ class TestTaskFailureEscalation:
         assert 'error: --exclude' in esc.detail
         assert '## Failure Cause' in esc.detail
 
+    @pytest.mark.large
     async def test_verify_exhausted_escalation_carries_log_paths_and_tail(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path
     ):
@@ -6307,6 +6317,7 @@ class TestBornAtL2GatesPostDebugger:
     after the debugger runs.
     """
 
+    @pytest.mark.large
     async def test_critical_l2_blocks_verify_debugfix_loop(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path,
     ):

@@ -23,6 +23,8 @@ from shared.process_identity import ProcessIdentity
 
 from orchestrator import fleet_files, session_reaper, session_records, session_windows
 
+pytestmark = pytest.mark.medium
+
 # A pid virtually guaranteed dead on any host (matches the convention in
 # shared/tests/test_proc_liveness.py: 2**31 - 1).
 _DEAD_PID = 2**31 - 1

@@ -38,6 +38,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import DecidedItem, MergeOutcome, QueuedBranch, RealMergeItem
 from orchestrator.merge_lane.worker import MergeRequest
 
+pytestmark = pytest.mark.medium
+
 # ── fixtures (mirrors test_merge_queue_finalize_head_visibility.py) ─────────
 
 

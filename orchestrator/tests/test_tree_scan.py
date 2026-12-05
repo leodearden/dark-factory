@@ -29,6 +29,8 @@ from _tree_scan import (
     python_files,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _write(root: Path, rel: str, text: str = 'x = 1\n') -> Path:
     path = root / rel

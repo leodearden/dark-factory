@@ -12,6 +12,8 @@ from _seed_script_stubs import commit_seed_script, warm_pool_git_config
 from orchestrator.git_ops import GitOps
 from orchestrator.script_warnings import log_warnings_despite_success, tagged_warning_lines
 
+pytestmark = pytest.mark.medium
+
 SEED_WARN = '\x1b[1;33m[warn]\x1b[0m  hooks-armed-guard.sh arm failed (exit 9) — seed continues'
 GUARD_WARN = '[warn] hooks-armed-guard: NOT armed in /x: reason'
 GUARD_ERROR = '[error] hooks-armed-guard: setup-main-gate-worktree-config.sh failed to pin /x'

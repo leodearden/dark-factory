@@ -11,7 +11,10 @@ imported the submodules through sibling test modules, so an in-process
 import subprocess
 import sys
 
+import pytest
 from df_pytest_child_env import workspace_child_env
+
+pytestmark = pytest.mark.medium
 
 _CLI_DEFERRED_MODULES = (
     'orchestrator.evals.prompt_opt.smoke',

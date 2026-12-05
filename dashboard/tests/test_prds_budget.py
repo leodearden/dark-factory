@@ -13,6 +13,7 @@ fits the layer above it, and the whole fits the browser's abort.
 
 from __future__ import annotations
 
+import pytest
 from _browser_abort import browser_abort_ms
 
 from dashboard.api import prds
@@ -37,6 +38,7 @@ def _snapshot_reads() -> float:
     return task_snapshot.PER_CALL_TIMEOUT * len(stages)
 
 
+@pytest.mark.large
 def test_prds_budget_is_structurally_deliverable() -> None:
     budget = prds.PRDS_BUDGET
     snapshot_reads = _snapshot_reads()

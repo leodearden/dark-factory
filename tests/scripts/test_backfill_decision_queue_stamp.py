@@ -48,6 +48,8 @@ from backfill_decision_queue_stamp import (
 # too. `orchestrator` resolves via the workspace's editable install.
 from orchestrator import decision_registry as dr
 
+pytestmark = pytest.mark.medium
+
 SCRIPT = Path(__file__).resolve().parent.parent.parent / 'scripts' / 'backfill_decision_queue_stamp.py'
 
 

@@ -37,7 +37,7 @@ from sitting import trigger_state as trigger_mod
 from sitting.inventory import AUDIT_KIND, audit_key, escalation_key, key_str, parse_key
 from sitting.payloads import AgreedMarker, PreparedMarker
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 9, 26, 5, 30, tzinfo=UTC)

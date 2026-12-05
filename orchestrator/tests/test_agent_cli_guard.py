@@ -37,6 +37,8 @@ from orchestrator.agents.mimo_backend import (
 )
 from orchestrator.agents.zcode_backend import ZCodeRunHome, zcode_argv
 
+pytestmark = pytest.mark.medium
+
 _WORKSPACE_PACKAGES = ('shared', 'orchestrator')
 
 _ZCODE_HOME = ZCodeRunHome(

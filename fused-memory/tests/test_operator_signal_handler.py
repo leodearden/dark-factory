@@ -24,6 +24,8 @@ import fused_memory.server.main as main_mod
 from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer, embedded_uvicorn_config
 from fused_memory.server.main import _install_operator_stop_handler, _make_operator_stop_callback
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _reset_operator_flag():

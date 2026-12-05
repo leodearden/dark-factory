@@ -1435,6 +1435,7 @@ def _nested_run(tmp_path: Path, *, scenario: str) -> subprocess.CompletedProcess
 class TestTheGuardFailsTheRunEndToEnd:
     """A violation must cost the RUN, not merely log something."""
 
+    @pytest.mark.large
     def test_a_stamped_clock_fails_a_session_whose_tests_all_passed(
         self, tmp_path: Path,
     ) -> None:
@@ -1455,6 +1456,7 @@ class TestTheGuardFailsTheRunEndToEnd:
         # terminal-width wrapping rather than to the guard's behaviour.
         assert Path(_FLEET_RELPATH).name in combined, combined
 
+    @pytest.mark.large
     def test_the_same_harness_without_the_write_exits_zero(self, tmp_path: Path) -> None:
         """Non-vacuity control: the identical nested tree, minus the clock write.
 
@@ -1480,6 +1482,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
     the real fixture rather than through the helper.
     """
 
+    @pytest.mark.large
     def test_an_external_redeploy_warns_and_leaves_the_run_green(
         self, tmp_path: Path,
     ) -> None:
@@ -1520,6 +1523,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
         )
         assert 'falsified a REAL deploy clock' not in combined, combined
 
+    @pytest.mark.large
     def test_a_write_carrying_the_sessions_own_token_still_fails_the_run(
         self, tmp_path: Path,
     ) -> None:
@@ -1540,6 +1544,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
         assert '1 passed' in combined, combined
         assert 'falsified a REAL deploy clock' in combined, combined
 
+    @pytest.mark.large
     def test_a_real_redeploy_in_flight_does_not_buy_a_falsification_a_pass(
         self, tmp_path: Path,
     ) -> None:
@@ -1568,6 +1573,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
         # above: the failure must name the clock that was actually falsified.
         assert Path(_FM_RELPATH).name in combined, combined
 
+    @pytest.mark.large
     def test_a_foreign_token_still_fails_the_run_and_names_a_concurrent_session(
         self, tmp_path: Path,
     ) -> None:
@@ -1585,6 +1591,7 @@ class TestTheGuardAttributesTheStampEndToEnd:
         assert 'falsified a REAL deploy clock' in combined, combined
         assert _CONCURRENT_MARK in combined, combined
 
+    @pytest.mark.large
     def test_every_xdist_worker_attributes_a_sibling_workers_stamp_to_this_run(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:

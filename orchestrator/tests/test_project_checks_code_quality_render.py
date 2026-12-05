@@ -25,6 +25,8 @@ from _orch_helpers import (
     git_env_with_ceiling,
 )
 
+pytestmark = pytest.mark.medium
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 DOC = 'orchestrator/src/orchestrator/agents/code_quality.md'

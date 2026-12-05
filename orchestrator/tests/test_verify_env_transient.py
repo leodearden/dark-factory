@@ -50,6 +50,8 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_classify import classify_failure
 from orchestrator.verify_cmd import ToolKind
 
+pytestmark = pytest.mark.medium
+
 
 class TestClassifyFailureEnvTransient:
     """step-1: _classify_failure recognises grounded shared-venv-mutation signatures.

@@ -20,6 +20,8 @@ from dashboard.background_loops import BackgroundLoops
 from dashboard.config import DashboardConfig
 from dashboard.loops import _QualityStore
 
+pytestmark = pytest.mark.medium
+
 Call = tuple[tuple[object, ...], dict[str, object]]
 
 

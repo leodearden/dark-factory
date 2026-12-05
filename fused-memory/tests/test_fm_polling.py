@@ -5,6 +5,8 @@ import time
 import pytest
 from shared.testing_virtual_clock import virtual_clock_test
 
+pytestmark = pytest.mark.medium
+
 _STALL_TIMEOUT_S = 0.05
 
 # ---------------------------------------------------------------------------

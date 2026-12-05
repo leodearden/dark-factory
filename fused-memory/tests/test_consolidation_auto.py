@@ -42,6 +42,8 @@ from fused_memory.reconciliation.consolidation_auto import (
 )
 from fused_memory.topic_slug import TOPIC_SLUG_MAX_LEN
 
+pytestmark = pytest.mark.medium
+
 #: The topic every predicate fixture proposes unless a test says otherwise.
 TOPIC = 'memory-consolidation'
 

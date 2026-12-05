@@ -46,6 +46,8 @@ from dashboard.data.prd_view import (
     validate_prd_view,
 )
 
+pytestmark = pytest.mark.medium
+
 NOW = datetime(2026, 11, 5, 12, 0, tzinfo=UTC)
 ROOT = '/srv/lanes'
 AS_OF = NOW - timedelta(seconds=5)

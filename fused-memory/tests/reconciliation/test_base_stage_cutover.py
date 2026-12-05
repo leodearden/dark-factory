@@ -25,6 +25,8 @@ from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsoli
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.harness_fixtures import make_harness, open_journal
 
+pytestmark = pytest.mark.medium
+
 
 class _StubStage(BaseStage):
     """Minimal BaseStage stub for testing BaseStage.run logic directly."""

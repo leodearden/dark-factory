@@ -44,6 +44,8 @@ from orchestrator.verify_runner import (
     spec_to_json,
 )
 
+pytestmark = pytest.mark.medium
+
 _SENTINEL_CMD = '__scope_all_cmd__'
 
 

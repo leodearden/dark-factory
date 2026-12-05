@@ -7,6 +7,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.medium
+
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 WRAPPER = SCRIPTS_DIR / 'lock-charter-drift-check.sh'
 

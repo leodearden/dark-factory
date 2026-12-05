@@ -35,6 +35,8 @@ from _fake_t3_server import (
 
 from orchestrator import t3_mcp_client as client
 
+pytestmark = pytest.mark.medium
+
 NOW = datetime(2026, 11, 2, 12, 0, 0, tzinfo=UTC)
 OTHER_ENVIRONMENT_ID = '7c1e0d9b-2a3f-4b5c-8d6e-0f1a2b3c4d5e'
 

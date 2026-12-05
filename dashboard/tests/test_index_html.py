@@ -24,6 +24,8 @@ from _cache_buster_helpers import (
 )
 from _jsx_source_helpers import assert_script_loads_before, find_script_position, strip_js_comments
 
+pytestmark = pytest.mark.medium
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Matches well-formed SRI hashes: sha256/384/512 followed by a base64 payload.

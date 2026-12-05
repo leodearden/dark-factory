@@ -14,7 +14,10 @@ import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
 from _probe_session import run_probe_session
+
+pytestmark = pytest.mark.large
 
 _PROBE = Path(__file__).with_name('_mock_repr_stray_probe.py')
 _KILL_SECS = 60

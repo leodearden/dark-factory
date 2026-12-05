@@ -19,6 +19,8 @@ from orchestrator.service_restart import (
     lease_is_live,
 )
 
+pytestmark = pytest.mark.medium
+
 DEFAULT_PREFIXES = ['fused-memory/src/']
 
 

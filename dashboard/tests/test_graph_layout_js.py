@@ -26,6 +26,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.large
+
 # node's TAP reporter emits a `# tests N` summary line. Matched against
 # stdout to confirm the suite actually executed tests — see the docstring
 # below for why returncode alone can't be trusted for that.

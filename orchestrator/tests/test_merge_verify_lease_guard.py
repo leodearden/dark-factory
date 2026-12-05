@@ -37,6 +37,8 @@ from orchestrator.verify_cancel import (
 )
 from orchestrator.warm_lane_pool import WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 
 def _git_config(**overrides) -> GitConfig:
     return GitConfig(

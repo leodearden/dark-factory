@@ -22,6 +22,8 @@ from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.models.scope import Scope
 
+pytestmark = pytest.mark.medium
+
 DIMS = 768
 
 CALIBRATE_SCRIPT = Path(__file__).parent.parent / 'scripts' / 'calibrate_write_triage.py'

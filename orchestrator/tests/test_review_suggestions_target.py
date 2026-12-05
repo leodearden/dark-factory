@@ -21,6 +21,8 @@ from orchestrator.review_suggestions.target import (
     resolve_commit_standings,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _at(location: str | None, *, location_kind: str | None = None, tag: str = 'alpha') -> dict:
     suggestion = review_issue(tag)

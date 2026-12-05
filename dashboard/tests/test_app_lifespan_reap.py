@@ -48,6 +48,8 @@ from dashboard.app import lifespan
 from dashboard.data.mcp_fanout import TTLCache
 from dashboard.loops import _BurndownStore
 
+pytestmark = pytest.mark.medium
+
 
 class TestLifespanReapsDetachedBypassRefreshes:
     """A bypass refresh must not survive the lifespan that spawned it."""

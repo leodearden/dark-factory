@@ -10,6 +10,8 @@ from orchestrator import session_records
 
 from cockpit.app import CockpitApp
 
+pytestmark = pytest.mark.medium
+
 
 class RecordingCopyRunner:
     """A CockpitApp `copy_runner` double: records each payload, reports a scripted CopyAttempt.

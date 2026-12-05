@@ -70,6 +70,7 @@ from shared.pytest_secret_env import scrub_secret_env as scrub_secret_env
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
+from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_fleet_dir_isolation,
     arm_leaked_drain_process_guard,
@@ -104,6 +105,7 @@ def pytest_configure(config):
     """Refuse an unsafe --basetemp (esc-3072-3); arm the suite-wide defences and UsageGate sweep confinement."""
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
+    arm_cost_class_enforcement(config)
     arm_verify_cache_plugin(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)

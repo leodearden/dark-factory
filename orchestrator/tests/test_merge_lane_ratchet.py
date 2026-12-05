@@ -120,6 +120,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 pytestmark = [
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
     pytest.mark.xdist_group('merge_lane_ratchet'),
+    pytest.mark.medium,
 ]
 
 _REPO_ROOT = Path(__file__).parents[2]

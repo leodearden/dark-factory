@@ -25,6 +25,8 @@ import time
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 
 def _which_all(name):
     """A `shutil.which` double for which every clipboard helper resolves."""

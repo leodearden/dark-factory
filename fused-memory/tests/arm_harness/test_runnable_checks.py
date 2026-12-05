@@ -37,6 +37,8 @@ from fused_memory.arm_harness.replay_types import EpisodeOutcome
 from fused_memory.arm_harness.scratch_guard import GuardCheckpoint, ScratchGuardError
 from fused_memory.backends.llm_clients import TokenRecordingOpenAIGenericClient
 
+pytestmark = pytest.mark.medium
+
 VALID_ENTITIES = json.dumps({'entities': [{'name': 'Alice'}, {'name': 'Bob'}]})
 OFF_SCHEMA = json.dumps({'unexpected': 1})
 SCRATCH = 'evalmem_index_probe'

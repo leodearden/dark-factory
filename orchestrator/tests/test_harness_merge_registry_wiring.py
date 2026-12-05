@@ -21,6 +21,8 @@ from orchestrator.merge_lane.worker import InFlightMergeRegistry
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_lease import SlotLease
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared harness builder (mirrors test_harness_startup_get_statuses)
 # ---------------------------------------------------------------------------

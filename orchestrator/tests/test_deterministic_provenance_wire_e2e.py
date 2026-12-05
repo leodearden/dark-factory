@@ -39,7 +39,7 @@ from shared.task_metadata import DoneProvenance
 from orchestrator.config import OrchestratorConfig
 from orchestrator.scheduler import Scheduler
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GATE_ESCALATION_ID = 'esc-5241-wire'
 

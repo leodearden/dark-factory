@@ -50,6 +50,8 @@ from fastmcp.exceptions import ToolError
 from shared import uuid_prefix_guard as guard
 from shared.uuid_prefix import UUID_PREFIX_OVERRIDE_KEY
 
+pytestmark = pytest.mark.medium
+
 # --- the resolution vocabulary is typed and closed ----------------------
 
 

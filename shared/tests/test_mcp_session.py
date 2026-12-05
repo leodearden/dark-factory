@@ -28,6 +28,8 @@ from shared.mcp_session import (
 )
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer
 
+pytestmark = pytest.mark.medium
+
 BASE_URL = 'http://localhost:8002'
 OK_BODY = {'jsonrpc': '2.0', 'id': 1, 'result': {'ok': True}}
 

@@ -33,6 +33,8 @@ from orchestrator.event_store import EventStore
 from orchestrator.review_checkpoint import ReviewCheckpoint
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 _LINT_MARKER = 'LINT_BAD'
 _BARE_FAIL_SUMMARY = 'Failures: lint issues'
 

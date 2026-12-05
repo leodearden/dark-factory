@@ -37,7 +37,7 @@ from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import TrainCallbacks
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',

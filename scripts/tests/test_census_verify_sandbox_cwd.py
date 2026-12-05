@@ -41,7 +41,7 @@ from legibility import census as mod
 from legibility import config as config_mod
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _VERDICT = '{"verified": true, "reason": "observed"}'
 _REAL_OPEN_POOLED_RUNNER = session_runner.open_pooled_runner

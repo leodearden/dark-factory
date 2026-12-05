@@ -55,6 +55,8 @@ from shared.task_deferral import (
 from shared.task_metadata import is_known_metadata_key, parse_metadata
 from shared.task_statuses import TERMINAL, TaskStatus
 
+pytestmark = pytest.mark.medium
+
 NOW = datetime(2026, 10, 9, 12, 0, tzinfo=UTC)
 
 _MINIMAL_REQUEST_FIELDS = {

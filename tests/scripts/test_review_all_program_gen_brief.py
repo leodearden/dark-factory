@@ -45,7 +45,7 @@ from review_all_program_fixture import (
 from review_all_program_seeded_run import StoreCopy
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT = 'gen_brief.py'
 S1_PRD = 'plans/review-all-fixture-s1-prd.md'

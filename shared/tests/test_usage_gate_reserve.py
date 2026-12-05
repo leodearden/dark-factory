@@ -42,6 +42,8 @@ from shared.testing import make_gate_mock
 from shared.testing_virtual_clock import virtual_clock_test
 from shared.usage_gate import AccountLease, AccountState, InvokeSlot, PoolFrozen, UsageGate
 
+pytestmark = pytest.mark.medium
+
 ACCOUNTS = ('max-d', 'max-e', 'max-f', 'max-g', 'max-b', 'max-c', 'max-h')
 RESERVE = 'max-h'
 DEFAULT_BLOCK: dict[str, object] = {

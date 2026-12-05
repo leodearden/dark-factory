@@ -38,6 +38,8 @@ import pytest
 from orchestrator import verify
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 
+pytestmark = pytest.mark.medium
+
 # escalation/tests/test_server.py's real shape: a guarded, indented import of
 # orchestrator.merge_lane.worker (escalation/tests/test_server.py:31-34).
 _TEST_SERVER_CONTENT = (

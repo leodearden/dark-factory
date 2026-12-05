@@ -17,6 +17,8 @@ from _dashboard_helpers import (
 from shared.task_runtime_state import TaskRuntimeEntry, TaskRuntimeSnapshot
 from shared.testing_virtual_clock import virtual_clock_test
 
+pytestmark = pytest.mark.medium
+
 
 class _PerPortHandler:
     """Mock httpx handler that dispatches per-port behaviour.

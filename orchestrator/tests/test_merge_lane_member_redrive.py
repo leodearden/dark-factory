@@ -35,6 +35,8 @@ from orchestrator.merge_lane.landing_evidence import (
 from orchestrator.merge_lane.member_redrive import MemberRedriveOutcome, MemberRedriver
 from orchestrator.scheduler import StaleEvidenceRejection
 
+pytestmark = pytest.mark.medium
+
 _ROLE = 'test-member-redrive'
 
 

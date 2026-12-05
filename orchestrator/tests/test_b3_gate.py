@@ -15,6 +15,7 @@ from __future__ import annotations
 import subprocess
 from datetime import UTC, datetime
 
+import pytest
 from _agent_result_fakes import make_agent_result
 from _b3_gate_fixtures import (
     diverged_repo,
@@ -24,6 +25,8 @@ from _b3_gate_fixtures import (
     low_risk_entry,
 )
 from _git_fixtures import RepoSeed
+
+pytestmark = pytest.mark.medium
 
 _FOO_ON_MAIN = RepoSeed(files=(('foo.py', 'original content'),), message='add foo.py')
 

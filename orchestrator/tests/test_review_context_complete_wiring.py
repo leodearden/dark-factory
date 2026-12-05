@@ -25,6 +25,8 @@ from test_reviewer_verdict_routing import (
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewConvention, ReviewSubject
 from orchestrator.agents.roles import reviewers_for
 
+pytestmark = pytest.mark.medium
+
 CONVENTIONS_RELPATH = 'review/briefing.yaml'
 
 

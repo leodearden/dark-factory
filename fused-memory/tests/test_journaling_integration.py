@@ -26,6 +26,8 @@ from fused_memory.services.queued_writes import QueuedMem0Fact
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.validation import InputValidationError
 
+pytestmark = pytest.mark.medium
+
 
 @pytest_asyncio.fixture
 async def write_journal(tmp_path):

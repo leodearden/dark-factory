@@ -69,6 +69,8 @@ from orchestrator.evals.reviewer_trial.variants import (
 from orchestrator.review_inputs import gather_review_subject
 from orchestrator.review_payload import Verdict, normalize_review
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def source(tmp_path: Path) -> _Source:

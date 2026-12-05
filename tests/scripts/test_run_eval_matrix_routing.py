@@ -25,7 +25,7 @@ from shell_sections import (
     write_stub,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 RUN_EVAL_MATRIX_PATH = REPO_ROOT / "scripts" / "run_eval_matrix.sh"
 

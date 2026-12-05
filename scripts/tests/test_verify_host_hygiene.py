@@ -32,6 +32,8 @@ from verify_host_hygiene import SERVICE_MANAGER_COMM, Kind, ScopeMember, scope_i
 
 from orchestrator import verify_cancel
 
+pytestmark = pytest.mark.medium
+
 SCRIPT = Path(__file__).resolve().parent.parent / "verify_host_hygiene.py"
 CLI_TIMEOUT = cli_timeout_from_env("VERIFY_HOST_HYGIENE_CLI_TIMEOUT")
 OLD_SECONDS = 48 * 3600

@@ -30,6 +30,8 @@ from orchestrator.verify_classify import (
     is_shell_reported_external_kill,
 )
 
+pytestmark = pytest.mark.medium
+
 _GREEN_LEG = (0, '')
 
 _TEST_CMD = 'uv run pytest tests/'

@@ -30,6 +30,8 @@ import pytest
 
 from escalation.models import Escalation
 
+pytestmark = pytest.mark.medium
+
 REPO_ROOT = Path(__file__).parents[2]
 SCRIPT = REPO_ROOT / 'scripts' / 'watcher-rearm.sh'
 

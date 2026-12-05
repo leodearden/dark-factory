@@ -26,6 +26,8 @@ from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from escalation.store_identity import StoreIdentity
 
+pytestmark = pytest.mark.medium
+
 TASK = '5534'
 READS = stores.GUARDED_READS
 WRITES = stores.GUARDED_WRITES

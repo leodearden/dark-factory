@@ -37,6 +37,8 @@ from orchestrator.merge_lane.gates import (
 )
 from orchestrator.rebase_drops import DroppedCommit
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers (copied locally from test_git_ops_unstack.py, per-file convention)
 # ---------------------------------------------------------------------------

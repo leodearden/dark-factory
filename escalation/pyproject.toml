@@ -54,6 +54,9 @@ markers = [
     "defect(ref): this test reproduces the declared defect <ref>; the binding is read statically by shared/src/shared/defect_enumerator.py (plans/defect-tests-prd.md decision 8). Not deselected by default.",
     "criterion(id): this test evidences acceptance criterion <id> (plans/client-feed-prd.md §7.7). Not deselected by default.",
     "timing(reason): a deadline, grace period or timeout is the behaviour under test, named by reason=; the timing-dependence lint (fused-memory/scripts/_timing_dependence.py) accepts a real sleep, an elapsed-vs-literal assert or a literal wait deadline only under it. Not deselected by default.",
+    "medium: test cost class medium; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "large: test cost class large; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "host: test cost class host; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
 ]
 # Default per-test timeout. Catches deadlocked lock implementations and
 # accidental hangs; slow tests opt out with @pytest.mark.timeout(N).
@@ -98,7 +101,7 @@ timeout_method = "signal"
 # the A/B knob is next cut, so this file states only what is local to it.
 # LOCAL MEASUREMENT, at `-n 8 --dist loadgroup` on the 5408 tree: this suite ran
 # 1721 passed / 2 xfailed in 32.33s, exit 0.
-addopts = "-n auto --dist loadgroup"
+addopts = "-n auto --dist loadgroup -m 'not large and not host'"
 
 [tool.pyright]
 include = ["src", "tests"]

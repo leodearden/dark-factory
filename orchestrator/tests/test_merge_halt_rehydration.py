@@ -20,6 +20,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_halt_rehydration import HALT_NOT_REHYDRATED, rehydrate_merge_halt
 
+pytestmark = pytest.mark.medium
+
 _GIT_CONFIG = GitConfig(
     main_branch='main', branch_prefix='task/', remote='origin',
     worktree_dir='.worktrees', push_after_advance=False,

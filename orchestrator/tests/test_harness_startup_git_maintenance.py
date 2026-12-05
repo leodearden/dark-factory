@@ -22,6 +22,8 @@ import pytest
 
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.host
+
 
 @pytest.fixture
 def startup_harness(tmp_path: Path, mock_orch_config) -> Harness:

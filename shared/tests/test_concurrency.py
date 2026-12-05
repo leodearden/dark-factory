@@ -16,6 +16,8 @@ import pytest
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.usage_gate import AccountLease, SessionBudgetExhausted, UsageGate
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

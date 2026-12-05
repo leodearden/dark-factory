@@ -23,6 +23,8 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.medium
+
 ALPHA = 0.5
 SUBMISSIONS = 2
 

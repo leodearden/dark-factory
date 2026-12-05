@@ -42,6 +42,8 @@ from orchestrator.quarantine_provenance import NOT_RELOCATED
 from orchestrator.slot_lease import SlotLease
 from orchestrator.warm_lane_pool import WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

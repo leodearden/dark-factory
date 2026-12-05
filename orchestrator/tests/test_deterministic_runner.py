@@ -36,6 +36,8 @@ from shared.process_identity import ProcessIdentity, capture
 # enum members any other way.
 from orchestrator.before_done_script import REAP_GRACE_SECS, ProcessTeardown
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

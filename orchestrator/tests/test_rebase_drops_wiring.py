@@ -31,6 +31,8 @@ from orchestrator.rebase_drops import (
     RebaseDropLedger,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers (copied locally from test_git_ops_unstack.py, per-file convention)
 # ---------------------------------------------------------------------------

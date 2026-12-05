@@ -757,6 +757,7 @@ class TestHarnessIdleWhilePaused:
     The loop now idles in-process so an in-process resume resumes dispatch.
     """
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_run_idles_while_paused_then_exits_after_resume(
         self, tmp_path: Path, monkeypatch
@@ -897,6 +898,7 @@ class TestHarnessRunForever:
         harness._reconcile_stranded_in_progress = AsyncMock(return_value=0)
         harness._enforce_cost_ceilings = AsyncMock()
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_run_forever_idles_on_empty_tree(
         self, tmp_path: Path, monkeypatch
@@ -941,6 +943,7 @@ class TestHarnessRunForever:
             f'idle sleep must use config.idle_poll_secs (15.0); got {seen["secs"]!r}'
         )
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_until_idle_empty_tree_exits_cleanly(
         self, tmp_path: Path, monkeypatch
@@ -969,6 +972,7 @@ class TestHarnessRunForever:
             '--until-idle must break on a drained queue, not enter the idle sleep'
         )
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_run_forever_resets_report_after_a_work_cycle(
         self, tmp_path: Path, monkeypatch

@@ -6,6 +6,8 @@ import socket
 import pytest
 from _fm_sockets import has_pending_connection, refused_port, silent_listener
 
+pytestmark = pytest.mark.medium
+
 
 def test_a_refused_port_turns_connects_away_and_cannot_be_bound_while_held() -> None:
     with refused_port() as port:

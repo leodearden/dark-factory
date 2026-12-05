@@ -20,7 +20,10 @@ import json
 import pathlib
 import subprocess
 
+import pytest
 from _dashboard_helpers import node_path
+
+pytestmark = pytest.mark.large
 
 SCHED_UTILS_PATH = str(
     pathlib.Path(__file__).parent.parent / 'src/dashboard/static/redux/scheduler_utils.jsx'

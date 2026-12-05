@@ -59,6 +59,8 @@ from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 
+pytestmark = pytest.mark.medium
+
 _SHAS = {
     'merge_sha': 'a' * 40,
     'verified_merge_sha': 'b' * 40,

@@ -26,6 +26,8 @@ from orchestrator.agents.landlock import (
 )
 from orchestrator.agents.sandbox_dispatch import Backend
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _reset_landlock_probe():

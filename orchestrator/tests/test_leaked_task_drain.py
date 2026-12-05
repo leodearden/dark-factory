@@ -13,7 +13,10 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
 from _probe_session import run_probe_session
+
+pytestmark = pytest.mark.large
 
 _PROBE = Path(__file__).with_name('_leaked_task_drain_probe.py')
 #: The control arm's whole run time: it hangs until pytest-timeout kills it.

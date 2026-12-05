@@ -26,7 +26,7 @@ from falkordb import FalkorDB
 from redis.exceptions import BusyLoadingError, RedisError
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 CLEANUP = load_script_module(
     Path(__file__).resolve().parents[1] / 'scripts' / 'cleanup_litter_graphs.py'

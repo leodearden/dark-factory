@@ -42,6 +42,8 @@ from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import TerminalReport
 
+pytestmark = pytest.mark.medium
+
 
 def _terminal(wf: TaskWorkflow) -> TerminalReport:
     report = wf._terminal_report

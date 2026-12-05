@@ -16,6 +16,8 @@ from pathlib import Path
 import pytest
 from review_all_program_seeded_run import RUN_ID, SeededRun, seeded_run
 
+pytestmark = pytest.mark.medium
+
 SCRIPT = 'gate_check.py'
 GATE = 110
 CORRECT = 0

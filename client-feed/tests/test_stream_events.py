@@ -55,6 +55,8 @@ from client_feed.stream_events import (
     stream_events,
 )
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'acme'
 BASE = datetime(2026, 10, 1, 10, 0, tzinfo=UTC)
 MERGE_SHA = 'c' * 40

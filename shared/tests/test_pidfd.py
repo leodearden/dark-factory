@@ -12,7 +12,7 @@ import pytest
 
 from shared.pidfd import P_PIDFD, PIDFD_SIGNAL_PROCESS_GROUP, pidfd_open, pidfd_send_signal
 
-pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='pidfds are Linux-only')
+pytestmark = [pytest.mark.skipif(sys.platform != 'linux', reason='pidfds are Linux-only'), pytest.mark.medium]
 
 
 def test_pidfd_open_of_a_pid_no_process_holds_raises_process_lookup_error() -> None:

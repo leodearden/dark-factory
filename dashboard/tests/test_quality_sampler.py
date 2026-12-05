@@ -37,6 +37,8 @@ from dashboard.data.quality_store import (
 )
 from dashboard.loops import _quality_loop, _QualityStore
 
+pytestmark = pytest.mark.medium
+
 FIRST_LANDED_AT = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
 
 

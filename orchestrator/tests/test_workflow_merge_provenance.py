@@ -32,6 +32,8 @@ from orchestrator.merge_lane.worker import reconcile_landed_outbox
 from orchestrator.scheduler import SetTaskStatusRejected
 from orchestrator.workflow import WorkflowOutcome, WorkflowState
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _reset_merge_provenance():

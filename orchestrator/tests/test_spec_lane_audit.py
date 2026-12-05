@@ -34,6 +34,8 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.warm_lane_pool import WarmLanePool
 
+pytestmark = pytest.mark.medium
+
 _OWN_MERGE_WT = Path('/fake/_merge-own')
 
 

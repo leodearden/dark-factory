@@ -33,6 +33,8 @@ from dashboard.data.mcp_fanout import (
 )
 from dashboard.project_labels import ProjectLabels
 
+pytestmark = pytest.mark.medium
+
 
 def _offline_result(errors: list[str]) -> dict:
     """Canonical offline sentinel shape shared by memory.py and tasks.py."""

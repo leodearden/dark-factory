@@ -42,7 +42,7 @@ from silent_fallthrough_scan import (
     iter_first_party_files,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

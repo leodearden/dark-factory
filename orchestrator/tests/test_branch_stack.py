@@ -53,6 +53,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.ref_ledger import GitRunner
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers (copied locally from test_git_ops_train_solo.py, per-file convention)
 # ---------------------------------------------------------------------------

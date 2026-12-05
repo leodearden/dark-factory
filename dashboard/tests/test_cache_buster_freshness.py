@@ -44,6 +44,8 @@ from _cache_buster_helpers import (
     sole_cache_buster_version,
 )
 
+pytestmark = pytest.mark.medium
+
 _CHARTS = 'dashboard/src/dashboard/static/redux/charts.jsx'
 
 # A body shaped like the real index.html: several versioned /static/redux/*

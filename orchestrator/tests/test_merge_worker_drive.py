@@ -26,6 +26,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane import MergeLane
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def git_config() -> GitConfig:

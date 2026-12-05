@@ -26,6 +26,8 @@ import pytest
 
 from fused_memory.config.schema import ReconciliationConfig
 
+pytestmark = pytest.mark.medium
+
 # Deferred import so tests that don't touch sandbox_guard can still run
 # when the module doesn't exist yet (S3/S4 tests stay green before S6).
 try:

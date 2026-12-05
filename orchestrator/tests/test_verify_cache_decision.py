@@ -38,6 +38,8 @@ from orchestrator.verify_cache.registry import Entry, Registry
 from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_evidence import Leg, UnitOutcome, module_leg_name, module_leg_unit
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:

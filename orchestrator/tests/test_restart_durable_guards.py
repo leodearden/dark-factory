@@ -47,6 +47,8 @@ from orchestrator.offline_lane_episode_state import (
     EpisodeStore,
 )
 
+pytestmark = pytest.mark.medium
+
 # A round, arbitrary instant.  Every TTL assertion is relative to it, so no
 # test here depends on the wall clock.
 _T0 = datetime(2026, 1, 1, tzinfo=UTC)

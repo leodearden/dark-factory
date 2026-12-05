@@ -72,6 +72,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify_runner import HostLease
 
+pytestmark = pytest.mark.medium
+
 # ── Fixtures (mirrored from test_merge_queue_frozen_prefix.py) ───────────────
 
 

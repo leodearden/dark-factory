@@ -29,6 +29,8 @@ from orchestrator.task_ground_truth import (
     TruthReport,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Harness fixture (Pattern A — mirrors test_reconcile_stranded.py's `harness`
 # fixture, minus the git_ops/scheduler behavioural rewiring that only the

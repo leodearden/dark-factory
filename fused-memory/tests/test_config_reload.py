@@ -47,6 +47,8 @@ from fused_memory.server.near_duplicate_guard import (
 )
 from fused_memory.server.tools import create_mcp_server
 
+pytestmark = pytest.mark.medium
+
 
 def _edit_yaml(path: Path, dotted_leaf: str, value: Any) -> None:
     """Rewrite one dotted leaf on the YAML file at *path*, preserving the rest.

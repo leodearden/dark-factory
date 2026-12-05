@@ -49,7 +49,7 @@ from tasks_db_schema import (
     resolve_live_db_path,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Git fixtures. Real repositories rather than a stubbed `git worktree list`:

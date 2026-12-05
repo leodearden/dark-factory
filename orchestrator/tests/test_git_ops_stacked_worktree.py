@@ -54,6 +54,8 @@ from orchestrator.git_ops import (
     _run,
 )
 
+pytestmark = pytest.mark.medium
+
 _TRAIN_SUCCESSOR: TrainMembership = {'id': 'T', 'order': 1, 'members': ['P', 'M']}
 
 

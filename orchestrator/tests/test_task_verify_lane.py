@@ -56,6 +56,8 @@ from orchestrator.verify_cancel import (
 )
 from orchestrator.verify_runner import result_from_dict, result_from_json, result_to_json
 
+pytestmark = pytest.mark.medium
+
 _LANE_WIRE_KEYS = ('host_lane', 'host_lane_kept', 'host_lane_note')
 _LANE_0_NAME = lane_path(Path(), 0).name
 

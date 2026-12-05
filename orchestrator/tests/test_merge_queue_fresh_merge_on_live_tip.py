@@ -38,7 +38,7 @@ from orchestrator.git_ops import GitOps, MergeVerifyLeaseHeld
 from orchestrator.merge_lane import MergeLane, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.verify_base_detector import VERIFY_BASE_DIVERGENCE_SENTINEL
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _GIT = GitConfig(
     main_branch='main', branch_prefix='task/', worktree_dir='.worktrees',

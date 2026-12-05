@@ -85,6 +85,8 @@ from orchestrator.slot_lease import SlotLease
 from orchestrator.warm_lane_pool import WarmLanePool
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def harness(tmp_path: Path, mock_orch_config):

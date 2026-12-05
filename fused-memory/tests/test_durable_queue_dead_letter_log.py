@@ -18,6 +18,8 @@ from _fm_helpers import make_retry_budget_queue
 from _fm_polling import poll_until_dead
 from _queued_write_fixtures import queued
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(

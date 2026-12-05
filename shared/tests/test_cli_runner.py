@@ -41,6 +41,8 @@ from shared.testing_cli_runner import (
 )
 from shared.testing_fake_claude import install_fake_claude_cli
 
+pytestmark = pytest.mark.medium
+
 _STATE_WAIT_SECS = 10.0
 _GROUP_GONE_SECS = 10.0
 _POLL_STEP_SECS = 0.05

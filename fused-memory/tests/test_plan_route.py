@@ -34,6 +34,8 @@ from fused_memory.services.provider_billing import (
     classify_billing_exhaustion,
 )
 
+pytestmark = pytest.mark.medium
+
 _PROXY_URL = 'http://127.0.0.1:8317/v1'
 
 

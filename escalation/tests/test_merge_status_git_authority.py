@@ -39,6 +39,8 @@ from shared.task_read import TaskFound, TaskReadFailed
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Cross-package orchestrator imports.
 # Mirrors test_server.py lines 30-54 exactly.

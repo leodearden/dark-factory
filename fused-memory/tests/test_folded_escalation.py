@@ -52,7 +52,7 @@ from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateNa
 from fused_memory.services.provider_billing import classify_billing_exhaustion, plan_cap_of
 from fused_memory.services.write_journal import JournalGrowthSample, Mem0RetryBacklog
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 #: Applied PER CLASS rather than as a module-level ``pytestmark``, so the
 #: pairwise anchor-collision regression at the foot of this file keeps running

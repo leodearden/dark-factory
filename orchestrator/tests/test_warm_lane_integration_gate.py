@@ -51,6 +51,8 @@ from orchestrator.slot_lease import SlotLease
 from orchestrator.warm_lane_pool import LaneState
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Repo fixture
 # ---------------------------------------------------------------------------

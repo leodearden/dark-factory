@@ -33,6 +33,8 @@ from orchestrator import session_hooks as sh
 from orchestrator import session_reaper, session_records
 from orchestrator import session_registry as sr
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture(autouse=True)
 def _isolate_hook_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

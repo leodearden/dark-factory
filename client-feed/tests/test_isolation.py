@@ -51,6 +51,8 @@ from client_feed.policy import matches_any
 from client_feed.publisher import PassReport
 from client_feed.redact import redact_paths
 
+pytestmark = pytest.mark.medium
+
 CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
 REQUESTED_AT: Final = datetime(2026, 10, 21, 11, 0, tzinfo=UTC)
 CLIENT_FEED_PRD: Final = 'plans/client-feed-prd.md'

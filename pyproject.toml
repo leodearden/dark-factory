@@ -17,7 +17,7 @@ members = [
 ]
 
 [tool.pyright]
-include = ["conftest.py", "df_pytest_isolation.py", "df_pytest_child_env.py", "df_verify_cache_plugin.py"]
+include = ["conftest.py", "df_pytest_isolation.py", "df_pytest_child_env.py", "df_pytest_cost_class.py", "df_verify_cache_plugin.py"]
 extraPaths = [
     # scripts/ is a flat script directory rather than a package src root, so
     # it is listed explicitly. scripts/tests/conftest.py performs the same
@@ -64,6 +64,9 @@ markers = [
     "defect(ref): this test reproduces the declared defect <ref>; the binding is read statically by shared/src/shared/defect_enumerator.py (plans/defect-tests-prd.md decision 8). Not deselected by default.",
     "criterion(id): this test evidences acceptance criterion <id> (plans/client-feed-prd.md §7.7). Not deselected by default.",
     "timing(reason): a deadline, grace period or timeout is the behaviour under test, named by reason=; the timing-dependence lint (fused-memory/scripts/_timing_dependence.py) accepts a real sleep, an elapsed-vs-literal assert or a literal wait deadline only under it. Not deselected by default.",
+    "medium: test cost class medium; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "large: test cost class large; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
+    "host: test cost class host; definition and lanes: df_pytest_cost_class.py / docs/test-cost-classes.md",
 ]
 # pytest reads exactly ONE [tool.pytest.ini_options] — the rootdir's inifile —
 # and never merges addopts/markers across pyproject.toml files. So any marker a
@@ -78,7 +81,7 @@ markers = [
 # ONE combined -m expression, never two -m flags: -m is a single argparse
 # option, so a second one would silently REPLACE the first and drop that
 # deselect.
-addopts = "--import-mode=importlib -m 'not smoke and not integration and not warm_lane_bash'"
+addopts = "--import-mode=importlib -m 'not smoke and not integration and not warm_lane_bash and not large and not host'"
 asyncio_mode = "auto"
 # Default per-test timeout. This entry CLOSES A TOTAL-ABSENCE GAP rather than
 # updating a stale value: until task 5442 this file declared neither key, so a

@@ -30,6 +30,8 @@ from orchestrator.review_checkpoint import (
 )
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 _BRIEFING_PATH = 'review/briefing.yaml'
 _YAML_FENCE = '```yaml'
 

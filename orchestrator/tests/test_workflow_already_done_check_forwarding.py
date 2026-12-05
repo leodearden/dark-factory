@@ -16,6 +16,8 @@ from test_workflow_already_done import _AD_DC_CHECK, _arm_already_done_fixture, 
 
 from orchestrator.workflow import WorkflowOutcome, validate_reported_landing
 
+pytestmark = pytest.mark.medium
+
 _VALIDATE_TARGET = 'orchestrator.workflow.validate_reported_landing'
 
 

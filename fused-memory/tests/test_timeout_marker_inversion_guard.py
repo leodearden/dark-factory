@@ -30,6 +30,7 @@ from shared.whole_tree_guard_family import (
 pytestmark = [
     pytest.mark.xdist_group('timeout_marker_inversion_guard'),
     pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT),
+    pytest.mark.medium,
 ]
 
 _TESTS_DIR = Path(__file__).resolve().parent

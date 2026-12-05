@@ -70,6 +70,8 @@ from orchestrator.merge_lane import worker as merge_queue
 from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import InflightEntry, MergeRequest, SpeculativeMergeWorker
 
+pytestmark = pytest.mark.medium
+
 # ── Fixtures ──────────────────────────────────────────────────────────────
 #
 # buffer_owned_request / pop_next_pickable are pure in-memory lane-buffer

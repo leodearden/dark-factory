@@ -31,7 +31,7 @@ from orchestrator.merge_lane import (
 )
 from orchestrator.merge_lane.intake import register_and_enqueue_merge_request
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 BRANCH = '4830'
 

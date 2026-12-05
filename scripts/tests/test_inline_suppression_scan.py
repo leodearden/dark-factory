@@ -16,6 +16,8 @@ from inline_suppression_kinds import Kind
 from inline_suppression_refusal import InstrumentFailure
 from inline_suppression_scan import scan_source, scan_tree
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Layer 1 — the kind table and the COMMENT-token scan.
 

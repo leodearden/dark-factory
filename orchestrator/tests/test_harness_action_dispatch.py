@@ -29,6 +29,8 @@ from fastmcp.tools.function_tool import FunctionTool
 
 from orchestrator.harness import Harness
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixture — same pattern as test_cascade_unblock.py
 # ---------------------------------------------------------------------------

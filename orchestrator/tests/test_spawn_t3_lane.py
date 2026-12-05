@@ -49,6 +49,8 @@ from orchestrator import session_hooks, session_reaper, session_records, t3_mcp_
 from orchestrator import spawn_t3_lane as lane
 from orchestrator.session_ownership_probes import ProcessTree
 
+pytestmark = pytest.mark.medium
+
 _PKG_SRC = Path(lane.__file__).resolve().parents[1]
 
 THREAD_ID = 'mcp:launch:' + '6f0c2a3e74894c119a510d6c1f3b2a10' * 2

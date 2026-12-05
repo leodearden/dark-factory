@@ -30,6 +30,8 @@ from shared.cli_invoke import AgentResult
 from orchestrator.agents.roles import JUDGE
 from orchestrator.mcp.verdict_tools import _envelope
 
+pytestmark = pytest.mark.medium
+
 
 class TestJudgeGrantSurface:
     """Structural contract for the judge's verdict-tools grant (β/task 2482).

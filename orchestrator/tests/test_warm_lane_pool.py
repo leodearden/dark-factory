@@ -33,6 +33,8 @@ from orchestrator.lane_lifecycle import LaneLifecycle
 from orchestrator.lane_lifecycle import LaneState as DurableLaneState
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool, WarmLanePoolCensus
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helper
 # ---------------------------------------------------------------------------

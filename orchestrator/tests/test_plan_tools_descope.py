@@ -30,6 +30,8 @@ from orchestrator.plan_descope import (
     RESCOPED_NOTE_KEY,
 )
 
+pytestmark = pytest.mark.medium
+
 _ENTRY_KEYS = {'step_id', 'commit', 'disposition', 'authority', 'note'}
 _NOTE = 'superseded by the ratified code-only scope'
 

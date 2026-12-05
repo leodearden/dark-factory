@@ -28,6 +28,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 pytestmark = [
     pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT),
     pytest.mark.xdist_group('merge_screen_manifest_live'),
+    pytest.mark.large,
 ]
 
 

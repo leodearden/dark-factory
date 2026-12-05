@@ -58,6 +58,8 @@ from dashboard.app import healthz
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared harness
 # ---------------------------------------------------------------------------

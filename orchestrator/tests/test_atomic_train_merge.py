@@ -57,7 +57,7 @@ from orchestrator.verify import VerifyResult, run_scoped_verification
 # so opt this whole integration module into the 300s ceiling via the
 # pyproject-sanctioned "slow tests opt out with @pytest.mark.timeout(N)"
 # mechanism — mirroring the merge-path per-test 300s timeout (task 2769).
-pytestmark = pytest.mark.timeout(300)
+pytestmark = [pytest.mark.timeout(300), pytest.mark.medium]
 
 # ---------------------------------------------------------------------------
 # Fixture constants
@@ -247,6 +247,7 @@ class TestScenario1HappyPath:
     via the ``cargo_or_skip`` session fixture.
     """
 
+    @pytest.mark.large
     async def test_happy_path_3_train_single_merge(
         self,
         cargo_or_skip,  # (skip guard; value unused)
@@ -631,6 +632,7 @@ class TestScenario5GroupMergeVerify:
     Both variants use real cargo (cargo_or_skip).
     """
 
+    @pytest.mark.large
     async def test_group_merge_workspace_verify_green(
         self,
         cargo_or_skip,
@@ -714,6 +716,7 @@ class TestScenario5GroupMergeVerify:
             f"expected 3 mark_member_done calls, got {req.mark_member_done.call_count}"  # type: ignore[union-attr]
         )
 
+    @pytest.mark.large
     @pytest.mark.exercise_merge_verify
     async def test_group_merge_workspace_verify_red(
         self,
@@ -950,6 +953,7 @@ class TestScenario6ParkPrefixDerail:
     (iii) _reap_orphan_worktrees: α/β worktrees survive (live ids, not reaped).
     """
 
+    @pytest.mark.large
     async def test_loop_guard_signature_blocks(
         self,
         tmp_path: Path,
@@ -1292,6 +1296,7 @@ class TestScenario8MainAdvances:
     members not flipped.
     """
 
+    @pytest.mark.large
     async def test_main_advances_then_train_merges_clean(
         self,
         cargo_or_skip,
@@ -1541,6 +1546,7 @@ class TestScenario9LoopGuardNonTrain:
     train-specific and applies equally to all tasks.
     """
 
+    @pytest.mark.large
     async def test_loop_guard_non_train(
         self,
         tmp_path: Path,
@@ -1709,6 +1715,7 @@ class TestScenario11NonTrainRegression:
     - no merge-deferred state ever entered
     """
 
+    @pytest.mark.large
     async def test_non_train_regression(
         self,
         cargo_or_skip,
@@ -1809,6 +1816,7 @@ class TestScenario12DegenerateTrainOfOne:
     observationally identical to the non-train single-task path (PRD §10 row 12).
     """
 
+    @pytest.mark.large
     async def test_degenerate_train_of_one(
         self,
         cargo_or_skip,

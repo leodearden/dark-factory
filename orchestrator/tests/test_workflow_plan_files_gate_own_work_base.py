@@ -19,7 +19,7 @@ from _workflow_helpers import _make, _make_git_ops
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _M1_ONLY_MISS = 'no commit on the branch touched them: m1.py.'
 

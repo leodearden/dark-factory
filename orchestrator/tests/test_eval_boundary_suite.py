@@ -125,6 +125,8 @@ from orchestrator.mcp import verdict_tools as _verdict_tools
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # The non-routable null sentinel EVAL_PROFILE pins fused_memory.url to, and the
 # production endpoint an un-isolated eval run would otherwise write into.
 _NULL_SENTINEL = 'http://127.0.0.1:1'

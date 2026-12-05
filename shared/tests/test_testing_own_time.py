@@ -41,6 +41,8 @@ from shared.testing_own_time import (
     wait_on_own_time,
 )
 
+pytestmark = pytest.mark.medium
+
 _on_the_host = pytest.mark.skipif(
     sys.platform != "linux", reason="LINUX_HOST reads /proc/PID/schedstat and /proc/PID/stat"
 )

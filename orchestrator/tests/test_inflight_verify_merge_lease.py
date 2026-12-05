@@ -36,6 +36,8 @@ from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cancel import read_lock_holder_pgid
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git fixtures (mirroring test_merge_queue_persistent_worktree.py /
 # test_merge_queue_concurrent_verify.py)

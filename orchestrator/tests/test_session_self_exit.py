@@ -29,6 +29,8 @@ from orchestrator import session_records
 from orchestrator.session_ownership_probes import ProcessTree
 from orchestrator.session_self_exit import SelfExit, SelfExitRefusal
 
+pytestmark = pytest.mark.medium
+
 OWNER = 7_193_001
 OWNER_PARENT = 7_193_000
 LAUNCHER = 7_193_050

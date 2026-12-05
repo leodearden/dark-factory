@@ -56,6 +56,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.workflow_types import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-01: RequeueKind + BlockDisposition value types
 # ---------------------------------------------------------------------------

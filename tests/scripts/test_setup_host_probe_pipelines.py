@@ -22,6 +22,7 @@ test_quiet_grep_sweep.py::test_never_pipes_a_producer_into_grep_q.
 
 from __future__ import annotations
 
+import pytest
 from setup_host_sections import (
     run_section,
     slice_section,
@@ -36,6 +37,8 @@ from shell_sections import (
     match_then_bulk,
     match_then_nonzero,
 )
+
+pytestmark = pytest.mark.medium
 
 # --- section 2: the FalkorDB "wait for healthy" loop -----------------------
 # Both anchors are CODE (not comment prose), are unique in the file, and

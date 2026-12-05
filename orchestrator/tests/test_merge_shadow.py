@@ -27,6 +27,8 @@ from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.mark.asyncio
 class TestColdShadowRowsAreLocalByRule:

@@ -30,6 +30,8 @@ from orchestrator.before_done_script import (
     terminate_process_tree,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # run_script env merge
 # ---------------------------------------------------------------------------

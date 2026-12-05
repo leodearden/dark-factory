@@ -101,6 +101,8 @@ from orchestrator.verify_runner import (
     run_verdict_parity,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Module-level builder helpers (mirror test_verify_runner.py pattern)
 # ---------------------------------------------------------------------------

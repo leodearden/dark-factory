@@ -45,7 +45,7 @@ from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import TrainCallbacks
 from orchestrator.verify import VerifyResult
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _SCENE_TIMEOUT = 30.0
 

@@ -15,6 +15,8 @@ from _category_census import CensusResult, run_census
 
 from escalation.categories import EscalationCategory
 
+pytestmark = pytest.mark.medium
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _PRODUCER_ROOTS = (
     'escalation/src',

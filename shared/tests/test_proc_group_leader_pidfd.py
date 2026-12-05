@@ -31,7 +31,7 @@ from shared.proc_group import (
     sigkill_process_group,
 )
 
-pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='pidfds are Linux-only')
+pytestmark = [pytest.mark.skipif(sys.platform != 'linux', reason='pidfds are Linux-only'), pytest.mark.medium]
 
 
 @dataclass(frozen=True)

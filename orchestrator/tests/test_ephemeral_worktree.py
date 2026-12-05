@@ -70,6 +70,8 @@ from orchestrator.git_ops import (
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cancel import lane_lock_path
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-1: WorktreeKind enum + E2 registration
 # ---------------------------------------------------------------------------

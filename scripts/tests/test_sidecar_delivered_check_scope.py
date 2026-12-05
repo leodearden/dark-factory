@@ -17,7 +17,7 @@ from shared.testing_xdist_groups import single_xdist_group
 # Every test here consumes `sweep` or checks this pin, so one loadgroup worker
 # builds the module fixture once.
 _SWEEP_GROUP_NAME = "sidecar_delivered_check_sweep"
-pytestmark = pytest.mark.xdist_group(_SWEEP_GROUP_NAME)
+pytestmark = [pytest.mark.xdist_group(_SWEEP_GROUP_NAME), pytest.mark.medium]
 
 _REMEDY = (
     "repath BOTH halves (this sidecar, and the task record via update_task) to "

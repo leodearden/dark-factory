@@ -39,6 +39,8 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.worker import enqueue_merge_request
 
+pytestmark = pytest.mark.medium
+
 
 class _RetireSpy:
     """git_ops spy for retirement tests.

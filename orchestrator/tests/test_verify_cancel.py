@@ -23,6 +23,8 @@ from df_pytest_isolation import read_leaked_pid, read_proc_state, wait_pids_exit
 
 from orchestrator.verify_runner import HEARTBEAT_STOP_JOIN_SECS
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Step-1: pgid-file path & lifecycle
 # ---------------------------------------------------------------------------

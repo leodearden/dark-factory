@@ -69,6 +69,8 @@ from orchestrator.workflow_types import (
     outcome_allows_status,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _make_recording_on_terminal(
     log: list[tuple[str, str | None]],

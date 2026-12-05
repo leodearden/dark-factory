@@ -21,6 +21,8 @@ from fused_memory.reconciliation.consolidation_flood_control import (
     rank_and_cap,
 )
 
+pytestmark = pytest.mark.medium
+
 PROC = 'procedural_knowledge'
 OBS = 'observations_and_summaries'
 

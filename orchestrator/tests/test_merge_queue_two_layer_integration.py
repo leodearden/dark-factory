@@ -89,6 +89,8 @@ from orchestrator.run_store import RunStore
 from orchestrator.suffix_graph import SuffixConflictGraph
 from orchestrator.verify_runner import HostLease
 
+pytestmark = pytest.mark.medium
+
 # ── Module-level sentinel ─────────────────────────────────────────────────────
 
 _SENTINEL_VERIFY_TASK = object()

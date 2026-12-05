@@ -37,6 +37,8 @@ from orchestrator.stranded_verified_green import (
 )
 from orchestrator.task_ground_truth import EscalationRef
 
+pytestmark = pytest.mark.medium
+
 
 async def _reconcile_stranded(
     harness: Harness, tid: str, status: str, *, mid_run: bool = False,

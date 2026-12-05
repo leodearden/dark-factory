@@ -29,7 +29,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT, min_leg
 from verify_budget_census import Corpus, Record, RecordPath, sanitise_prefix
 from verify_log_junits import JunitRun, TreeRef, TreeSource
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _SPELLED = Population(PopulationKind.SPELLED_THROUGH, constant='BIG')
 _ANCHOR = CeilingAnchor(
@@ -769,6 +769,7 @@ def _this_checkout() -> Path:
     return Path(_git(Path(__file__).resolve().parent, 'rev-parse', '--show-toplevel'))
 
 
+@pytest.mark.host
 def test_the_legs_adapters_read_this_checkouts_registered_legs(monkeypatch: pytest.MonkeyPatch) -> None:
     repo_root = _this_checkout()
     _restore_orch_config_path_after_the_test(monkeypatch, repo_root)
@@ -788,6 +789,7 @@ def _admitted_site(population: Population) -> TimeoutSite | None:
     return TimeoutSite('<module>', SiteKind.MODULE_PYTESTMARK, None, 3, constant or '', constant)
 
 
+@pytest.mark.host
 def test_every_registered_leg_and_anchor_breach_has_a_slot_the_escalation_server_can_mint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

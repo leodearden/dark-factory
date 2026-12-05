@@ -66,6 +66,8 @@ from orchestrator.scheduler import Scheduler
 from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 ORPHAN_REAPER = 'harness-orphan-reaper'
 STARVATION = 'orchestrator-starvation-watchdog'
 MERGE_SKEW = 'orchestrator-merge-skew-tripwire'

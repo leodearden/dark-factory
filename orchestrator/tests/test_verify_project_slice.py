@@ -20,6 +20,8 @@ from _real_project_slice import real_project_slice as real_project_slice
 from orchestrator.config import FusedMemoryConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.verify import run_verification
 
+pytestmark = pytest.mark.medium
+
 _TEST_CMD = 'true test-leg'
 _LINT_CMD = 'true lint-leg'
 _TYPE_CMD = 'true type-leg'
@@ -127,6 +129,7 @@ def _scope_spawnable_in(slice_name: str) -> bool:
 @pytest.mark.usefixtures('code_default_config')
 class TestRealScopeProjectSlice:
 
+    @pytest.mark.host
     @pytest.mark.asyncio
     async def test_task_scope_runs_inside_the_project_slice(
         self, worktree, real_project_slice: RealProjectSlice,

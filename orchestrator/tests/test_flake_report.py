@@ -61,6 +61,8 @@ from orchestrator.flake_report import (
 )
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
 
+pytestmark = pytest.mark.medium
+
 _NOW = datetime(2026, 8, 10, 12, 0, 0, tzinfo=UTC)
 
 

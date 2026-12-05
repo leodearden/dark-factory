@@ -25,6 +25,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest, SpeculativeMergeWorker
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Real-git fixtures (mirroring test_merge_queue_restart_hook.py)
 # ---------------------------------------------------------------------------

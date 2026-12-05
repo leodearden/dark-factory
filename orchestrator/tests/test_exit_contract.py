@@ -404,6 +404,7 @@ _GUARD_PROBE = Path(__file__).with_name('_exit_contract_guard_probe.py')
 _GUARD_PROBE_KILL_SECS = 60
 
 
+@pytest.mark.large
 def test_a_violation_logged_while_a_leaked_task_is_drained_fails_the_test_that_leaked_it(
     tmp_path: Path,
 ):

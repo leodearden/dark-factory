@@ -30,6 +30,8 @@ from orchestrator.agents.landed_sha_searches import (
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import CitationPatternInvalid, GitOps, task_citation_pattern
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = '49'
 
 

@@ -33,6 +33,8 @@ from git_history_census import (
     unaccounted_reader_failure,
 )
 
+pytestmark = pytest.mark.medium
+
 _GIT_PROGRAM = 'git'
 
 # ─── The detector, pinned on synthetic sources ──────────────────────────────

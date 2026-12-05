@@ -31,6 +31,8 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 _SETTLE_TIMEOUT = 30.0
 _RELEASED = 'verified_pending_landing'
 

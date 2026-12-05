@@ -27,6 +27,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from _merge_lane_fakes import FakeVerifier, VerifyScript
 from escalation.queue import EscalationQueue
 
@@ -49,6 +50,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_runner import HostLease
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+
+pytestmark = pytest.mark.medium
 
 TASK_ID = '9001'
 BRANCH = f'task/{TASK_ID}'

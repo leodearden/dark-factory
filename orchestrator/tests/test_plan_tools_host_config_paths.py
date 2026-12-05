@@ -27,6 +27,8 @@ from orchestrator.mcp.plan_tools import (
     _replace_plan_step,
 )
 
+pytestmark = pytest.mark.medium
+
 _UNIT = '~/.config/systemd/user/x.service'
 _DIRTY = f'install -m 0644 scripts/x.service {_UNIT}'
 

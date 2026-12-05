@@ -49,6 +49,8 @@ from orchestrator.merge_lane.liveness import (
     verify_tree_cpu_ticks,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def test_merge_liveness_exports_moved_public_symbols() -> None:
     from orchestrator.merge_lane.liveness import (

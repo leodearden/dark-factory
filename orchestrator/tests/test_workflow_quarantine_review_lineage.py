@@ -32,6 +32,8 @@ from orchestrator.review_lineage import RetiredReview
 from orchestrator.review_suggestions.prior_round import load_prior_round_suggestions
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 _PARKING_NAME = f'{TASK_ID}-20261112T000000Z'
 _ADJUDICATOR = 'resettled_adjudicator'
 _SETTLED = {

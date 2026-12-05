@@ -14,6 +14,7 @@ from __future__ import annotations
 import types
 from pathlib import Path
 
+import pytest
 from _git_fixtures import seed_repo
 from _task_runtime_fixtures import make_task_artifacts
 
@@ -21,6 +22,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.task_runtime import build_task_runtime_snapshot
+
+pytestmark = pytest.mark.medium
 
 
 class TestHarnessDelegator:

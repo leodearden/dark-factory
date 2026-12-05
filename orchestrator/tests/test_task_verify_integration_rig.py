@@ -25,7 +25,7 @@ from _task_verify_integration_rig import (
 
 from orchestrator.verify_cancel import pgid_file, write_worktree_path
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 @contextlib.asynccontextmanager

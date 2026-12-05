@@ -71,6 +71,8 @@ from reconciliation._preservation_specimen_history import (
     unresolved_passes,
 )
 
+pytestmark = pytest.mark.medium
+
 # ── Live corroboration strings, copied verbatim from the base branch ─────────
 # Re-verify at any time:
 #   get_entity('Task 3105', 'dark_factory')                      -> edge a8fd36a8

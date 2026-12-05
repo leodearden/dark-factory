@@ -20,6 +20,8 @@ from orchestrator.review_suggestions.deferral import (
 )
 from orchestrator.review_suggestions.not_filed import NotFiledReason, UnfiledSuggestion
 
+pytestmark = pytest.mark.medium
+
 
 def _at(location: str, *, tag: str = 'alpha') -> dict:
     return {**review_issue(tag), 'location': location}

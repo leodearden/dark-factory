@@ -64,6 +64,8 @@ from orchestrator.workflow import (
 )
 from orchestrator.workflow_types import PublishedStewardOutcome
 
+pytestmark = pytest.mark.medium
+
 
 def _make_workflow(*, tmp_path: Path, task_id: str = '2656') -> TaskWorkflow:
     """Minimal TaskWorkflow harness — mirrors test_workflow_worktree_missing."""

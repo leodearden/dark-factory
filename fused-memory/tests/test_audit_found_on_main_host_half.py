@@ -26,7 +26,7 @@ from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.utils.target_store_preflight import TargetStoreUnpopulated
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'audit_found_on_main_host_half.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='audit_found_on_main_host_half')

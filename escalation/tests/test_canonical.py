@@ -29,6 +29,8 @@ import sys
 import pytest
 from df_pytest_child_env import workspace_child_env
 
+pytestmark = pytest.mark.medium
+
 # Real keys drawn from the live queue (data/escalations, root + archive), kept
 # verbatim so the idempotence table exercises the shapes that actually occur:
 # category-prefixed task ids, hyphenated slugs, dates, and an underscore form.

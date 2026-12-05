@@ -26,6 +26,8 @@ from orchestrator.git_ops import TrainStackResult
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixture helpers (mirrors test_workflow_train_completion._make)
 # ---------------------------------------------------------------------------

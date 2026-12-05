@@ -13,6 +13,8 @@ import pytest
 from _fm_helpers import load_script_module
 from shared.testing_fake_claude import install_fake_claude_cli
 
+pytestmark = pytest.mark.medium
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'probe_schema_max_turns.py'
 
 FAKE_VERSION = '9.9.9 (Claude Code)'

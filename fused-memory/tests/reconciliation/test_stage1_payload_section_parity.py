@@ -97,6 +97,8 @@ from reconciliation.payload_section_parity import (
     registry_shape_violations,
 )
 
+pytestmark = pytest.mark.medium
+
 CONSOLIDATOR_SRC = pathlib.Path(consolidator_module.__file__)
 CONSOLIDATOR_CLASS = 'MemoryConsolidator'
 

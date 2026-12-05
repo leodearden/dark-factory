@@ -18,6 +18,8 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
 from orchestrator.overrides import OverrideStore
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def config(tmp_path: Path) -> OrchestratorConfig:

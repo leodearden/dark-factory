@@ -56,6 +56,8 @@ from orchestrator.harness import Harness
 # a direct import to document the guard under test.
 from orchestrator.task_status import is_infra_held  # noqa: F401
 
+pytestmark = pytest.mark.medium
+
 _BASE_SHA = 'a' * 40  # branch_base_sha in metadata — non-degenerate-branch fixtures
 _TIP_SHA = 'b' * 40   # tip SHA different from base -> non-degenerate
 

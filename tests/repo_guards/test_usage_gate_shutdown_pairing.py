@@ -43,6 +43,8 @@ from typing import NamedTuple
 import pytest
 from silent_fallthrough_scan import ParsedFile
 
+pytestmark = pytest.mark.medium
+
 _GATE_CLASS = 'UsageGate'
 _RECEIVER_WORD_SEPARATOR = re.compile(r'[^a-z0-9]+')
 

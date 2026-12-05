@@ -105,6 +105,8 @@ from orchestrator.offline_lane_escalations import UNLANDED_RED_CATEGORY, sentine
 from orchestrator.offline_lane_records import LEGACY_INFRA_COMMAND
 from orchestrator.offline_lane_runs import INFRA_SCOPE, RUN_ALL_INFRA_SCRIPT
 
+pytestmark = pytest.mark.medium
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------

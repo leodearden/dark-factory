@@ -20,6 +20,8 @@ from orchestrator import verify
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 A, B = PROBE_MODULES['A'], PROBE_MODULES['B']
 BOTH_TEST_FILES = ['A/tests/test_a.py', 'B/tests/test_b.py']
 

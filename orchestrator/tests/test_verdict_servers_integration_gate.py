@@ -88,6 +88,8 @@ from orchestrator.scheduler import TaskAssignment
 from orchestrator.steward import TaskSteward
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures — file-local, mirroring test_workflow_e2e.py::git_repo, ::config,
 # ::git_ops and ::task_assignment. The WORKFLOW half needs a REAL

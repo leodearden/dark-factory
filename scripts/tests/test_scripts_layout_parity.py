@@ -26,7 +26,7 @@ from suite_census_fixtures import flake_db, git_tree
 
 from shared import project_layout
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 

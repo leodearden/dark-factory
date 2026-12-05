@@ -22,6 +22,8 @@ from orchestrator.slot_lease import SlotLease
 from orchestrator.workflow import WorkflowOutcome
 from orchestrator.workflow_types import WorkflowState
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def harness() -> Harness:

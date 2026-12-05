@@ -52,6 +52,8 @@ from orchestrator.verify import VerifyResult
 from orchestrator.workflow import _is_gating_escalation
 from orchestrator.workflow_types import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 
 def _escalation(severity: str, level: int) -> Escalation:
     return Escalation(

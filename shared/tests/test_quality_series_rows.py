@@ -30,6 +30,8 @@ from shared.quality_series.rows import (
     module_allocation,
 )
 
+pytestmark = pytest.mark.medium
+
 POST_MERGE = 'post_merge_verify'
 
 

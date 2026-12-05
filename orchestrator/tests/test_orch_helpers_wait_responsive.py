@@ -47,6 +47,8 @@ from _orch_helpers import (
     wait_responsive,
 )
 
+pytestmark = pytest.mark.medium
+
 # Tiny injected bounds: this whole module must run in ~a second.
 SLICE = 0.02
 BUDGET = 0.5

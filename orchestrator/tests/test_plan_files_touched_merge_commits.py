@@ -24,7 +24,7 @@ from orchestrator.branch_base import own_work_base
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.gates import _check_plan_files_touched_in_branch
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _UNRESOLVABLE = 'deadbeef' * 5
 

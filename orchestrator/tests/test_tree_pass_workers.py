@@ -23,6 +23,8 @@ from _tree_scan import TreeAnalysis, TreePass, python_files
 
 import orchestrator
 
+pytestmark = pytest.mark.medium
+
 GuardFactory = Callable[[str], ModuleType]
 
 

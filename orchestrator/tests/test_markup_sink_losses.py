@@ -50,6 +50,8 @@ from orchestrator.mcp import (
 )
 from orchestrator.review_issue_contract import REVIEW_ISSUE_OFF_CONTRACT_FACT
 
+pytestmark = pytest.mark.medium
+
 #: pytest finds a fixture by its name in the requesting module's namespace.
 isolate_the_refusal_memo = _plan_markup_fixtures.isolate_the_refusal_memo
 

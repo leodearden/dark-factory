@@ -53,6 +53,8 @@ from orchestrator.merge_lane.typecheck_coverage import (
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.verify_cache import tree_objects
 
+pytestmark = pytest.mark.medium
+
 _GATE = TypecheckCoverage(gate_commit='c-gate', gate_tree='t1')
 
 

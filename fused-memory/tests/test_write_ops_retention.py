@@ -18,6 +18,8 @@ from fused_memory.services.write_ops_retention import (
     run_periodic_write_ops_prune,
 )
 
+pytestmark = pytest.mark.medium
+
 _KIND_TIME_SEEK_AND_WHY = (
     'SEARCH write_ops USING INDEX idx_wo_kind_time (kind=? AND created_at>? AND created_at<?)',
     'unless the (kind, created_at) seek is bounded on both sides, a batch re-walks every '

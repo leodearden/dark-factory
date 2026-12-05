@@ -65,6 +65,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify_runner import HostAllocator, HostLease, RunnerUnavailable
 
+pytestmark = pytest.mark.medium
+
 # ── fixtures (ported from test_merge_queue_finalize_head_visibility) ──────────
 
 

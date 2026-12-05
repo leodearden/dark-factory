@@ -31,6 +31,8 @@ from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.results import EvalResult, ResultStore
 from orchestrator.evals.runner import run_eval_matrix
 
+pytestmark = pytest.mark.medium
+
 _CFG = EvalConfig(name='test-cfg', backend='claude', model='sonnet', effort='high')
 
 

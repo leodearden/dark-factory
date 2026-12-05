@@ -46,7 +46,7 @@ from reconciliation.stage_fixtures import (
     mock_stage_deps,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 NOW = datetime(2026, 9, 1, 12, 0, 0, tzinfo=UTC)
 #: Outside the detector's recent-commit window, so a commit here is not live.

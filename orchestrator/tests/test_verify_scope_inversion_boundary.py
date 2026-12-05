@@ -151,6 +151,8 @@ from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_cmd import render
 from orchestrator.workflow import WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Golden diff (row 1) — CONSTRUCTED. See module docstring "Golden diff
 # (row 1)" above for why this is constructed rather than mined.

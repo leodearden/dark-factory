@@ -21,7 +21,7 @@ from verify_budget_census_fixture import (
     write_worktree_record,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # "Whatever the start instant reads" — a sentinel, because `None` is itself a
 # MEANINGFUL end reading here (a degraded component) and cannot double as the

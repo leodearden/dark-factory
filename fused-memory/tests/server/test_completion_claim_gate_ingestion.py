@@ -44,7 +44,7 @@ from fused_memory.reconciliation.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from server.pre_write_reads import reads_before
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 # An applied-work completion claim naming task 5422 — the esc-5603-1 shape.
 _APPLIED_CONTENT = "task 5422's de-flake fix has been applied"

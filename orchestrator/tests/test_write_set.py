@@ -42,6 +42,8 @@ from orchestrator.agents.write_set import (
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import markup_journal, markup_sink
 
+pytestmark = pytest.mark.medium
+
 
 def _git(args: list[str], cwd: Path) -> None:
     subprocess.run(['git', *args], cwd=cwd, check=True, capture_output=True)

@@ -20,6 +20,8 @@ from orchestrator.verify_plan import (
     with_demanded_modules,
 )
 
+pytestmark = pytest.mark.medium
+
 GUARDS = (
     ('scripts', 'scripts/tests/test_inline_suppression_ratchet.py::test_the_live_tree_passes_the_gate_once_the_baseline_is_seeded'),
     ('scripts', 'scripts/tests/test_repo_wide_guard_family.py::test_every_repo_wide_test_module_is_a_guard_family_member'),

@@ -28,6 +28,8 @@ from textual.coordinate import Coordinate
 
 from cockpit.app import CockpitApp
 
+pytestmark = pytest.mark.medium
+
 if TYPE_CHECKING:
     from textual.pilot import Pilot
 

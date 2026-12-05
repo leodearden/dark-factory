@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 WRAPPER = Path(__file__).parent.parent / 'fused-memory-duplicate-audit.sh'
 REPORT_TAIL = ('fused-memory', 'scripts', 'duplicate_cluster_report.py')
 

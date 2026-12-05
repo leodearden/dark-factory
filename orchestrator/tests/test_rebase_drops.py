@@ -27,6 +27,8 @@ from orchestrator.rebase_drops import (
     run_rebase_reporting_drops,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Helpers (copied locally from test_branch_stack.py, per-file convention)
 # ---------------------------------------------------------------------------

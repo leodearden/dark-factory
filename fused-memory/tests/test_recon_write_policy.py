@@ -38,6 +38,8 @@ from fused_memory.middleware import recon_write_policy
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
+pytestmark = pytest.mark.medium
+
 # Recon-stage agent_id used by the interceptor boundary tests (P1/P2/P3) —
 # matches test_task_write_agent_id.py's AGENT_ID so the recon-stage
 # task-write setup is identical to the epsilon task's.

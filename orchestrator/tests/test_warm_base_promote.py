@@ -21,6 +21,8 @@ from orchestrator.warm_base_promote import (
     unpin_built_commit,
 )
 
+pytestmark = pytest.mark.medium
+
 _STAMP = 'a' * 40
 _CARGO_PATHS = ('Cargo.lock', 'rust-toolchain.toml')
 

@@ -41,6 +41,8 @@ from orchestrator.evals.reviewer_trial.corpus import (
 from orchestrator.evals.reviewer_trial.runner import run_trial
 from orchestrator.evals.reviewer_trial.variants import ReviewerSpec, VariantConfig
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def main_checkout_at(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

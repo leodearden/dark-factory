@@ -23,6 +23,8 @@ from fused_memory.server.background_loops import (
 from fused_memory.services.mem0_add_outcome import Mem0AddOutcome
 from fused_memory.services.mem0_write_retry import DEFAULT_MEM0_RETRY_POLICY, Mem0RetryPolicy
 
+pytestmark = pytest.mark.medium
+
 _OLD = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
 
 

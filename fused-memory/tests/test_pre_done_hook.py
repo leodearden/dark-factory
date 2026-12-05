@@ -4,6 +4,8 @@ import pytest
 
 from fused_memory.middleware.pre_done_hook import resolve_hook_command, run_hook
 
+pytestmark = pytest.mark.medium
+
 # ── resolve_hook_command ───────────────────────────────────────────────────────
 
 

@@ -185,6 +185,7 @@ def _pytest_env() -> dict[str, str]:
     return env
 
 
+@pytest.mark.large
 def test_end_to_end_the_suites_own_marked_test_reaches_the_feed(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

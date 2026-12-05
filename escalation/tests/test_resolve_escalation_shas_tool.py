@@ -22,6 +22,8 @@ from escalation.queue import EscalationQueue, iter_all_escalation_paths
 from escalation.server import create_server
 from escalation.sha_citations import MAX_CITED_SHAS_RESOLVED
 
+pytestmark = pytest.mark.medium
+
 try:
     from orchestrator.config import GitConfig
     from orchestrator.git_ops import GitOps

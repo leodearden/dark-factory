@@ -29,6 +29,8 @@ from fused_memory.backends.falkor_indices import (
     plan_index_statements,
 )
 
+pytestmark = pytest.mark.medium
+
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'falkordb_soak_shapes.py'
 _mod = load_script_module(SCRIPT_PATH, mod_name='falkordb_soak_shapes')
 

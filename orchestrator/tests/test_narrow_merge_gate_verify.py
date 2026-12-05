@@ -26,6 +26,8 @@ from orchestrator.verify import (
 from orchestrator.verify_cmd import VerifyCmd, parse_config_command
 from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 
+pytestmark = pytest.mark.medium
+
 _GUARD_SCRIPT = '#!/bin/sh\nexit 0\n'
 
 

@@ -28,7 +28,7 @@ from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.reconciliation.event_buffer import EventBuffer
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SUCCESSOR_SOURCE = 'host-half-successor'
 SUCCESSOR_LOGGER = 'fused_memory.middleware.host_half_successor'

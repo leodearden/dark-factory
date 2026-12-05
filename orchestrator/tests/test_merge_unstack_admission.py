@@ -49,6 +49,8 @@ from orchestrator.merge_lane.worker import (
     classify_and_merge,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures (copied from test_merge_guard_pipeline.py, per-file convention)
 # ---------------------------------------------------------------------------

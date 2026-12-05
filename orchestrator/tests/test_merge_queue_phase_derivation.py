@@ -41,6 +41,8 @@ from _merge_lane_fakes import FakeClock, FakeVerifier, lane_scene_config
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 
+pytestmark = pytest.mark.medium
+
 # The worker reports every age against its own clock, so pinning that clock is
 # what makes ``snapshot()``'s ages assertable: a request enqueued ENTRY_AGE_SECS
 # before NOW reports exactly that age.

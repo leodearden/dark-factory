@@ -14,6 +14,8 @@ from pathlib import Path
 import pytest
 from _orch_helpers import sanitized_probe_env
 
+pytestmark = pytest.mark.medium
+
 PROBE = 'DF_CLI_DOTENV_PROBE'
 
 _PRELUDE = 'import json, os, sys\nbefore = set(os.environ)\n'

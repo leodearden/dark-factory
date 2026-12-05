@@ -50,7 +50,7 @@ from reconciliation.plural_enum_shapes import (
     SUBJECT_POSITIVE_SHAPES,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 
 def test_extraction_module_imports_nothing_from_the_sweep():

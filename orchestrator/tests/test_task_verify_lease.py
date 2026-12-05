@@ -56,6 +56,8 @@ from orchestrator.verify_cancel import (
     release_merge_verify_flock,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _git_config(**overrides) -> GitConfig:
     return GitConfig(

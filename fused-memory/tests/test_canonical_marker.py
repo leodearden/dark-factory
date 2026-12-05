@@ -16,6 +16,8 @@ from df_pytest_child_env import workspace_child_env
 
 from fused_memory.canonical_marker import is_canonical
 
+pytestmark = pytest.mark.medium
+
 _CANONICAL_CASES: list[tuple[object, bool, str]] = [
     ({'canonical': True}, True, 'the one canonical shape'),
     ({'canonical': True, 'topic': 'a-topic'}, True, 'other keys do not matter'),

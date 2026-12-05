@@ -41,6 +41,8 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     TaskKnowledgeSync,
 )
 
+pytestmark = pytest.mark.medium
+
 # The Stage-2 module-level post-run helpers. run()'s tail calls each of these
 # after super().run(); they are irrelevant to citation verification and would
 # otherwise drag real Mem0/ledger sweeps into the test. Patched to inert

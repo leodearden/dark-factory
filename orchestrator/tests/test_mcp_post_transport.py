@@ -28,6 +28,8 @@ from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def server():

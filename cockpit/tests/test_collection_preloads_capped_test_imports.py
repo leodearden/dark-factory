@@ -31,6 +31,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.medium
+
 TESTS_DIR = Path(__file__).resolve().parent
 
 _SITE_PACKAGES = frozenset(Path(sysconfig.get_paths()[key]).resolve() for key in ('purelib', 'platlib'))

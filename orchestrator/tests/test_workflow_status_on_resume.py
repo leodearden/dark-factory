@@ -52,6 +52,8 @@ from orchestrator.workflow import (
 )
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures (kept local — these tests don't share runtime with test_workflow_e2e)
 # ---------------------------------------------------------------------------

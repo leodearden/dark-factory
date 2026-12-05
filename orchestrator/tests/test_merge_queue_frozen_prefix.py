@@ -87,6 +87,8 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
 )
 
+pytestmark = pytest.mark.medium
+
 # ── Fixtures (mirrored from test_merge_queue_conflict_graph.py) ───────────────
 
 

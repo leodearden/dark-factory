@@ -11,6 +11,8 @@ from git_move_fixture import GitMoveRepo
 from git_move_fixture import function_defs as _defs
 from moved_symbols import MovedSymbol, landing_moves, symbols_at, top_level_symbols
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def repo(tmp_path: Path) -> GitMoveRepo:

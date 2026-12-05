@@ -28,7 +28,7 @@ from fused_memory.middleware.lock_charter_guard import (
     lock_charter_error,
 )
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _SOURCE = 'lock_charter_guard.extract_files'
 

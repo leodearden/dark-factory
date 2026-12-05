@@ -23,7 +23,7 @@ from shared.task_metadata import RetryLedger
 from orchestrator.plan_descope import DESCOPED_STEPS_KEY
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _SEED = RepoSeed(files=(('.gitignore', '.task/\n'), ('p.txt', 'p0\n')), message='base')
 

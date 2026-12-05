@@ -66,6 +66,8 @@ from orchestrator.verify_runner import (
     UNSCOPED_TYPECHECK_TIMEOUT_CATEGORY,
 )
 
+pytestmark = pytest.mark.medium
+
 PERSISTENT_ENOSPC_RESULT = VerifyResult(
     passed=False,
     test_output='',

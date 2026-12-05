@@ -47,6 +47,8 @@ from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_ST
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # step-3: config defaults
 # ---------------------------------------------------------------------------

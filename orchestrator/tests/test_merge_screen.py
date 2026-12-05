@@ -54,7 +54,7 @@ from orchestrator.merge_lane.screen import (
 from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.verify import NodeIdResult, NodeIdStatus
 
-pytestmark = pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT), pytest.mark.medium]
 
 MANIFEST = 'ci/screen.yaml'
 CLEAN_ID = 'pkg/tests/test_screen_probe.py::test_no_defect'
@@ -300,6 +300,7 @@ class _UnpreparableLane:
 # (a) (b) attribution with the real runner
 
 
+@pytest.mark.large
 @pytest.mark.asyncio
 async def test_own_defect_bounces(repo: Path, history: History, git_ops: GitOps) -> None:
     screen, events = _screen(git_ops)
@@ -325,6 +326,7 @@ async def test_own_defect_bounces(repo: Path, history: History, git_ops: GitOps)
     assert [task_id for _, task_id, _ in events.emitted] == ['42']
 
 
+@pytest.mark.large
 @pytest.mark.asyncio
 async def test_red_base_is_not_blamed(repo: Path, history: History, git_ops: GitOps) -> None:
     screen, events = _screen(git_ops)
@@ -733,6 +735,7 @@ def _lane_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.name == _LANE_LOGGER and r.levelno == logging.WARNING]
 
 
+@pytest.mark.large
 @pytest.mark.asyncio
 async def test_absent_collaborators_still_bounce_an_own_defect(
     repo: Path, history: History, git_ops: GitOps,

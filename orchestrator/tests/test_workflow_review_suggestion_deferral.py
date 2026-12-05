@@ -40,6 +40,8 @@ from orchestrator.review_suggestions.not_filed import (
 )
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 BRANCH = 'task/42'
 
 

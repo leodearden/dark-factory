@@ -15,7 +15,7 @@ from sitting.gates import UNKNOWN, Fact
 from sitting.inventory import decision_key, escalation_key, key_str
 from sitting.payloads import ResolveIntent
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 KEY = escalation_key('/src/dark-factory/data/escalations', 'esc-3881-3')

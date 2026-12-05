@@ -29,7 +29,7 @@ from orchestrator.merge_lane.gates import (
 from orchestrator.merge_lane.git_read import GitReadFailed
 from orchestrator.plan_descope import DESCOPED_STEPS_KEY, DescopeDisposition
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _SEED = RepoSeed(
     files=(('p.txt', 'p0\n'), ('q.txt', 'q0\n'), ('r.json', '{}\n')),

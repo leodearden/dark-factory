@@ -10,6 +10,8 @@ import dump_scheduler_candidate_fixture as dump
 import pytest
 from orchestrator.scheduler import Scheduler
 
+pytestmark = pytest.mark.medium
+
 ANCHOR = '2026-10-01T12:00:00.000Z'
 
 # A(1) <- B(2, done) <- C(3): A unlocks C through the done B.

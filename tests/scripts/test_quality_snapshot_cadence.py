@@ -26,7 +26,7 @@ from quality_snapshot_identity import below_run_id_and_cost
 from rust_snapshot_fixtures import rust_workspace_repo, tool_shims, write_fixture_rules
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 REPO_ROOT = Path(__file__).parents[2]
 

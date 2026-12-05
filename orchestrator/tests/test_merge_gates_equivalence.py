@@ -37,6 +37,8 @@ from orchestrator.merge_lane.gates import (
 )
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind, QueuedBranch
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = '6413'
 TASK_BRANCH = f'task/{TASK_ID}'
 GATES_LOGGER = 'orchestrator.merge_lane'

@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 from socket_activation import socket_activated
 
+pytestmark = pytest.mark.medium
+
 _PAUSE_FOREVER = ["-c", "import signal; signal.pause()"]
 
 _SERVE_ONE_GREETING_ON_FD_3 = """\

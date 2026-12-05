@@ -15,7 +15,7 @@ from _delivered_check_fixtures import install_delivered_check_script, script_che
 
 from orchestrator.delivered_checks import ChecksAtCommit, evaluate_delivered_checks_at
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _TOKEN = 'EARLY_START_MARKER_TOKEN_V1'
 _MARKER = 'src/marker.py'

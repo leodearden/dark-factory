@@ -34,6 +34,8 @@ from shared.task_deferral import (
 )
 from shared.task_statuses import TaskStatus
 
+pytestmark = pytest.mark.medium
+
 URL = 'http://fake'
 
 

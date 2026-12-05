@@ -23,7 +23,7 @@ from orchestrator.config import OrchestratorConfig, ReviewConfig
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome
 from orchestrator.verify import VerifyResult
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config')]
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
 
 
 class _Reviewer:

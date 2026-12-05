@@ -37,6 +37,8 @@ from fused_memory.reconciliation.stages.task_knowledge_sync import (
     TaskKnowledgeSync,
 )
 
+pytestmark = pytest.mark.medium
+
 ESCALATION_URL = 'http://127.0.0.1:8103/mcp'
 PROJECT_ID = 'dark_factory'
 PER_TASK_ESCALATION_READS = (

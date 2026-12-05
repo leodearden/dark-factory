@@ -54,6 +54,8 @@ from orchestrator.merge_lane.worker import (
 )
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 
 def _sentinel_entry() -> InflightEntry:
     """Stand-in for a frozen ``InflightEntry`` that is built on nothing.

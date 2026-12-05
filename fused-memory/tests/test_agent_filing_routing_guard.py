@@ -22,7 +22,7 @@ from fused_memory.middleware.agent_filing_routing_guard import route_agent_filin
 from fused_memory.middleware.curator_types import PreparedCandidate
 from fused_memory.middleware.gitignored_deliverable_guard import GitignoredDeliverableFinding
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 _IGNORED = '.taskmaster/tasks/tasks.json'
 _FINDING = GitignoredDeliverableFinding(ignored_paths=(_IGNORED,))

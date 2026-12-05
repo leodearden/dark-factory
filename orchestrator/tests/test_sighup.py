@@ -35,7 +35,7 @@ from df_pytest_child_env import workspace_child_env
 from shared.config_dir import CONFIG_DIR_PREFIX
 
 # Every test in this module spawns a python child.
-pytestmark = pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT), pytest.mark.medium]
 
 SIGHUP_SCRIPT = textwrap.dedent('''
     """Minimal shape: build UsageGate outside loop, register inside loop."""

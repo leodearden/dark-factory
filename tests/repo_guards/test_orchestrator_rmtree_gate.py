@@ -22,6 +22,8 @@ from loop_blocking_scan import (
 )
 from silent_fallthrough_scan import ParsedFile
 
+pytestmark = pytest.mark.medium
+
 _SCOPE_PREFIX = 'orchestrator/src/'
 _PRIMITIVE = 'shutil.rmtree'
 

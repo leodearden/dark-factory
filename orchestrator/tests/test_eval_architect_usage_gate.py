@@ -24,6 +24,8 @@ from _eval_refusal import REFUSAL_TEXT, refused_agent_result
 
 from orchestrator.evals.metrics import RoleUnderTest
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # UsageGate construction in run_architect_eval (eval-revival φ, task 3630)
 #

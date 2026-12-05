@@ -23,6 +23,8 @@ from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 _LANE_KEYED = frozenset(name for name, root in ARTIFACT_ROOTS.items() if root is ArtifactRoot.LANE)
 
 
@@ -159,6 +161,7 @@ async def test_external_worktree_sandbox_grants_no_task_root(
     assert str(TaskArtifacts.task_root_for(worktree.parent, '42').resolve()) not in extras
 
 
+@pytest.mark.large
 @pytest.mark.asyncio
 async def test_external_worktree_investigation_reads_reviews_from_its_lane_root(
     config, git_ops, task_assignment, stub, tmp_path, monkeypatch,

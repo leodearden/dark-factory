@@ -31,11 +31,11 @@ from fused_memory.middleware import dead_letter_escalator as dle_mod
 from fused_memory.middleware.dead_letter_escalator import emit_dead_letter_escalation
 from fused_memory.services.queued_writes import QueueOperation
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [pytest.mark.skipif(
     not dle_mod.HAS_ESCALATION,
     reason='escalation package unavailable (minimal env); the HAS_ESCALATION '
            'no-op arm is covered separately below',
-)
+), pytest.mark.medium]
 
 _PROJECT = 'proj1'
 

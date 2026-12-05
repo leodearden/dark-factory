@@ -16,6 +16,8 @@ from shared.testing_own_time import run_on_own_time
 
 from fused_memory.topic_marker import is_stamped_with_other_topic
 
+pytestmark = pytest.mark.medium
+
 TOPIC = 'topic-a'
 
 _IMPORT_PROBE_BUDGET_S = 120.0

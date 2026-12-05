@@ -27,6 +27,8 @@ from shared.testing_virtual_clock import virtual_clock_test
 if TYPE_CHECKING:
     from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 _TEST_CMD = 'uv run pytest tests/ -q'
 _LINT_CMD = 'uv run ruff check src/'
 

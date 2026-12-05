@@ -50,6 +50,8 @@ from escalation.git_authority import (
     task_metadata,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class TestFoundOnMainResponse:
     """The Tier-3.5 done/found_on_main renderer, called with no server."""

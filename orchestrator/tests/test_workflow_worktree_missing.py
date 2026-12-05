@@ -33,6 +33,8 @@ from orchestrator.workflow import (
     WorkflowState,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _make_workflow(
     *,

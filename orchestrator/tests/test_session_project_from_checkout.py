@@ -12,6 +12,8 @@ from orchestrator import session_hooks as sh
 from orchestrator import session_records
 from orchestrator import session_registry as sr
 
+pytestmark = pytest.mark.medium
+
 _SPAWN_ENV_VARS = (
     'CLAUDE_SPAWN_ROLE',
     'CLAUDE_SPAWN_PROJECT',

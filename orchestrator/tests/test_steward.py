@@ -37,6 +37,8 @@ from orchestrator.workflow_types import (
     StewardResolved,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _attach_invoke_slot(gate: MagicMock) -> MagicMock:
     """Install a real async-CM on gate.invoke_slot() that wires a real InvokeSlot.

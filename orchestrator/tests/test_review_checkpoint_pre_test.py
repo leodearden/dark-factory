@@ -17,6 +17,8 @@ from orchestrator.config import OrchestratorConfig, ReviewConfig, apply_reload
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewReport
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 
 class TestReviewPreTestConfig:
     def test_defaults(self):

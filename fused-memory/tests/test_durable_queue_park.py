@@ -24,6 +24,8 @@ from shared.write_queue_statuses import CLAIMABLE, WriteQueueStatus
 from fused_memory.services.durable_queue import DurableWriteQueue
 from fused_memory.services.queued_writes import QueueCallback, QueuedWrite
 
+pytestmark = pytest.mark.medium
+
 _MAX_ATTEMPTS = 3
 _PROBE_AHEAD_SECONDS = 600.0
 _PROBE_BEHIND_SECONDS = 3600.0

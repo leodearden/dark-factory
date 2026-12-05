@@ -124,6 +124,8 @@ from orchestrator.verify_runner import (
     result_from_json,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Task 4014 (review fix) -- widen the coupling guard from "the derived
 # constant is big enough" to "every CALL SITE performing a scaled discovery

@@ -30,6 +30,8 @@ from orchestrator.merge_lane.worker import MergeOutcome
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # halt-owner worker -- the REAL lane, not a stub
 # ---------------------------------------------------------------------------

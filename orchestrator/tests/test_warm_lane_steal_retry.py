@@ -39,6 +39,8 @@ from _seed_script_stubs import seed_default_warm_base
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, SeedLaneLock, WorktreeInfo, _run
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Local fixtures / helpers (see module docstring for the local-copy convention)
 # ---------------------------------------------------------------------------

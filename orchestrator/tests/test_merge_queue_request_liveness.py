@@ -69,6 +69,8 @@ from orchestrator.merge_lane.intake import MERGE_LANES
 from orchestrator.merge_lane.types import InflightEntry, MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Fixtures + helpers (per-file duplication convention — see
 # test_merge_queue_resolve_release.py / test_merge_queue_concurrent_verify.py)

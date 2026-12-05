@@ -24,6 +24,8 @@ from orchestrator.evals.configs import EvalConfig
 from orchestrator.evals.results import ResultStore
 from orchestrator.evals.runner import run_eval
 
+pytestmark = pytest.mark.medium
+
 
 def _git(args: list[str], cwd: Path) -> str:
     return subprocess.run(

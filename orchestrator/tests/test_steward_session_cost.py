@@ -27,6 +27,8 @@ from shared.testing_fake_claude import FakeClaudeCli, install_fake_claude_cli
 
 from orchestrator.event_store import EventType
 
+pytestmark = pytest.mark.medium
+
 _SESSIONS = json.loads(
     (
         Path(__file__).resolve().parents[2]

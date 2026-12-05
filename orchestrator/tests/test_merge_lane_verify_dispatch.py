@@ -92,6 +92,8 @@ from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts
 from orchestrator.verify_cache import tree_objects
 from orchestrator.verify_runner import HostLease, RunnerUnavailable
 
+pytestmark = pytest.mark.medium
+
 _LANE_SECS_PER_READING = 3600.0
 
 

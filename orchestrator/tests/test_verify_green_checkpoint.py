@@ -40,6 +40,8 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = '42'
 GREEN_TIP = 'tip-xyz'
 

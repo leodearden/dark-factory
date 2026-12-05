@@ -43,6 +43,8 @@ from orchestrator.workflow_types import (
     TerminalReport,
 )
 
+pytestmark = pytest.mark.medium
+
 TASK_ID = '42'
 
 

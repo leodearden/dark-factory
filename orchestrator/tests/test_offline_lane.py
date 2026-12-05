@@ -72,6 +72,8 @@ from orchestrator.pytest_temp_root import (
     private_roots_dir,
 )
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared test helpers
 # ---------------------------------------------------------------------------

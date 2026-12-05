@@ -15,6 +15,8 @@ from shared.mcp_envelope import EnvelopeShape, parse_tool_result, write_failure_
 from shared.mcp_session import McpCallError, McpFailureKind, McpSession, SyncMcpSession
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer
 
+pytestmark = pytest.mark.medium
+
 UPDATE = ('update_task', {'id': '7', 'status': 'done'})
 
 ASYNC_EXPECTED: dict[StubAnswer, McpFailureKind | EnvelopeShape] = {

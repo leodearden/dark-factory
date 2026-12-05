@@ -31,6 +31,8 @@ from _delivered_check_fixtures import install_delivered_check_script, script_che
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow
 from orchestrator.merge_lane.worker import reconcile_landed_task
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared helpers (mirrors test_merge_queue_landed_reconciler.py)
 # ---------------------------------------------------------------------------

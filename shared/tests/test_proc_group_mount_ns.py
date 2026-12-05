@@ -129,6 +129,7 @@ def namespaces(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _FabricatedNa
 class TestScanThroughARealMountNamespace:
     """Boundary row 19 against the real /proc: one test, because each real walk costs seconds."""
 
+    @pytest.mark.large
     def test_holders_through_a_bind_are_found_and_the_unreadable_namespace_is_spared(
         self, tmp_path: Path
     ) -> None:
@@ -329,6 +330,7 @@ class TestNamespaceTranslationAgainstASyntheticProc:
 class TestCpuTicksThroughARealMountNamespace:
     """PRD row 19's CPU signal: a namespaced process with no visible parent counts, by cwd only."""
 
+    @pytest.mark.large
     def test_a_busy_cwd_through_a_bind_counts_and_an_open_file_does_not(
         self, tmp_path: Path
     ) -> None:

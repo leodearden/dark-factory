@@ -34,6 +34,8 @@ from fused_memory.config.schema import (
     QueueConfig,
 )
 
+pytestmark = pytest.mark.medium
+
 _T = TypeVar('_T')
 
 _OUTER_GUARD_S = 5.0

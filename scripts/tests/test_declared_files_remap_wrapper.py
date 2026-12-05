@@ -7,7 +7,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from shared.testing_own_time import run_on_own_time
+
+pytestmark = pytest.mark.medium
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
 WRAPPER = SCRIPTS_DIR / 'declared-files-remap.sh'

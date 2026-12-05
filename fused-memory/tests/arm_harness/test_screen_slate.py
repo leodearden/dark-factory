@@ -30,7 +30,7 @@ from fused_memory.arm_harness.screening_evidence import (
 from fused_memory.arm_harness.slate import SlateArm, arm_endpoint, candidate_spec
 from fused_memory.arm_harness.usage_tap import CallRecord, load_call_records
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 LME_DIR = Path(__file__).parents[2] / 'scripts' / 'local_memory_models_eval'
 QWEN = slate_arm()

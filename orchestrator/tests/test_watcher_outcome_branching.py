@@ -36,7 +36,7 @@ _PROBE_RCS = range(256)
 _PROBE_WORKERS = 8
 _EXIT_COLUMN = 'Exit'
 
-pytestmark = pytest.mark.xdist_group('watcher-rearm-producer')
+pytestmark = [pytest.mark.xdist_group('watcher-rearm-producer'), pytest.mark.medium]
 
 _ARTIFACTS: dict[str, Callable[[], str]] = {
     'auto-skill': lambda: load_skill_system_prompt('escalation-watcher-auto'),

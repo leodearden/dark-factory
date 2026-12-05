@@ -19,6 +19,8 @@ from _ladder_git import commit, git, git_rc, new_repo
 
 from orchestrator.agents.roles import ALREADY_DONE_COMMIT_SEARCH, ARCHITECT
 
+pytestmark = pytest.mark.medium
+
 SYMBOL = 'def wanted'
 PATH = 'mod.py'
 

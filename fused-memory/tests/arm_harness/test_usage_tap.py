@@ -32,6 +32,8 @@ from fused_memory.arm_harness.usage_tap import (
     usage_tap,
 )
 
+pytestmark = pytest.mark.medium
+
 CHAT_PATH = '/v1/chat/completions'
 REQUEST = {
     'model': 'qwen3.5-9b',

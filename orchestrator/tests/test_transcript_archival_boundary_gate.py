@@ -71,6 +71,8 @@ from orchestrator.config import TranscriptArchiveConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.scheduler import TaskAssignment
 
+pytestmark = pytest.mark.medium
+
 # The task id every row runs under (matches the branch name `git_ops`
 # creates, which is what cleanup_worktree's backstop keys the config-dir path
 # and the archive layout on).

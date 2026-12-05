@@ -34,6 +34,8 @@ from orchestrator.stack_base_builder import (
     build_base,
 )
 
+pytestmark = pytest.mark.medium
+
 EDGES_NAMESPACE = 'refs/dark-factory/stack-base-edges/'
 
 

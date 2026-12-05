@@ -28,6 +28,8 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, ReapedInteractiveWorktree, _run
 
+pytestmark = pytest.mark.medium
+
 
 def _stamp_path(worktree: Path) -> Path:
     """Resolve the interactive.json stamp at its new .task-meta location

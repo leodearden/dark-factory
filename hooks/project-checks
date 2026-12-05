@@ -147,7 +147,7 @@ echo "pre-commit: linting (main branch)..."
 # dark-factory-orchestrator.yaml::lint_command, non-member paths included.
 # That leg is the source of truth: tests/scripts/test_hook_ruff_targets_drift.py
 # fails when this list and the leg disagree, so widen both together.
-RUFF_TARGETS=(shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_verify_cache_plugin.py skills)
+RUFF_TARGETS=(shared escalation fused-memory orchestrator dashboard sampler cockpit client-feed conftest.py df_pytest_isolation.py df_pytest_child_env.py df_pytest_cost_class.py df_verify_cache_plugin.py skills)
 # Every tests/ directory the merge gate's check_bare_magicmock_config.py tail leg
 # scans, in the order of dark-factory-orchestrator.yaml::lint_command. That leg is
 # the source of truth: tests/scripts/test_hook_magicmock_test_dirs_drift.py fails

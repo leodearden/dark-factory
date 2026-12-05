@@ -9,6 +9,8 @@ from orchestrator import decision_registry as dr
 
 from cockpit.app import CockpitApp
 
+pytestmark = pytest.mark.medium
+
 
 class TestWeightEditorReordersAndPersists:
     @pytest.mark.timeout(10)

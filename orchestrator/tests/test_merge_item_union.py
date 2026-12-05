@@ -44,7 +44,7 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
 )
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 # ── Fixtures + helpers (per-file duplication convention — see
 # test_merge_queue_resolve_release.py / test_merge_queue_concurrent_verify.py) ──

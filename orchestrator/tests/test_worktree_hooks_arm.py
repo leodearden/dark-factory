@@ -17,6 +17,8 @@ from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.worktree_hooks_arm import HooksArmOutcome, arm_worktree_hooks
 
+pytestmark = pytest.mark.medium
+
 _ARM_LOGGER = 'orchestrator.worktree_hooks_arm'
 _GUARD_STDERR = 'hooks-armed-guard: stub stderr marker'
 

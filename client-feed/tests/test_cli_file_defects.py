@@ -30,6 +30,8 @@ from client_feed.filer_state import (
 from client_feed.filer_tools import CLOSED_TOOLS, READ_TOOLS, WRITE_TOOLS
 from client_feed.policy import PolicyProblem, load_filer_policy
 
+pytestmark = pytest.mark.medium
+
 PROJECT = 'acme-widgets'
 REF = portal_ref(PROJECT, 2, 3)
 AT = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)

@@ -23,6 +23,8 @@ from _fake_systemd_run import recorded_scope_spawns
 
 from orchestrator.verify import _run_cmd
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def no_op_systemctl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

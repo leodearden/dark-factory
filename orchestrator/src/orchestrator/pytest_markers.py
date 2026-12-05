@@ -41,9 +41,10 @@ import posixpath
 import re
 import shlex
 import tomllib
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 
-from shared.pytest_mark_grammar import marker_name, pytestmark_elements
+from shared.pytest_mark_grammar import mark_elements, marker_name, pytestmark_elements
 
 
 class _Unsupported(Exception):
@@ -824,16 +825,92 @@ def expression_definitely_deselects(expr: str, marker_names: frozenset[str]) -> 
     False.  A ``SyntaxError``, a ``ValueError`` and an empty *expr* likewise
     yield False.  Never raises.
     """
+    return _kleene_verdict(expr, marker_names) is False
+
+
+def expression_definitely_selects(expr: str, marker_names: frozenset[str]) -> bool:
+    """True iff *expr* provably selects an item carrying *marker_names*: Kleene TRUE.
+
+    The sibling of :func:`expression_definitely_deselects`, with the same grammar,
+    the same reading of a name outside *marker_names* as UNKNOWN, and the same
+    polarity: anything short of a definite TRUE is False.  Never raises.
+    """
+    return _kleene_verdict(expr, marker_names) is True
+
+
+def _kleene_verdict(expr: str, marker_names: frozenset[str]) -> bool | None:
+    """:func:`_kleene` over *expr*, or None for an empty, unparseable or unsupported one."""
     if not expr or not expr.strip():
-        return False
+        return None
     try:
         tree = ast.parse(expr, mode='eval')
     except (SyntaxError, ValueError):
-        return False
+        return None
     try:
-        return _kleene(tree.body, marker_names) is False
+        return _kleene(tree.body, marker_names)
     except (_Unsupported, RecursionError):
+        return None
+
+
+# Mirrors df_pytest_cost_class.py, which this package may not import; pinned by
+# orchestrator/tests/test_pytest_marker_deselection.py::TestCostClassVocabularyMirror.
+COST_CLASS_MARKER_NAMES = frozenset({'medium', 'large', 'host'})
+OFF_GATE_COST_CLASS_MARKER_NAMES = frozenset({'large', 'host'})
+
+
+def marker_names_applied_anywhere(source: str | None) -> frozenset[str]:
+    """Every marker name *source* applies at ANY scope: the upper bound, where the other readers are lower bounds.
+
+    Module and class ``pytestmark``, class and function decorators at any depth,
+    and ``pytest.param(..., marks=...)``.  Empty for None or unparseable
+    source.  Never raises.
+    """
+    if not source:
+        return frozenset()
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return frozenset()
+    names = (marker_name(element) for element in _mark_elements_anywhere(tree))
+    return frozenset(name for name in names if name is not None)
+
+
+def applies_any_marker_anywhere(source: str | None, marker_names: frozenset[str]) -> bool:
+    """True iff :func:`marker_names_applied_anywhere` of *source* meets *marker_names*, parsing only when it might.
+
+    ``pytest.mark.NAME`` reaches NAME through an attribute dot, so a source
+    that nowhere spells a dot then NAME (across whitespace, line continuations
+    and comments, after Python's NFKC identifier normalisation) cannot apply
+    it, and skips the parse that dominates a whole-tree scan.  Never raises.
+    """
+    if not source or not _spells_an_attribute_named(source, marker_names):
         return False
+    return bool(marker_names_applied_anywhere(source) & marker_names)
+
+
+def _spells_an_attribute_named(source: str, names: frozenset[str]) -> bool:
+    text = source if source.isascii() else unicodedata.normalize('NFKC', source)
+    alternatives = '|'.join(re.escape(name) for name in sorted(names))
+    return re.search(rf'\.(?:[\s\\]|#.*)*(?:{alternatives})\b', text) is not None
+
+
+def _mark_elements_anywhere(tree: ast.Module) -> Iterator[ast.expr]:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Module | ast.ClassDef):
+            yield from pytestmark_elements(node.body)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            yield from node.decorator_list
+        if isinstance(node, ast.Call) and _is_pytest_param(node.func):
+            for keyword in node.keywords:
+                if keyword.arg == 'marks':
+                    yield from mark_elements(keyword.value)
+
+
+def _is_pytest_param(func: ast.expr) -> bool:
+    return (
+        isinstance(func, ast.Attribute) and func.attr == 'param'
+        and isinstance(func.value, ast.Name) and func.value.id == 'pytest'
+    )
 
 
 def deselecting_expression_for_targets(

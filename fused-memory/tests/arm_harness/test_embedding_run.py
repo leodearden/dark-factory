@@ -56,6 +56,8 @@ from fused_memory.arm_harness.probe_set import (
 from fused_memory.arm_harness.run import PreRunCheckError
 from fused_memory.config.schema import FusedMemoryConfig
 
+pytestmark = pytest.mark.medium
+
 SCRATCH = 'evalmem_lme_emb_granite'
 SEARCH_K = 10
 EMBED_SETTINGS = EmbedSettings(batch_size=2, concurrency=1)

@@ -25,6 +25,8 @@ from shared.testing_sqlite_spill import (
     run_unable_to_write_files,
 )
 
+pytestmark = pytest.mark.medium
+
 
 def _make_store(directory: Path, rows: list[dict]) -> Path:
     """A real task store at ``directory/tasks.db``, built from TASK_STORE_DDL."""

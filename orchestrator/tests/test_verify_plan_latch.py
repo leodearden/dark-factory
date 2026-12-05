@@ -24,6 +24,8 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.verify import admission_active, admission_policy, run_scoped_verification
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
 
+pytestmark = pytest.mark.medium
+
 
 def _config(tmp_path: Path, **overrides: Any) -> OrchestratorConfig:
     fields: dict[str, Any] = {

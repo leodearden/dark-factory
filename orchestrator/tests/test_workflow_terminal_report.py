@@ -54,6 +54,8 @@ from orchestrator.workflow_types import (
     outcome_allows_status,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class TestTerminalReportValueType:
     """Pure-unit tests for the ``TerminalReport`` dataclass — no ``TaskWorkflow``."""

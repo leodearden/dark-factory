@@ -22,6 +22,8 @@ import yaml
 from orchestrator.evals.results import CellName, ResultStore
 from orchestrator.evals.runner import WORKFLOW_CELL_TIMEOUT_MINUTES
 
+pytestmark = pytest.mark.medium
+
 # Stub out runpod_toolkit BEFORE importing the launcher. The real package has
 # a transitive paramiko dependency that's not installed in the orchestrator
 # test venv, and we never need real RunPod calls in tests anyway — pod

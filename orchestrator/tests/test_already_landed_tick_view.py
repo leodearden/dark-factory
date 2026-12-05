@@ -15,6 +15,8 @@ from orchestrator.already_landed_tick_view import (
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def git_ops(tmp_path: Path) -> GitOps:

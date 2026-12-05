@@ -42,7 +42,7 @@ from fused_memory.maintenance.link_heal_metrics import (
 )
 from fused_memory.maintenance.link_heal_sweep import SweepSettings, run_sweep
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 GATE_SCRIPT = Path(__file__).resolve().parents[2] / 'scripts' / 'check_write_triage_readiness_gate.py'
 #: Gate θ's three summary bounds, copied verbatim from task 6191's metadata.before_done.args

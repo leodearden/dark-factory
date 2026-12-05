@@ -21,6 +21,8 @@ from shared.cgroup_slice import DAEMON_SUBGROUP
 
 from orchestrator.project_slice_weight import SliceWeightOutcome, ensure_project_slice_weight
 
+pytestmark = pytest.mark.medium
+
 _USER_MANAGER = '/user.slice/user-1000.slice/user@1000.service'
 _SERVICE_IN_SLICE = f'{_USER_MANAGER}/df.slice/df-my_proj.slice/orchestrator-x.service'
 _SERVICE_IN_APP_SLICE = f'{_USER_MANAGER}/app.slice/orchestrator-x.service'

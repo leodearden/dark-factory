@@ -68,6 +68,8 @@ from orchestrator.reviewer_failure import (
 )
 from orchestrator.workflow_types import RequeueKind, classify_failure
 
+pytestmark = pytest.mark.medium
+
 
 class TestReviewerGrantSurface:
     """Structural contract for the reviewer's tool grants (fold-in κ)."""

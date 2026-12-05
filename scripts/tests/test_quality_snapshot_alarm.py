@@ -17,7 +17,7 @@ import pytest
 import quality_snapshot_alarm as alarm
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
 NOW = datetime.datetime(2026, 11, 14, 3, 47, tzinfo=datetime.UTC)
 UNIT = 'quality-snapshot@proj_a.service'

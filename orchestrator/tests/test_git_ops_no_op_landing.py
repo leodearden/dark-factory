@@ -35,6 +35,8 @@ from _orch_helpers import (
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps
 
+pytestmark = pytest.mark.medium
+
 
 def _numbered(prefix: str, count: int, *, start: int = 0) -> str:
     """Return *count* unique, non-blank lines (see test_git_ops.py's twin)."""

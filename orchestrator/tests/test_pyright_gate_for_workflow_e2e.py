@@ -28,7 +28,10 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
+
+pytestmark = pytest.mark.medium
 
 # Locate package root (orchestrator/) from the tests/ directory.
 _PACKAGE_ROOT = Path(__file__).parent.parent

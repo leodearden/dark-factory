@@ -21,6 +21,8 @@ from pathlib import Path
 import pytest
 from legibility import trickle_state
 
+pytestmark = pytest.mark.medium
+
 SCRIPT = Path(__file__).parent.parent / "legibility" / "check_census_progress.py"
 
 _FAKE_GIT_SRC = '''#!/usr/bin/env bash

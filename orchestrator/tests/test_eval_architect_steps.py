@@ -65,6 +65,8 @@ from orchestrator.evals.metrics import DECLINE_KINDS, DECLINE_READERS, EndpointK
 from orchestrator.evals.replay_frame import REPLAY_FRAME_ID
 from orchestrator.evals.results import CellName, ResultStore
 
+pytestmark = pytest.mark.medium
+
 _STEPS_LOGGER = 'orchestrator.evals.architect_eval'
 
 

@@ -31,6 +31,8 @@ from orchestrator.config import (
     OrchestratorConfig,
 )
 
+pytestmark = pytest.mark.medium
+
 
 class TestSequentialLintFirstConfig:
     """test-config-field: the new config field's schema.

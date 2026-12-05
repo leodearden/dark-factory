@@ -43,6 +43,8 @@ from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
 
+pytestmark = pytest.mark.medium
+
 _FIXTURE_ID = 'df_task_9001'
 
 
