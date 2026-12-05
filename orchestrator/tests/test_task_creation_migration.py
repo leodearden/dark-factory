@@ -271,13 +271,13 @@ _PHASE1_RESULT = VerifyResult(
 
 _AUTHORING_DOC = 'docs/task-authoring.md'
 
-# The routing rubric's tokens every submit_task filing site must render.
+# Tokens only the routing rubric renders, so each one fails at a filing site
+# that stops rendering it ('gitignored' and the authoring doc also appear
+# elsewhere in the role prompts, so they are checked on the bare helper only).
 _ROUTING_RUBRIC_TOKENS = (
     '"execution_class": "operational"',
     '"execution_class": "decision"',
     f'"{HUMAN_CURATOR_GATE_KEY}": true',
-    _AUTHORING_DOC,
-    'gitignored',
 )
 
 
@@ -291,13 +291,13 @@ def _review_checkpoint_prompt() -> str:
     )
 
 
-_FILING_SITE_PROMPTS = [
-    pytest.param(lambda: ARCHITECT.system_prompt, id='architect'),
-    pytest.param(lambda: IMPLEMENTER.system_prompt, id='implementer'),
-    pytest.param(lambda: STEWARD.system_prompt, id='steward'),
-    pytest.param(lambda: DEEP_REVIEWER.system_prompt, id='deep_reviewer'),
-    pytest.param(_review_checkpoint_prompt, id='review_checkpoint'),
-]
+_FILING_SITE_RENDERERS: dict[str, Callable[[], str]] = {
+    'architect': lambda: ARCHITECT.system_prompt,
+    'implementer': lambda: IMPLEMENTER.system_prompt,
+    'steward': lambda: STEWARD.system_prompt,
+    'deep_reviewer': lambda: DEEP_REVIEWER.system_prompt,
+    'review_checkpoint': _review_checkpoint_prompt,
+}
 
 
 class TestRoutingRubricAtEveryFilingSite:
@@ -306,35 +306,16 @@ class TestRoutingRubricAtEveryFilingSite:
     An operational ask is filed with ``metadata.execution_class='operational'``,
     human-only work with ``'decision'`` (plus ``human_curator_gate`` when a
     curation is the deliverable), and the submit boundary turns both into a
-    deterministic, born-at-L2 human gate.
+    deterministic, born-at-L2 human gate. A site that names no entry point
+    strands the ask: the old carve-out did, and esc-5984-2's post-merge check
+    was dropped.
     """
 
-    @pytest.mark.parametrize('render', _FILING_SITE_PROMPTS)
-    def test_operational_asks_are_filed_with_execution_class(self, render: Callable[[], str]):
-        assert '"execution_class": "operational"' in render(), (
-            'every filing site must show the execution_class metadata key: '
-            'the old carve-out sent operational asks away from the only '
-            'working filing path without naming an entry point, so they were '
-            "dropped — the dead end that stranded esc-5984-2's post-merge check"
-        )
-
-    @pytest.mark.parametrize('render', _FILING_SITE_PROMPTS)
-    def test_human_only_work_is_filed_as_a_decision(self, render: Callable[[], str]):
-        prompt = render()
-        assert '"execution_class": "decision"' in prompt
-        assert f'"{HUMAN_CURATOR_GATE_KEY}": true' in prompt
-
-    @pytest.mark.parametrize('render', _FILING_SITE_PROMPTS)
-    def test_uncommittable_deliverables_are_named(self, render: Callable[[], str]):
-        assert 'gitignored' in render()
-
-    @pytest.mark.parametrize('render', _FILING_SITE_PROMPTS)
-    def test_routing_points_at_the_authoring_reference(self, render: Callable[[], str]):
-        assert _AUTHORING_DOC in render(), (
-            f'the routing rubric must cite {_AUTHORING_DOC}, the home of its rationale'
-        )
-        assert (Path(__file__).resolve().parents[2] / _AUTHORING_DOC).is_file(), (
-            f'{_AUTHORING_DOC} is cited by the routing rubric but does not exist'
+    @pytest.mark.parametrize('token', _ROUTING_RUBRIC_TOKENS)
+    @pytest.mark.parametrize('site', _FILING_SITE_RENDERERS)
+    def test_site_renders_the_routing_rubric(self, site: str, token: str):
+        assert token in _FILING_SITE_RENDERERS[site](), (
+            f'{site} does not render the routing rubric token {token!r}'
         )
 
 
@@ -342,14 +323,10 @@ def test_every_filing_site_stamps_an_agent_filing_source():
     """The prompt templates' metadata.source values are exactly the set the submit boundary routes on."""
     agent_sources = {source.value for source in AgentFilingSource}
     stamped: set[str] = set()
-    for param in _FILING_SITE_PROMPTS:
-        [render] = param.values
-        assert callable(render)
-        prompt = render()
-        assert isinstance(prompt, str)
-        found = set(re.findall(r'"source": "([^"]+)"', prompt))
-        assert found, f'{param.id}: renders no metadata.source'
-        assert found <= agent_sources, f'{param.id}: {found - agent_sources} is not an AgentFilingSource'
+    for site, render in _FILING_SITE_RENDERERS.items():
+        found = set(re.findall(r'"source": "([^"]+)"', render()))
+        assert found, f'{site}: renders no metadata.source'
+        assert found <= agent_sources, f'{site}: {found - agent_sources} is not an AgentFilingSource'
         stamped |= found
     assert stamped == agent_sources
 
@@ -430,8 +407,11 @@ class TestSubmitOnlyHelper:
             outcome_target='t',
             defects=None,
         )
-        for token in _ROUTING_RUBRIC_TOKENS:
+        for token in (*_ROUTING_RUBRIC_TOKENS, 'gitignored', _AUTHORING_DOC):
             assert token in result, f'the routing rubric token {token!r} is not rendered by the helper'
+        assert (Path(__file__).resolve().parents[2] / _AUTHORING_DOC).is_file(), (
+            f'{_AUTHORING_DOC} is cited by the routing rubric but does not exist'
+        )
 
     def test_helper_applies_caller_indent(self):
         result = submit_only_instructions(
