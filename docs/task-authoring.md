@@ -90,6 +90,12 @@ project whose root is `project_root`, else the basename id of `project_root`
 are normalised. Nothing is stamped unless the origin is known and differs
 from the target.
 
+The §3.5 parent-edge rule reads the project a filing goes into differently:
+it takes the basename id alone, never the known project's id. Today every
+known project's declared id equals its basename id, so the two readings
+agree. For a project whose declared id differs, they can disagree about
+whether one filing is cross-project.
+
 A filing with no description text gets the metadata stamp only. A
 description that already opens with the sentence is not prefixed again.
 
