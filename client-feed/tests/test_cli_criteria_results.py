@@ -1,5 +1,6 @@
 """`client-feed criteria-results`: a staging run's junit and collection map joined with the criteria file into out/criteria-staging.json."""
 
+import getpass
 import gzip
 import json
 import os
@@ -184,9 +185,26 @@ def _pytest_env() -> dict[str, str]:
     return env
 
 
+def _seed_dead_session_dirs(root: Path) -> None:
+    """A finished session's ``pytest-0..3`` under *root*: a child that adds
+    ``pytest-4`` and sweeps at exit deletes ``pytest-0`` and ``pytest-1``."""
+    user_root = root / f'pytest-of-{getpass.getuser()}'
+    for n in range(4):
+        (user_root / f'pytest-{n}').mkdir(parents=True)
+    (user_root / 'pytest-0' / 'leftover').write_text('x')
+
+
+def _listing(root: Path) -> list[str]:
+    return sorted(str(path.relative_to(root)) for path in root.rglob('*'))
+
+
 def test_end_to_end_the_suites_own_marked_test_reaches_the_feed(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    inherited_root = tmp_path / 'inherited-root'
+    _seed_dead_session_dirs(inherited_root)
+    before = _listing(inherited_root)
+    monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(inherited_root))
     junit = tmp_path / 'r.xml'
     staged = subprocess.run(
         [
@@ -226,3 +244,7 @@ def test_end_to_end_the_suites_own_marked_test_reaches_the_feed(
     ]
     assert [line.results for line in published] == [expected]
     assert validate_out_dir(policy.out_dir).ok
+    after = _listing(inherited_root)
+    assert after == before, (
+        f'the nested pytest session swept the temp root it inherited\nbefore: {before}\nafter:  {after}'
+    )
