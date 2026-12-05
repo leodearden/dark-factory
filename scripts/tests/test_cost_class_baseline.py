@@ -1,7 +1,10 @@
 """scripts/cost_class_baseline.py: what each test cost class costs per verify module, from archived junit."""
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 
 import cost_class_baseline as ccb
 import pytest
@@ -189,3 +192,78 @@ class TestProvenance:
         window = baseline.window
         assert (window.artefacts, window.first, window.last) == (5, '2026-12-01T00:00:00Z', '2026-12-05T00:00:00Z')
         assert baseline.runs == 5
+
+
+LABELS = ('small', 'medium', 'large', 'host')
+MEASURED_ON = '2026-12-05'
+
+
+def _document(baseline: ccb.Baseline) -> dict:
+    return json.loads(ccb.render_json(baseline, measured_on=MEASURED_ON))
+
+
+def _with_cell(baseline: ccb.Baseline, module: str, cost_class: CostClass, cell: ccb.ClassCell) -> ccb.Baseline:
+    cells = {name: dict(classes) for name, classes in baseline.cells.items()}
+    cells[module][cost_class] = cell
+    return replace(baseline, cells=MappingProxyType({name: MappingProxyType(classes) for name, classes in cells.items()}))
+
+
+class TestRenderJson:
+    def test_a_design_note_and_a_schema_version(self, baseline):
+        document = _document(baseline)
+        assert isinstance(document['_README'], str) and document['_README']
+        assert document['schema_version'] == 1
+
+    def test_the_evidence_block_matches_the_baseline(self, baseline):
+        assert _document(baseline)['evidence'] == {
+            'pattern': baseline.window.pattern,
+            'artefacts': 5,
+            'first': '2026-12-01T00:00:00Z',
+            'last': '2026-12-05T00:00:00Z',
+            'runs': 5,
+            'unresolved_testcases': 1,
+            'unattributed_tests': 1,
+            'measured_on': MEASURED_ON,
+        }
+
+    def test_every_module_carries_every_class_label(self, baseline):
+        modules = _document(baseline)['modules']
+        assert sorted(modules) == list(MODULES)
+        assert all(sorted(classes) == sorted(LABELS) for classes in modules.values())
+        host = modules['orchestrator']['host']
+        assert {key: host[key] for key in ('tests', 'case_seconds', 'p50_s', 'p90_s')} == {
+            'tests': 2, 'case_seconds': 4.0, 'p50_s': 2.0, 'p90_s': 2.0,
+        }
+        assert host['top'][1] == {
+            'test': f'{MIX}::TestHosted::test_h2', 'case_seconds': 2.0, 'runs': 2, 'total_s': 4.0,
+        }
+        assert modules['scripts']['large'] == {
+            'tests': 0, 'case_seconds': 0.0, 'p50_s': None, 'p90_s': None, 'top': [],
+        }
+
+    def test_seconds_are_rounded_to_three_decimals(self, baseline):
+        cell = ccb.ClassCell(
+            tests=1, case_seconds=1.23456, p50_s=1.23456, p90_s=1.23456,
+            top=(ccb.PassCost(test='t', case_seconds=1.23456, runs=2, total_s=2.46912),),
+        )
+        rendered = _document(_with_cell(baseline, 'scripts', SMALL, cell))['modules']['scripts']['small']
+        assert rendered == {
+            'tests': 1, 'case_seconds': 1.235, 'p50_s': 1.235, 'p90_s': 1.235,
+            'top': [{'test': 't', 'case_seconds': 1.235, 'runs': 2, 'total_s': 2.469}],
+        }
+
+    def test_the_ratchet_block_is_each_cells_case_seconds(self, baseline):
+        document = _document(baseline)
+        modules, ratchet = document['modules'], document['ratchet']
+        assert {m: sorted(classes) for m, classes in ratchet.items()} == {
+            m: sorted(classes) for m, classes in modules.items()
+        }
+        assert all(
+            ratchet[m][c] == modules[m][c]['case_seconds'] for m in modules for c in modules[m]
+        )
+        assert ratchet['orchestrator'] == {'small': 66.0, 'medium': 3.0, 'large': 6.0, 'host': 4.0}
+
+    def test_rendering_is_deterministic(self, baseline):
+        once = ccb.render_json(baseline, measured_on=MEASURED_ON)
+        assert once == ccb.render_json(baseline, measured_on=MEASURED_ON)
+        assert once.endswith('\n')
