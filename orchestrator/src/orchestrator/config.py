@@ -3840,6 +3840,30 @@ class ModuleConfig:
         check_module_verify_cache(f'module {self.prefix!r}', self.verify_cache)
 
 
+class ModuleConfigLoadError(ValueError):
+    """A module ``orchestrator.yaml`` exists but does not load."""
+
+    def __init__(self, path: Path, reason: str) -> None:
+        self.path = path
+        self.reason = reason
+        super().__init__(f'module config {path} does not load: {reason}')
+
+
+def _read_module_yaml(yaml_path: Path) -> dict[str, Any]:
+    try:
+        with open(yaml_path) as f:
+            raw = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError) as exc:
+        raise ModuleConfigLoadError(yaml_path, str(exc)) from exc
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ModuleConfigLoadError(
+            yaml_path, f'top level is a {type(raw).__name__}, expected a mapping of override fields',
+        )
+    return raw
+
+
 def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     """Walk *project_root* recursively for ``orchestrator.yaml`` files and load overridable fields.
 
@@ -3866,6 +3890,9 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
       will not follow it.
     - Results are inserted into the returned dict in ``(depth, lex)`` order so iteration is
       deterministic regardless of filesystem order.
+    - A discovered ``orchestrator.yaml`` that cannot be read, does not parse, or whose top
+      level is not a mapping raises ``ModuleConfigLoadError`` naming the file and the cause;
+      a broken file is never treated as absent.
 
     Performance note:
     This performs a full recursive walk of *project_root* on every call.  In the normal flow
@@ -3945,13 +3972,8 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     found.sort(key=lambda item: (item[0].count('/'), item[0]))
     configs: dict[str, ModuleConfig] = {}
     for prefix, yaml_path in found:
-        try:
-            with open(yaml_path) as f:
-                raw = yaml.safe_load(f) or {}
-        except Exception:
-            logger.warning('Failed to parse %s, skipping', yaml_path)
-            continue
-        kwargs = {k: raw[k] for k in _OVERRIDABLE_FIELDS if k in raw}
+        raw = _read_module_yaml(yaml_path)
+        kwargs ={k: raw[k] for k in _OVERRIDABLE_FIELDS if k in raw}
         if kwargs:
             configs[prefix] = ModuleConfig(prefix=prefix, **_never_cache_if_unknown(prefix, kwargs))
             logger.info('Loaded module config for %r: %s', prefix, list(kwargs))
