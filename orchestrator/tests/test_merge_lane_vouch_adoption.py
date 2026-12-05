@@ -50,6 +50,8 @@ from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.merge_lane import MergeLane
 from orchestrator.merge_lane.types import (
+    ChainResult,
+    InflightEntry,
     InflightEntrySlot,
     InflightVerifyResult,
     MergeOutcome,
@@ -345,6 +347,59 @@ class TestAStackedGreenAdoptsWhatItContains:
         assert s.adv == []
 
 
+@dataclass(frozen=True)
+class _AdoptedChainOwner:
+    """H (341) owns a chain of 342 and 343 and is still verifying it; T (344),
+    stacked on the chain tip, has passed and adopted H."""
+
+    s: _Scene
+    h: RealMergeItem
+    chain: ChainResult
+    h_entry: InflightEntry
+    h_verify: asyncio.Task[InflightVerifyResult]
+    h_release: asyncio.Event
+    t: RealMergeItem
+    t_slot: InflightEntrySlot
+
+
+async def _adopted_chain_owner(
+    git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> _AdoptedChainOwner:
+    h_release, h_entered = asyncio.Event(), asyncio.Event()
+    s = await _scene(
+        git_repo, tmp_path, monkeypatch, chain_cap=6,
+        scripts={'341': hangs_until(h_release, entered=h_entered)},
+    )
+    for tid in ('341', '342', '343'):
+        await _create_branch_editing(s.repo, f'task/{tid}', f'{tid}.txt', f'edit-{tid}\n')
+    h_commit = await _merge_commit_off_main(s.repo, 'task/341', '341')
+    h_worktree = tmp_path / '_merge-341-verify'
+    await _add_worktree(s, h_worktree, h_commit)
+    h_req = await picked_request(
+        s.worker, s.queue, s.store, '341', s.config, s.repo, behind=('342', '343'),
+    )
+    h = _make_item(h_req, h_commit, h_worktree, speculative=False, base_sha=s.main_sha)
+    chain = (await place_and_build(s.worker, h, frontier_depth=0)).chain
+    assert chain is not None and [tid for tid, _ in chain.links] == ['342', '343']
+    h_lease = _local_lease()
+    h_slot = s.frontier.append(h, lease=h_lease, chain=chain)
+    h_entry = h_slot.entry
+    assert h_entry is not None
+    h_verify = asyncio.ensure_future(s.worker.verify_dispatch.run_inflight_verify(
+        h, h_lease, chain=chain, entry_slot=h_slot, verify_wt=h_entry.verify_wt,
+    ))
+    h_entry.verify_task = h_verify
+    await poll_responsive(h_entered.is_set, label="H's chain verify under way")
+    t = await _merged(s, '344', onto=chain.tip)
+    t_slot = s.frontier.append(t)
+
+    await _run_green_tip(s, t_slot)
+    return _AdoptedChainOwner(
+        s=s, h=h, chain=chain, h_entry=h_entry, h_verify=h_verify,
+        h_release=h_release, t=t, t_slot=t_slot,
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
 class TestAnAdoptedChainOwnerKeepsWhatItLandsFrom:
@@ -354,35 +409,10 @@ class TestAnAdoptedChainOwnerKeepsWhatItLandsFrom:
     async def test_the_cancelled_run_leaves_the_reservation_the_tip_and_the_worktree(
         self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        h_release, h_entered = asyncio.Event(), asyncio.Event()
-        s = await _scene(
-            git_repo, tmp_path, monkeypatch, chain_cap=6,
-            scripts={'341': hangs_until(h_release, entered=h_entered)},
+        scene = await _adopted_chain_owner(git_repo, tmp_path, monkeypatch)
+        s, h, h_entry, h_verify, h_release = (
+            scene.s, scene.h, scene.h_entry, scene.h_verify, scene.h_release,
         )
-        for tid in ('341', '342', '343'):
-            await _create_branch_editing(s.repo, f'task/{tid}', f'{tid}.txt', f'edit-{tid}\n')
-        h_commit = await _merge_commit_off_main(s.repo, 'task/341', '341')
-        h_worktree = tmp_path / '_merge-341-verify'
-        await _add_worktree(s, h_worktree, h_commit)
-        h_req = await picked_request(
-            s.worker, s.queue, s.store, '341', s.config, s.repo, behind=('342', '343'),
-        )
-        h = _make_item(h_req, h_commit, h_worktree, speculative=False, base_sha=s.main_sha)
-        chain = (await place_and_build(s.worker, h, frontier_depth=0)).chain
-        assert chain is not None and [tid for tid, _ in chain.links] == ['342', '343']
-        h_lease = _local_lease()
-        h_slot = s.frontier.append(h, lease=h_lease, chain=chain)
-        h_entry = h_slot.entry
-        assert h_entry is not None
-        h_verify = asyncio.ensure_future(s.worker.verify_dispatch.run_inflight_verify(
-            h, h_lease, chain=chain, entry_slot=h_slot, verify_wt=h_entry.verify_wt,
-        ))
-        h_entry.verify_task = h_verify
-        await poll_responsive(h_entered.is_set, label="H's chain verify under way")
-        t = await _merged(s, '344', onto=chain.tip)
-        t_slot = s.frontier.append(t)
-
-        await _run_green_tip(s, t_slot)
 
         assert h_verify.cancelled()
         assert _cancel_causes(s) == [('341', 'tip_adopted')]
@@ -398,6 +428,25 @@ class TestAnAdoptedChainOwnerKeepsWhatItLandsFrom:
         await _land_outside_the_stack(s.repo)
         assert await s.frontier.finalize_in_order(heads=1) == [True]
         assert _outcome(h).status == 'done', _outcome(h)
+
+    async def test_the_links_land_on_the_adopting_verdict(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        scene = await _adopted_chain_owner(git_repo, tmp_path, monkeypatch)
+        s, h, t = scene.s, scene.h, scene.t
+        verdict = _tip_verdict(scene.t_slot)
+        scene.h_release.set()
+
+        assert await s.frontier.finalize_in_order() == [True, True]
+        assert [call[0] for call in s.adv] == [
+            _commit(h), *(commit for _, commit in scene.chain.links), _commit(t),
+        ]
+        assert _outcome(h).vouched_by == verdict
+        for tid in ('342', '343'):
+            row = await _finalized(s, tid)
+            assert _vouching(row) == _names(verdict), (tid, row)
+            assert row['landed_via_chain'] == 1, (tid, row)
+        assert _verified_task_ids(s) == ['341', '344']
 
 
 @pytest.mark.asyncio
