@@ -42,8 +42,6 @@ from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import TerminalReport
 
-_TASK_ID = '50'
-
 
 def _terminal(wf: TaskWorkflow) -> TerminalReport:
     report = wf._terminal_report
@@ -142,7 +140,7 @@ async def test_an_architect_block_site_stamps_its_charter_class(
     _assert_stamped(
         f.wf, queue, charter_class=site.charter_class, reason_prefix=site.reason_prefix,
     )
-    assert site.level in {esc.level for esc in queue.get_by_task(_TASK_ID)}
+    assert site.level in {esc.level for esc in queue.get_by_task(f.wf.task_id)}
 
 
 @pytest.mark.asyncio
@@ -185,7 +183,7 @@ async def test_a_block_the_backfill_leaves_unclassified_stays_unclassified(
 
     assert outcome == WorkflowOutcome.BLOCKED
     assert _terminal(f.wf).charter_class is None
-    filed = queue.get_by_task(_TASK_ID)
+    filed = queue.get_by_task(f.wf.task_id)
     assert filed
     assert not any('charter_class:' in esc.detail for esc in filed)
 
