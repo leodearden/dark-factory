@@ -308,12 +308,13 @@ async def _routed_service(
     config.plan_route = PlanRouteConfig(proxy_url=endpoints.proxy.base_url)
     journal = WriteJournal(tmp_path / 'wj_plan_route')
     await journal.initialize()
-    svc = mock_memory_backends(build_memory_service(
+    svc = build_memory_service(
         config,
         write_journal=journal,
         known_projects={'main': str(tmp_path)},
         queue_clock=clock,
-    ))
+        **mock_memory_backends(),
+    )
     graphiti_initialize = AsyncMock()
     svc.graphiti.initialize = graphiti_initialize
     svc.graphiti.list_graphs = AsyncMock(return_value=[])

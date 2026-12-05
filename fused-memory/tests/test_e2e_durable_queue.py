@@ -43,7 +43,7 @@ pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.med
 @pytest_asyncio.fixture
 async def integrated_service(mock_config, build_memory_service):
     """MemoryService with real DurableWriteQueue, mocked Graphiti/Mem0."""
-    svc = mock_memory_backends(build_memory_service(mock_config))
+    svc = build_memory_service(mock_config, **mock_memory_backends())
 
     # Real initialize — opens the DurableWriteQueue's real SQLite store
     await svc.initialize()
@@ -370,7 +370,7 @@ class TestFailureRecovery:
     async def test_crash_recovery(self, mock_config, build_memory_service):
         """Enqueue item, close before processing, new service recovers and processes it."""
         # Service 1: enqueue but close quickly
-        svc1 = mock_memory_backends(build_memory_service(mock_config))
+        svc1 = build_memory_service(mock_config, **mock_memory_backends())
 
         await svc1.initialize()
 
@@ -384,7 +384,7 @@ class TestFailureRecovery:
         await svc1.close()
 
         # Service 2: same data_dir -> should recover the item
-        svc2 = mock_memory_backends(build_memory_service(mock_config))
+        svc2 = build_memory_service(mock_config, **mock_memory_backends())
         svc2.graphiti.add_episode = AsyncMock(return_value={'ok': True})
 
         await svc2.initialize()
@@ -741,9 +741,10 @@ async def _service_journaled_by(
     await journal.initialize()
     # Same mocked-backend definition as integrated_service — deliberately not a
     # second copy of it.
-    svc = mock_memory_backends(build_memory_service(
+    svc = build_memory_service(
         mock_config, write_journal=journal, known_projects=known_projects,
-    ))
+        **mock_memory_backends(),
+    )
     await svc.initialize()
     await svc.start()
     try:
@@ -1558,7 +1559,7 @@ class TestUndecodableRowIsRefusedNotExecuted:
 
         # The row is written by another build: it is already in the store
         # when this service starts, and startup recovery picks it up.
-        writer = mock_memory_backends(build_memory_service(mock_config))
+        writer = build_memory_service(mock_config, **mock_memory_backends())
         await writer.initialize()
         await writer.close()
         await insert_raw_row(
@@ -1566,8 +1567,8 @@ class TestUndecodableRowIsRefusedNotExecuted:
             group_id='main', operation='typo_op', payload_text=body,
         )
 
-        svc = mock_memory_backends(
-            build_memory_service(mock_config, known_projects={'main': str(tmp_path)}),
+        svc = build_memory_service(
+            mock_config, known_projects={'main': str(tmp_path)}, **mock_memory_backends(),
         )
         graphiti_add_episode = AsyncMock(return_value=None)
         svc.graphiti.add_episode = graphiti_add_episode

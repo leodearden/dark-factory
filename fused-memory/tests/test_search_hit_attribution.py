@@ -22,7 +22,7 @@ _ATTRIBUTION_KEYS = ('agent_id', 'task_id', 'project_id')
 @pytest.fixture
 def service(mock_config, build_memory_service):
     """A real MemoryService over mocked Graphiti and Mem0 backends."""
-    return mock_search_backends(build_memory_service(mock_config))
+    return build_memory_service(mock_config, **mock_search_backends())
 
 
 def _mem0_item(**fields: object) -> dict:

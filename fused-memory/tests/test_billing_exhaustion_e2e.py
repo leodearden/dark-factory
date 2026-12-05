@@ -57,9 +57,10 @@ async def _running_service(config, build_memory_service, tmp_path) -> AsyncItera
     config.queue.retry_max_delay_seconds = 0.5
     journal = WriteJournal(tmp_path / 'wj_billing')
     await journal.initialize()
-    svc = mock_memory_backends(build_memory_service(
+    svc = build_memory_service(
         config, write_journal=journal, known_projects={'main': str(tmp_path)},
-    ))
+        **mock_memory_backends(),
+    )
     await svc.initialize()
     await svc.start()
     try:
