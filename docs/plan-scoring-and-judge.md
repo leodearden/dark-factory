@@ -1160,6 +1160,66 @@ architect ran, and its plan score is the measurement.
 into `AgentResult.api_error_status`, as `agents/mimo_backend.py::_api_error_status`
 does for MiMo, so the classifier sees the 429.
 
+### Workflow cells: per-role usage (task 9968)
+
+Code: `orchestrator/src/orchestrator/workflow.py::InvocationUsage` and
+`::WorkflowMetrics.record_invocation`; under `orchestrator/src/orchestrator/evals/`,
+`metrics.py::role_usage`, `::role_cli_cost_untrusted`, `::candidate_usage` and
+`::CANDIDATE_WORKFLOW_ROLES`, and `runner.py::collect_metrics`.
+
+Before task 9968 a workflow cell's token, turn and cost figures summed every
+role, and `collect_metrics` priced all of the tokens at
+`config.models.implementer` under one cell-wide CLI trust flag. A proxied
+candidate cell therefore priced its native Claude judge and reviewer at the
+candidate's rate, or at `FALLBACK_PRICE` when the candidate was unlisted, and
+no per-arm check could tell the candidate's cache writes from the reviewer's.
+
+**Recording.** `record_invocation` keeps one `InvocationUsage` per returned
+invocation, failed or not: the route it ran on, its four token counts, its
+turns and its CLI cost figure. Like `FailedInvocation` it is a raw fact.
+`WorkflowMetrics.dispatched_routes` is derived from these records.
+
+**Pricing.** `role_usage` groups the records by role and by the model the
+route ran on, and prices each group through `resolve_cost_usd` at that model.
+Routing can move a role off its seat, so each model's share is priced at that
+model's own entry. A role's CLI figure is untrusted only when the env it ran
+under reached a proxied `ANTHROPIC_BASE_URL`: `env_overrides` reach the
+`config.py::ENV_OVERRIDE_ROLES` roles (implementer and debugger), and
+`role_env_overrides[role]` merges last, as in
+`workflow.py::TaskWorkflow._build_agent_env`. So a proxied cell prices a
+listed candidate from the price table and its native Claude roles at their
+own CLI figures (`cli`), never at `unpriced_proxy`.
+
+**The cell's figures.** `cost_usd` keeps its meaning, the cell's whole spend.
+It is the sum of every role's cost, labelled by
+`metrics.py::summarize_cost_sources`, so it reads `mixed` when the roles'
+sources differ, as on a proxied cell whose Claude roles take the CLI figure.
+A native cell resolves every role to `cli`, so its figures are unchanged. The
+token and turn fields stay whole-workflow totals.
+
+**The breakdowns.** `role_usage` holds, per role, the invocations, turns, the
+four token counts, `cost_usd` and `cost_source`. `candidate_usage` is their
+sum over `CANDIDATE_WORKFLOW_ROLES[role_under_test]`: implementer and debugger
+for an implementer cell, the judge for a judge cell, the architect for an
+architect cell, and all three for an end-to-end cell. This candidate axis is
+deliberately separate from the trust axis. A judge cell's `env_overrides` are
+the pinned implementer's, so summing the env roles would label the pinned
+implementer's spend as the judge candidate's.
+
+**The composite cost axis is unchanged.** It still reads `cost_usd` through
+`cell_admission.py::candidate_cost_usd`: per task 3848 (see "The composite
+report (task 3099)" below), a workflow cell keeps its completion-judge spend.
+Moving that axis to `candidate_usage` would need its own decision.
+`judge_cost_usd` keeps its source, the workflow's CLI figure. The eval judge
+seats an unlisted Claude model, so that figure equals the judge's
+`role_usage` cost.
+
+**Not recorded reads null.** A cell written before task 9968, an architect
+cell and a cell whose collection raised all read `role_usage` and
+`candidate_usage` as `null`. The failed-collection fallback in
+`runner.py::_cell_metrics` stamps no cost-bearing field, so a breakdown never
+sits beside a missing cell total.
+
 ### Scoring instruments: unmeasured, never a tie or zero (task 6736)
 
 Code: `reviewer_trial/scorer.py::match_issues`, `judge.py::run_judge` and

@@ -164,10 +164,11 @@ class EvalMetrics:
     # entry lacks a cache rate its tokens needed: the figure prices those cache
     # tokens at input_per_1m in place of the missing rate, which over-states
     # cache reads and under-states a provider's surcharged cache writes.
-    # 'mixed' is producible only by the ARCHITECT path, whose cost_usd is a
-    # TWO-COMPONENT sum (architect spend + plan-judge spend): when those two
-    # components' sources disagree, :func:`compose_cost_source` says so rather
-    # than letting one label silently describe both. Defaults to 'cli' (the
+    # 'mixed' labels a sum whose components' sources disagree, rather than
+    # letting one label silently describe them all: the ARCHITECT path's
+    # two-component sum (architect spend + plan-judge spend, see
+    # :func:`compose_cost_source`), and a workflow cell whose roles resolved
+    # differently (see :func:`summarize_cost_sources`). Defaults to 'cli' (the
     # trustworthy native-cloud source) so a result JSON persisted before this
     # field existed reads back sanely.
     cost_source: str = 'cli'
@@ -997,14 +998,14 @@ def compose_cost_source(primary: str, *, secondary_cost_usd: float) -> str:
       judge leaves it ``'cli'``, byte-identical to what already landed.
     - they DISAGREE — ``'mixed'``.
 
-    ``'mixed'`` is deliberately the SAME label
-    ``composite_report.py::_summarize_cost_source`` already emits for
-    the structurally identical situation one aggregation level up ("this figure
-    blends more than one distinct cost source, so no single source honestly
-    labels it"). Reusing the word keeps ONE vocabulary across the cell and the
-    report row, needs zero report-side change (a single distinct cell label
-    passes straight through ``_summarize_cost_source``), and means an operator
-    reading ``mixed`` need not learn which level produced it.
+    ``'mixed'`` is deliberately the SAME label :func:`summarize_cost_sources`
+    emits for the structurally identical situation across a workflow cell's
+    roles and across a report row's trials ("this figure blends more than one
+    distinct cost source, so no single source honestly labels it"). Reusing the
+    word keeps ONE vocabulary across the cell and the report row, needs zero
+    report-side change (a single distinct cell label passes straight through
+    ``summarize_cost_sources``), and means an operator reading ``mixed`` need
+    not learn which level produced it.
 
     The second component's source is ``'cli'`` BY CONSTRUCTION (the judge's
     native-cloud opus call), so it is NOT a parameter: a ``secondary=`` keyword
