@@ -716,13 +716,21 @@ class TestModuleConfigDiscovery:
         assert isinstance(excinfo.value.__cause__, yaml.YAMLError)
         assert str(excinfo.value.__cause__) in str(excinfo.value)
 
-    @pytest.mark.parametrize('content', ['- test_command\n', 'just a string\n'], ids=['list', 'str'])
-    def test_discover_raises_for_non_mapping_top_level(self, tmp_path: Path, content: str):
+    @pytest.mark.parametrize(
+        ('content', 'type_name'),
+        [('- test_command\n', 'list'), ('just a string\n', 'str')],
+        ids=['list', 'str'],
+    )
+    def test_discover_raises_for_non_mapping_top_level(
+        self, tmp_path: Path, content: str, type_name: str,
+    ):
         bad_yaml = self._beside_a_valid_module(tmp_path)
         bad_yaml.write_text(content)
         with pytest.raises(ModuleConfigLoadError) as excinfo:
             _discover_module_configs(tmp_path)
         assert excinfo.value.path == bad_yaml
+        assert str(bad_yaml) in str(excinfo.value)
+        assert type_name in excinfo.value.reason
 
     def test_discover_raises_for_unreadable_yaml(self, tmp_path: Path):
         bad_yaml = self._beside_a_valid_module(tmp_path)
