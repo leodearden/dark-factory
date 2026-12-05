@@ -3084,6 +3084,65 @@ async def test_done_gate_still_fires_without_provenance(
     taskmaster.set_task_status.assert_not_called()
 
 
+def _deterministic_task_with_stray_files() -> dict:
+    return {
+        'id': '11685',
+        'status': 'in-progress',
+        'title': 'Operator gate',
+        'metadata': {'task_kind': 'deterministic', 'files': ['ops/stray_audit.md']},
+    }
+
+
+@pytest.mark.asyncio
+async def test_done_gate_skipped_for_a_resolved_deterministic_gate(
+    taskmaster, reconciler, event_buffer, tmp_path
+):
+    """A pure gate's close vouches for a resolved gate escalation, not for
+    landed files, so files its operator work deleted do not refuse it."""
+    taskmaster.get_task = AsyncMock(return_value=_deterministic_task_with_stray_files())
+    interceptor = TaskInterceptor(
+        taskmaster, reconciler, event_buffer, config=FusedMemoryConfig(),
+    )
+
+    result = await interceptor.set_task_status(
+        '11685',
+        'done',
+        str(tmp_path),
+        done_provenance={
+            'kind': 'deterministic-gate',
+            'note': 'pure gate resolved',
+            'escalation_id': 'esc-11685-1',
+        },
+        agent_id='orchestrator',
+    )
+
+    assert result.get('error') != 'done_gate_missing_files', result
+    taskmaster.set_status_and_stamp_audit.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_done_gate_still_fires_for_a_commitless_non_gate_kind(
+    taskmaster, reconciler, event_buffer, tmp_path
+):
+    """The exemption belongs to the gate kind, not to commitless kinds."""
+    taskmaster.get_task = AsyncMock(return_value=_deterministic_task_with_stray_files())
+    interceptor = TaskInterceptor(
+        taskmaster, reconciler, event_buffer, config=FusedMemoryConfig(),
+    )
+
+    result = await interceptor.set_task_status(
+        '11685',
+        'done',
+        str(tmp_path),
+        done_provenance={'kind': 'deterministic-milestone'},
+        agent_id='orchestrator',
+    )
+
+    assert result['error'] == 'done_gate_missing_files', result
+    assert result['missing_files'] == ['ops/stray_audit.md']
+    taskmaster.set_status_and_stamp_audit.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_done_gate_does_not_fire_for_non_done_transitions(
     taskmaster, reconciler, event_buffer

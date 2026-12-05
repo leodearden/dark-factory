@@ -66,6 +66,7 @@ from orchestrator.deploy_state import (
     VerifyBaseline,
     enforce_transition,
 )
+from orchestrator.done_refusal import describe_refused_done
 from orchestrator.event_store import EventType
 from orchestrator.fm_retry import FM_RESTART_RETRY_WINDOW_SECS, fm_retry_backoffs
 from orchestrator.gate_preconditions import (
@@ -100,6 +101,7 @@ from orchestrator.review_due import (
     first_completion_gate,
     human_gate_chain,
 )
+from orchestrator.scheduler import SetTaskStatusRejected
 from orchestrator.stop_instruction import detect_stop_instruction
 from orchestrator.systemd_inspect import (
     _deterministic_deploy_health_verdict,
@@ -1291,8 +1293,9 @@ class DeterministicRunner:
 
         ``category`` (task 4678 / r3, PRD ``docs/prds/
         recurring-deterministic-tasks.md`` decision R-D6) overrides the filed
-        category.  The ONLY non-default caller is ``_run_predicate``'s three
-        no-verdict arms when the task is a RECURRENCE CARRIER, which file
+        category.  The ONLY non-default callers are ``_run_predicate``'s three
+        no-verdict arms and its refused rc==0 close (through ``_set_done``)
+        when the task is a RECURRENCE CARRIER, which file
         ``MILESTONE_CHECK_FAILED_CATEGORY`` instead so every failure leg of a
         recurring chain sits in one deny-listed, discriminable category
         (contract C-5).  Nothing else changes: the dedup guard, the deploy-only
@@ -1406,6 +1409,44 @@ class DeterministicRunner:
                 task_id, type(exc).__name__, exc,
             )
         return WorkflowOutcome.BLOCKED
+
+    async def _set_done(
+        self,
+        task_id: str,
+        done_provenance: dict,
+        *,
+        description: str,
+        category: str = 'infra_issue',
+    ) -> WorkflowOutcome:
+        """Write done; a refused write blocks the task behind one *category* escalation naming the refusal.
+
+        A refusal reporting the row already terminal lost a race, so it is DONE
+        with nothing filed. ``metadata=None`` skips the deploy-phase advance:
+        the action ran and only the done write was refused. Any other
+        exception, including ``set_task_status``'s transient-exhaustion
+        ``RuntimeError``, propagates.
+        """
+        try:
+            await self.scheduler.set_task_status(task_id, 'done', done_provenance=done_provenance)
+        except SetTaskStatusRejected as exc:
+            if exc.row_already_terminal:
+                logger.info(
+                    'DeterministicRunner: task %s done write refused but the row is '
+                    'already %s — nothing to block',
+                    task_id, exc.old_status,
+                )
+                return WorkflowOutcome.DONE
+            logger.warning(
+                'DeterministicRunner: task %s done write refused (%s) — blocking '
+                'behind an escalation instead of leaving the task pending: %s',
+                task_id, exc.error_code, exc,
+            )
+            refused = describe_refused_done(exc, description=description)
+            return await self._file_infra_issue_and_block(
+                task_id, summary=refused.summary, detail=refused.detail,
+                metadata=None, category=category,
+            )
+        return WorkflowOutcome.DONE
 
     async def _file_stop_instruction_and_block(
         self,
@@ -1827,9 +1868,13 @@ class DeterministicRunner:
         stranded with an empty escalation queue (the EVIDENCE failure on task
         2059).
 
+        A done write fused-memory REFUSES is not a severed connection and is
+        not retried: :meth:`_set_done` blocks it behind its own escalation.
+
         Returns:
             WorkflowOutcome.DONE — verified stamp + done write both persisted.
-            WorkflowOutcome.BLOCKED — writeback budget exhausted; infra_issue filed.
+            WorkflowOutcome.BLOCKED — writeback budget exhausted, or the done
+            write refused; infra_issue filed either way.
         """
         verified_iso = datetime.now(UTC).isoformat()
         pid = new_state.get('MainPID', 0)
@@ -1909,17 +1954,16 @@ class DeterministicRunner:
                 task_id, pid, target_unit,
             )
             try:
-                await self.scheduler.set_task_status(
+                return await self._set_done(
                     task_id,
-                    'done',
-                    done_provenance=_build_done_provenance(
+                    _build_done_provenance(
                         _deploy_done_kind(target_unit),
                         pid=pid,
                         active_enter_timestamp=active_enter_timestamp,
                         unit=target_unit,
                     ),
+                    description=description,
                 )
-                return WorkflowOutcome.DONE
             except Exception as exc:
                 # set_task_status already exhausted its own transient retry
                 # budget (the shared orchestrator.fm_retry schedule, task
@@ -2256,6 +2300,8 @@ class DeterministicRunner:
           a Mem0 completion-summary write, so raw subprocess output landing
           there is ingested into memory.  The full raw output is logged at
           INFO immediately before summarizing, so nothing is silently lost.
+          A refused done write blocks behind ``no_verdict_category`` (CARRIER
+          SPLIT below), the category every other failure leg files.
         - ``rc == 75`` (``os.EX_TEMPFAIL``) on a gate declaring
           ``before_done.recheck_secs`` with a dated milestone -> "not yet"
           (PRD ``plans/completion-driven-triggers-prd.md`` C1): ONE merge
@@ -2553,15 +2599,15 @@ class DeterministicRunner:
                 '(keys %s) — driving to done regardless',
                 task_id, sorted(settled_stamps),
             )
-        await self.scheduler.set_task_status(
+        return await self._set_done(
             task_id,
-            'done',
-            done_provenance=_build_done_provenance(
+            _build_done_provenance(
                 'deterministic-milestone',
                 note=summarize_predicate_output(out, rc=rc),
             ),
+            description=description,
+            category=no_verdict_category,
         )
-        return WorkflowOutcome.DONE
 
     async def _rearm_or_stall(
         self,
@@ -3187,16 +3233,16 @@ class DeterministicRunner:
                     # Act-then-ask resume: include deploy provenance so the audit trail
                     # matches the B6 / resume paths and passes require_done_provenance.
                     _ata_unit = before_done.get('target_unit', '')
-                    await self.scheduler.set_task_status(
+                    return await self._set_done(
                         task_id,
-                        'done',
-                        done_provenance=_build_done_provenance(
+                        _build_done_provenance(
                             _deploy_done_kind(_ata_unit),
                             unit=_ata_unit,
                             note='resumed after gate resolution',
                         ),
+                        description=description,
                     )
-                elif is_human_curator_gate(metadata):
+                if is_human_curator_gate(metadata):
                     # Curator gate closing legitimately (task 3341).  Reaching
                     # here means BOTH rungs of the proof ladder held: a closed
                     # own-role escalation record exists (rung one, task 2954)
@@ -3229,10 +3275,9 @@ class DeterministicRunner:
                         if len(_raw_stamp) <= _CURATOR_STAMP_NOTE_MAX_CHARS
                         else _raw_stamp[:_CURATOR_STAMP_NOTE_MAX_CHARS] + '…'
                     )
-                    await self.scheduler.set_task_status(
+                    return await self._set_done(
                         task_id,
-                        'done',
-                        done_provenance=_build_done_provenance(
+                        _build_done_provenance(
                             'deterministic-gate',
                             note=(
                                 'human curator gate: per-entry content '
@@ -3242,30 +3287,29 @@ class DeterministicRunner:
                                 own_records, gate_escalation_category(metadata),
                             ),
                         ),
+                        description=description,
                     )
-                else:
-                    # Pure-gate resume: no before_done action ran, so there is no
-                    # deploy/unit/pid evidence — stamp a dedicated gate-kind
-                    # provenance so the done write passes require_done_provenance
-                    # without lying about a deploy having happened (task 2331).
-                    #
-                    # The gate record is cited through the SAME rule the curator
-                    # arm uses (task 5241): `escalation_id` is now REQUIRED for
-                    # this kind server-side, and this arm is reached only with a
-                    # non-empty `own_records` — the zero-record case re-files the
-                    # gate and returns BLOCKED above, never arriving here.
-                    await self.scheduler.set_task_status(
-                        task_id,
-                        'done',
-                        done_provenance=_build_done_provenance(
-                            'deterministic-gate',
-                            note='pure gate resolved',
-                            escalation_id=_cite_gate_escalation_id(
-                                own_records, gate_escalation_category(metadata),
-                            ),
+                # Pure-gate resume: no before_done action ran, so there is no
+                # deploy/unit/pid evidence — stamp a dedicated gate-kind
+                # provenance so the done write passes require_done_provenance
+                # without lying about a deploy having happened (task 2331).
+                #
+                # The gate record is cited through the SAME rule the curator
+                # arm uses (task 5241): `escalation_id` is now REQUIRED for
+                # this kind server-side, and this arm is reached only with a
+                # non-empty `own_records` — the zero-record case re-files the
+                # gate and returns BLOCKED above, never arriving here.
+                return await self._set_done(
+                    task_id,
+                    _build_done_provenance(
+                        'deterministic-gate',
+                        note='pure gate resolved',
+                        escalation_id=_cite_gate_escalation_id(
+                            own_records, gate_escalation_category(metadata),
                         ),
-                    )
-                return WorkflowOutcome.DONE
+                    ),
+                    description=description,
+                )
 
         # ── 2. before_done execution (γ) ────────────────────────────────────
         # Cross-unit blocking deploy: stamp → baseline → run script → verify → done.
@@ -3360,17 +3404,16 @@ class DeterministicRunner:
                         'resume after crash-before-done-write, setting done',
                         task_id, before_done_verified_at,
                     )
-                    await self.scheduler.set_task_status(
+                    return await self._set_done(
                         task_id,
-                        'done',
-                        done_provenance=_build_done_provenance(
+                        _build_done_provenance(
                             _deploy_done_kind(target_unit),
                             **_crash_resume_deploy_evidence(
                                 target_unit, metadata.get('before_done_verified_pid'),
                             ),
                         ),
+                        description=description,
                     )
-                    return WorkflowOutcome.DONE
 
                 before_done_scheduled_at_stamp = metadata.get('before_done_scheduled_at')
                 if before_done_scheduled_at_stamp:
@@ -3389,18 +3432,17 @@ class DeterministicRunner:
                         # always_escalates=False: the transient unit is registered and WILL
                         # fire — driving to done here is safe and avoids a spurious
                         # crash-window L2.
-                        await self.scheduler.set_task_status(
+                        return await self._set_done(
                             task_id,
-                            'done',
-                            done_provenance=_build_done_provenance(
+                            _build_done_provenance(
                                 SCHEDULED_DEPLOY_PROVENANCE_KIND,
                                 unit=target_unit,
                                 transient_unit=_sched.get('transient_unit', ''),
                                 fire_delay_secs=_sched.get('fire_delay_secs', 0),
                                 note='resumed after self-restart scheduled (crash before done write)',
                             ),
+                            description=description,
                         )
-                        return WorkflowOutcome.DONE
                     # always_escalates=True (act-then-ask): the milestone gate must NOT
                     # be bypassed.  Re-file the gate and block; gate_escalated_at is
                     # stamped so the next resume routes through section-1 quiescence
@@ -3474,16 +3516,15 @@ class DeterministicRunner:
                         'resolved — resume-after-resolution, setting done (no re-run)',
                         task_id,
                     )
-                    await self.scheduler.set_task_status(
+                    return await self._set_done(
                         task_id,
-                        'done',
-                        done_provenance=_build_done_provenance(
+                        _build_done_provenance(
                             _deploy_done_kind(target_unit),
                             note='resumed after human resolution',
                             unit=target_unit,
                         ),
+                        description=description,
                     )
-                    return WorkflowOutcome.DONE
 
                 # (c) Crash window: stamped but never verified and never escalated.
                 # Task 2618: before re-escalating, if a persisted freshness
@@ -3804,17 +3845,16 @@ class DeterministicRunner:
                             'transient_unit=%s on_active_secs=%d — setting done',
                             task_id, transient_unit, on_active_secs,
                         )
-                        await self.scheduler.set_task_status(
+                        return await self._set_done(
                             task_id,
-                            'done',
-                            done_provenance=_build_done_provenance(
+                            _build_done_provenance(
                                 SCHEDULED_DEPLOY_PROVENANCE_KIND,
                                 unit=target_unit,
                                 transient_unit=transient_unit,
                                 fire_delay_secs=on_active_secs,
                             ),
+                            description=description,
                         )
-                        return WorkflowOutcome.DONE
                 except Exception as exc:
                     return await _completion_failure(exc)
                 # always_escalates=True (act-then-ask, non-exemplar): fall through

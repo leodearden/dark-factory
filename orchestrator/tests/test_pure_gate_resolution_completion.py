@@ -48,6 +48,17 @@ class _RejectingDoneStoreScheduler(_StoreScheduler):
         await super().set_task_status(task_id, status, done_provenance=done_provenance)
 
 
+class _SeveredDoneStoreScheduler(_StoreScheduler):
+    """Loses every ``done`` write the way ``set_task_status``'s exhausted transient retry does."""
+
+    async def set_task_status(
+        self, task_id: str, status: str, *, done_provenance: dict | None = None,
+    ) -> None:
+        if status == 'done':
+            raise RuntimeError(f'set_task_status({task_id!r}, done) failed after every retry')
+        await super().set_task_status(task_id, status, done_provenance=done_provenance)
+
+
 @pytest.fixture
 def det_harness(tmp_path: Path, mock_orch_config) -> Harness:
     return _build_harness(mock_orch_config, tmp_path / 'queue', _StoreScheduler())
@@ -248,12 +259,26 @@ async def test_resuming_another_record_leaves_the_held_gate_blocked(
 async def test_a_failed_inline_close_falls_back_to_the_re_pend(
     tmp_path: Path, mock_orch_config,
 ) -> None:
-    h = _build_harness(mock_orch_config, tmp_path / 'queue', _RejectingDoneStoreScheduler())
+    h = _build_harness(mock_orch_config, tmp_path / 'queue', _SeveredDoneStoreScheduler())
     record = await _blocked_gate(h, 'gate-h')
 
     await _resolve(h, record.id)
 
     assert await _store(h).get_status('gate-h') == 'pending'
+
+
+async def test_a_refused_inline_close_stays_blocked_behind_one_escalation(
+    tmp_path: Path, mock_orch_config,
+) -> None:
+    h = _build_harness(mock_orch_config, tmp_path / 'queue', _RejectingDoneStoreScheduler())
+    record = await _blocked_gate(h, 'gate-r')
+
+    await _resolve(h, record.id)
+
+    assert await _store(h).get_status('gate-r') == 'blocked'
+    pending = _pending(h, 'gate-r')
+    assert len(pending) == 1, pending
+    assert 'done_provenance_invalid' in pending[0].detail
 
 
 async def test_a_predicate_gate_keeps_the_re_pend(det_harness: Harness) -> None:

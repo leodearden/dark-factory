@@ -322,11 +322,16 @@ class _KindRules:
     ``required`` and ``write_required`` pair a field with the remedy text a
     caller sees when it is missing; ``evidence`` names the kind-specific
     fields a done write records beyond ``kind``, ``commit`` and ``note``.
+    ``exempt_from_declared_files_check`` marks a kind whose close vouches for
+    something other than landed files, so a done write of it skips the
+    declared ``metadata.files`` check with no commit (see
+    :meth:`DoneProvenance.vouches_for_declared_files`).
     """
 
     required: tuple[tuple[str, str], ...] = ()
     write_required: tuple[tuple[str, str], ...] = ()
     evidence: tuple[str, ...] = ()
+    exempt_from_declared_files_check: bool = False
 
 
 _DONE_PROVENANCE_RULES: Mapping[str, _KindRules] = MappingProxyType(
@@ -369,6 +374,7 @@ _DONE_PROVENANCE_RULES: Mapping[str, _KindRules] = MappingProxyType(
                 ),
             ),
             evidence=('escalation_id',),
+            exempt_from_declared_files_check=True,
         ),
         'deterministic-deploy': _KindRules(evidence=('unit', 'pid', 'active_enter_timestamp')),
         'deterministic-deploy-scheduled': _KindRules(
@@ -403,7 +409,8 @@ class DoneProvenance(BaseModel):
     in ``fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._apply_status_transition``
     and ``fused-memory/src/fused_memory/middleware/task_interceptor.py::_check_reopen_freshness``
     read it that way. A kind that requires a commit meaning anything else must
-    split that set first.
+    split that set first. :meth:`vouches_for_declared_files` is the whole
+    phantom-done skip rule.
 
     ``stamped_at`` (task 3576) is the dedicated stamp-*write* timestamp
     (ISO-8601 UTC) for ``kind='found_on_main'``. It is written SERVER-SIDE
@@ -459,6 +466,25 @@ class DoneProvenance(BaseModel):
     def parse_for_write(cls, raw: object) -> DoneProvenance:
         """Validate ``raw`` as a done write, enforcing every rule's ``write_required``."""
         return cls.model_validate(raw, context={_WRITE_CHOKEPOINT: True})
+
+    @classmethod
+    def vouches_for_declared_files(cls, resolved: object) -> bool:
+        """Whether a resolved done provenance stands in for the declared ``metadata.files`` check.
+
+        A kind in ``COMMIT_REQUIRED_KINDS`` vouches through its ancestor-checked
+        commit; a kind marked ``exempt_from_declared_files_check`` vouches
+        through what it cites, a resolved gate escalation for
+        ``deterministic-gate``.
+        """
+        if not isinstance(resolved, Mapping):
+            return False
+        kind = resolved.get('kind')
+        rules = _DONE_PROVENANCE_RULES.get(kind) if isinstance(kind, str) else None
+        if rules is None:
+            return False
+        if rules.exempt_from_declared_files_check:
+            return True
+        return kind in cls.COMMIT_REQUIRED_KINDS and resolved.get('commit') is not None
 
     def recorded_evidence(self) -> dict[str, Any]:
         """The fields a done write records for this kind, absent ones omitted."""

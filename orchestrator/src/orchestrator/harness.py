@@ -285,6 +285,10 @@ from orchestrator.service_restart import (
     StaleServiceRestartCoordinator,
     schedule_detached_systemd_restart,
 )
+from orchestrator.slot_exception_backstop import (
+    SlotExceptionStreaks,
+    block_repeated_slot_failure,
+)
 from orchestrator.slot_lease import (
     SlotLease,
     SuspendedTask,
@@ -2170,6 +2174,9 @@ class Harness:
         # popped on any progress, so this stays proportional to the number of
         # tasks CURRENTLY looping rather than growing over a weeks-long run.
         self._zero_progress_tracker = ZeroProgressRequeueTracker()
+        # Consecutive unhandled slot exceptions per task (task 11685); outlives
+        # one _run_slot call, so it is instance state.
+        self._slot_exception_streaks = SlotExceptionStreaks()
         # task_id -> streak at the last time we asked the escalation queue
         # whether an alert was already open.  Keeps has_open_l1's full
         # pending-queue glob+parse off the dispatch hot path: without it, every
@@ -10673,6 +10680,7 @@ class Harness:
         # preventing the rapid re-block loop where reconciliation immediately
         # re-dispatches the task before it can make progress.
         arm_requeue_cooldown = False
+        slot_raised = False
         self._slot_lease_registry()[assignment.task_id] = lease
         try:
             logger.info(
@@ -11401,13 +11409,30 @@ class Harness:
             return report
         except Exception as e:
             logger.exception(f'Workflow slot error for task {assignment.task_id}: {e}')
+            slot_raised = True
             arm_requeue_cooldown = True  # any unhandled slot exception → arm cooldown in finally
+            if self._slot_exception_streak_store().record_failure(assignment.task_id):
+                await block_repeated_slot_failure(
+                    assignment.task_id,
+                    exc=e,
+                    scheduler=self.scheduler,
+                    escalation_queue=self._escalation_queue,
+                    filing_claimant_run_id=self._filing_claimant_run_id,
+                )
+                return TaskReport(
+                    task_id=assignment.task_id,
+                    title=assignment.task.get('title', ''),
+                    outcome=WorkflowOutcome.BLOCKED,
+                    block_reason='slot_exception_backstop',
+                )
             return TaskReport(
                 task_id=assignment.task_id,
                 title=assignment.task.get('title', ''),
                 outcome=WorkflowOutcome.BLOCKED,
             )
         finally:
+            if not slot_raised:
+                self._slot_exception_streak_store().clear(assignment.task_id)
             # Task 6660: a slot the terminal-status watcher force-released has
             # already lost its registrations, its claimant and its locks, and a
             # fresh dispatch of the same id may own all of them now.  Only the
@@ -15569,6 +15594,14 @@ class Harness:
             leases = {}
             self._slot_leases = leases
         return leases
+
+    def _slot_exception_streak_store(self) -> SlotExceptionStreaks:
+        """The slot-exception streaks, lazily created when absent (``_cancel_causes``'s idiom)."""
+        streaks = getattr(self, '_slot_exception_streaks', None)
+        if streaks is None:
+            streaks = SlotExceptionStreaks()
+            self._slot_exception_streaks = streaks
+        return streaks
 
     def _unregister_slot(self, task_id: str) -> None:
         """Drop every per-slot registration of *task_id*.

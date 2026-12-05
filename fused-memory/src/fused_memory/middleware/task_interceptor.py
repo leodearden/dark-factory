@@ -1997,13 +1997,16 @@ class TaskInterceptor:
             # needs to fire.
             #
             # 2c. Phantom-done gate: refuse when metadata.files lists paths
-            # absent at project_root. Skipped when 2b returns a kind in
-            # ``DoneProvenance.COMMIT_REQUIRED_KINDS`` with a verified commit —
-            # the architect's plan can include files that get squashed/
-            # refactored away before merge, and the ancestor-checked commit
-            # already vouches that the work is on main.  Defense for
-            # non-workflow callers (no provenance / a commitless kind)
-            # preserves the original gate behaviour.
+            # absent at project_root. Skipped when 2b's resolved provenance
+            # vouches for the work some other way
+            # (``DoneProvenance.vouches_for_declared_files``): a verified
+            # commit, since the architect's plan can include files that get
+            # squashed/refactored away before merge and the ancestor-checked
+            # commit already vouches that the work is on main; or a kind whose
+            # close cites a resolved gate escalation rather than delivered
+            # files (task 11685). Defense for non-workflow callers (no
+            # provenance / any other commitless kind) preserves the original
+            # gate behaviour.
             if status == 'done':
                 validation_err, resolved_provenance = await validate_done_provenance(
                     task_id,
@@ -2060,12 +2063,7 @@ class TaskInterceptor:
                 if _reopen_freshness_err is not None:
                     return _reopen_freshness_err
 
-                _verified_provenance = (
-                    isinstance(resolved_provenance, dict)
-                    and resolved_provenance.get('kind') in DoneProvenance.COMMIT_REQUIRED_KINDS
-                    and resolved_provenance.get('commit') is not None
-                )
-                if not _verified_provenance:
+                if not DoneProvenance.vouches_for_declared_files(resolved_provenance):
                     declared = _extract_metadata_files(before)
                     if declared:
                         missing = _missing_files(project_root, declared)
