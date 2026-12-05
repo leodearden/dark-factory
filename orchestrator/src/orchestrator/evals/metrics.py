@@ -172,9 +172,13 @@ class EvalMetrics:
     # trustworthy native-cloud source) so a result JSON persisted before this
     # field existed reads back sanely.
     cost_source: str = 'cli'
-    # True when the role's env routed the Claude CLI to a non-Anthropic base URL
-    # (is_proxied_endpoint), so resolve_cost_usd never takes the CLI's own cost
-    # figure. Legacy cells stored this as 'is_local_model' (results.py legacy rule).
+    # True when the cell config's env_overrides point the Claude CLI at a
+    # non-Anthropic base URL (is_proxied_endpoint). On an architect cell that env
+    # is the architect's, and resolve_cost_usd never takes its CLI cost figure.
+    # On a workflow cell it reaches only config.py::ENV_OVERRIDE_ROLES; each
+    # role's own trust is role_cli_cost_untrusted, so cost_usd can hold other
+    # roles' trusted CLI figures. Legacy cells stored this as 'is_local_model'
+    # (results.py legacy rule).
     cli_cost_untrusted: bool = False
     # The declared EvalConfig.endpoint_kind of the config whose env the cell's
     # workflow ran under, which is not always the labelled candidate: run_eval's

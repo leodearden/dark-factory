@@ -1194,8 +1194,16 @@ own CLI figures (`cli`), never at `unpriced_proxy`.
 It is the sum of every role's cost, labelled by
 `metrics.py::summarize_cost_sources`, so it reads `mixed` when the roles'
 sources differ, as on a proxied cell whose Claude roles take the CLI figure.
-A native cell resolves every role to `cli`, so its figures are unchanged. The
-token and turn fields stay whole-workflow totals.
+A native cell on an unlisted (Claude) model resolves every role to `cli`, so
+its figures are unchanged. A native cell on a listed model does change: the
+codex and gemini models are in the default `OrchestratorConfig.prices`
+table, and such a cell used to price every role's tokens, its Claude judge
+and reviewer included, at the candidate's rate. It now prices the candidate
+from the table and its Claude roles at their CLI figures, so its `cost_usd`
+moves and its `cost_source` reads `mixed`. Its `cost_usd` is therefore not
+comparable with a cell of the same config written before task 9968, and a
+fixture group mixing the two vintages compares unlike figures. The token and
+turn fields stay whole-workflow totals.
 
 **The breakdowns.** `role_usage` holds, per role, the invocations, turns, the
 four token counts, `cost_usd` and `cost_source`. `candidate_usage` is their
