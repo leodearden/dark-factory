@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 import yaml
+from reconciliation.harness_fixtures import open_harness
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
@@ -3869,41 +3870,35 @@ _REIFY_RECON_PROSE = 'Filed by reify reconciliation Stage 2 (run run-reify) from
 _STAMP_KNOWN = {'dark_factory': '/srv/dark-factory', 'reify': '/srv/reify'}
 
 
-class _InFlightRunsHarness:
-    """The project_of_run seam of ReconciliationHarness, read from a real registry."""
-
-    judge = None
-
-    def __init__(self, registry: ActiveRunRegistry) -> None:
-        self.project_of_run = registry.project_of
-
-
 @pytest.mark.asyncio
 async def test_submit_task_stamps_another_projects_recon_filing_end_to_end(
     real_task_stack, tmp_path,
 ):
     _server, interceptor = real_task_stack
     root = str(tmp_path)
+    harness_dir = tmp_path / 'recon'
+    harness_dir.mkdir()
     registry = ActiveRunRegistry()
-    server = create_mcp_server(
-        AsyncMock(),
-        task_interceptor=interceptor,
-        reconciliation_harness=_InFlightRunsHarness(registry),  # type: ignore[arg-type]
-        known_projects={'dark_factory': root, 'reify': '/srv/reify'},
-    )
 
-    with registry.track('run-reify', 'reify', _RECON_STARTED_AT):
-        submitted = await server._tool_manager.call_tool(
-            'submit_task',
-            {
-                'project_root': root,
-                'planning_mode': True,
-                'agent_id': 'recon-stage-task_knowledge_sync',
-                'title': 'T',
-                'description': _REIFY_RECON_PROSE,
-                'metadata': {'_causation_id': 'run-reify', 'execution_class': 'code_tdd'},
-            },
+    async with open_harness(harness_dir, taskmaster=None, active_runs=registry) as harness:
+        server = create_mcp_server(
+            AsyncMock(),
+            task_interceptor=interceptor,
+            reconciliation_harness=harness,
+            known_projects={'dark_factory': root, 'reify': '/srv/reify'},
         )
+        with registry.track('run-reify', 'reify', _RECON_STARTED_AT):
+            submitted = await server._tool_manager.call_tool(
+                'submit_task',
+                {
+                    'project_root': root,
+                    'planning_mode': True,
+                    'agent_id': 'recon-stage-task_knowledge_sync',
+                    'title': 'T',
+                    'description': _REIFY_RECON_PROSE,
+                    'metadata': {'_causation_id': 'run-reify', 'execution_class': 'code_tdd'},
+                },
+            )
 
     assert submitted.get('status') == 'deferred', f'got {submitted!r}'
     task = await interceptor.get_task(submitted['task_id'], root)
@@ -3914,27 +3909,30 @@ async def test_submit_task_stamps_another_projects_recon_filing_end_to_end(
 
 
 @pytest.mark.asyncio
-async def test_submit_task_forwards_a_recon_filing_into_its_own_project_unchanged(task_interceptor):
+async def test_submit_task_forwards_a_recon_filing_into_its_own_project_unchanged(
+    task_interceptor, tmp_path,
+):
     task_interceptor.submit_task = AsyncMock(return_value={'ticket': 'tkt_x'})
     registry = ActiveRunRegistry()
-    server = create_mcp_server(
-        AsyncMock(),
-        task_interceptor=task_interceptor,
-        reconciliation_harness=_InFlightRunsHarness(registry),  # type: ignore[arg-type]
-        known_projects=_STAMP_KNOWN,
-    )
 
-    with registry.track('run-df', 'dark_factory', _RECON_STARTED_AT):
-        result = await server._tool_manager.call_tool(
-            'submit_task',
-            {
-                'project_root': _STAMP_KNOWN['dark_factory'],
-                'agent_id': 'recon-stage-task_knowledge_sync',
-                'title': 'T',
-                'description': 'Own work',
-                'metadata': {'_causation_id': 'run-df', 'execution_class': 'code_tdd'},
-            },
+    async with open_harness(tmp_path, taskmaster=None, active_runs=registry) as harness:
+        server = create_mcp_server(
+            AsyncMock(),
+            task_interceptor=task_interceptor,
+            reconciliation_harness=harness,
+            known_projects=_STAMP_KNOWN,
         )
+        with registry.track('run-df', 'dark_factory', _RECON_STARTED_AT):
+            result = await server._tool_manager.call_tool(
+                'submit_task',
+                {
+                    'project_root': _STAMP_KNOWN['dark_factory'],
+                    'agent_id': 'recon-stage-task_knowledge_sync',
+                    'title': 'T',
+                    'description': 'Own work',
+                    'metadata': {'_causation_id': 'run-df', 'execution_class': 'code_tdd'},
+                },
+            )
 
     assert 'error' not in result, f'got {result!r}'
     kwargs = task_interceptor.submit_task.call_args.kwargs
