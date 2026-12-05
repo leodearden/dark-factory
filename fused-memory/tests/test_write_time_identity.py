@@ -167,6 +167,18 @@ class TestIdentityLock:
         assert isinstance(seen['error'], IdentityLockReentry)
 
     @virtual_clock_test
+    async def test_the_holder_helper_surfaces_its_holders_reentry_instead_of_hanging(
+        self, mock_config, make_backend,
+    ):
+        backend = make_backend(mock_config)
+
+        async with asyncio.timeout(_HANG_GUARD_S):
+            async with backend.identity_lock('g1', timeout=None):
+                with pytest.raises(IdentityLockReentry):
+                    async with identity_lock_held_by_another_task(backend, 'g1'):
+                        pass
+
+    @virtual_clock_test
     async def test_a_bounded_wait_on_a_held_lock_raises_identity_lock_busy(
         self, mock_config, make_backend,
     ):

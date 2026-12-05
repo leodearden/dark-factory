@@ -251,6 +251,9 @@ async def identity_lock_held_by_another_task(graphiti, group_id: str):
 
     *graphiti* is a real GraphitiBackend or a mock prepared by
     ``install_identity_mocks``. The hold is unbounded and released on exit.
+    If the holder fails before it holds the lock, its own exception is raised
+    here. Never enter this while the calling task holds the same group: the
+    holder inherits that hold (D8) and raises ``IdentityLockReentry``.
     """
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -260,7 +263,11 @@ async def identity_lock_held_by_another_task(graphiti, group_id: str):
             await release.wait()
 
     holder = asyncio.create_task(hold())
-    await entered.wait()
+    entering = asyncio.create_task(entered.wait())
+    await asyncio.wait({holder, entering}, return_when=asyncio.FIRST_COMPLETED)
+    if not entered.is_set():
+        entering.cancel()
+        await holder
     try:
         yield
     finally:
