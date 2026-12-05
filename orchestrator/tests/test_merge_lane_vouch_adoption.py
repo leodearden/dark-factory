@@ -21,6 +21,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _merge_deep_scene import (
@@ -61,6 +62,7 @@ from orchestrator.merge_lane.vouching_verdict import VouchingVerdict
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_runner import HostLease
 
 
 @dataclass
@@ -146,17 +148,38 @@ def _red() -> InflightVerifyResult:
     )
 
 
-async def _run_green_tip(s: _Scene, slot: InflightEntrySlot) -> InflightVerifyResult:
-    """The tip's real verify, as its entry's verify task; the fake verifier passes it."""
+def _start_tip(s: _Scene, slot: InflightEntrySlot) -> asyncio.Task[InflightVerifyResult]:
+    """Start the tip's real verify as its entry's verify task; the fake verifier passes it."""
     entry = slot.entry
     assert entry is not None and isinstance(entry.item, RealMergeItem)
     task = asyncio.ensure_future(s.worker.verify_dispatch.run_inflight_verify(
         entry.item, _local_lease(), entry_slot=slot, verify_wt=entry.verify_wt,
     ))
     entry.verify_task = task
-    result = await task
+    return task
+
+
+async def _run_green_tip(s: _Scene, slot: InflightEntrySlot) -> InflightVerifyResult:
+    result = await _start_tip(s, slot)
     assert result.outcome is None and result.status is None, result
     return result
+
+
+def _remote_lease(name: str, abort_open: asyncio.Event) -> HostLease:
+    """A REMOTE lease whose abort RPC, ``cancel_verify``, returns once *abort_open* is set."""
+    async def _cancel_verify() -> int:
+        await abort_open.wait()
+        return 0
+
+    runner = MagicMock()
+    runner.name = name
+    runner.is_local = False
+    runner.cancel_verify = AsyncMock(side_effect=_cancel_verify)
+    return HostLease(name=name, runner=runner, is_local=False)
+
+
+def _abort_sent(lease: HostLease) -> bool:
+    return lease.runner.cancel_verify.call_count > 0
 
 
 def _tip_verdict(slot: InflightEntrySlot) -> VouchingVerdict:
@@ -569,3 +592,53 @@ class TestAGreenAdoptsNothingItCannotProve:
         assert not b_verify.done()
         assert _cancel_causes(s) == []
         assert _outcome(a) is delivered
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
+class TestAdoptionOwnsTheVerifiesItClaims:
+    async def test_the_adoptees_lease_leaves_its_entry_before_the_abort_is_sent(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        a = await _merged(s, '381')
+        t = await _merged(s, '382', onto=_commit(a))
+        abort_open = asyncio.Event()
+        lease = _remote_lease('a-host', abort_open)
+        a_verify = _held_verify(asyncio.Event(), _green(a))
+        a_entry = s.frontier.append(a, verify_task=a_verify, lease=lease).entry
+        assert a_entry is not None
+        tip = _start_tip(s, s.frontier.append(t))
+
+        await poll_responsive(lambda: _abort_sent(lease), label="the head's remote abort")
+
+        assert a_entry.lease is None, 'finalize, the cascade and stop() must not see a lease adoption releases'
+        assert a_entry.verify_task is a_verify, 'finalize must still wait for the cancelled verify'
+        abort_open.set()
+        await tip
+        assert a_verify.cancelled()
+        assert a_entry.verify_task is None
+        assert await s.frontier.finalize_in_order() == [True, True]
+
+    async def test_an_adopter_cancelled_mid_adoption_still_tears_its_claims_down(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        a = await _merged(s, '391')
+        t = await _merged(s, '392', onto=_commit(a))
+        abort_open = asyncio.Event()
+        lease = _remote_lease('a-host', abort_open)
+        a_verify = _held_verify(asyncio.Event(), _green(a))
+        a_entry = s.frontier.append(a, verify_task=a_verify, lease=lease).entry
+        assert a_entry is not None
+        tip = _start_tip(s, s.frontier.append(t))
+        await poll_responsive(lambda: _abort_sent(lease), label="the head's remote abort")
+
+        tip.cancel()
+        abort_open.set()
+        await asyncio.wait([tip])
+
+        assert tip.cancelled()
+        assert a_verify.cancelled(), 'a claimed verify must not outlive an adopter cancelled mid-teardown'
+        assert a_entry.verify_task is None
+        assert a_entry.lease is None

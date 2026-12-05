@@ -458,25 +458,30 @@ def _lease_activity(run: _Run, name: str) -> str | None:
     return rows[0]['activity'] if rows else None
 
 
+#: T's verdict is taken: its host released behind S, or kept by T at the
+#: front once S has left the deque ahead of it.
+_VERDICT_TAKEN = frozenset({'verified_pending_landing', 'finished'})
+
+
 async def _t_verified_on_s_behind_it(run: _Run) -> None:
     """H lands and frees 'head-host'; T dispatches there on S's still-live
     commit while S verifies on local, its verify passes, and the lane has
-    taken that verdict, so whatever S's green adopts is already decided."""
+    taken that verdict, so whatever T's green adopts is already decided."""
     run.release_h.set()
     assert await run.outcome_status('H') == 'done'
     await _until(
-        lambda: _lease_activity(run, 'T') == 'verified_pending_landing',
+        lambda: _lease_activity(run, 'T') in _VERDICT_TAKEN,
         label="the lane took T's passing verdict from head-host",
     )
     assert run.remote_trees_of('T') == [_ON_S_LIVE_COMMIT]
 
 
 def _s_tip_adopted(run: _Run) -> bool:
-    return [
+    return 'tip_adopted' in [
         e['data']['cause'] for e in run.scene.events.fetch_events_by_type(
             EventType.merge_verify_cancelled,
         ) if e.get('task_id') == 'S'
-    ] == ['tip_adopted']
+    ]
 
 
 def _assert_t_reverified_without_s(run: _Run) -> None:
@@ -528,22 +533,27 @@ class TestAVerdictTakenOnALivePredecessorIsNotAdoptedOnceItLeaves:
     async def test_a_verdict_on_a_predecessor_dropped_after_it_is_not_adopted(
         self, tmp_path: Path,
     ) -> None:
-        """S's waiter goes away once T's verify has passed on S's commit. T's
-        green adopted S, still verifying, on an unmoved main (task 10995), so
-        the lane drops S at its finalize instead of mid-verify. Adopting T's
-        verdict would land S's work with T."""
+        """S's waiter goes away once T's verify has run on S's commit and
+        before its verdict. A request already abandoned refuses adoption
+        (task 10995), so T's green adopts nothing and the lane drops S
+        mid-verify. Adopting T's verdict would land S's work with T."""
         scene = _scene(tmp_path)
         s_entered = asyncio.Event()
         s_holds = hangs_until(asyncio.Event(), entered=s_entered)
+
         async with _running(
             scene, ('H', 'S', 'T'), local_scripts={'S': [s_holds]}, speculation_depth=2,
         ) as run:
+            async def _s_waiter_leaves_under_t(verify: _RemoteVerify) -> None:
+                if 'T.txt' in verify.change:
+                    run.reqs['S'].result.cancel()
+
+            run.head_host.before_verdict = _s_waiter_leaves_under_t
             await _stage_behind_a_local_verify(run, 'S', s_entered, ('T',))
             await _t_verified_on_s_behind_it(run)
-            await _until(lambda: _s_tip_adopted(run), label="T's green adopted S")
 
-            run.reqs['S'].result.cancel()
             assert await run.outcome_status('T') == 'done'
+            assert not _s_tip_adopted(run), "T's green must not adopt an abandoned S"
             _assert_t_reverified_without_s(run)
             assert await _tree_of(scene.repo, 'main') == {'H.txt', 'T.txt'}
             assert run.divergence_alarms() == []

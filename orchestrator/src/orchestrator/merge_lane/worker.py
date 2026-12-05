@@ -4681,6 +4681,16 @@ def may_chain(*, speculative: bool, frontier_depth: int | None) -> bool:
 
 
 @dataclasses.dataclass(frozen=True)
+class _ClaimedVerify:
+    """A running verify an adoption claimed: its entry, its task, and the
+    lease that left the entry for the adoption to release (task 10995)."""
+
+    entry: InflightEntry
+    task: asyncio.Task
+    lease: HostLease | None
+
+
+@dataclasses.dataclass(frozen=True)
 class ProbePlacement:
     """Result of a firing variable-depth speculative verify probe (task 2359).
 
@@ -13923,49 +13933,62 @@ class SpeculativeMergeWorker:
         if not stack_is_current(tree, main_sha):
             return ()
         adopted = entries_to_adopt(contained_entries(tree, self._entries_ahead_of(entry)))
-        running = [ahead for ahead in adopted if self._claim_for_vouch(ahead, vouch)]
-        for ahead in running:
-            await self._cancel_adopted_verify(ahead, vouch)
+        claimed = [
+            verify for ahead in adopted
+            if (verify := self._claim_for_vouch(ahead, vouch)) is not None
+        ]
+        if claimed:
+            await complete_despite_cancellation(self._cancel_adopted_verifies(claimed, vouch))
         return adopted
 
-    def _claim_for_vouch(self, entry: InflightEntry, vouch: Vouch) -> bool:
-        """Mark *entry* to land on *vouch*; True when its verify still runs.
+    def _claim_for_vouch(self, entry: InflightEntry, vouch: Vouch) -> _ClaimedVerify | None:
+        """Mark *entry* to land on *vouch*; the verify it still runs, now this adoption's to end.
 
         Every claim precedes every teardown, with no await between: a finalize
         parked on a cancelled verify reads the cancellation as adoption only
-        through ``vouch``.  A running verify's worktree moves onto the entry
-        and into a fresh handle, so the cancelled verify cannot release what
-        the entry lands from and a head-failure cascade still can.
+        through ``vouch``.  The lease leaves the entry, so finalize, the
+        head-failure cascade and stop() never release it beside the adoption;
+        the task stays, so finalize waits until the verify is reaped.  The
+        worktree moves onto the entry and into a fresh handle, so the
+        cancelled verify cannot release what the entry lands from and a
+        head-failure cascade still can.
         """
         entry.vouch = vouch
         task = entry.verify_task
         if task is None or task.done():
-            return False
+            return None
         held = entry.verify_wt.take() if entry.verify_wt is not None else None
         if held is not None:
             entry.merge_wt = held.merge_wt
             entry.spec_warm = held.spec_warm
             entry.verify_wt = VerifyWorktreeHandle(merge_wt=held.merge_wt, spec_warm=held.spec_warm)
-        return True
+        lease, entry.lease = entry.lease, None
+        return _ClaimedVerify(entry, task, lease)
 
-    async def _cancel_adopted_verify(self, entry: InflightEntry, vouch: Vouch) -> None:
+    async def _cancel_adopted_verifies(
+        self, claimed: Sequence[_ClaimedVerify], vouch: Vouch,
+    ) -> None:
+        """End every claimed verify, the whole run even when the adopter is
+        cancelled meanwhile: nothing else holds their leases."""
+        for verify in claimed:
+            await self._cancel_adopted_verify(verify, vouch)
+
+    async def _cancel_adopted_verify(self, claimed: _ClaimedVerify, vouch: Vouch) -> None:
         """Tear an adopted entry's verify down through the sanctioned pair; the
         abort-before-cancel ordering lives in :meth:`_teardown_verify_task`."""
-        task = entry.verify_task
-        if task is None:
-            return
+        entry = claimed.entry
         logger.info(
             'Task %s: verify of %s passed and contains it — cancelling its '
             'in-flight verify; it lands on that verdict',
             entry.item.request.task_id, vouch.verdict.request_id,
         )
         await self._teardown_verify_task(
-            entry.lease, task, entry.item.request.task_id,
+            claimed.lease, claimed.task, entry.item.request.task_id,
             cancel=VerifyCancel.of(VerifyCancelCause.TIP_ADOPTED, entry),
         )
-        await self._cancel_and_release_tracked(entry.lease)
-        entry.lease = None
-        entry.verify_task = None
+        if entry.verify_task is claimed.task:
+            entry.verify_task = None
+        await self._cancel_and_release_tracked(claimed.lease)
 
     async def _land_chain_prefix(
         self,

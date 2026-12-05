@@ -143,6 +143,15 @@ async def _land_foreign_commit(repo: Path) -> None:
         )
 
 
+async def _move_main_before_s_answers(repo: Path, s_first: _SFirstVerify) -> None:
+    """Move main under S's held first verify, then let it answer: a stack that
+    is no longer current adopts nothing (task 10995), so a green S waits behind H."""
+    await wait_responsive(s_first.entered.wait(), label="S's first verify to start")
+    await _land_foreign_commit(repo)
+    assert s_first.hold is not None
+    s_first.hold.set()
+
+
 async def _past_the_index_lock(repo: Path, argv: list[str]) -> None:
     """Run *argv* in *repo*, retrying while the live lane holds the repo's index lock."""
     while not (result := await run_git(argv, cwd=repo)).ok:
@@ -174,17 +183,21 @@ _S_STATES = pytest.mark.parametrize('s_state', ['running', 'verdict_returned'])
 @pytest.mark.asyncio
 class TestShutdownDrainReturnsTheSuccessorsLane:
     """stop()'s drain gives back S's ``_spec-0``, whether it cancels S's
-    verify or S's verdict is already in hand behind H."""
+    verify or S's verdict is already in hand behind H.
+
+    Main moves before S answers green, so S's verdict adopts nothing ahead of
+    it (task 10995) and H is still verifying at the drain."""
 
     @_S_STATES
     async def test_shutdown_drain_releases_the_successors_spec_lane(
         self, git_repo: Path, s_state: SState,
     ) -> None:
         scene = spec_lane_scene(git_repo)
-        s_first = _SFirstVerify(s_state)
+        s_first = _SFirstVerify(s_state, hold=asyncio.Event())
         async with _s_verifying_in_the_spec_lane(
             scene, s_script=s_first.script(), s_entered=s_first.entered,
         ) as round_:
+            await _move_main_before_s_answers(git_repo, s_first)
             await s_first.settle(round_.lane)
 
         assert scene.assigned_lanes() == [], (
@@ -212,10 +225,7 @@ class TestCascadeReturnsTheSuccessorsLane:
             scene, s_script=s_first.script(), s_entered=s_first.entered,
             head_verdict=_red_with_h,
         ) as round_:
-            await wait_responsive(s_first.entered.wait(), label="S's first verify to start")
-            await _land_foreign_commit(git_repo)
-            assert s_first.hold is not None
-            s_first.hold.set()
+            await _move_main_before_s_answers(git_repo, s_first)
             await s_first.settle(round_.lane)
             round_.release_head.set()
 
@@ -234,12 +244,12 @@ class TestGateReanchorReturnsTheSuccessorsLane:
         self, git_repo: Path, caplog: pytest.LogCaptureFixture, s_state: SState,
     ) -> None:
         scene = spec_lane_scene(git_repo)
-        s_first = _SFirstVerify(s_state)
+        s_first = _SFirstVerify(s_state, hold=asyncio.Event())
         async with _s_verifying_in_the_spec_lane(
             scene, s_script=s_first.script(), s_entered=s_first.entered,
         ) as round_:
+            await _move_main_before_s_answers(git_repo, s_first)
             await s_first.settle(round_.lane)
-            await _land_foreign_commit(git_repo)
             round_.release_head.set()
 
             assert (await round_.outcome('H')).status == 'done'

@@ -1,0 +1,24 @@
+{
+  "task_id": "10995",
+  "reason": "Review fixes on task 10995 (net-additive guards). contained_entries.py: _delivered reads a delivered outcome off the request on its own, so a verify still unwinding after _resolve_blocked refuses adoption and a head that already landed is kept out rather than refusing the run (+3). worker.py: the claim pass detaches each adopted verify's lease into a _ClaimedVerify, and _cancel_adopted_verifies ends every claimed verify under complete_despite_cancellation, so finalize, the cascade and stop() never release a lease adoption owns and a cancelled adopter still finishes its claims (+1).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/contained_entries.py",
+      "baseline": 26,
+      "current": 29
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1519,
+      "current": 1520
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5749,
+      "current": 5753
+    }
+  ]
+}
