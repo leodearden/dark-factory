@@ -15,7 +15,7 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
 from functools import partial
@@ -96,6 +96,7 @@ from orchestrator.agents.roles import (
     AgentRole,
     reviewers_for,
 )
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.agents.write_set import (
     WriteSet,
     compute_write_set,
@@ -128,7 +129,12 @@ from orchestrator.branch_stack import (
     StackTarget,
 )
 from orchestrator.completion_record import completion_record_metadata
-from orchestrator.config import EscalationConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import (
+    ENV_OVERRIDE_ROLES,
+    EscalationConfig,
+    ModuleConfig,
+    OrchestratorConfig,
+)
 from orchestrator.curator_submit import SubmitBatchResult, submit_task_batch
 from orchestrator.decision_note import decision_note_fields
 from orchestrator.declared_scope_outcome import declared_scope_outcome
@@ -1285,6 +1291,16 @@ class FailedInvocation:
     result: AgentResult
 
 
+@dataclass(frozen=True)
+class InvocationUsage:
+    """What one returned invocation spent, and the route it ran on."""
+
+    route: DispatchedRoute
+    tokens: TokenUsage
+    turns: int
+    cli_cost_usd: float
+
+
 @dataclass
 class WorkflowMetrics:
     total_cost_usd: float = 0.0
@@ -1319,26 +1335,36 @@ class WorkflowMetrics:
     judge_cost_usd: float = 0.0
     judge_early_exits: int = 0
     # One entry per returned invocation; read by evals/runner.py::collect_metrics.
-    dispatched_routes: list[DispatchedRoute] = field(default_factory=list)
+    invocation_usages: tuple[InvocationUsage, ...] = ()
     bridge_settings: BridgeSettings | None = None
     failed_invocations: tuple[FailedInvocation, ...] = ()
     # One entry per decided review, raw (before suggestion scoping); read by
     # evals/runner.py::collect_metrics.
     review_rounds: tuple[ReviewRoundCounts, ...] = ()
 
+    @property
+    def dispatched_routes(self) -> tuple[DispatchedRoute, ...]:
+        return tuple(usage.route for usage in self.invocation_usages)
+
     def record_invocation(
         self, result: AgentResult, route: DispatchedRoute, *, backend: str,
     ) -> None:
-        """Fold one returned invocation into the totals, and keep each unsuccessful one."""
+        """Keep one returned invocation's usage, fold it into the totals, keep it if it failed."""
+        tokens = TokenUsage(
+            input_tokens=result.input_tokens or 0,
+            output_tokens=result.output_tokens or 0,
+            cache_read_tokens=result.cache_read_tokens or 0,
+            cache_create_tokens=result.cache_create_tokens or 0,
+        )
         self.total_cost_usd += result.cost_usd
         self.total_duration_ms += result.duration_ms
         self.agent_invocations += 1
-        self.dispatched_routes.append(route)
+        self.invocation_usages += (InvocationUsage(route, tokens, result.turns, result.cost_usd),)
         self.total_turns += result.turns
-        self.total_input_tokens += result.input_tokens or 0
-        self.total_output_tokens += result.output_tokens or 0
-        self.total_cache_read_tokens += result.cache_read_tokens or 0
-        self.total_cache_create_tokens += result.cache_create_tokens or 0
+        self.total_input_tokens += tokens.input_tokens
+        self.total_output_tokens += tokens.output_tokens
+        self.total_cache_read_tokens += tokens.cache_read_tokens
+        self.total_cache_create_tokens += tokens.cache_create_tokens
         self.bridge_settings = combine_bridge_settings(self.bridge_settings, result.bridge_settings)
         if not result.success:
             self.failed_invocations += (FailedInvocation(route.role_name, backend, result),)
@@ -15170,7 +15196,7 @@ class TaskWorkflow:
         """
         merged: dict[str, str] = {}
         if role.name in ('architect', 'implementer', 'debugger'):
-            if role.name in ('implementer', 'debugger'):
+            if role.name in ENV_OVERRIDE_ROLES:
                 merged.update(self.config.env_overrides or {})
                 if self._reify_debug_port is not None:
                     merged['REIFY_DEBUG_PORT'] = str(self._reify_debug_port)

@@ -24,7 +24,7 @@ from .cell_admission import (
     plan_quality_score,
     plan_rate,
 )
-from .metrics import blend_composite, reached_done
+from .metrics import blend_composite, reached_done, summarize_cost_sources
 from .plan_predicates import produced_a_plan
 from .prices import format_price_table_section
 from .stats import mean_ci95
@@ -47,17 +47,18 @@ def _ratio_score(value: float, best: float) -> float:
     return min(max(best / value, 0.0), 1.0)
 
 
-def _summarize_cost_source(sources: set[str]) -> str:
-    """One row-level label for the cost sources of a config's measured trials.
+def _candidate_cost_source(metrics: dict[str, Any]) -> str:
+    """How one cell's candidate spend was priced: its ``candidate_usage`` label
+    where recorded (task 9968), else its ``cost_source``.
 
-    Exactly one distinct source is that source, more than one is ``'mixed'``, and
-    none (every trial unmeasurable, so ``cost_usd`` is ``None``) is ``'cli'``.
+    A workflow cell's pinned Claude roles take their CLI figures, so its cell-wide
+    ``cost_source`` reads ``'mixed'`` beside any non-``'cli'`` candidate and would
+    hide a candidate priced at ``'unpriced_proxy'``.
     """
-    if not sources:
-        return 'cli'
-    if len(sources) == 1:
-        return next(iter(sources))
-    return 'mixed'
+    candidate = metrics.get('candidate_usage')
+    if candidate:
+        return str(candidate['cost_source'])
+    return str(metrics.get('cost_source', 'cli'))
 
 
 # ``(fixture, role_group)``: the key of every efficiency baseline map. Module-level
@@ -81,7 +82,10 @@ def build_composite_report(
     is still counted in ``trials``, ``fixtures`` and ``judge``. Every cost figure on a row (both
     floors, the cost ratio, ``cost_usd`` / ``ci95.cost`` and the ``cost_per_plan``
     numerator) is the cell's :func:`candidate_cost_usd`, so a plan-only row's cost
-    excludes the plan judge, whose spend stays on ``judge.cost_usd``.
+    excludes the plan judge, whose spend stays on ``judge.cost_usd``. A row's
+    ``cost_source`` labels how its measured trials' candidate spend was priced
+    (:func:`_candidate_cost_source`). A workflow row's ``cost_usd`` still holds its
+    pinned roles' spend too, which each cell's ``role_usage`` labels.
 
     Returns ``generated_at``, ``aggregation``, ``price_table`` (*price_table*
     echoed, ``{}`` when omitted) and ``configs``: one row per config, sorted by
@@ -211,7 +215,7 @@ def build_composite_report(
             acc['quality'].append(quality)
             acc['cost'].append(cost)
             acc['latency'].append(latency)
-            acc['cost_sources'].add(str(m.get('cost_source', 'cli')))
+            acc['cost_sources'].add(_candidate_cost_source(m))
             acc['passes'] += 1 if tests_pass else 0
             acc['measured_trials'] += 1
         acc['plan_only_trials'] += 1 if plan_only else 0
@@ -266,7 +270,7 @@ def build_composite_report(
                 else acc['passes'] / acc['measured_trials']
             ),
             'cost_usd': cost_ci['mean'] if measured else None,
-            'cost_source': _summarize_cost_source(acc['cost_sources']),
+            'cost_source': summarize_cost_sources(acc['cost_sources']),
             'latency_secs': latency_ci['mean'] if measured else None,
             'trials': trials,
             'fixtures': len(acc['fixtures']),
@@ -443,8 +447,9 @@ def format_composite_table(report: dict[str, Any]) -> str:
     ``composite``, ``quality``, ``plan_quality``, ``plan_rate``, ``cost_usd``,
     ``cost_per_plan`` and ``latency_secs`` render ``-`` for ``None``, and so does
     ``pq_no_ref`` for an unmeasured bound. ``pq_excluded``, ``pq_no_plan`` and
-    ``wf_excluded`` (refused workflow trials) render a missing count as ``0``. An unpriced config's ``cost_source`` shows its
-    explicit marker (e.g. ``unpriced_proxy``), never a blank.
+    ``wf_excluded`` (refused workflow trials) render a missing count as ``0``.
+    ``cost_source`` renders the row's label verbatim, never a blank, so a workflow
+    config whose candidate was unpriced shows ``unpriced_proxy``.
     """
     configs = sorted(report.get('configs', []), key=lambda r: str(r.get('config', '')))
 
