@@ -947,8 +947,10 @@ class TaskSteward:
         # the routing_decision event records the actually-applied cap + a
         # budget_usd_advisory flag — otherwise cost triage would read the
         # advisory resolved budget_usd as the enforced ceiling.
+        system_prompt = STEWARD.system_prompt
         decision = await resolve_and_record_route(
             role_name='steward',
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 STEWARD.default_model, 'high',
                 STEWARD.default_budget, STEWARD.default_max_turns,
@@ -964,7 +966,7 @@ class TaskSteward:
         )
         kwargs: dict = dict(
             prompt=prompt,
-            system_prompt=STEWARD.system_prompt,
+            system_prompt=system_prompt,
             cwd=cwd,
             model=decision.model,
             max_turns=decision.max_turns,
@@ -1096,8 +1098,10 @@ class TaskSteward:
         # model/effort/budget/max_turns through the shared resolver + emits a
         # routing_decision event. backend stays self.config.backends.triage
         # (resolver-external).
+        system_prompt = TRIAGE.system_prompt
         decision = await resolve_and_record_route(
             role_name='triage',
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 TRIAGE.default_model,
                 # Layer-4 effort base kept == EffortConfig.triage's default
@@ -1179,7 +1183,7 @@ class TaskSteward:
                 # wait and can itself sit in cap-retry cooldowns.
                 invoke_fn=self._invoke_agent_counted,
                 prompt=prompt,
-                system_prompt=TRIAGE.system_prompt,
+                system_prompt=system_prompt,
                 cwd=self.worktree,
                 model=decision.model,
                 max_turns=decision.max_turns,

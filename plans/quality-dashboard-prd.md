@@ -137,7 +137,8 @@ negative, so an EWMA chart can never show improvement at these rates.
    `orchestrator/src/orchestrator/workflow.py` (the four `Architect reported …` / `Plan files not touched`
    strings): `under_specified` (unactionable, false premise), `stale_charter` (already done; Leo, 11-04:
    its own class beside `under_specified`), `plan_files_untouched`. The class is written to
-   `task_results.charter_class`, to the `task_blocked` event payload and to the escalation record; the
+   `task_results.charter_class`, to the `task_blocked` event payload (none exists; it rides
+   `task_completed`: §Contract → Orchestrator fields, Correction (ζ)) and to the escalation record; the
    regex over `block_reason` is used only for backfill rows, stamped `source='regex_backfill'`. Until the
    producer has written in production the series renders "no producer has written here" (INV-13).
 10. **Prompt changes become derivable**: `routing_decision.data.prompt_digest` = sha256 of the role's
@@ -789,6 +790,39 @@ are in `dashboard/src/dashboard/data/quality_markers.py`.
 - `routing_decision.data.prompt_digest: str` (64 hex), computed by one function
   (`orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role`) over the role's constant
   prompt parts; absent → the marker reader reports `prompt_digest: not yet written`.
+
+**Correction (ζ, 2026-12-05).** What shipped, and where each part is homed:
+- `task_results.charter_class` is migrated by
+  `orchestrator/src/orchestrator/run_store.py::RunStore._migrate_task_results_charter_class`. The
+  table lives in `run_store.py`, not `event_store.py`. The enum is
+  `shared/src/shared/quality_series/rows.py::CharterClass`, imported by the writer.
+- There is no `task_blocked` event. The class rides the `task_completed` payload. The key is
+  present-and-null when unclassified, and absent on events written before ζ.
+- The escalation carries it as the first `charter_class: <value>` line of the `detail` of every
+  escalation `TaskWorkflow._mark_blocked` files. A held unattributed already-done block files none
+  of its own: its `provenance_unattributed` L1 comes from
+  `orchestrator/src/orchestrator/merge_lane/landing_evidence.py::file_unattributed_landing_escalation`
+  and carries no class, though `task_results` and the event do.
+- All four "Architect reported task already done … but …" refusal arms are `stale_charter`, agreeing
+  with the backfill prefix: git could not answer, not reachable, `delivered_checks` absent, and not
+  attributed. Malformed reports and `Architect already_done rejected:` stay unclassified.
+- The `plan_files_untouched` site is the
+  `orchestrator/src/orchestrator/merge_lane/gates.py::plan_files_not_touched_reason` block in
+  `TaskWorkflow._submit_to_merge_queue`.
+- `prompt_digest` is emitted by both `routing_decision` writers:
+  `TaskWorkflow._record_routing_decision` and
+  `orchestrator/src/orchestrator/routing_dispatch.py::resolve_and_record_route`. It covers the
+  resolved system prompt (artifact pins included) plus the string constants compiled into the role's
+  briefing builders (`orchestrator/src/orchestrator/agents/prompt_digest.py::ROLE_BRIEFINGS`), into
+  the orchestrator-package functions they name, transitively, and into the module constants any of
+  them name. The key is null when the digest cannot be computed (a warning is logged); the routing
+  record still lands.
+- `deep_reviewer` and `unblock_auto` digest their system prompt alone, because their briefings are
+  assembled in modules that import `routing_dispatch`.
+- Text a builder reaches only through a function outside the orchestrator package (`shared`, the
+  stdlib) is not digested, so an edit there moves no digest. Log and error strings inside followed
+  functions are digested, so the digest errs toward moving.
+- An interpreter upgrade can step every digest once.
 
 ### Snapshot identity (`scripts/quality_metrics_snapshot.py`)
 

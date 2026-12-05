@@ -58,6 +58,7 @@ from shared.project_layout import (
     startup_failures_json,
 )
 from shared.psi import resolve_own_cgroup
+from shared.quality_series.rows import CharterClass
 from shared.repo_paths import (
     rejected_dark_factory_root_override,
     resolve_dark_factory_root,
@@ -1124,6 +1125,13 @@ class TaskReport:
     # whence it reaches the retry_cap_exhausted escalation.  In-memory only,
     # like api_error_status.
     requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED
+    # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block cause.
+    charter_class: CharterClass | None = None
+
+    @property
+    def charter_class_value(self) -> str | None:
+        """The stored and emitted form of :attr:`charter_class`: its value, or None."""
+        return None if self.charter_class is None else self.charter_class.value
 
 
 @dataclass
@@ -3588,8 +3596,10 @@ class Harness:
         # emits no model_reasoning_effort flag, so wiring config.effort.
         # module_tagger would be a real behaviour change (plan design decision
         # 4). decision.effort is still carried in the routing_decision event.
+        system_prompt = TAGGER_SYSTEM_PROMPT
         decision = await resolve_and_record_route(
             role_name='module_tagger',
+            system_prompt=system_prompt,
             role_defaults=RoleDefaults(
                 self.config.models.module_tagger,
                 self.config.effort.module_tagger,
@@ -3619,7 +3629,7 @@ class Harness:
                 ),
                 invoke_fn=invoke_agent,
                 prompt=prompt,
-                system_prompt=TAGGER_SYSTEM_PROMPT,
+                system_prompt=system_prompt,
                 cwd=self.config.project_root,
                 model=decision.model,
                 max_turns=decision.max_turns,
@@ -11205,6 +11215,7 @@ class Harness:
                 # to the transient bucket (INV-1).
                 api_error_status=terminal_report.api_error_status,
                 requeue_cause=terminal_report.requeue_cause,
+                charter_class=terminal_report.charter_class,
             )
 
             if self.event_store:
@@ -11244,6 +11255,8 @@ class Harness:
                         # requeue-cap path itself already uses.
                         'reason': report.block_reason,
                         'block_phase': report.block_phase,
+                        # Task 8462: present-and-null when unclassified.
+                        'charter_class': report.charter_class_value,
                     },
                 )
 
@@ -11350,6 +11363,7 @@ class Harness:
                             'steward_invocations': report.steward_invocations,
                             'reason': report.block_reason,
                             'block_phase': report.block_phase,
+                            'charter_class': report.charter_class_value,
                         },
                     )
             except Exception as emit_exc:  # pragma: no cover - defensive

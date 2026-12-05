@@ -1941,6 +1941,7 @@
     "orchestrator/tests/test_branch_mergeability.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_branch_stack.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_branch_work_landed.py": {"patch_targets": ["landing_evidence.LANDING_TALLY"], "private_reads": 0},
+    "orchestrator/tests/test_charter_class_block_sites.py": {"patch_targets": ["gates._check_plan_files_touched_in_branch"], "private_reads": 5},
     "orchestrator/tests/test_citation_gate_positive_arm.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_cli_verify_merge.py": {"patch_targets": [], "private_reads": 5},
     "orchestrator/tests/test_cli_verify_task.py": {"patch_targets": [], "private_reads": 0},

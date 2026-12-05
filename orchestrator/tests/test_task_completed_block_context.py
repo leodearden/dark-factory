@@ -29,6 +29,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _recording_event_store import _RecordingEventStore
+from shared.quality_series.rows import CharterClass
 
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness, TaskReport
@@ -84,6 +85,7 @@ def _terminal(
     detail: str = '',
     blocked_from_phase: WorkflowState | None = None,
     requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED,
+    charter_class: CharterClass | None = None,
 ) -> TerminalReport:
     """Build a ``TerminalReport`` for ``workflow.run()`` to return."""
     return TerminalReport(
@@ -94,6 +96,7 @@ def _terminal(
         category=None,
         blocked_from_phase=blocked_from_phase,
         requeue_cause=requeue_cause,
+        charter_class=charter_class,
     )
 
 
@@ -234,8 +237,8 @@ class TestTaskCompletedBlockContext:
         assert data['review_cycles'] == 0
         assert data['steward_cost_usd'] == 0.0
         assert data['steward_invocations'] == 0
-        # Additive only: exactly the legacy keys plus the two new ones.
-        assert set(data) == _LEGACY_COUNTER_KEYS | {'reason', 'block_phase'}
+        # Additive only: exactly the legacy keys plus the block-context ones.
+        assert set(data) == _LEGACY_COUNTER_KEYS | {'reason', 'block_phase', 'charter_class'}
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +304,7 @@ class TestTaskCompletedOnHardCancel:
         assert set(data) >= _LEGACY_COUNTER_KEYS, (
             f'missing pre-existing counter keys: {_LEGACY_COUNTER_KEYS - set(data)}'
         )
-        assert set(data) == _LEGACY_COUNTER_KEYS | {'reason', 'block_phase'}
+        assert set(data) == _LEGACY_COUNTER_KEYS | {'reason', 'block_phase', 'charter_class'}
         assert data['agent_invocations'] == 0
         assert data['execute_iterations'] == 0
         assert data['verify_attempts'] == 0
@@ -310,3 +313,44 @@ class TestTaskCompletedOnHardCancel:
         assert data['steward_invocations'] == 0
         # Honest residue, not a guess: no stamped cause and not draining.
         assert data['reason'] == 'cancelled_unattributed'
+
+
+# ---------------------------------------------------------------------------
+# Task 8462 (plans/quality-dashboard-prd.md decision 9): the architect-stage
+# block cause rides the same payload, present-and-null when unclassified so
+# absence keeps meaning "event predates the key", the 3068 convention.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+class TestTaskCompletedCharterClass:
+
+    async def test_a_classified_block_reaches_the_report_and_the_payload(
+        self, harness: Harness,
+    ):
+        terminal = _terminal(
+            WorkflowOutcome.BLOCKED,
+            reason='Architect reported task unactionable: x',
+            blocked_from_phase=WorkflowState.PLAN,
+            charter_class=CharterClass.UNDER_SPECIFIED,
+        )
+
+        report = await _drive_slot(harness, terminal)
+
+        assert report.charter_class is CharterClass.UNDER_SPECIFIED
+        (data,) = _task_completed_payloads(harness)
+        assert data['charter_class'] == 'under_specified'
+
+    async def test_a_clean_exit_carries_the_key_as_null(self, harness: Harness):
+        await _drive_slot(harness, _terminal(WorkflowOutcome.DONE))
+
+        (data,) = _task_completed_payloads(harness)
+        assert 'charter_class' in data
+        assert data['charter_class'] is None
+
+    async def test_the_hard_cancel_payload_carries_the_key_as_null(self, harness: Harness):
+        await _drive_slot(harness, None, cancel=True)
+
+        (data,) = _task_completed_payloads(harness)
+        assert 'charter_class' in data
+        assert data['charter_class'] is None
