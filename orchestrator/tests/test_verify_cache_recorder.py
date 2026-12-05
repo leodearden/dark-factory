@@ -35,7 +35,7 @@ from orchestrator.verify_cache.recorder import (
     record_greens,
     report_of,
 )
-from orchestrator.verify_cache.registry import Entry, Registry
+from orchestrator.verify_cache.registry import Candidate, Entry, Registry
 from orchestrator.verify_cache.replay import ReplayPlan
 from orchestrator.verify_evidence import (
     Leg,
@@ -183,6 +183,42 @@ class TestRecordGreens:
 
         assert outcome.recorded == ()
         assert str(db_path) in outcome.reason
+
+
+def _test_units(count: int, outcome: UnitOutcome) -> list[tuple[UnitKey, RecordedUnit]]:
+    """*count* TEST units settled *outcome* with no leg, each with its key, citing a never-recorded green."""
+    units = []
+    for n in range(count):
+        key = unit_key(f'test:alpha/tests/test_a.py::test_t{n}', tier=UnitTier.TEST)
+        unit = VerifyUnit(key.unit_id, UnitTier.TEST, key.key, outcome, 7)
+        units.append((key, RecordedUnit(unit, key, None, Candidate(key.unit_id, key.key, n, 7))))
+    return units
+
+
+class TestReasonsAreBounded:
+    @pytest.mark.asyncio
+    async def test_recording_names_ten_refused_units_and_counts_the_rest(self, registry):
+        units = _test_units(25, UnitOutcome.RAN_GREEN)
+        record = CacheRecord(role='merge', modes=MERGE_ON, legs=(), units=tuple(unit for _key, unit in units))
+
+        outcome = await record_greens(registry, record, flake_suppressed=False, evidence=_evidence())
+
+        assert outcome.recorded == ()
+        named = [key.unit_id for key, _unit in units if f'{key.unit_id}: ' in outcome.reason]
+        assert named == [key.unit_id for key, _unit in units[:10]]
+        assert '… and 15 more' in outcome.reason
+
+    @pytest.mark.asyncio
+    async def test_consuming_names_ten_unbacked_replays_and_keeps_every_one(self, registry):
+        units = _test_units(25, UnitOutcome.CACHE_HIT)
+        record = CacheRecord(role='merge', modes=MERGE_ON, legs=(), units=tuple(unit for _key, unit in units))
+
+        outcome = await consume_replayed(registry, record, landing_sha='land-1')
+
+        assert len(outcome.unbacked) == 25
+        named = [key.unit_id for key, _unit in units if f'{key.unit_id} (cited' in outcome.reason]
+        assert named == [key.unit_id for key, _unit in units[:10]]
+        assert outcome.reason.endswith('… and 15 more')
 
 
 def _keys_of(replay: ReplayPlan) -> list[UnitKey]:

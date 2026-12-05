@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import NamedTuple, TypeVar
 
 from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify_cache import policy
@@ -19,6 +19,8 @@ from orchestrator.verify_cache.wire import typed_field, wire_fields
 from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar('_T')
 
 
 @dataclass(frozen=True)
@@ -170,7 +172,7 @@ class ConsumeOutcome:
     @classmethod
     def refused(cls, unbacked: Sequence[CitedReplay], why: str) -> ConsumeOutcome:
         """Nothing consumed, because *why* holds for each of *unbacked*."""
-        return cls((), tuple(unbacked), None, f'{why}: {", ".join(replay.described() for replay in unbacked)}')
+        return cls((), tuple(unbacked), None, f'{why}: {_listed(unbacked, CitedReplay.described, ", ")}')
 
     @property
     def backs_every_hit(self) -> bool:
@@ -225,7 +227,10 @@ async def record_greens(
     except Exception as exc:
         logger.warning('verify_cache.record_greens failed: %s: %s', type(exc).__name__, exc)
         return RecordOutcome((), f'registry unwritable: {type(exc).__name__}: {exc}', tree)
-    refused = '; '.join(f'{unit.unit.unit}: {admission.reason}' for unit, admission in admissions if not admission.admitted)
+    refused = _listed(
+        [(unit, admission) for unit, admission in admissions if not admission.admitted],
+        lambda refusal: f'{refusal[0].unit.unit}: {refusal[1].reason}', '; ',
+    )
     return RecordOutcome(recorded, f'recorded {len(recorded)}; refused [{refused}]; tree: {tree.reason}', tree)
 
 
@@ -264,6 +269,17 @@ async def consume_replayed(registry: Registry, record: CacheRecord, *, landing_s
         error = f'{type(exc).__name__}: {exc}'
         return ConsumeOutcome((), (), error, f'registry unreadable: {error}')
     return ConsumeOutcome(backing, (), None, f'consumed {len(backing)} entries for {landing_sha}')
+
+
+#: How many items a reason names before it only counts the rest: a verify can settle thousands of test units.
+_NAMED_IN_REASON = 10
+
+
+def _listed(items: Sequence[_T], describe: Callable[[_T], str], separator: str) -> str:
+    """The first _NAMED_IN_REASON of *items* described and joined by *separator*, then a count of the rest."""
+    named = separator.join(describe(item) for item in items[:_NAMED_IN_REASON])
+    rest = len(items) - _NAMED_IN_REASON
+    return f'{named} … and {rest} more' if rest > 0 else named
 
 
 def _carries_its_tests(record: CacheRecord, module: RecordedUnit) -> bool:
