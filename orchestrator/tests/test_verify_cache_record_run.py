@@ -13,8 +13,6 @@ import itertools
 import json
 import subprocess
 import sys
-import threading
-import time
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +21,7 @@ import pytest
 import yaml
 from _git_fixtures import RepoSeed, build_repo
 from _held_loop_clock import held_loop_clock
+from _off_loop_wait import await_off_loop
 from _orch_helpers import git_env_with_ceiling
 from click.testing import CliRunner
 
@@ -154,41 +153,25 @@ async def _record(
     return rc, capsys.readouterr().out.splitlines()
 
 
-def _wait_until_logged(
-    log_root: Path, module: str, text: str, abandon: threading.Event, *, within: float = 60.0,
-) -> bool:
-    """Block until a ``<module>.log`` under *log_root* holds *text*, or return False once *abandon* is set.
-
-    Runs off-loop because the loop clock is held.
-    """
-    deadline = time.monotonic() + within
-    while not abandon.is_set():
-        if any(text in log.read_text(errors='replace') for log in log_root.rglob(f'{module}.log')):
-            return True
-        if time.monotonic() >= deadline:
-            raise AssertionError(f'no {module}.log under {log_root} held {text!r} within {within}s')
-        abandon.wait(0.01)
-    return False
+def _log_holding(log_root: Path, module: str, text: str) -> Path | None:
+    """The ``<module>.log`` under *log_root* that holds *text*, if any."""
+    return next((log for log in log_root.rglob(f'{module}.log') if text in log.read_text(errors='replace')), None)
 
 
 async def _record_from_logged(
     tree: _Tree, capsys: pytest.CaptureFixture[str], module: str, logged: str,
 ) -> tuple[int, list[str]]:
     """_record with the loop clock held until *module*'s log holds *logged*, so its budget counts from there."""
-    abandon = threading.Event()
+    log_root = tree.root / 'logs'
     with held_loop_clock() as release:
         run = asyncio.ensure_future(_record(tree, capsys))
-        waiter = asyncio.ensure_future(
-            asyncio.to_thread(_wait_until_logged, tree.root / 'logs', module, logged, abandon),
-        )
         try:
-            await asyncio.wait({run, waiter}, return_when=asyncio.FIRST_COMPLETED)
+            await await_off_loop(
+                lambda: _log_holding(log_root, module, logged), run, what=f'{module} logged {logged!r} under {log_root}',
+            )
         finally:
-            abandon.set()
             release()
-            await asyncio.wait({run, waiter})
-    if not waiter.result():
-        raise AssertionError(f'the run ended with {run.result()!r} before {module} logged {logged!r}')
+            await asyncio.wait({run})
     return run.result()
 
 
@@ -268,10 +251,12 @@ class TestRunRecord:
     @pytest.mark.asyncio
     @pytest.mark.timing(reason='the scaled module verify timeout expiring is the behaviour under test')
     async def test_a_timed_out_module_fails_the_run_and_quotes_the_end_of_its_output(self, tree, capsys):
+        timeout_secs = 1
         alpha = tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')),
-                            verify_command_timeout_secs=1)
+                            verify_command_timeout_secs=timeout_secs)
         progress = '.. [ 40%]\nstill going in tests/test_a.py::test_two\n'
-        (alpha / 'start_delay').write_text('2')
+        starved_start = timeout_secs * record_run.RECORD_TIMEOUT_FACTOR + 0.5
+        (alpha / 'start_delay').write_text(str(starved_start))
         (alpha / 'progress').write_text(progress)
         (alpha / 'sleep').write_text('60')
 
