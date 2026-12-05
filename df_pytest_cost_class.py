@@ -20,8 +20,8 @@ import itertools
 import json
 import os
 import shlex
-import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -96,8 +96,26 @@ HOST_EXECUTABLES = frozenset({
     'systemctl', 'journalctl', 'loginctl', 'crontab', 'systemd-run', 'busctl',
 })
 SLEEP_THRESHOLD_SECS = 0.05
-# Bound at import: a test that patches shutil.which must not reach the classifier.
-_which = shutil.which
+# Bound at import, so neither a test's fake nor another plugin's observer of
+# os.stat/os.access sees or steers the classifier's own PATH search.
+_stat = os.stat
+_access = os.access
+
+
+def _which(program: str, *, path: str) -> str | None:
+    """``shutil.which`` for POSIX, probing only through the functions bound above."""
+    if _names_a_path(program):
+        return program if _is_executable_file(program) else None
+    candidates = (os.path.join(directory, program) for directory in dict.fromkeys(path.split(os.pathsep)))
+    return next((candidate for candidate in candidates if path and _is_executable_file(candidate)), None)
+
+
+def _is_executable_file(candidate: str) -> bool:
+    try:
+        mode = _stat(candidate).st_mode
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISREG(mode) and _access(candidate, os.X_OK)
 
 
 def _is_under(path: Path, root: Path) -> bool:

@@ -16,6 +16,7 @@ import pytest
 from nested_pytest_session import run_nested_pytest
 
 from df_pytest_cost_class import CENSUS_ENV, MODE_ENV, VERIFY_ROLE_ENV
+from df_verify_cache_plugin import ENFORCE_ENV as VERIFY_CACHE_ENFORCE_ENV
 
 pytestmark = pytest.mark.medium
 
@@ -446,3 +447,23 @@ def test_enforcement_not_advice_is_the_default(inner: pytest.Pytester) -> None:
     result = inner.runpytest_inprocess()
     result.assert_outcomes(failed=1)
     result.stdout.fnmatch_lines(['*CostClassViolation*spawn `true` requires medium*'])
+
+
+def test_resolving_a_spawned_program_reads_nothing_on_the_tests_behalf(
+    inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The classifier's PATH search is the plugin's own bookkeeping, so the
+    verify-cache observer armed beside it must not charge it to the test."""
+    monkeypatch.setenv(MODE_ENV, 'raise')
+    monkeypatch.setenv(VERIFY_CACHE_ENFORCE_ENV, '1')
+    monkeypatch.setenv(VERIFY_ROLE_ENV, 'task')
+    inner.makeconftest(_ARMING_CONFTEST + (
+        '    import df_verify_cache_plugin\n'
+        '    df_verify_cache_plugin.arm_verify_cache_plugin(config)\n'
+    ))
+    inner.makepyfile(test_inner=_module(
+        "@pytest.mark.medium\ndef test_git_in_tmp(tmp_path):\n"
+        "    subprocess.run(['git', '--version'], cwd=tmp_path, check=True, capture_output=True)",
+    ))
+    result = inner.runpytest_inprocess()
+    result.assert_outcomes(passed=1)

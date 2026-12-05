@@ -93,8 +93,12 @@ Stated residuals, which the raiser does not see:
 - traversals built on `os.scandir`, such as `shutil.copytree`, `shutil.rmtree`,
   `os.fwalk` and hand-written `iterdir` recursion;
 - `open()` and reads outside the worktree, which the verify-result cache's
-  per-test observer ζ1 will own (its `repo_state` job) on the same
-  interception layer.
+  per-test observer ζ1 (`df_verify_cache_plugin.py`, the `repo_state` mark)
+  owns. That observer installs its own per-item patches over the same entry
+  points rather than sharing this module's layer; merging the two is follow-up
+  work. Meanwhile this module resolves a spawned program's PATH through
+  `os.stat` and `os.access` bound at import, so the observer never charges
+  that lookup to the test.
 
 ## Fixtures
 
@@ -120,7 +124,8 @@ requesting `first_party_tree` reads as `medium`: "one shared parsed tree".
 `arm_cost_class_enforcement`, feeds every costful call charged to a test to the
 observer `factory(item)` made for that test, with the phase or fixture the call
 came through, before enforcement sees it. The census is the first such
-observer. The verify-result cache's per-test observer ζ1 joins the same way.
+observer, and so far the only one: the verify-result cache's observer ζ1 does
+not use this seam.
 
 ## Keeping large and host off the gate
 
