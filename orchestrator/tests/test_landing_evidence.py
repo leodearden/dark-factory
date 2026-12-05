@@ -32,7 +32,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import seed_repo
-from _landing_evidence_helpers import differential_confirms
+from _landing_evidence_helpers import differential_confirms, stub_landing_commit_check
 from _orch_helpers import assert_isolated_git_repo, git_env_with_ceiling
 from _rewritten_landing_scene import CAPABILITY_FILE, RewrittenLandingScene
 from _rewritten_landing_scene import scene as scene
@@ -51,6 +51,7 @@ from orchestrator.merge_lane.landing_evidence import (
     file_unattributed_landing_escalation,
     format_unattributed_landing_detail,
     found_on_main_note,
+    validate_attributed_landing,
     validate_landing_evidence,
     validate_reported_landing,
 )
@@ -3974,3 +3975,115 @@ class TestReportedLandingPatchIdRealGit:
         assert verdict.accepted is True
         assert verdict.reason is LandingReason.landed
         assert verdict.evidence_sha == scene.work
+
+
+@pytest.mark.asyncio
+class TestValidateAttributedLanding:
+    """A commit the CALLER already attributed is judged by the patch-id contract (task 12742).
+
+    The merge-marker arms and the stranded sweep hand over a sha whose
+    attribution they established themselves.  The commit's own change must be
+    non-empty and the commit must be in main's history; neither question
+    decays, so line survival at main HEAD is never asked.
+    """
+
+    SHA = 'b' * 40
+
+    def _ops(self, **check: bool | None) -> MagicMock:
+        return stub_landing_commit_check(
+            _git_ops(citation='must-never-be-discovered', is_ancestor_map={}, effect_present=False),
+            **check,
+        )
+
+    async def _validate(self, git_ops: Any, *, branch_tip_sha: str | None = None) -> LandingVerdict:
+        return await validate_attributed_landing(
+            git_ops, '42', 'task/42', landing_sha=self.SHA, branch_tip_sha=branch_tip_sha,
+        )
+
+    async def test_a_non_empty_commit_on_main_landed(self) -> None:
+        git_ops = self._ops()
+
+        verdict = await self._validate(git_ops)
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.method is LandingMethod.merge_marker
+        assert verdict.evidence_sha == self.SHA
+        assert verdict.probe['citation'] == self.SHA
+        assert verdict.probe['effect_check_sha'] == self.SHA
+        git_ops.net_diff_is_empty.assert_awaited_once_with(f'{self.SHA}^1', self.SHA, probe=ANY)
+        git_ops.is_ancestor_checked.assert_awaited_once_with(self.SHA, 'main')
+        git_ops.commit_effect_present_in_main.assert_not_awaited()
+        git_ops.describe_commit_effect_in_main.assert_not_called()
+        git_ops.find_task_citation_commit.assert_not_awaited()
+
+    @pytest.mark.parametrize(('check', 'reason'), [
+        pytest.param({'net_diff_empty': True}, LandingReason.no_op_landing, id='empty_commit'),
+        pytest.param({'on_main': False}, LandingReason.not_landed, id='off_main'),
+        pytest.param({'net_diff_empty': None}, LandingReason.git_error, id='diff_unanswered'),
+    ])
+    async def test_each_reject_names_its_reason(
+        self, check: dict[str, bool | None], reason: LandingReason,
+    ) -> None:
+        verdict = await self._validate(self._ops(**check))
+
+        assert verdict.accepted is False
+        assert verdict.reason is reason
+        assert verdict.method is LandingMethod.merge_marker
+        assert verdict.evidence_sha is None
+        assert verdict.probe['citation'] == self.SHA
+
+    async def test_an_unanswered_diff_names_its_stage(self) -> None:
+        verdict = await self._validate(self._ops(net_diff_empty=None))
+
+        assert verdict.probe['git_error_stage'] == 'net_diff_is_empty'
+
+    async def test_the_branch_tip_is_recorded_in_the_probe(self) -> None:
+        tip = 'f' * 40
+
+        verdict = await self._validate(self._ops(), branch_tip_sha=tip)
+
+        assert verdict.probe['branch_tip_sha'] == tip
+
+    async def test_a_marker_whose_lines_main_rewrote_landed(
+        self, real_git_repo: Path, real_git_ops: GitOps,
+    ) -> None:
+        """The decay the survival check rejected: the marker's own change stays in main's history."""
+        repo = _Repo(real_git_repo)
+        repo.git('checkout', '-b', 'task/42', 'main')
+        repo.commit('feat(42): add the capability', {'pkg/cap.py': _numbered('cap', 30)})
+        repo.git('checkout', 'main')
+        repo.git('merge', '--no-ff', 'task/42', '-m', 'Merge task/42 into main')
+        marker = repo.sha('HEAD')
+        repo.commit('refactor: rewrite pkg/cap.py', {'pkg/cap.py': _numbered('gone', 30)})
+        assert await real_git_ops.commit_effect_present_in_main(marker) is False
+
+        verdict = await validate_attributed_landing(
+            real_git_ops, '42', 'task/42', landing_sha=marker, branch_tip_sha=None,
+        )
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.method is LandingMethod.merge_marker
+        assert verdict.evidence_sha == marker
+
+    async def test_an_empty_marker_is_a_no_op_landing(
+        self, real_git_repo: Path, real_git_ops: GitOps,
+    ) -> None:
+        """The task-1175 shape: the branch adds a file, then removes it."""
+        repo = _Repo(real_git_repo)
+        repo.git('checkout', '-b', 'task/42', 'main')
+        repo.commit('feat(42): add a scratch file', {'pkg/scratch.py': _numbered('tmp', 5)})
+        repo.git('rm', '-q', 'pkg/scratch.py')
+        repo.git('commit', '-m', 'revert(42): drop the scratch file')
+        repo.git('checkout', 'main')
+        repo.git('merge', '--no-ff', 'task/42', '-m', 'Merge task/42 into main')
+        marker = repo.sha('HEAD')
+
+        verdict = await validate_attributed_landing(
+            real_git_ops, '42', 'task/42', landing_sha=marker, branch_tip_sha=None,
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.no_op_landing
+        assert verdict.evidence_sha is None
