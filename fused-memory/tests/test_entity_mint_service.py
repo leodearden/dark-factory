@@ -17,11 +17,13 @@ primitives and adds no new Cypher:
 TEST POSTURE: backend doubles plus ``install_identity_mocks``, which installs a
 REAL per-group_id ``asyncio.Lock`` registry. A FalkorDriver is NEVER constructed
 — doing so fires ``build_indices_and_constraints`` and would destroy protected
-index evidence.
+index evidence. The lock-busy cases run on the virtual clock, where a refused
+call's elapsed loop time equals the bound it waited, exactly.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -32,6 +34,7 @@ from _fm_helpers import (
     identity_lock_held_by_another_task,
     install_identity_mocks,
 )
+from shared.testing_virtual_clock import virtual_clock_test
 
 from fused_memory.backends.graphiti_client import _PROVENANCE_RANK_ORDER, IdentityLockBusy
 
@@ -68,6 +71,17 @@ def service(build_memory_service, mock_config, known_projects):
 
 def _node(uuid: str, name: str = _NAME) -> dict:
     return {'uuid': uuid, 'name': name, 'summary': '', 'labels': ['Entity']}
+
+
+async def _mint_refused_busy(service) -> tuple[IdentityLockBusy, float]:
+    """Mint against a held lock: the refusal, and the loop-clock seconds it took."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    with pytest.raises(IdentityLockBusy) as exc_info:
+        await service.ensure_entity_node(
+            name=_NAME, project_id=_PROJECT, agent_id='curator-x',
+        )
+    return exc_info.value, loop.time() - started
 
 
 class TestMintAndResolve:
@@ -232,7 +246,7 @@ class TestIdentityLock:
         assert observed['locked'] is True
         assert lock.locked() is False
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_a_busy_lock_raises_identity_lock_busy_rather_than_blocking(
         self, service,
     ):
@@ -244,25 +258,26 @@ class TestIdentityLock:
         """
         service.config.identity_lock.acquire_timeout_seconds = 0.05
         async with identity_lock_held_by_another_task(service.graphiti, _PROJECT):
-            with pytest.raises(IdentityLockBusy) as exc_info:
-                await service.ensure_entity_node(
-                    name=_NAME, project_id=_PROJECT, agent_id='curator-x',
-                )
+            busy, waited = await _mint_refused_busy(service)
 
-        assert exc_info.value.group_id == _PROJECT
+        assert busy.group_id == _PROJECT
+        assert waited == pytest.approx(0.05)
+        assert busy.waited_s == pytest.approx(0.05)
         service.graphiti._mint_entity_node.assert_not_awaited()
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_the_lock_timeout_is_read_live_per_call(self, service):
         """Proving the leaf is green-tier rather than restart-only in disguise:
-        a timeout captured at construction could not observe this mutation."""
-        service.config.identity_lock.acquire_timeout_seconds = 0.05
+        each call waits exactly the bound set just before it, which a timeout
+        captured at construction could not do."""
+        waits = []
         async with identity_lock_held_by_another_task(service.graphiti, _PROJECT):
-            with pytest.raises(IdentityLockBusy):
-                await service.ensure_entity_node(
-                    name=_NAME, project_id=_PROJECT, agent_id='curator-x',
-                )
+            for bound in (0.05, 0.2):
+                service.config.identity_lock.acquire_timeout_seconds = bound
+                _busy, waited = await _mint_refused_busy(service)
+                waits.append(waited)
 
+        assert waits == [pytest.approx(0.05), pytest.approx(0.2)]
         # Uncontended again: the SAME service object now mints.
         ok = await service.ensure_entity_node(
             name=_NAME, project_id=_PROJECT, agent_id='curator-x',
@@ -322,7 +337,7 @@ class TestWriteJournal:
         assert kwargs['result_summary']['error_type'] == 'EntityMintAmbiguousName'
         assert kwargs['error'] == 'EntityMintAmbiguousName'
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_identity_lock_busy_is_journalled_as_a_failed_op(self, service):
         service.config.identity_lock.acquire_timeout_seconds = 0.05
         journal = service.write_journal
@@ -493,7 +508,7 @@ class TestEntityMintStormAlarm:
 
         emitter.assert_not_called()
 
-    @pytest.mark.asyncio
+    @virtual_clock_test
     async def test_identity_lock_busy_raises_never_count(self, stormy):
         """A refused mint minted nothing, so it is not evidence of a mint storm."""
         service, _clock, emitter = stormy

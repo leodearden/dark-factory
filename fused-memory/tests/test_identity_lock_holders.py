@@ -115,12 +115,16 @@ class TestEveryMcpMutatorHoldsTheIdentityLock:
     async def test_a_busy_lock_refuses_within_the_live_bound(self, service, holder):
         service.config.identity_lock.acquire_timeout_seconds = 0.01
         mutation = getattr(service.graphiti, holder.backend_mutation)
+        loop = asyncio.get_running_loop()
 
         async with asyncio.timeout(_HANG_GUARD_S):
             async with identity_lock_held_by_another_task(service.graphiti, _P):
+                started = loop.time()
                 with pytest.raises(IdentityLockBusy) as exc_info:
                     await holder.call(service)
+                waited = loop.time() - started
 
+        assert waited == pytest.approx(0.01)
         assert exc_info.value.group_id == _P
         mutation.assert_not_awaited()
         journal_row = service.write_journal.log_write_op.await_args.kwargs
