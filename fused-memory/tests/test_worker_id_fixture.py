@@ -116,7 +116,9 @@ def test_worker_id_survives_the_lanes_serial_confirm_rerun(
     before = _listing(inherited_root)
     monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(inherited_root))
     # Scrub PYTEST_ADDOPTS/PYTEST_CURRENT_TEST so the outer pytest run's
-    # options/state do not leak into the child invocation.
+    # options/state do not leak into the child invocation; the child also
+    # gets its own basetemp so its exit cannot sweep the leg's temp root
+    # (task 11079).
     env = {
         k: v
         for k, v in os.environ.items()
@@ -128,6 +130,7 @@ def test_worker_id_survives_the_lanes_serial_confirm_rerun(
             _CONTRACT_NODE_ID,
             '-p', 'no:xdist', '-o', 'addopts=',
             '-p', 'no:cacheprovider', '-q',
+            '--basetemp', str(tmp_path / 'child-basetemp'),
         ],
         cwd=str(_FUSED_MEMORY_DIR),
         env=env,
