@@ -3892,7 +3892,8 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
       deterministic regardless of filesystem order.
     - A discovered ``orchestrator.yaml`` that cannot be read, does not parse, or whose top
       level is not a mapping raises ``ModuleConfigLoadError`` naming the file and the cause;
-      a broken file is never treated as absent.
+      a broken file is never treated as absent. A file that loads but sets no overridable
+      field is skipped with a WARNING.
 
     Performance note:
     This performs a full recursive walk of *project_root* on every call.  In the normal flow
@@ -3973,10 +3974,16 @@ def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     configs: dict[str, ModuleConfig] = {}
     for prefix, yaml_path in found:
         raw = _read_module_yaml(yaml_path)
-        kwargs ={k: raw[k] for k in _OVERRIDABLE_FIELDS if k in raw}
-        if kwargs:
-            configs[prefix] = ModuleConfig(prefix=prefix, **_never_cache_if_unknown(prefix, kwargs))
-            logger.info('Loaded module config for %r: %s', prefix, list(kwargs))
+        kwargs = {k: raw[k] for k in _OVERRIDABLE_FIELDS if k in raw}
+        if not kwargs:
+            logger.warning(
+                'Module config %s sets no overridable field (keys %s; recognised %s); '
+                'module %r is not registered',
+                yaml_path, sorted(raw), sorted(_OVERRIDABLE_FIELDS), prefix,
+            )
+            continue
+        configs[prefix] = ModuleConfig(prefix=prefix, **_never_cache_if_unknown(prefix, kwargs))
+        logger.info('Loaded module config for %r: %s', prefix, list(kwargs))
     return configs
 
 
