@@ -29,6 +29,11 @@ _PACKAGE = SRC / 'fused_memory'
             id='topic_anchor',
         ),
         pytest.param(
+            'fused_memory.services.episode_identity',
+            _PACKAGE / 'services' / 'episode_identity.py',
+            id='episode_identity',
+        ),
+        pytest.param(
             'fused_memory.middleware.dead_letter_escalator',
             _PACKAGE / 'middleware' / 'dead_letter_escalator.py',
             id='dead_letter_escalator',
