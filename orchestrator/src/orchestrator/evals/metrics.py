@@ -15,6 +15,7 @@ from shared.vllm_bridge_route import BridgeSettings
 # agents.token_pricing, a leaf module that invoke._estimate_cost prices through
 # too, so runtime and eval figures cannot drift apart.
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
+from orchestrator.config import ENV_OVERRIDE_ROLES
 from orchestrator.routing import configured_model
 from orchestrator.shadow_types import ReferenceKind
 from orchestrator.workflow_types import WorkflowOutcome
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
     from orchestrator.config import ModelsConfig
     from orchestrator.review_outcome import ReviewRoundCounts
     from orchestrator.routing import DispatchedRoute
-    from orchestrator.workflow import FailedInvocation
+    from orchestrator.workflow import FailedInvocation, InvocationUsage
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,14 @@ CANDIDATE_ROLES: frozenset[RoleUnderTest] = frozenset({
     RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT, RoleUnderTest.JUDGE,
 })
 
+# Per role under test, the workflow roles whose spend is the candidate's.
+CANDIDATE_WORKFLOW_ROLES: Mapping[RoleUnderTest, frozenset[str]] = MappingProxyType({
+    RoleUnderTest.IMPLEMENTER: frozenset({'implementer', 'debugger'}),
+    RoleUnderTest.ARCHITECT: frozenset({'architect'}),
+    RoleUnderTest.JUDGE: frozenset({'judge'}),
+    RoleUnderTest.END_TO_END: frozenset({'architect', 'implementer', 'debugger'}),
+})
+
 
 class DispatchRecord(TypedDict):
     """The persisted, JSON-safe form of one distinct route a role ran on."""
@@ -118,6 +127,19 @@ class ReviewRoundRecord(TypedDict):
 
     blocking: int
     suggestions: int
+
+
+class RoleUsage(TypedDict):
+    """The persisted, JSON-safe usage of one workflow role, or of several roles summed."""
+
+    invocations: int
+    turns: int
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_create_tokens: int
+    cost_usd: float
+    cost_source: str
 
 
 @dataclass
@@ -142,16 +164,21 @@ class EvalMetrics:
     # entry lacks a cache rate its tokens needed: the figure prices those cache
     # tokens at input_per_1m in place of the missing rate, which over-states
     # cache reads and under-states a provider's surcharged cache writes.
-    # 'mixed' is producible only by the ARCHITECT path, whose cost_usd is a
-    # TWO-COMPONENT sum (architect spend + plan-judge spend): when those two
-    # components' sources disagree, :func:`compose_cost_source` says so rather
-    # than letting one label silently describe both. Defaults to 'cli' (the
+    # 'mixed' labels a sum whose components' sources disagree, rather than
+    # letting one label silently describe them all: the ARCHITECT path's
+    # two-component sum (architect spend + plan-judge spend, see
+    # :func:`compose_cost_source`), and a workflow cell whose roles resolved
+    # differently (see :func:`summarize_cost_sources`). Defaults to 'cli' (the
     # trustworthy native-cloud source) so a result JSON persisted before this
     # field existed reads back sanely.
     cost_source: str = 'cli'
-    # True when the role's env routed the Claude CLI to a non-Anthropic base URL
-    # (is_proxied_endpoint), so resolve_cost_usd never takes the CLI's own cost
-    # figure. Legacy cells stored this as 'is_local_model' (results.py legacy rule).
+    # True when the cell config's env_overrides point the Claude CLI at a
+    # non-Anthropic base URL (is_proxied_endpoint). On an architect cell that env
+    # is the architect's, and resolve_cost_usd never takes its CLI cost figure.
+    # On a workflow cell it reaches only config.py::ENV_OVERRIDE_ROLES; each
+    # role's own trust is role_cli_cost_untrusted, so cost_usd can hold other
+    # roles' trusted CLI figures. Legacy cells stored this as 'is_local_model'
+    # (results.py legacy rule).
     cli_cost_untrusted: bool = False
     # The declared EvalConfig.endpoint_kind of the config whose env the cell's
     # workflow ran under, which is not always the labelled candidate: run_eval's
@@ -361,6 +388,15 @@ class EvalMetrics:
     # recorded (a cell before task 8499, or summarising the routes failed);
     # off_pin_roles reads it.
     dispatched_models: dict[str, list[DispatchRecord]] | None = None
+
+    # Per workflow role, what its invocations spent, each role priced at its own
+    # model (role_usage). None means not recorded: a cell before task 9968, the
+    # architect path, or a failed collection. See docs/plan-scoring-and-judge.md
+    # "Workflow cells: per-role usage (task 9968)".
+    role_usage: dict[str, RoleUsage] | None = None
+    # The sum of role_usage over the roles whose spend is the candidate's
+    # (candidate_usage); None exactly when role_usage is.
+    candidate_usage: RoleUsage | None = None
 
     # Live shadow eval (plans/live-shadow-eval-prd.md C1/C4): the shadow_cells row
     # is the record's home and this is its pointer. None on every non-shadow cell
@@ -856,9 +892,10 @@ def is_proxied_endpoint(env_overrides: dict[str, str] | None) -> bool:
     apart from a native-cloud one, and THREE sites key on it: ``runner
     .build_eval_orch_config`` (which seeds :func:`claude_endpoint_price_table`
     into ``config.prices`` for a proxied candidate, task 2820),
-    ``runner.collect_metrics`` and ``architect_eval.invoke_architect`` (both of
-    which pass it to :func:`resolve_cost_usd` as the do-not-trust-the-CLI-cost
-    flag).
+    ``runner.collect_metrics`` (per role, through
+    :func:`role_cli_cost_untrusted`) and ``architect_eval.invoke_architect``
+    (both of which pass it to :func:`resolve_cost_usd` as the
+    do-not-trust-the-CLI-cost flag).
     Those three MUST agree — a seeded price table beside a "native, trust the
     CLI figure" flag would resolve one candidate's cost two different ways — so
     the predicate gets ONE home rather than three copies a future change to the
@@ -965,14 +1002,14 @@ def compose_cost_source(primary: str, *, secondary_cost_usd: float) -> str:
       judge leaves it ``'cli'``, byte-identical to what already landed.
     - they DISAGREE — ``'mixed'``.
 
-    ``'mixed'`` is deliberately the SAME label
-    ``composite_report.py::_summarize_cost_source`` already emits for
-    the structurally identical situation one aggregation level up ("this figure
-    blends more than one distinct cost source, so no single source honestly
-    labels it"). Reusing the word keeps ONE vocabulary across the cell and the
-    report row, needs zero report-side change (a single distinct cell label
-    passes straight through ``_summarize_cost_source``), and means an operator
-    reading ``mixed`` need not learn which level produced it.
+    ``'mixed'`` is deliberately the SAME label :func:`summarize_cost_sources`
+    emits for the structurally identical situation across a workflow cell's
+    roles and across a report row's trials ("this figure blends more than one
+    distinct cost source, so no single source honestly labels it"). Reusing the
+    word keeps ONE vocabulary across the cell and the report row, needs zero
+    report-side change (a single distinct cell label passes straight through
+    ``summarize_cost_sources``), and means an operator reading ``mixed`` need
+    not learn which level produced it.
 
     The second component's source is ``'cli'`` BY CONSTRUCTION (the judge's
     native-cloud opus call), so it is NOT a parameter: a ``secondary=`` keyword
@@ -986,3 +1023,110 @@ def compose_cost_source(primary: str, *, secondary_cost_usd: float) -> str:
     if secondary_cost_usd <= 0.0:
         return primary
     return primary if primary == 'cli' else 'mixed'
+
+
+def summarize_cost_sources(sources: Iterable[str]) -> str:
+    """One label for a figure that sums components of these cost *sources*.
+
+    Exactly one distinct source is that source, more than one is ``'mixed'``, and
+    none is ``'cli'``.
+    """
+    distinct = set(sources)
+    if not distinct:
+        return 'cli'
+    if len(distinct) == 1:
+        return next(iter(distinct))
+    return 'mixed'
+
+
+def role_cli_cost_untrusted(
+    role_name: str,
+    *,
+    env_overrides: Mapping[str, str] | None,
+    role_env_overrides: Mapping[str, Mapping[str, str]],
+) -> bool:
+    """Whether the env workflow.py::TaskWorkflow._build_agent_env gives *role_name*
+    points it at a proxied endpoint, whose CLI cost figure is untrusted."""
+    cell_env = (env_overrides or {}) if role_name in ENV_OVERRIDE_ROLES else {}
+    return is_proxied_endpoint({**cell_env, **role_env_overrides.get(role_name, {})})
+
+
+def role_usage(
+    usages: tuple[InvocationUsage, ...],
+    *,
+    prices: dict[str, Any] | None,
+    env_overrides: Mapping[str, str] | None,
+    role_env_overrides: Mapping[str, Mapping[str, str]],
+) -> dict[str, RoleUsage]:
+    """Per role, in first-dispatch order, what its *usages* spent, each model's share
+    priced at that model by :func:`resolve_cost_usd`.
+
+    Raises TypeError for anything that is not a tuple.
+    """
+    if not isinstance(usages, tuple):
+        raise TypeError(f'not a tuple of invocation usages: {usages!r}')
+    by_route: dict[tuple[str, str], list[InvocationUsage]] = {}
+    for usage in usages:
+        by_route.setdefault((usage.route.role_name, usage.route.decision.model), []).append(usage)
+    shares: dict[str, list[RoleUsage]] = {}
+    for (role, model), group in by_route.items():
+        untrusted = role_cli_cost_untrusted(
+            role, env_overrides=env_overrides, role_env_overrides=role_env_overrides,
+        )
+        shares.setdefault(role, []).append(
+            _priced_share(group, model=model, prices=prices, cli_cost_untrusted=untrusted),
+        )
+    return {role: sum_role_usage(records) for role, records in shares.items()}
+
+
+def _priced_share(
+    group: list[InvocationUsage],
+    *,
+    model: str,
+    prices: dict[str, Any] | None,
+    cli_cost_untrusted: bool,
+) -> RoleUsage:
+    tokens = TokenUsage(
+        input_tokens=sum(usage.tokens.input_tokens for usage in group),
+        output_tokens=sum(usage.tokens.output_tokens for usage in group),
+        cache_read_tokens=sum(usage.tokens.cache_read_tokens for usage in group),
+        cache_create_tokens=sum(usage.tokens.cache_create_tokens for usage in group),
+    )
+    cost_usd, cost_source = resolve_cost_usd(
+        tokens,
+        model=model,
+        prices=prices,
+        cli_cost_usd=sum((usage.cli_cost_usd for usage in group), 0.0),
+        cli_cost_untrusted=cli_cost_untrusted,
+    )
+    return RoleUsage(
+        invocations=len(group),
+        turns=sum(usage.turns for usage in group),
+        input_tokens=tokens.input_tokens,
+        output_tokens=tokens.output_tokens,
+        cache_read_tokens=tokens.cache_read_tokens,
+        cache_create_tokens=tokens.cache_create_tokens,
+        cost_usd=cost_usd,
+        cost_source=cost_source,
+    )
+
+
+def sum_role_usage(records: Iterable[RoleUsage]) -> RoleUsage:
+    """Every count and cost of *records* added up, labelled by :func:`summarize_cost_sources`."""
+    rows = list(records)
+    return RoleUsage(
+        invocations=sum(row['invocations'] for row in rows),
+        turns=sum(row['turns'] for row in rows),
+        input_tokens=sum(row['input_tokens'] for row in rows),
+        output_tokens=sum(row['output_tokens'] for row in rows),
+        cache_read_tokens=sum(row['cache_read_tokens'] for row in rows),
+        cache_create_tokens=sum(row['cache_create_tokens'] for row in rows),
+        cost_usd=sum((row['cost_usd'] for row in rows), 0.0),
+        cost_source=summarize_cost_sources(row['cost_source'] for row in rows),
+    )
+
+
+def candidate_usage(by_role: Mapping[str, RoleUsage], role: RoleUnderTest) -> RoleUsage:
+    """The summed usage of the workflow roles whose spend is *role*'s candidate's."""
+    candidate_roles = CANDIDATE_WORKFLOW_ROLES[role]
+    return sum_role_usage(usage for name, usage in by_role.items() if name in candidate_roles)

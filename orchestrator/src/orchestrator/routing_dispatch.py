@@ -22,6 +22,11 @@ Why a new module (not ``routing.py`` or ``workflow.py``):
   ``AgentRole``) — not callable from the out-of-band classes, which have no
   ``AgentRole`` and heterogeneous per-site context.
 
+The event also carries ``prompt_digest``, the digest of the system prompt the
+caller sends with the role's briefing templates, or null when it cannot be
+computed
+(``orchestrator/src/orchestrator/agents/prompt_digest.py::digest_for_role_or_none``).
+
 ``resolve_and_record_route`` replicates ``_record_routing_decision``'s three
 independent failure boundaries so telemetry never crashes a caller: the
 decision-record build is wrapped in try/except (a bad mock/field swallows the
@@ -53,6 +58,7 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from shared.task_metadata import RoutingDecisionMirror, RoutingState
 
+from orchestrator.agents.prompt_digest import digest_for_role_or_none
 from orchestrator.event_store import EventType
 from orchestrator.routing import RouteInputs, resolve_route
 
@@ -160,6 +166,7 @@ def _out_of_band_inputs_digest(
 async def resolve_and_record_route(
     *,
     role_name: str,
+    system_prompt: str,
     role_defaults: RoleDefaults,
     config: OrchestratorConfig,
     task_id: str | None = None,
@@ -188,6 +195,9 @@ async def resolve_and_record_route(
         The dispatch role name (``'steward'``/``'triage'``/``'deep_reviewer'``/
         ``'module_tagger'``/``'unblock_auto'``) — resolve_route's layer key and
         the ``model_overrides`` lookup key.
+    system_prompt:
+        The system prompt this invocation sends; digested with the role's
+        briefing templates into the event's ``prompt_digest``.
     role_defaults:
         The layer-4, always-available base (``RoleDefaults``) — from the site's
         ``AgentRole`` dataclass defaults, or (module_tagger/unblock_auto) from
@@ -280,8 +290,12 @@ async def resolve_and_record_route(
     if event_store is not None:
         # Derived from `mirror` (not hand-duplicated) so the event payload and
         # the metadata.routing mirror below are two serializations of the one
-        # record + the event-only `inputs_digest`.
-        event_data = {**mirror.model_dump(), 'inputs_digest': digest}
+        # record + the event-only `inputs_digest` and `prompt_digest`.
+        event_data = {
+            **mirror.model_dump(),
+            'inputs_digest': digest,
+            'prompt_digest': digest_for_role_or_none(role_name, system_prompt),
+        }
         if applied_budget_usd is not None:
             # This site enforces a per-invocation cap distinct in kind from the
             # resolver's advisory budget_usd (see the `applied_budget_usd`

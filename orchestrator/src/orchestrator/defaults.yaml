@@ -746,6 +746,18 @@ chronic_flake:
   rate_limit_days: 7
   ledger_relpath: "data/verify-logs/flaky-ledger.jsonl"
 
+# Flake-ledger health sweep (task 3792): the three born-at-L2 ledger-health
+# escalations.  See orchestrator/src/orchestrator/flake_health.py.
+flake_ledger:
+  enabled: true
+  debt_age_escalate_days: 3
+  gate_blind_rate_threshold: 0.25
+  gate_blind_min_observations: 8
+  gate_blind_window_hours: 168
+  systemic_distinct_tests: 4
+  systemic_window_minutes: 60
+  health_sweep_interval_secs: 900.0
+
 # Zero-progress requeue backstop (task 3068, origin incident reify
 # esc-5556-1).  Files a blocking L1 when one task requeues `threshold` times
 # CONSECUTIVELY without invoking a single agent AND that streak spans at least

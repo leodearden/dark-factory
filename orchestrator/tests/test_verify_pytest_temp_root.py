@@ -22,7 +22,7 @@ from _host_pytest_temp_root import listing, seed_dead_session_dirs
 from _orch_helpers import wait_responsive
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
-from orchestrator.pytest_temp_root import private_roots_dir
+from orchestrator.pytest_temp_root import KEEP_EVERY_SESSION_ADDOPTS, private_roots_dir
 from orchestrator.verify import run_verification
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.medium]
@@ -43,13 +43,15 @@ def worktree(tmp_path: Path) -> Path:
     return directory
 
 
-def verify_config(worktree: Path, test_command: str) -> tuple[OrchestratorConfig, ModuleConfig]:
+def verify_config(
+    worktree: Path, test_command: str, *, verify_env: dict[str, str] | None = None,
+) -> tuple[OrchestratorConfig, ModuleConfig]:
     config = OrchestratorConfig(
         project_root=worktree,
         verify_admission_enabled=False,
         verify_use_cgroup_scope=False,
         verify_cold_preprovision_command='',
-        verify_env={},
+        verify_env=verify_env or {},
     )
     module = ModuleConfig(
         prefix='__fallback__',
@@ -132,6 +134,56 @@ async def test_a_nested_session_in_a_leg_leaves_the_hosts_default_temp_root_unto
     assert list(private_roots_dir().iterdir()) == []
 
 
+ADDOPTS_RECORDER = '''\
+import os
+from pathlib import Path
+
+
+def test_records_the_inherited_addopts():
+    record = Path(__file__).resolve().parent / 'inherited-addopts'
+    record.write_text(os.environ.get('PYTEST_ADDOPTS', ''))
+'''
+
+AMBIENT_ADDOPTS = '-o console_output_style=classic'
+VERIFY_ENV_ADDOPTS = '-o console_output_style=count'
+
+
+@dataclass(frozen=True)
+class AddoptsSource:
+    verify_env: dict[str, str]
+    seen_without_the_retention_option: str
+
+
+ADDOPTS_SOURCES = {
+    'ambient': AddoptsSource({}, AMBIENT_ADDOPTS),
+    'verify_env wins': AddoptsSource({'PYTEST_ADDOPTS': VERIFY_ENV_ADDOPTS}, VERIFY_ENV_ADDOPTS),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('source', ADDOPTS_SOURCES.values(), ids=ADDOPTS_SOURCES.keys())
+async def test_a_nested_session_in_a_leg_sees_its_own_addopts_followed_by_the_retention_option(
+    monkeypatch: pytest.MonkeyPatch, temp_dir: Path, worktree: Path, source: AddoptsSource,
+) -> None:
+    monkeypatch.setenv('PYTEST_ADDOPTS', AMBIENT_ADDOPTS)
+    write_nested_project(worktree, ('a',))
+    (worktree / 'a' / 'test_records_addopts.py').write_text(ADDOPTS_RECORDER)
+    config, module = verify_config(
+        worktree, LEG_SHAPES['plain'].test_command, verify_env=source.verify_env,
+    )
+
+    result = await run_verification(
+        worktree, config, module, allow_cold_cache=False, max_retries=0, role='task',
+        segment_chained_test=False,
+    )
+
+    assert result.passed, result.summary
+    recorded = (worktree / 'a' / 'inherited-addopts').read_text()
+    assert shlex.split(recorded) == [
+        *shlex.split(source.seen_without_the_retention_option), *KEEP_EVERY_SESSION_ADDOPTS,
+    ], f'the nested session saw PYTEST_ADDOPTS={recorded!r}'
+
+
 BASETEMP_RECORDER = '''\
 from pathlib import Path
 
@@ -142,10 +194,6 @@ def test_records_its_basetemp(tmp_path_factory):
 '''
 
 CHAINED_SESSIONS = ('a', 'b', 'c', 'd')
-
-
-class EarlierSessionTreeDeleted(AssertionError):
-    """A later session in the same leg deleted an earlier session's finished tree."""
 
 
 def write_chained_sessions_leg(worktree: Path) -> str:
@@ -166,15 +214,11 @@ def write_chained_sessions_leg(worktree: Path) -> str:
     return f'{sessions} && {witness}'
 
 
-@pytest.mark.xfail(  # debt: ticket tkt_0RX7J4FXTAJJ5K2PQTDENT2G9J
-    strict=True,
-    raises=EarlierSessionTreeDeleted,
-    reason='one leg gives all its sessions one temp root; per-session isolation is a follow-up',
-)
 @pytest.mark.asyncio
 async def test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_until_the_leg_ends(
-    temp_dir: Path, worktree: Path,
+    monkeypatch: pytest.MonkeyPatch, temp_dir: Path, worktree: Path,
 ) -> None:
+    monkeypatch.delenv('PYTEST_ADDOPTS', raising=False)
     config, module = verify_config(worktree, write_chained_sessions_leg(worktree))
 
     result = await run_verification(
@@ -185,12 +229,11 @@ async def test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_u
     assert result.passed, result.summary
     basetemps = [(worktree / name / 'basetemp').read_text() for name in CHAINED_SESSIONS]
     assert len(set(basetemps)) == len(CHAINED_SESSIONS), basetemps
-    if (worktree / 'first-session-tree').read_text().strip() != 'present':
-        raise EarlierSessionTreeDeleted(
-            f'a later pytest session in the same leg deleted {basetemps[0]} before the leg ended: '
-            'the leg shares one PYTEST_DEBUG_TEMPROOT, and each session exit cleans the dead '
-            'numbered dirs more than tmp_path_retention_count behind it'
-        )
+    assert (worktree / 'first-session-tree').read_text().strip() == 'present', (
+        f'a later pytest session in the same leg deleted {basetemps[0]} before the leg ended: '
+        'the leg shares one PYTEST_DEBUG_TEMPROOT, and each session exit cleans the dead '
+        'numbered dirs more than tmp_path_retention_count behind it'
+    )
 
 
 @pytest.mark.asyncio

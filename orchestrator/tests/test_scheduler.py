@@ -33,6 +33,7 @@ from orchestrator.evals.runner import _StubMcpSession
 from orchestrator.event_store import EventType
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.lock_table import ModuleLockTable
+from orchestrator.module_charter import derive_modules
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
@@ -1406,7 +1407,7 @@ class TestGetModulesWriteThroughCache:
         }
         result = scheduler._get_modules(task)
         assert result != ['task-50']
-        assert scheduler._module_cache['50'] == result
+        assert list(scheduler._module_cache['50'].modules) == result
 
     def test_cache_parity_across_metadata_update(self, scheduler: Scheduler):
         """Derive v1 -> cache matches; evict (mirrors the terminal/redispatch
@@ -1415,7 +1416,7 @@ class TestGetModulesWriteThroughCache:
         """
         task_v1 = {'id': '51', 'metadata': {'files': ['backend/app.py']}}
         result_v1 = scheduler._get_modules(task_v1)
-        assert scheduler._module_cache['51'] == result_v1
+        assert list(scheduler._module_cache['51'].modules) == result_v1
 
         # Mirror the terminal/redispatch eviction sweep (.pop(), not an assignment).
         scheduler._module_cache.pop('51', None)
@@ -1426,7 +1427,7 @@ class TestGetModulesWriteThroughCache:
             f'Expected the re-derive to reflect the updated metadata, got the '
             f'same modules {result_v2} for both v1 and v2 files'
         )
-        assert scheduler._module_cache['51'] == result_v2, (
+        assert list(scheduler._module_cache['51'].modules) == result_v2, (
             'Cache must track the fresh derive, not the stale v1 value'
         )
 
@@ -1468,7 +1469,7 @@ class TestSeedModules:
         """A real file-level charter derives and caches at the configured depth."""
         result = scheduler.seed_modules('60', ['src/config/schema.py'])
         assert result == ['src/config']
-        assert scheduler._module_cache['60'] == ['src/config']
+        assert list(scheduler._module_cache['60'].modules) == ['src/config']
 
     def test_seed_modules_all_directory_returns_empty_and_is_not_cached(
         self, scheduler: Scheduler
@@ -1489,9 +1490,11 @@ class TestSeedModules:
         calls: list[tuple[str, list[str]]] = []
         original_write = scheduler._write_module_cache
 
-        def spy(task_id: str, modules: list[str]) -> list[str]:
+        def spy(
+            task_id: str, modules: list[str], *, source_files: frozenset[str] | None
+        ) -> list[str]:
             calls.append((task_id, modules))
-            return original_write(task_id, modules)
+            return original_write(task_id, modules, source_files=source_files)
 
         scheduler._write_module_cache = spy  # type: ignore[method-assign]
 
@@ -1504,6 +1507,169 @@ class TestSeedModules:
             f'Expected _write_module_cache NOT called for an all-directory '
             f'charter; got {calls}'
         )
+
+
+class TestLockKeysFollowDeclaredFiles:
+    """A lock-free pending task's lock keys follow its row's metadata.files:
+    a write that lands after the first derivation is honoured on the next
+    tick, exactly as a restart would honour it, while a task holding locks
+    keeps the keys the lock table holds for it.
+    """
+
+    @pytest.fixture
+    def scheduler(self) -> Scheduler:
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
+        scheduler.finish_startup()
+        return scheduler
+
+    @staticmethod
+    def _row(task_id: str, files: list[str]) -> dict:
+        return {
+            'id': task_id,
+            'title': f'Task {task_id}',
+            'status': 'pending',
+            'dependencies': [],
+            'metadata': {'files': files},
+        }
+
+    @pytest.mark.defect('followup:12717:a7a3e3f6acc622c6')
+    @pytest.mark.asyncio
+    async def test_lock_free_task_next_tick_acquires_keys_of_rewritten_files(
+        self, scheduler: Scheduler
+    ):
+        row = self._row('70', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[row])
+        assert scheduler.lock_table.try_acquire('holder', ['backend'])
+
+        assert await scheduler.acquire_next() is None
+
+        row['metadata'] = {'files': ['frontend/app.tsx']}
+        assignment = await scheduler.acquire_next()
+
+        expected = derive_modules(
+            ['frontend/app.tsx'], scheduler.config.lock_depth, task_id='70'
+        )
+        assert assignment is not None and assignment.task_id == '70'
+        assert assignment.modules == expected
+        assert scheduler.lock_table.held_modules('70') == frozenset(expected)
+
+    @pytest.mark.defect('followup:12717:a7a3e3f6acc622c6')
+    @pytest.mark.asyncio
+    async def test_rewrite_to_files_deriving_no_key_takes_the_task_id_fallback(
+        self, scheduler: Scheduler
+    ):
+        row = self._row('71', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[row])
+        assert scheduler.lock_table.try_acquire('holder', ['backend'])
+
+        assert await scheduler.acquire_next() is None
+
+        row['metadata'] = {'files': []}
+        assignment = await scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == '71'
+        assert assignment.modules == ['task-71']
+
+    @pytest.mark.asyncio
+    async def test_lock_holding_task_keeps_cached_keys_after_its_files_change(self):
+        wall = [datetime(2026, 8, 1, tzinfo=UTC)]
+        scheduler = Scheduler(
+            OrchestratorConfig(max_per_module=1, backfill_min_samples=1),
+            wall_time_source=lambda: wall[0],
+        )
+        scheduler.finish_startup()
+        earlier_row = self._row('h', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[earlier_row])
+        earlier = await scheduler.acquire_next()
+        assert earlier is not None and earlier.task_id == 'h'
+        wall[0] += timedelta(seconds=100)
+        scheduler.release('h')
+        earlier_row['status'] = 'done'
+
+        row = self._row('72', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[earlier_row, row])
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.task_id == '72'
+
+        row['metadata'] = {'files': ['frontend/app.tsx']}
+
+        assert scheduler.predicted_hold(row) == pytest.approx(100.0)
+
+    _NEEDED_FILE = 'crates/b/src/mod.rs'
+
+    @staticmethod
+    def _scheduler_on_clock(clock: list[float]) -> Scheduler:
+        scheduler = Scheduler(
+            OrchestratorConfig(max_per_module=1),
+            event_store=_RecordingEventStore(),
+            time_source=lambda: clock[0],
+        )
+        scheduler.finish_startup()
+        return scheduler
+
+    async def _requeue_onto_a_held_file(
+        self, scheduler: Scheduler, row: dict, clock: list[float]
+    ) -> None:
+        """Dispatch *row*'s task, then requeue it by widening onto a file 'other' holds."""
+        scheduler.get_tasks = AsyncMock(return_value=[row])
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.task_id == row['id']
+
+        needed_key = normalize_lock(self._NEEDED_FILE, scheduler.config.lock_depth)
+        assert scheduler.lock_table.try_acquire('other', [needed_key])
+        scheduler.get_task = AsyncMock(return_value=row)
+        scheduler.set_task_status = AsyncMock(return_value=None)
+
+        result = await scheduler.handle_blast_radius_expansion(
+            row['id'],
+            current=assignment.modules,
+            needed=[self._NEEDED_FILE],
+            persist_files=[self._NEEDED_FILE],
+        )
+        assert result.applied is False
+        clock[0] += scheduler.config.requeue_cooldown_secs + 1.0
+
+    @pytest.mark.defect('followup:12717:a7a3e3f6acc622c6')
+    @pytest.mark.asyncio
+    async def test_requeued_task_with_persisted_files_follows_a_later_files_rewrite(
+        self,
+    ):
+        clock = [1000.0]
+        scheduler = self._scheduler_on_clock(clock)
+        row = self._row('936', ['crates/a/src/lib.rs'])
+
+        async def record_metadata(task_id: str, metadata: dict) -> bool:
+            row['metadata'] = dict(metadata)
+            return True
+
+        scheduler.update_task = AsyncMock(side_effect=record_metadata)
+        await self._requeue_onto_a_held_file(scheduler, row, clock)
+        assert row['metadata']['files'] == [self._NEEDED_FILE]
+
+        row['metadata'] = {'files': ['crates/c/src/new.rs']}
+        assignment = await scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == '936'
+        assert assignment.modules == derive_modules(
+            ['crates/c/src/new.rs'], scheduler.config.lock_depth, task_id='936'
+        )
+        assert scheduler.lock_table.is_held('other')
+
+    @pytest.mark.asyncio
+    async def test_widened_keys_survive_a_failed_persist(self):
+        clock = [1000.0]
+        scheduler = self._scheduler_on_clock(clock)
+        row = self._row('936', ['crates/a/src/lib.rs'])
+        scheduler.update_task = AsyncMock(return_value=False)
+        await self._requeue_onto_a_held_file(scheduler, row, clock)
+        assert row['metadata'] == {'files': ['crates/a/src/lib.rs']}
+
+        scheduler.release('other')
+        assignment = await scheduler.acquire_next()
+
+        depth = scheduler.config.lock_depth
+        assert assignment is not None and assignment.task_id == '936'
+        assert assignment.modules == sorted({normalize_lock(self._NEEDED_FILE, depth)})
 
 
 class TestUpdateTaskMetadataSerialization:
@@ -2513,7 +2679,7 @@ class TestDispatchCooldownGate:
 
         # Prime both dicts as if task '42' has been scheduled before
         scheduler._skip_count['42'] = 5
-        scheduler._module_cache['42'] = ['somemod']
+        scheduler._write_module_cache('42', ['somemod'], source_files=None)
 
         monkeypatch.setattr(
             'orchestrator.scheduler.mcp_call', AsyncMock(return_value=task_response)
@@ -5547,9 +5713,11 @@ class TestBlastRadiusModuleCacheSeam:
         calls: list[tuple[str, list[str]]] = []
         original_write = scheduler._write_module_cache
 
-        def spy(task_id: str, modules: list[str]) -> list[str]:
+        def spy(
+            task_id: str, modules: list[str], *, source_files: frozenset[str] | None
+        ) -> list[str]:
             calls.append((task_id, modules))
-            return original_write(task_id, modules)
+            return original_write(task_id, modules, source_files=source_files)
 
         scheduler._write_module_cache = spy  # type: ignore[method-assign]
 
@@ -5568,7 +5736,7 @@ class TestBlastRadiusModuleCacheSeam:
             f'Expected exactly one _write_module_cache(936, {expected}) call; '
             f'got {calls}'
         )
-        assert scheduler._module_cache['936'] == expected
+        assert list(scheduler._module_cache['936'].modules) == expected
 
     @pytest.mark.asyncio
     async def test_acquire_failure_persists_sanitized_files(
@@ -5625,7 +5793,9 @@ class TestBlastRadiusModuleCacheSeam:
         # Seed the cache with the PRE-refinement (wider) module set, mirroring
         # what _get_modules' write-through would already have populated on an
         # earlier dispatch-scoring read.
-        scheduler._write_module_cache('936', ['crates/reify-compiler/src/lib.rs'])
+        scheduler._write_module_cache(
+            '936', ['crates/reify-compiler/src/lib.rs'], source_files=None
+        )
         scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
             return_value={'id': '936', 'metadata': {}}
         )
@@ -5634,9 +5804,11 @@ class TestBlastRadiusModuleCacheSeam:
         calls: list[tuple[str, list[str]]] = []
         original_write = scheduler._write_module_cache
 
-        def spy(task_id: str, modules: list[str]) -> list[str]:
+        def spy(
+            task_id: str, modules: list[str], *, source_files: frozenset[str] | None
+        ) -> list[str]:
             calls.append((task_id, modules))
-            return original_write(task_id, modules)
+            return original_write(task_id, modules, source_files=source_files)
 
         scheduler._write_module_cache = spy  # type: ignore[method-assign]
 
@@ -5652,7 +5824,7 @@ class TestBlastRadiusModuleCacheSeam:
             f'Expected _write_module_cache(936, {expected}) call on the '
             f'success path; got {calls}'
         )
-        assert scheduler._module_cache['936'] == expected, (
+        assert list(scheduler._module_cache['936'].modules) == expected, (
             f'_module_cache must be updated to the narrowed set after a '
             f"successful refinement; got {scheduler._module_cache.get('936')}"
         )
@@ -11484,7 +11656,7 @@ class TestAcquireNextBookkeepingPurgesAbsentTasks:
         # Seed bookkeeping for task 'X' that is now completed/absent.
         scheduler._skip_count['X'] = 3
         scheduler._last_dispatch_at['X'] = 123.0
-        scheduler._module_cache['X'] = ['backend/module_x']
+        scheduler._write_module_cache('X', ['backend/module_x'], source_files=None)
         # X was pending once: a non-numeric id anchors at max_id 5.
         scheduler.age_anchors.observe([_pending_task('X')], max_id=5)
 

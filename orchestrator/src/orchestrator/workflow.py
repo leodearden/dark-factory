@@ -15,7 +15,7 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
 from functools import partial
@@ -56,6 +56,7 @@ from shared.cost_store import CostStore
 from shared.declared_checks import declared_checks
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
+from shared.quality_series.rows import CharterClass
 from shared.task_claimant import compose_claimant_run_id
 from shared.task_metadata import RetryLedger, RoutingDecisionMirror, RoutingState
 from shared.task_statuses import TaskStatus
@@ -79,6 +80,7 @@ from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import AgentResult, invoke_agent
+from orchestrator.agents.prompt_digest import digest_for_role_or_none
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.agents.roles import (
@@ -94,6 +96,7 @@ from orchestrator.agents.roles import (
     AgentRole,
     reviewers_for,
 )
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.agents.write_set import (
     WriteSet,
     compute_write_set,
@@ -126,7 +129,12 @@ from orchestrator.branch_stack import (
     StackTarget,
 )
 from orchestrator.completion_record import completion_record_metadata
-from orchestrator.config import EscalationConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import (
+    ENV_OVERRIDE_ROLES,
+    EscalationConfig,
+    ModuleConfig,
+    OrchestratorConfig,
+)
 from orchestrator.curator_submit import SubmitBatchResult, submit_task_batch
 from orchestrator.decision_note import decision_note_fields
 from orchestrator.declared_scope_outcome import declared_scope_outcome
@@ -171,6 +179,7 @@ from orchestrator.git_ops import (
     is_wip_safety_commit,
 )
 from orchestrator.implementer_brief_variant import execute_iteration_cap
+from orchestrator.invocation_sidecar import InvocationSidecar
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.main_health_fix_owner import (
@@ -1282,6 +1291,16 @@ class FailedInvocation:
     result: AgentResult
 
 
+@dataclass(frozen=True)
+class InvocationUsage:
+    """What one returned invocation spent, and the route it ran on."""
+
+    route: DispatchedRoute
+    tokens: TokenUsage
+    turns: int
+    cli_cost_usd: float
+
+
 @dataclass
 class WorkflowMetrics:
     total_cost_usd: float = 0.0
@@ -1316,26 +1335,36 @@ class WorkflowMetrics:
     judge_cost_usd: float = 0.0
     judge_early_exits: int = 0
     # One entry per returned invocation; read by evals/runner.py::collect_metrics.
-    dispatched_routes: list[DispatchedRoute] = field(default_factory=list)
+    invocation_usages: tuple[InvocationUsage, ...] = ()
     bridge_settings: BridgeSettings | None = None
     failed_invocations: tuple[FailedInvocation, ...] = ()
     # One entry per decided review, raw (before suggestion scoping); read by
     # evals/runner.py::collect_metrics.
     review_rounds: tuple[ReviewRoundCounts, ...] = ()
 
+    @property
+    def dispatched_routes(self) -> tuple[DispatchedRoute, ...]:
+        return tuple(usage.route for usage in self.invocation_usages)
+
     def record_invocation(
         self, result: AgentResult, route: DispatchedRoute, *, backend: str,
     ) -> None:
-        """Fold one returned invocation into the totals, and keep each unsuccessful one."""
+        """Keep one returned invocation's usage, fold it into the totals, keep it if it failed."""
+        tokens = TokenUsage(
+            input_tokens=result.input_tokens or 0,
+            output_tokens=result.output_tokens or 0,
+            cache_read_tokens=result.cache_read_tokens or 0,
+            cache_create_tokens=result.cache_create_tokens or 0,
+        )
         self.total_cost_usd += result.cost_usd
         self.total_duration_ms += result.duration_ms
         self.agent_invocations += 1
-        self.dispatched_routes.append(route)
+        self.invocation_usages += (InvocationUsage(route, tokens, result.turns, result.cost_usd),)
         self.total_turns += result.turns
-        self.total_input_tokens += result.input_tokens or 0
-        self.total_output_tokens += result.output_tokens or 0
-        self.total_cache_read_tokens += result.cache_read_tokens or 0
-        self.total_cache_create_tokens += result.cache_create_tokens or 0
+        self.total_input_tokens += tokens.input_tokens
+        self.total_output_tokens += tokens.output_tokens
+        self.total_cache_read_tokens += tokens.cache_read_tokens
+        self.total_cache_create_tokens += tokens.cache_create_tokens
         self.bridge_settings = combine_bridge_settings(self.bridge_settings, result.bridge_settings)
         if not result.success:
             self.failed_invocations += (FailedInvocation(route.role_name, backend, result),)
@@ -1568,6 +1597,12 @@ def _trailing_24h_window() -> tuple[str, str]:
     """
     now = datetime.now(UTC)
     return (now - timedelta(hours=24)).isoformat(), now.isoformat()
+
+
+def _charter_class_detail(detail: str, charter_class: CharterClass | None) -> str:
+    if charter_class is None:
+        return detail
+    return f'charter_class: {charter_class.value}\n{detail}'
 
 
 class TaskWorkflow:
@@ -1882,7 +1917,8 @@ class TaskWorkflow:
         # applies the +1 at the adopted-resume point.
         self._pending_resume_count: int = 0
         # Session id stash for zero-output evidence enrichment.  Set in _invoke
-        # right after session_id_val is determined; read by _capture_zero_output_evidence
+        # right after session_id_val is determined, then moved to each session
+        # that actually starts (_record_session_start); read by _capture_zero_output_evidence
         # so it can locate the transcript even when result.session_id is '' (hard SIGKILL).
         self._last_invoke_session_id: str | None = None
         # The resume_count _invoke wrote to that session's sidecar, carried by
@@ -8383,6 +8419,7 @@ class TaskWorkflow:
                 f'failure), so reachability was never established',
                 detail=reachability_detail,
                 merge_phase=merge_phase,
+                charter_class=CharterClass.STALE_CHARTER,
             )
         if not on_main:
             return await self._mark_blocked(
@@ -8390,6 +8427,7 @@ class TaskWorkflow:
                 f'but commit is not reachable from main',
                 detail=reachability_detail,
                 merge_phase=merge_phase,
+                charter_class=CharterClass.STALE_CHARTER,
             )
 
         metadata = self.task.get('metadata') or {}
@@ -8425,6 +8463,7 @@ class TaskWorkflow:
                     f'evidence: {evidence}'
                 )[:2000],
                 merge_phase=merge_phase,
+                charter_class=CharterClass.STALE_CHARTER,
             )
 
         logger.info(
@@ -8497,6 +8536,7 @@ class TaskWorkflow:
             )[:2000],
             skip_escalation=held,
             merge_phase=merge_phase,
+            charter_class=CharterClass.STALE_CHARTER,
         )
 
     async def _handle_ready_to_merge_report(self) -> WorkflowOutcome:
@@ -9191,6 +9231,7 @@ class TaskWorkflow:
             escalate_to_human=True,
             merge_phase=merge_phase,
             dry_run_spawn=DryRunSpawn.NEVER,
+            charter_class=CharterClass.UNDER_SPECIFIED,
         )
 
     async def _handle_false_premise_report(
@@ -9245,6 +9286,7 @@ class TaskWorkflow:
                 category='design_concern',
                 merge_phase=merge_phase,
                 dry_run_spawn=DryRunSpawn.NEVER,
+                charter_class=CharterClass.UNDER_SPECIFIED,
             )
         # Cleared once _mark_blocked returns (it files the L1, or yields to
         # an owning action teardown) — if it raises, the artifact survives
@@ -10379,8 +10421,8 @@ class TaskWorkflow:
         transcript on the way out, but that hook is SKIPPABLE — a
         CancelledError landing on its await at SIGTERM, or an invocation that
         never reached it — whereas the ``rmtree`` below is not. The observed
-        consequence was a run that preserved the session sidecar (
-        ``session_preserved = True``) and destroyed the very transcript the
+        consequence was a run that preserved the session sidecar
+        (``InvocationSidecar.close`` on a cancel) and destroyed the very transcript the
         sidecar pointed at, leaving ``--resume`` with a dangling id. Doing the
         archival where the deletion happens closes that by construction: the
         common case is a cheap already-current corroboration, and only what is
@@ -13338,6 +13380,7 @@ class TaskWorkflow:
                         reason,
                         merge_phase=merge_phase,
                         escalate_to_human=True,
+                        charter_class=CharterClass.PLAN_FILES_UNTOUCHED,
                     )
                 if narrowing_succeeded:
                     # Distinguish honest over-declaration (handled here)
@@ -15153,7 +15196,7 @@ class TaskWorkflow:
         """
         merged: dict[str, str] = {}
         if role.name in ('architect', 'implementer', 'debugger'):
-            if role.name in ('implementer', 'debugger'):
+            if role.name in ENV_OVERRIDE_ROLES:
                 merged.update(self.config.env_overrides or {})
                 if self._reify_debug_port is not None:
                     merged['REIFY_DEBUG_PORT'] = str(self._reify_debug_port)
@@ -15377,6 +15420,16 @@ class TaskWorkflow:
         """Whether _invoke can continue *role*'s killed session: its resume lifecycle corroborates against a claude transcript."""
         return self._backend_for(role) == 'claude'
 
+    def _record_session_start(self, sidecar: InvocationSidecar, session_id: str) -> None:
+        """``on_session_start`` for one _invoke: the session that actually runs.
+
+        The progress-resume re-arm and _capture_zero_output_evidence read the
+        _last_invoke_* fields after _invoke returns, so they name this session
+        rather than one a fresh retry replaced.
+        """
+        self._last_invoke_resume_count = sidecar.record_start(session_id)
+        self._last_invoke_session_id = session_id
+
     async def _invoke(
         self,
         role: AgentRole,
@@ -15528,9 +15581,8 @@ class TaskWorkflow:
         # matches the role we're about to invoke, resume the prior session
         # by passing resume_session_id to invoke_with_cap_retry.  Otherwise,
         # allocate a fresh UUID up-front via --session-id so a future restart
-        # can find and resume this session.  The sidecar is written before the
-        # subprocess starts and cleared in the finally below — its presence
-        # ⇔ "agent was in flight when the orchestrator exited".
+        # can find and resume this session.  When the sidecar exists:
+        # orchestrator/src/orchestrator/invocation_sidecar.py::InvocationSidecar.
         #
         # cli_invoke owns the resume-continuation prompt swap and the pending
         # prompt picks which continuation it sends; a fresh fallback is
@@ -15791,19 +15843,20 @@ class TaskWorkflow:
         if role.name == 'architect':
             self._architect_spawn_session_id = session_id_val
 
-        if self.artifacts is not None:
-            self.artifacts.write_agent_session(
-                session_id_val, role.name, datetime.now(UTC).isoformat(),
-                task_id=str(self.task_id), resume_count=resume_count_to_write,
-            )
+        sidecar = InvocationSidecar.open(
+            self.artifacts,
+            task_id=str(self.task_id),
+            role=role.name,
+            planned_session_id=session_id_val,
+            planned_resume_count=resume_count_to_write,
+            resuming=resume_session_id is not None,
+        )
 
         started_at = datetime.now(UTC).isoformat()
-        # I1: the sidecar exists iff an invocation is in flight — cancellation
-        # is not completion.  Track whether this invocation was cancelled
-        # in-flight so the finally preserves (does not clear) its sidecar.
-        session_preserved = False
+        cancelled = False
         try:
             async with self.git_ops.lane_in_use(cwd):
+                system_prompt = self._resolve_role_system_prompt(role, model)
                 result = await invoke_with_cap_retry(
                     usage_gate=self.usage_gate,
                     label=f'Task {self.task_id} [{role.name}]',
@@ -15811,7 +15864,7 @@ class TaskWorkflow:
                     invoke_fn=invoke_agent,
                     prompt=prompt,
                     rebuild_prompt=build_prompt,
-                    system_prompt=self._resolve_role_system_prompt(role, model),
+                    system_prompt=system_prompt,
                     cwd=cwd,
                     model=model,
                     max_turns=max_turns_val,
@@ -15844,6 +15897,7 @@ class TaskWorkflow:
                     session_id=session_id_val,
                     resume_session_id=resume_session_id,
                     resume_prompt=resume_prompt,
+                    on_session_start=functools.partial(self._record_session_start, sidecar),
                     # Judge gets no ENDPOINT env by default: it is absent from
                     # config.role_env_overrides (the per-role OPT-IN map, task 2460).
                     # Giving it ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN there for a
@@ -15870,46 +15924,24 @@ class TaskWorkflow:
                     ),
                 )
         except asyncio.CancelledError:
-            # Cooperative cancellation of the agent invocation itself (a clean
-            # SIGTERM shutdown surfaces as CancelledError from THIS await) is an
-            # in-flight SUSPENSION, not a completion (I1).  Preserve the sidecar
-            # so crash-recovery can --resume this session after restart, and emit
-            # a structured fact at the decision point (INV-2 — fields in extra,
-            # not scraped from prose) before re-raising to propagate cooperative
-            # cancellation.  This except catches ONLY the main invoke await; a
-            # cancellation arriving later during the finally's transcript-archival
-            # await (agent already returned a result) is handled by that block's
-            # own inner except and correctly falls through to clear.  A
-            # non-CancelledError failure is an abnormal terminal end, not a
-            # resumable suspension, so it too falls through to clear — unchanged
-            # from prior behavior (the finally cleared on every exit before).
-            session_preserved = True
-            if self.artifacts is not None:
-                logger.info(
-                    'Task %s [%s]: agent_session_preserved — keeping sidecar '
-                    'for crash-recovery resume of session %s',
-                    self.task_id, role.name, session_id_val,
-                    extra={
-                        'event': 'agent_session_preserved',
-                        'task_id': str(self.task_id),
-                        'session_id': session_id_val,
-                        'role': role.name,
-                    },
-                )
+            # A clean SIGTERM shutdown surfaces as CancelledError from THIS
+            # await: a suspension, not a completion (I1), so the sidecar may
+            # stay for a crash-recovery --resume. Any other failure is a
+            # terminal end and clears it like completion does.
+            cancelled = True
             raise
         finally:
-            # Clear ONLY on a non-preserved exit (completion or abnormal error);
-            # a cancelled-in-flight invocation keeps its sidecar for resume.
-            if self.artifacts is not None and not session_preserved:
-                self.artifacts.clear_agent_session()
+            sidecar.close(cancelled=cancelled)
             # Producer hook (task 2742, agent-transcript-archival-prd α): archive
             # this just-finished session's transcripts to a durable archive root
             # OUTSIDE the worktree (project_root / config.root), so they survive
-            # worktree teardown. _last_invoke_session_id is set before the try,
-            # so it is present even when this finally runs during exception
-            # propagation.
+            # worktree teardown. The session is this invocation's own, never the
+            # _last_invoke_session_id field: concurrent reviewers share that
+            # field. Before any attempt starts it is the planned session, which
+            # has no transcript yet.
+            archived_session_id = sidecar.started_session_id or session_id_val
             ta = self.config.transcript_archive
-            if ta.enabled and self._config_dir is not None and self._last_invoke_session_id:
+            if ta.enabled and self._config_dir is not None and archived_session_id:
                 # SYNCHRONOUS, and that is the fix. This was
                 # `await asyncio.to_thread(archive_task_transcripts, ...)`
                 # with an `except asyncio.CancelledError: raise` clause whose
@@ -15920,8 +15952,8 @@ class TaskWorkflow:
                 # RETAINED, so nothing ever came back for the transcript. The
                 # await was therefore the one part of this finally a shutdown
                 # could skip, and the shutdown that skipped it is the same one
-                # that sets `session_preserved = True` and writes a resume
-                # sidecar naming that session. Removing the await removes the
+                # that keeps a resume sidecar naming that session
+                # (InvocationSidecar.close). Removing the await removes the
                 # cancellation point; there is nothing left here to cancel.
                 #
                 # Affordable, measured rather than assumed: over n=7788
@@ -15940,7 +15972,7 @@ class TaskWorkflow:
                     archive_task_transcripts(
                         self._config_dir.path,
                         self.task_id,
-                        self._last_invoke_session_id,
+                        archived_session_id,
                         archive_root=self.config.project_root / ta.root,
                     )
                 except Exception:
@@ -15957,11 +15989,11 @@ class TaskWorkflow:
                     logger.warning(
                         'Transcript archival hook failed for task %s (session %s)',
                         self.task_id,
-                        self._last_invoke_session_id,
+                        archived_session_id,
                         exc_info=True,
                         extra={
                             'task_id': self.task_id,
-                            'session_id': self._last_invoke_session_id,
+                            'session_id': archived_session_id,
                         },
                     )
         completed_at = datetime.now(UTC).isoformat()
@@ -16122,6 +16154,7 @@ class TaskWorkflow:
             rule_id=rule_id,
             rejected=list(decision.rejected),
             plan_shape=plan_shape,
+            system_prompt=system_prompt,
         )
 
         if self.cost_store:
@@ -16162,11 +16195,15 @@ class TaskWorkflow:
         rule_id: str | None,
         rejected: list[str] | None = None,
         plan_shape: PlanShape | None,
+        system_prompt: str,
     ) -> None:
         """Persist the resolved routing decision for this invocation (PRD γ).
 
         The record carries ``plan_steps``/``plan_modules`` derived from
-        *plan_shape*, the shape the resolver saw.
+        *plan_shape*, the shape the resolver saw. The event also carries
+        ``prompt_digest``, the digest of *system_prompt* (the one this
+        invocation sent) with the role's briefing templates, or None when it
+        cannot be computed.
 
         Best-effort (never raises) but awaited synchronously inside
         ``_invoke``'s critical path — it is not fire-and-forget in the
@@ -16217,13 +16254,17 @@ class TaskWorkflow:
             # field) so the event payload and the metadata.routing mirror
             # below can never drift as fields are added in task ε — both
             # are two serializations of the one `decision` record, plus the
-            # event-only `inputs_digest`.
+            # event-only `inputs_digest` and `prompt_digest`.
             self.event_store.emit(
                 EventType.routing_decision,
                 task_id=self.task_id,
                 phase=self.state.value,
                 role=role.name,
-                data={**decision.model_dump(), 'inputs_digest': digest},
+                data={
+                    **decision.model_dump(),
+                    'inputs_digest': digest,
+                    'prompt_digest': digest_for_role_or_none(role.name, system_prompt),
+                },
             )
 
         # Per-invocation write cost (task 2533 review): this adds one
@@ -18353,6 +18394,7 @@ class TaskWorkflow:
         root_cause: str = '',
         disposition: BlockDisposition | None = None,
         evidence: Sequence[EvidenceEntry] = (),
+        charter_class: CharterClass | None = None,
     ) -> WorkflowOutcome:
         """Mark task as blocked and optionally create an escalation entry.
 
@@ -18361,6 +18403,9 @@ class TaskWorkflow:
         file; defaults to *reason* when not provided.
         *evidence* is the structured raw observations attached to every
         escalation record this call files.
+        *charter_class* is the typed architect-stage cause, written to the
+        TerminalReport and as the first detail line of every escalation this
+        call files.
         *block_status* (task 2200 / ω4) is the task-row status written when
         *merge_phase* is False — defaults to the generic ``'blocked'``.  Pass
         ``'infra-hold'`` to land the row on the first-class infra-hold status
@@ -18472,8 +18517,11 @@ class TaskWorkflow:
                 category=(disposition.category if disposition is not None else None),
                 blocked_from_phase=pre_block_state,
                 block_category=category,
+                charter_class=charter_class,
             )
             return outcome
+
+        filed_detail = _charter_class_detail(detail or reason, charter_class)
 
         if not merge_phase:
             self._enter_phase(WorkflowState.BLOCKED)
@@ -18566,7 +18614,7 @@ class TaskWorkflow:
             # noise.  The unactionable handler follows the same pattern.
             if escalate_to_human:
                 await self._ensure_l1_escalation_for_blocked(
-                    reason, detail or reason, category=category,
+                    reason, filed_detail, category=category,
                     root_cause=root_cause, evidence=evidence,
                 )
                 observed = await self._park_merge_phase_row(
@@ -18592,7 +18640,7 @@ class TaskWorkflow:
                     severity='blocking',
                     category=category,
                     summary=reason[:200],
-                    detail=detail or reason,
+                    detail=filed_detail,
                     suggested_action=suggested_action,
                     worktree=str(self.worktree) if self.worktree else None,
                     workflow_state=self.state.value,
@@ -18871,7 +18919,7 @@ class TaskWorkflow:
         # surfaces unconditionally, which is task 2757's whole point.
         if not skip_escalation:
             await self._ensure_l1_escalation_for_blocked(
-                reason, detail or reason, category=category, evidence=evidence,
+                reason, filed_detail, category=category, evidence=evidence,
             )
 
         # Fix #2 — this slot is exiting BLOCKED, so a pending L0's only

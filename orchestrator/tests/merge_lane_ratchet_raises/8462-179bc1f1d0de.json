@@ -1,0 +1,12 @@
+{
+  "task_id": "8462",
+  "reason": "Net-additive tests for task 8462 (plans/quality-dashboard-prd.md decision 9): test_charter_class_block_sites.py pins that each architect block site stamps a typed CharterClass on the TerminalReport and on every escalation it files. It imports orchestrator.merge_lane only for the plan_files_untouched site. Its 5 private reads are one helper per seam: the three architect-report handlers and _submit_to_merge_queue, which have no public entry short of TaskWorkflow.run, and _terminal_report, read the way test_auto_eval_block_category.py::test_mark_blocked_records_its_category reads it. No source measure moves.",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6158,
+      "current": 6163
+    }
+  ]
+}

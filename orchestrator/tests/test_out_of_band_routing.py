@@ -32,6 +32,9 @@ from _orch_helpers import (
 from _recording_event_store import _RecordingEventStore
 from escalation.models import Escalation
 
+from orchestrator.agents.prompt_digest import digest_for_role
+from orchestrator.agents.roles import DEEP_REVIEWER, STEWARD
+from orchestrator.agents.triage import TRIAGE
 from orchestrator.config import EffortConfig, OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.review_checkpoint import ReviewCheckpoint
@@ -113,6 +116,7 @@ class TestStewardMainAdoptsResolveRoute:
         mock_helper.assert_awaited_once()
         hk = mock_helper.call_args.kwargs
         assert hk['role_name'] == 'steward'
+        assert hk['system_prompt'] == STEWARD.system_prompt
         assert hk['task_metadata'] == {'dispatch_count': 2}
         assert hk['task_id'] == '42'
         # The enforced lifetime-capped cap is threaded to the helper so the
@@ -150,6 +154,7 @@ class TestStewardMainAdoptsResolveRoute:
         # suggestion, task η amendment).
         assert data['applied_budget_usd'] == pytest.approx(3.0)
         assert data['budget_usd_advisory'] is True
+        assert data['prompt_digest'] == digest_for_role('steward', STEWARD.system_prompt)
 
     async def test_model_override_wins_boundary_test_9(self, make_steward) -> None:
         rec = _RecordingEventStore()
@@ -231,6 +236,7 @@ class TestStewardTriageAdoptsResolveRoute:
 
         mock_helper.assert_awaited_once()
         assert mock_helper.call_args.kwargs['role_name'] == 'triage'
+        assert mock_helper.call_args.kwargs['system_prompt'] == TRIAGE.system_prompt
 
         kwargs = mock_iwcr.call_args.kwargs
         assert kwargs['model'] == 'sonnet'
@@ -252,6 +258,9 @@ class TestStewardTriageAdoptsResolveRoute:
         assert len(entries) == 1
         assert entries[0]['data']['role'] == 'triage'
         assert entries[0]['data']['model'] == 'sonnet'
+        assert entries[0]['data']['prompt_digest'] == digest_for_role(
+            'triage', TRIAGE.system_prompt,
+        )
 
     async def test_routing_decision_carries_escalated_phase(
         self, make_steward, tmp_path: Path,
@@ -354,6 +363,7 @@ class TestDeepReviewerAdoptsResolveRoute:
         mock_helper.assert_awaited_once()
         hk = mock_helper.call_args.kwargs
         assert hk['role_name'] == 'deep_reviewer'
+        assert hk['system_prompt'] == DEEP_REVIEWER.system_prompt
         # The layer-4 effort base is kept in lockstep with the config field default.
         assert hk['role_defaults'].effort == EffortConfig().deep_reviewer
         # Project-level: no task identity flows into resolution / no mirror sink.
@@ -388,6 +398,9 @@ class TestDeepReviewerAdoptsResolveRoute:
         # Stock config, no override, no rule → config-layer resolution == pre-η.
         assert entries[0]['data']['model'] == 'opus'
         assert entries[0]['data']['source_layer'] == 'config'
+        assert entries[0]['data']['prompt_digest'] == digest_for_role(
+            'deep_reviewer', DEEP_REVIEWER.system_prompt,
+        )
         # Byte-equivalence: the resolved invoke values equal config.*.deep_reviewer.
         kwargs = mock_iwcr.call_args.kwargs
         assert kwargs['model'] == 'opus'
@@ -554,6 +567,7 @@ class TestUnblockAutoAdoptsResolveRoute:
         mock_helper.assert_awaited_once()
         hk = mock_helper.call_args.kwargs
         assert hk['role_name'] == 'unblock_auto'
+        assert hk['system_prompt'] == mock_iwcr.call_args.kwargs['system_prompt']
         assert hk['task_id'] == '55'
         # Best-effort fetched task metadata flows into resolution (override/tier).
         assert hk['task_metadata'] == {'dispatch_count': 1}
@@ -592,6 +606,9 @@ class TestUnblockAutoAdoptsResolveRoute:
         assert data['source_layer'] == 'role_default'
         assert data['model'] == 'sonnet'
         assert entries[0]['task_id'] == '55'
+        assert data['prompt_digest'] == digest_for_role(
+            'unblock_auto', mock_iwcr.call_args.kwargs['system_prompt'],
+        )
 
         # Byte-equivalence: the resolved invoke values equal ua_cfg.*.
         kwargs = mock_iwcr.call_args.kwargs
@@ -754,6 +771,7 @@ class TestBoundaryTest9CombinedOverrides:
         rec = _RecordingEventStore()
         decision = await resolve_and_record_route(
             role_name='deep_reviewer',
+            system_prompt=DEEP_REVIEWER.system_prompt,
             role_defaults=RoleDefaults('opus', 'high', 10.0, 50),
             config=_review_config(),
             task_id='42',
@@ -846,6 +864,7 @@ async def test_cross_site_byte_equivalence_at_stock_config(
     rec = _RecordingEventStore()
     decision = await resolve_and_record_route(
         role_name=role_name,
+        system_prompt=f'{role_name} system prompt',
         role_defaults=role_defaults,
         config=config_factory(),
         event_store=rec,

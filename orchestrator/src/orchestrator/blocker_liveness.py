@@ -15,7 +15,7 @@ from typing import Any
 from shared.task_claimant import carries_claimant, is_stranded_any_status, is_stranded_blocked
 from shared.task_statuses import TERMINAL, TaskStatus
 
-from orchestrator.pin_reservation import Blocker, BlockerKind
+from orchestrator.pin_reservation import Blocker
 
 PARK_FOLLOW_DEPTH = 3
 
@@ -63,7 +63,7 @@ def _walk(
 ) -> NonLiveHolder | None:
     owner = blocker.owner
     record = world.tasks.get(owner)
-    if blocker.kind is BlockerKind.HELD:
+    if blocker.kind.holds:
         reason = _held_owner_state(owner, record, world)
         return None if reason is None else NonLiveHolder(blocker, reason)
     if owner in path:

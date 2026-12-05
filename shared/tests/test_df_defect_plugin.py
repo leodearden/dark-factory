@@ -5,9 +5,12 @@ and the plugin directory on ``PYTHONPATH``, which is how verify injects it
 (plans/defect-tests-prd.md decision 19). Nothing here imports the plugin: its
 contract is the files it writes and the markers it registers. Each child
 inherits no ``PYTEST_*`` setting but the private temp root verify gives each leg
-(orchestrator/src/orchestrator/pytest_temp_root.py), runs with plugin autoload
-off and loads only the plugin and xdist, so no other plugin in this venv runs in
-it; TestNoInstalledPluginButXdistLoads holds that. The module fixtures hand out
+(orchestrator/src/orchestrator/pytest_temp_root.py), and runs under its own
+basetemp beside its project, so its exit never sweeps that root;
+TestAChildLeavesTheTempRootItInheritsUntouched holds that, and
+TestRunPytestOwnsTheChildsBasetemp keeps a caller from naming another. It runs with plugin
+autoload off and loads only the plugin and xdist, so no other plugin in this
+venv runs in it; TestNoInstalledPluginButXdistLoads holds that. The module fixtures hand out
 runs from _project_a_runs and _outcome_runs, which spawn a fixture-project child
 only when a test first asks for it, so a test's timeout window pays only for the
 children it reads. TestEachTestWindowSpawnsOnlyTheChildrenItAsksFor holds the
@@ -44,6 +47,7 @@ import pytest
 from shared.defect_plugin_location import DEFECT_PLUGIN_DIR
 from shared.defects import SideOutcome
 from shared.testing_own_time import WallLimitExceeded, run_on_own_time
+from shared.testing_pytest_temp_root import listing, seed_dead_session_dirs
 
 pytestmark = pytest.mark.timeout(300)
 
@@ -159,14 +163,26 @@ def _child_inherits(key: str) -> bool:
     return key == 'PYTEST_DEBUG_TEMPROOT' or not (key.startswith('PYTEST_') or key == 'PYTHONPATH')
 
 
+def _basetemp_beside(project: Path, args: tuple[str, ...]) -> str:
+    """The child's own ``--basetemp`` option, beside *project*; *args* may not name another."""
+    smuggled = [arg for arg in args if arg == '--basetemp' or arg.startswith('--basetemp=')]
+    if smuggled:
+        raise ValueError(f'a child runs under its own basetemp beside its project; args may not set one: {smuggled}')
+    return f'--basetemp={project.with_name(project.name + ".basetemp")}'
+
+
 def _run_pytest(project: Path, *args: str, deadline: float) -> subprocess.CompletedProcess[str]:
     """Run pytest in *project* until it exits, by the ``time.monotonic()`` *deadline* its item's runs share."""
+    basetemp = _basetemp_beside(project, args)
     env = {k: v for k, v in os.environ.items() if _child_inherits(k)}
     env['PYTHONPATH'] = os.pathsep.join([str(_unimportable_shared_beside(project)), str(DEFECT_PLUGIN_DIR)])
     env['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     wall_limit = max(0.0, deadline - time.monotonic())
     return run_on_own_time(
-        [sys.executable, '-m', 'pytest', '-p', '_df_defect_plugin', '-p', 'xdist', '-p', 'no:cacheprovider', *args],
+        [
+            sys.executable, '-m', 'pytest', '-p', '_df_defect_plugin', '-p', 'xdist', '-p', 'no:cacheprovider',
+            basetemp, *args,
+        ],
         budget=_PYTEST_RUN_BUDGET_S,
         wall_limit=wall_limit,
         cwd=project,
@@ -393,6 +409,36 @@ class TestNoInstalledPluginButXdistLoads:
         monkeypatch.setenv('PYTEST_PLUGINS', 'named_in_parent_pytest_plugins')
         result = _run_pytest(project, *xdist, deadline=item_deadline)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+class TestAChildLeavesTheTempRootItInheritsUntouched:
+    """A child keeps the leg's PYTEST_DEBUG_TEMPROOT but not its PYTEST_ADDOPTS retention option (task 11079)."""
+
+    @pytest.mark.large
+    def test_under_xdist(self, tmp_path, monkeypatch, item_deadline):
+        inherited_root = tmp_path / 'inherited-root'
+        seed_dead_session_dirs(inherited_root)
+        before = listing(inherited_root)
+        monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(inherited_root))
+        project = _write_project(
+            tmp_path / 'unit',
+            {'pytest.ini': '[pytest]\n', 'tests/test_u.py': 'def test_u():\n    pass\n'},
+        )
+
+        result = _run_pytest(project, *_XDIST_ARGS['xdist'], deadline=item_deadline)
+
+        assert result.returncode == 0, result.stdout + result.stderr
+        after = listing(inherited_root)
+        assert after == before, (
+            f'the child swept the temp root it inherited\nbefore: {before}\nafter:  {after}'
+        )
+
+
+class TestRunPytestOwnsTheChildsBasetemp:
+    @pytest.mark.parametrize('args', [('--basetemp', 'elsewhere'), ('--basetemp=elsewhere',)], ids=['split', 'joined'])
+    def test_a_caller_cannot_name_another_basetemp(self, tmp_path, args):
+        with pytest.raises(ValueError, match='may not set one'):
+            _run_pytest(tmp_path / 'unit', *args, deadline=time.monotonic())
 
 
 _PROJECT_B_TESTS = """\

@@ -2111,11 +2111,12 @@ class TaskArtifacts:
     # ──────────────────────────────────────────────────────────────────
     # Agent-session sidecar — marker for "an agent subprocess is in flight".
     #
-    # Written before _invoke spawns the subprocess and deleted in the
-    # invocation's finally block.  Presence after an orchestrator restart
-    # signals that the prior orchestrator died mid-invocation; the harness
-    # uses this to preserve the worktree and resume the same Claude session
-    # via --resume rather than spawning a fresh agent.
+    # When it is written and cleared:
+    # orchestrator/src/orchestrator/invocation_sidecar.py::InvocationSidecar.
+    # Presence after an orchestrator restart signals that the prior
+    # orchestrator died mid-invocation; the harness uses this to preserve the
+    # worktree and resume the same Claude session via --resume rather than
+    # spawning a fresh agent.
     # ──────────────────────────────────────────────────────────────────
 
     def write_agent_session(

@@ -65,7 +65,12 @@ from orchestrator.offline_lane_records import (
     RunRecord,
 )
 from orchestrator.offline_lane_runs import ConfirmRunner
-from orchestrator.pytest_temp_root import PYTEST_TEMP_ROOT_ENV, private_roots_dir
+from orchestrator.pytest_temp_root import (
+    KEEP_EVERY_SESSION_ADDOPTS,
+    PYTEST_ADDOPTS_ENV,
+    PYTEST_TEMP_ROOT_ENV,
+    private_roots_dir,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -754,6 +759,7 @@ def test_lockfile_enforces_singleton(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('ambient_pytest_addopts')
 async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Path):
     """The default (uninjected) suite_runner seam builds the real script invocation.
 
@@ -802,7 +808,7 @@ async def test_default_suite_runner_builds_run_offline_deep_command(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures('account_pool_in_env')
+@pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
 async def test_default_run_command_builds_idle_niced_sh_c_invocation(tmp_path: Path):
     """The default command_runner seam launches `nice -n19 ionice -c3 sh -c <cmd>`.
 
@@ -988,6 +994,14 @@ def account_pool_in_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv('CLAUDE_OAUTH_TOKEN_B', 'pool-b-confirm')
 
 
+AMBIENT_PYTEST_ADDOPTS = '-x --tb=short'
+
+
+@pytest.fixture
+def ambient_pytest_addopts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(PYTEST_ADDOPTS_ENV, AMBIENT_PYTEST_ADDOPTS)
+
+
 def _assert_lane_env(env: dict[str, str]) -> None:
     assert env['DF_VERIFY_ROLE'] == 'offline'
     pool = [k for k in env if k.startswith('CLAUDE_OAUTH_TOKEN_')]
@@ -995,7 +1009,13 @@ def _assert_lane_env(env: dict[str, str]) -> None:
     assert Path(env[PYTEST_TEMP_ROOT_ENV]).parent == private_roots_dir(), (
         'every lane run gets its own private pytest temp root (task 10939)'
     )
-    overridden = {'DF_VERIFY_ROLE', PYTEST_TEMP_ROOT_ENV}
+    assert shlex.split(env[PYTEST_ADDOPTS_ENV]) == [
+        *shlex.split(AMBIENT_PYTEST_ADDOPTS), *KEEP_EVERY_SESSION_ADDOPTS,
+    ], (
+        'a lane run keeps the PYTEST_ADDOPTS it inherits (the ambient_pytest_addopts fixture) and '
+        "appends the option that keeps every session's tree until the run ends (task 11079)"
+    )
+    overridden = {'DF_VERIFY_ROLE', PYTEST_TEMP_ROOT_ENV, PYTEST_ADDOPTS_ENV}
     altered = sorted(
         k for k in os.environ
         if k not in overridden and not k.startswith('CLAUDE_OAUTH_TOKEN_') and env.get(k) != os.environ[k]
@@ -1004,7 +1024,7 @@ def _assert_lane_env(env: dict[str, str]) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures('account_pool_in_env')
+@pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
 async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_path: Path):
     """The default numeric confirm re-runs reify's script serially with ``--confirm-failed`` in the
     lane worktree, writes the confirm phase of the same pass, and reproduces the ids printed under exit 100.
@@ -1032,7 +1052,7 @@ async def test_a_red_numeric_pass_runs_the_serial_confirm_failed_invocation(tmp_
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures('account_pool_in_env')
+@pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
 async def test_a_red_generic_pass_confirms_the_detected_failures_narrowed_and_serial(tmp_path: Path):
     """A structured pytest command's default confirm re-runs only the detection's failing tests, serially,
     at idle nice/ionice in the command's cwd, and reproduces those that fail again."""
@@ -1073,7 +1093,7 @@ async def test_a_red_generic_pass_confirms_the_detected_failures_narrowed_and_se
 
 
 @pytest.mark.asyncio
-@pytest.mark.usefixtures('account_pool_in_env')
+@pytest.mark.usefixtures('account_pool_in_env', 'ambient_pytest_addopts')
 async def test_a_red_infra_pass_confirms_the_failures_both_runs_name(tmp_path: Path):
     """The default infra confirm re-invokes H9 with the detect seam's argv/env/cwd; a test both runs name
     reproduces and one the confirm passed is cleared."""
@@ -1134,6 +1154,7 @@ def test_infra_seams_injected_or_default(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures('ambient_pytest_addopts')
 async def test_default_infra_runner_builds_run_all_host_infra_command(tmp_path: Path):
     """The default (uninjected) infra_runner seam builds reify's H9 invocation.
 

@@ -14,8 +14,9 @@ scheduler's logger.
 from __future__ import annotations
 
 import logging
-from collections.abc import Collection, Iterable, Iterator
-from dataclasses import dataclass
+from collections import deque
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import partial
 from itertools import islice
@@ -49,13 +50,13 @@ class DepState(StrEnum):
 class DepsVerdict:
     """A dependency answer; ``kind`` names the arm iff the answer is not SATISFIED.
 
-    ``waiting_predecessor`` names the waiting predecessor of an early-start
-    answer (:meth:`waiting_on`), which is otherwise UNSATISFIED/LOCAL.
+    ``sealed_dependencies`` names the sealed dependencies a start on queued
+    work waits on (:meth:`waiting_on`); the answer is otherwise UNSATISFIED/LOCAL.
     """
 
     state: DepState
     kind: DepKind | None = None
-    waiting_predecessor: str | None = None
+    sealed_dependencies: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if (self.kind is None) != (self.state is DepState.SATISFIED):
@@ -63,15 +64,13 @@ class DepsVerdict:
                 f'a {self.state} dependency verdict cannot carry kind {self.kind}: '
                 'a kind names the arm of an unsatisfied or unknown verdict only'
             )
-        if self.waiting_predecessor is not None and (
-            not self.waiting_predecessor
-            or self.state is not DepState.UNSATISFIED
-            or self.kind is not DepKind.LOCAL
+        if self.sealed_dependencies and (
+            self.state is not DepState.UNSATISFIED or self.kind is not DepKind.LOCAL
         ):
             raise ValueError(
                 f'a {self.state} dependency verdict of kind {self.kind} cannot name '
-                f'waiting predecessor {self.waiting_predecessor!r}: only an unsatisfied '
-                'local verdict names one, by a non-empty task id'
+                f'sealed dependencies {sorted(self.sealed_dependencies)!r}: only an '
+                'unsatisfied local verdict names them'
             )
 
     @classmethod
@@ -79,9 +78,11 @@ class DepsVerdict:
         return cls(DepState.UNSATISFIED, kind)
 
     @classmethod
-    def waiting_on(cls, predecessor: str) -> DepsVerdict:
-        """The early-start answer: unsatisfied on the local arm, waiting on *predecessor*."""
-        return cls(DepState.UNSATISFIED, DepKind.LOCAL, predecessor)
+    def waiting_on(cls, dependencies: frozenset[str]) -> DepsVerdict:
+        """The start-on-queued-work answer: unsatisfied on the local arm, waiting on sealed *dependencies*."""
+        if not dependencies:
+            raise ValueError('a waiting_on verdict names at least one sealed dependency')
+        return cls(DepState.UNSATISFIED, DepKind.LOCAL, frozenset(dependencies))
 
     @classmethod
     def unknown(cls, kind: DepKind) -> DepsVerdict:
@@ -141,7 +142,7 @@ def deps_verdict(
     delivered_check_cache: dict[str, bool] | None = None,
     terminal_dep_records: dict[str, dict] | None = None,
     deferred_terminal_deps: Collection[str] = frozenset(),
-    waiting_predecessors: Collection[str] = frozenset(),
+    sealed_dependencies: Collection[str] = frozenset(),
 ) -> DepsVerdict:
     """THE dependency predicate: are *task*'s dependencies satisfied?
 
@@ -213,13 +214,12 @@ def deps_verdict(
     dep is absent from BOTH, the arm skips it, except that the scheduled-deploy
     arm waits on a dep in *deferred_terminal_deps* (above).
 
-    **Waiting predecessors** (early start,
-    ``plans/early-start-on-predecessor-branch-prd.md`` section 7, "Dependency
-    test"): an opt-in input, and a caller that omits it gets the answers
-    above.  When the only unfinished local dep is in *waiting_predecessors*
-    and every other arm passes with that dep set aside, the answer is
-    :meth:`DepsVerdict.waiting_on` it: still UNSATISFIED/LOCAL, so never
-    satisfied, and naming the predecessor.
+    **Sealed dependencies** (start on queued work,
+    ``plans/start-on-queued-work-prd.md`` section 5.3): an opt-in input, and
+    a caller that omits it gets the answers above.  When every unfinished
+    local dep is in *sealed_dependencies* and every other arm passes with
+    those deps set aside, the answer is :meth:`DepsVerdict.waiting_on` them:
+    still UNSATISFIED/LOCAL, so never satisfied, and naming them all.
 
     Dependency ids are read by ``shared/src/shared/task_fields.py::dependency_ids``.
 
@@ -229,11 +229,9 @@ def deps_verdict(
     """
     dep_ids = dependency_ids(task)
     # The one walk of the local deps, so each logs once: the local arm needs
-    # the first unfinished dep, the early-start answer the first two.
-    unfinished = list(islice(
-        _unfinished_local_deps(task, list(dict.fromkeys(dep_ids)), status_map, tasks_by_id),
-        2 if waiting_predecessors else 1,
-    ))
+    # the first unfinished dep, the sealed-dependencies answer every one.
+    walk = _unfinished_local_deps(task, list(dict.fromkeys(dep_ids)), status_map, tasks_by_id)
+    unfinished = list(walk) if sealed_dependencies else list(islice(walk, 1))
     arms = partial(
         _arm_verdicts,
         task=task,
@@ -246,14 +244,11 @@ def deps_verdict(
         deferred_terminal_deps=deferred_terminal_deps,
     )
     verdict = DepsVerdict.combine(arms(dep_ids, unfinished_local=unfinished))
-    if not waiting_predecessors or len(unfinished) != 1:
+    if not unfinished or not set(unfinished) <= set(sealed_dependencies):
         return verdict
-    (predecessor,) = unfinished
-    if predecessor not in waiting_predecessors:
-        return verdict
-    set_aside = [dep_id for dep_id in dep_ids if dep_id != predecessor]
+    set_aside = [dep_id for dep_id in dep_ids if dep_id not in unfinished]
     if DepsVerdict.combine(arms(set_aside, unfinished_local=())).satisfied:
-        return DepsVerdict.waiting_on(predecessor)
+        return DepsVerdict.waiting_on(frozenset(unfinished))
     return verdict
 
 
@@ -301,40 +296,20 @@ def _unfinished_local_deps(
     status_map: dict[str, str],
     tasks_by_id: dict[str, dict] | None,
 ) -> Iterator[str]:
-    """Each dep of *dep_ids* that is neither terminal nor allowed by the intra-train rule, logging why."""
+    """Each dep of *dep_ids* that :func:`_is_unfinished` keeps, logging why each dep is or is not."""
     task_id = str(task.get('id', '?'))
-    # Resolve this task's train id once (None if not a train member).
-    # Coerce empty string to None so that '' does not accidentally match
-    # another task whose id is also '' (ill-formed but defensively handled).
-    task_train = (task.get('metadata') or {}).get('train')
-    task_train_id: str | None = (
-        task_train.get('id') or None if isinstance(task_train, dict) else None
-    )
+    task_train_id = _train_id(task)
     for dep_id in dep_ids:
         dep_status = status_map.get(dep_id, 'unknown')
-        if dep_status in TERMINAL_STATUSES:
-            continue
-        # Intra-train allowance: merge-deferred predecessor in same train.
-        if (
-            dep_status == 'merge-deferred'
-            and task_train_id is not None
-            and tasks_by_id is not None
-        ):
-            dep_task = tasks_by_id.get(dep_id)
-            if dep_task is not None:
-                dep_train = (dep_task.get('metadata') or {}).get('train')
-                # Coerce empty string to None (see task_train_id note above).
-                dep_train_id: str | None = (
-                    dep_train.get('id') or None if isinstance(dep_train, dict) else None
+        if not _is_unfinished(dep_id, task_train_id, status_map, tasks_by_id):
+            if dep_status not in TERMINAL_STATUSES:
+                logger.debug(
+                    'Task %s: intra-train dep satisfied: dep=%s train_id=%s',
+                    task_id,
+                    dep_id,
+                    task_train_id,
                 )
-                if dep_train_id == task_train_id:
-                    logger.debug(
-                        'Task %s: intra-train dep satisfied: dep=%s train_id=%s',
-                        task_id,
-                        dep_id,
-                        task_train_id,
-                    )
-                    continue
+            continue
         logger.debug(
             'Task %s blocked: dep %s has status %s, '
             'need done or cancelled',
@@ -343,6 +318,80 @@ def _unfinished_local_deps(
             dep_status,
         )
         yield dep_id
+
+
+def _train_id(record: Mapping) -> str | None:
+    """*record*'s ``metadata.train.id``; an empty id is None, so '' never matches another ''."""
+    train = (record.get('metadata') or {}).get('train')
+    return train.get('id') or None if isinstance(train, dict) else None
+
+
+def _is_unfinished(
+    dep_id: str,
+    dependent_train_id: str | None,
+    status_map: Mapping[str, str],
+    tasks_by_id: Mapping[str, dict] | None,
+) -> bool:
+    """Whether *dep_id* still holds its dependent: not terminal and not a same-train merge-deferred dep.
+
+    A dep with no status is unfinished; the intra-train allowance needs the
+    dep's record in *tasks_by_id*, and a missing record keeps it unfinished.
+    """
+    dep_status = status_map.get(dep_id, 'unknown')
+    if dep_status in TERMINAL_STATUSES:
+        return False
+    if dep_status != 'merge-deferred' or dependent_train_id is None or tasks_by_id is None:
+        return True
+    dep_task = tasks_by_id.get(dep_id)
+    return dep_task is None or _train_id(dep_task) != dependent_train_id
+
+
+@dataclass(frozen=True)
+class UnfinishedDependencyGraph:
+    """Each task's unfinished local dependencies, read from one pass's task records.
+
+    :meth:`depends_on` follows them through any number of steps
+    (``plans/start-on-queued-work-prd.md`` section 5.1).  A task whose record
+    is absent has no known dependencies, which only ever answers False.
+    """
+
+    unfinished_deps: Mapping[str, frozenset[str]]
+    _reachable: dict[str, frozenset[str]] = field(
+        default_factory=dict, init=False, repr=False, compare=False,
+    )
+
+    @classmethod
+    def of(
+        cls, tasks_by_id: Mapping[str, dict], status_map: Mapping[str, str],
+    ) -> UnfinishedDependencyGraph:
+        return cls({
+            str(task_id): frozenset(
+                dep_id
+                for dep_id in dependency_ids(record)
+                if _is_unfinished(dep_id, _train_id(record), status_map, tasks_by_id)
+            )
+            for task_id, record in tasks_by_id.items()
+        })
+
+    @classmethod
+    def empty(cls) -> UnfinishedDependencyGraph:
+        return cls({})
+
+    def depends_on(self, dependent: str, dependency: str) -> bool:
+        return dependency in self._reachable_from(dependent)
+
+    def _reachable_from(self, dependent: str) -> frozenset[str]:
+        reachable = self._reachable.get(dependent)
+        if reachable is None:
+            seen: set[str] = set()
+            frontier = deque(self.unfinished_deps.get(dependent, ()))
+            while frontier:
+                dep_id = frontier.popleft()
+                if dep_id not in seen:
+                    seen.add(dep_id)
+                    frontier.extend(self.unfinished_deps.get(dep_id, ()))
+            reachable = self._reachable[dependent] = frozenset(seen)
+        return reachable
 
 
 def _dep_record(

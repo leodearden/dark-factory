@@ -197,3 +197,45 @@ class TestParkedBlocker:
         park = _parked('ghost')
 
         assert non_live_holder(park, _world({})) == NonLiveHolder(park, HolderState.NOT_ACTIVE)
+
+
+class TestSealedBlocker:
+    """A sealed holder holds its key like a writer does: judged as a holder, never followed as a park."""
+
+    @staticmethod
+    def _sealed(owner: str, module: str = 'hot/a.py') -> Blocker:
+        return Blocker(module=module, owner=owner, kind=BlockerKind.SEALED)
+
+    @staticmethod
+    def _never_followed(owner: str) -> Sequence[Blocker]:
+        raise AssertionError(f'a sealed holder is not a park: blockers_of({owner!r}) was consulted')
+
+    def _world(self, tasks: Mapping[str, Mapping[str, Any]], in_flight: frozenset[str]) -> LockWorld:
+        return LockWorld(
+            tasks=tasks,
+            blockers_of=self._never_followed,
+            as_of=NOW,
+            claimant_ttl=TTL,
+            in_flight=in_flight,
+        )
+
+    def test_an_in_flight_live_sealed_holder_is_live(self) -> None:
+        world = self._world({'S': _running()}, in_flight=frozenset({'S'}))
+
+        assert non_live_holder(self._sealed('S'), world) is None
+
+    def test_a_sealed_owner_with_no_slot_holds_a_lock_without_a_slot(self) -> None:
+        blocker = self._sealed('S')
+        world = self._world({'S': _running()}, in_flight=frozenset())
+
+        assert non_live_holder(blocker, world) == NonLiveHolder(blocker, HolderState.LOCK_WITHOUT_SLOT)
+        assert non_live_holder(_held('S'), world) == NonLiveHolder(
+            _held('S'), HolderState.LOCK_WITHOUT_SLOT,
+        )
+
+
+def test_the_blocker_payload_names_the_holder_kind() -> None:
+    assert Blocker('k', 'S', BlockerKind.SEALED).as_payload() == {
+        'module': 'k', 'owner': 'S', 'kind': 'sealed',
+    }
+    assert Blocker('k', 'H', HELD).as_payload() == {'module': 'k', 'owner': 'H', 'kind': 'held'}

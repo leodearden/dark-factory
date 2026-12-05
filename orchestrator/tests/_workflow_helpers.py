@@ -32,6 +32,8 @@ from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.locking import normalize_lock
 from shared.task_submit import SubmitFailed, SubmitOutcome
+from shared.testing import make_gate_mock
+from shared.testing_parking_gate import make_parking_gate_mock
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.invoke import AgentResult
@@ -484,6 +486,38 @@ def fixed_prompt(text: str) -> PromptBuilder:
         return text
 
     return build_prompt
+
+
+def start_session(iwcr_kwargs: dict[str, Any]) -> str:
+    """Start an attempt the way ``invoke_with_cap_retry`` does, and return its session.
+
+    The one way a test double of ``invoke_with_cap_retry`` models "an attempt
+    started": it fires the caller's ``on_session_start`` with the session the
+    attempt runs, ``--resume`` over ``--session-id``. A double that is not
+    handed the callback fails loud with ``KeyError``.
+    """
+    session_id = iwcr_kwargs.get('resume_session_id') or iwcr_kwargs['session_id']
+    iwcr_kwargs['on_session_start'](session_id)
+    return session_id
+
+
+def _invoke_gate_attrs() -> dict[str, Any]:
+    """What ``TaskWorkflow._invoke`` reads off its usage gate beyond ``make_gate_mock``'s defaults."""
+    return {'scope_capacity_snapshot': MagicMock(return_value={})}
+
+
+def open_usage_gate() -> MagicMock:
+    """A usage gate that grants ``TaskWorkflow._invoke`` a slot at once."""
+    return make_gate_mock(**_invoke_gate_attrs())
+
+
+def parking_usage_gate() -> tuple[MagicMock, asyncio.Event]:
+    """A usage gate whose slot entry parks forever, as the cap wait does.
+
+    The returned event is set once a call has parked, so a test can cancel a
+    ``TaskWorkflow._invoke`` that never got a slot.
+    """
+    return make_parking_gate_mock(**_invoke_gate_attrs())
 
 
 def invoke_stub_awaiting_builder(result: AgentResult) -> AsyncMock:

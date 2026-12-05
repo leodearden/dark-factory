@@ -283,6 +283,14 @@ and exits 0 instead. On a ledger that predates the due list, its first read adds
 
 **The drain's escalation.** When any item has waited on the due list for more than 30 minutes, the drain opens one level-1 `infra_issue` escalation (task id `__flake_debt_due_stale__`, role `orchestrator-flake-debt-drain`) naming how many items are stale, the oldest, its test and its last error, amends it as that changes, and resolves it itself once no item is stale. The usual cause is fused-memory being unreachable (`last_error` reads `task_client_failed`): restore fused-memory and the drain catches up on its own; nothing needs re-filing. A `no_owner` that persists means the task store refused the filing (the orchestrator log carries its reply), which the drain cannot cure: escalate to the operator, since `orchestrator flake-ledger` is read-only and cannot set an owner. `ancestry_unreadable` means the drain could not tell whether the observation's merge sha contains the finished de-flake task's fix (`git merge-base --is-ancestor` failed, for example because the sha is gone); `owner_deferred` means a filed task has not left `deferred`. If you resolve the escalation while items are still stale, the drain does not re-open it for those items; it opens a new one only for items that become stale later.
 
+**The health sweep's escalations.** The report escalates nothing; the orchestrator's `flake-ledger-health` background service does, from the same counters. It wakes every minute and runs a pass once `flake_ledger.health_sweep_interval_secs` (default 900, 15 minutes) has passed since its last one. Each pass files born-at-L2 `critical` records under role `orchestrator-flake-ledger-health`, each with a task id beginning `flake-ledger-`, in exactly three categories. An individual suppression never escalates.
+
+- `flake_ledger_gate_blind`: at one call site, the unconfirmable share of its flake verdicts over the last `gate_blind_window_hours` (168) is above `gate_blind_rate_threshold` (0.25), with at least `gate_blind_min_observations` (8) verdicts. Call sites are never summed. One record per call site per window, so a site that stays blind files again in the next window.
+- `flake_ledger_systemic`: at one call site, at least `systemic_distinct_tests` (4) distinct tests suppressed or cleared inside `systemic_window_minutes` (60). The distinct count is the whole predicate, so one test suppressed six times is not systemic. The record quotes the peak CPU PSI recorded on that window's rows, or `n/a (not measured)`: look at the host, not the suite. This class reads only the last systemic window plus one sweep interval, so an old escalated spike cannot hide a new one. One record per call site per episode.
+- `flake_ledger_non_convergence`: an open debt row older than `debt_age_escalate_days` (3) days. Before filing, the sweep re-reads the row and its owner's live status. An owner that reads done gets its cycle closed instead and is never escalated; if that close fails, the pass treats the owner as one it cannot read. The detail names the owner's liveness and the origin (call site, trigger, command) read from the owner's metadata. An ownerless row still on the due list is the drain's escalation, not this one. One record per debt row per cycle. A pass skips rows a record already covers and re-reads at most 50 not-yet-escalated rows; the rest are reached on later passes. The first owner it cannot read stops this class for that pass; the other two classes have already run. A test that re-enters debt after a resolution is reported at once as `regressed_after_resolution`, by the drain; the sweep does not re-fire it.
+
+Resolving a record does not make the next pass re-file it: a resolved record still covers its window, or its debt cycle. All eight `flake_ledger.*` knobs come back `applied` from `reload_config` and take effect at the next pass, the `enabled` kill switch included. `debt_age_escalate_days` and the gate-blind thresholds are provisional and are re-derived after about 30 days live (`plans/flake-ledger-prd.md` §5.6, §11). The report prints its counters against the `flake_ledger` thresholds of the config it is given, the ones the sweep acts on, so the two agree about what is over threshold.
+
 **Read the header line before the counters.** A report only measures
 anything when the ledger was actually readable. If the header says
 `NO LEDGER`, `NO FLAKE TABLES`, or `LEDGER UNREADABLE` (a corrupt,
@@ -426,7 +434,7 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
 (`verify.py::_prune_archive`). `flaky-ledger.jsonl` sits one level up, in
 `data/verify-logs/` itself, and is deliberately outside that sweep.
 
-### Per-leg pytest temp roots (task 10939)
+### Per-leg pytest temp roots (tasks 10939, 11079)
 
 - **Where they live.** Every verify leg and every offline-lane sub-run runs
   pytest with `PYTEST_DEBUG_TEMPROOT` set to its own directory
@@ -441,12 +449,27 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
   legs and lane sub-runs no longer write to or clean `/tmp/pytest-of-<user>`.
   Only pytest runs outside verify still use that root: agent shells and
   interactive sessions.
-- **Inside one leg, sessions still share.** Every pytest session in a leg
-  uses the leg's one directory. A later session's exit can still delete an
-  earlier session's finished tree, most often on the unsegmented merge chain,
-  and that delete counts toward the later session's duration. The strict xfail
+- **Every session keeps its tree until the leg ends.** Every pytest session
+  in a verify leg or offline-lane sub-run keeps its numbered dir until the leg
+  removes the root. The leg also exports `-o tmp_path_retention_count=…` in
+  `PYTEST_ADDOPTS`, appended after whatever `PYTEST_ADDOPTS` the leg would
+  otherwise see
+  (`orchestrator/src/orchestrator/pytest_temp_root.py::KEEP_EVERY_SESSION_ADDOPTS`,
+  task 11079). So no later session's exit deletes an earlier session's tree,
+  on the unsegmented merge chain too, and per-session durations no longer
+  include such deletes.
   `orchestrator/tests/test_verify_pytest_temp_root.py::test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_until_the_leg_ends`
-  pins this and names its follow-up.
+  pins this.
+- **Nested pytest launchers in tests.** A launcher whose child drops or
+  replaces `PYTEST_ADDOPTS` but keeps `PYTEST_DEBUG_TEMPROOT` loses that
+  option. If the child creates a basetemp (`tmp_path`, `-n N`, or a
+  df_pytest_isolation-armed conftest), its exit sweeps the leg's retained
+  trees, so such a launcher must give its child a private `--basetemp`, cf.
+  `tests/scripts/nested_pytest_session.py::run_nested_pytest`. Pin it by
+  pointing the child's `PYTEST_DEBUG_TEMPROOT` at a root seeded with
+  `shared/src/shared/testing_pytest_temp_root.py::seed_dead_session_dirs` and
+  asserting its `listing` is unchanged after the child exits. Nothing yet
+  catches a new such launcher mechanically: task 12756 owns that guard.
 - **Leaks.** A cancelled leg does not leak: it ends only once its directory
   is gone. A directory leaks only when its process dies without unwinding: a
   SIGKILL from cancel-verify's tree kill, the stdin watchdog's `os._exit`, or
@@ -455,7 +478,9 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
   `orchestrator/src/orchestrator/pytest_temp_root.py::STALE_ROOT_AGE_SECS`;
   on a host where no leg ends, the systemd-tmpfiles rule for `/tmp`
   (`D /tmp 1777 root root 30d`) still ages it out. Measure them with
-  `du -sh /tmp/dfpt-$(id -u)`.
+  `du -sh /tmp/dfpt-$(id -u)`. A live leg's root holds every one of its
+  sessions' trees until the leg ends, so a reading taken mid-leg is larger
+  than before task 11079 and is not a leak.
 - **Roots from before task 12494** sit in `<tmp>/df-pytest-temproots-<uid>/`.
   Legs reap that directory by the same age rule and remove it once it is
   empty, so `du` it too until it has gone.
@@ -1273,10 +1298,47 @@ the rail badges, the topbar and the filters, whose task counts come from
 `/api/v2/dashboard/tasks?projection=census`. Switching tabs fetches the
 newly-needed data at once. It presents these tabs: **Overview**, **Orchestrators**, **Tasks**, **Scheduler**,
 **Curator**, **Performance**, **Memory**, **Reconciliation**, **Merge
-Queue**, **Costs**, **Burndown**, **Escalations**, and **Analytics**
-(escalation analytics). It's read-only situational awareness across the
+Queue**, **Costs**, **Burndown**, **Escalations**, **Analytics**
+(escalation analytics), and **Quality**. It's read-only situational awareness across the
 whole fleet at a glance — reach for direct MCP reads (below) when you need
 a specific answer right now.
+
+#### Quality tab
+
+The **Quality** tab shows one project at a time, over a window counted in landings (100, 300 or
+all), not in days. Opening it, or changing the project, window or module, reads
+`GET /api/v2/dashboard/quality?project=&window=&module=` once; the tab is never polled. The project
+selector starts at the first configured project and remembers the last one chosen in the browser's
+localStorage (`df.quality.project`). Every figure comes from `data/burndown/quality.db`, which the
+dashboard's 600 s quality loop fills from each project's runs.db and git, its quality-metrics
+snapshot files and `dashboard/regime-markers.yaml`
+(`dashboard/src/dashboard/loops.py::_quality_loop`; `plans/quality-dashboard-prd.md` decision 14 and
+its β Correction).
+
+Each section and where its rules live (decisions are in `plans/quality-dashboard-prd.md`):
+
+- **Headline tiles**: always the last 100 measured landings, whatever the window (decision 13).
+- **Outcomes**: decisions 3–4. **Change cost** and its cost model: decisions 5–8 and the served `cost_model`.
+- **Before / after each marker**: decision 13. **Modules**: decision 6; a row click re-reads with `?module=`.
+- **Snapshots**: decision 20 and its ι Correction. The files come from §"Nightly quality snapshot (03:45)".
+- **Markers** on the charts: decisions 11–12 and §Contract → Markers, Correction (δ). Curated entries,
+  artefact ranges among them, live in `dashboard/regime-markers.yaml`.
+
+This runbook restates no counting rule. Each metric serves its own `rule` (decision 22), shown as the
+panel caption and the tile tooltip. The producers are `shared/src/shared/quality_series/rows.py::Outcomes`
+and `::Cost`.
+
+Reading the states (decision 15, Correction (γ)):
+
+- **stale** names its cause: "N landings not yet sampled" (cleared by the next tick), the reason of a
+  gap sample that followed the newest value, or a value sample older than the freshness bound.
+- **unknown** is never a zero. Either the source has not written for this project ("no producer has
+  written here"), or the reason names too few measured landings, or the project has only gap
+  samples. A root with no runs.db shows the gap's reason verbatim.
+- The line under the headline tiles is decision 1's git first-parent cross-check. It reports the newest
+  sample's counts, not the window's.
+
+The PRD's "Boundary-test results" section holds the live evidence for each of these behaviours.
 
 #### Payload budgets
 
@@ -3207,6 +3269,13 @@ write it.
   (`plans/defect-tests-prd.md` I5); `mode: off` also stops the verify test
   legs injecting `-p _df_defect_plugin`, from the next verify leg. Normative
   home: `orchestrator/src/orchestrator/defect_tests_config.py::DefectTestsConfig`.
+- `flake_ledger.*` (whole submodel, task 3792): the flake-ledger health
+  sweep's `enabled` kill switch, its `health_sweep_interval_secs` cadence and
+  its six thresholds. Each pass reads them all, so a retune applies from the
+  next pass; the service wakes on a fixed one-minute tick so that the cadence
+  itself can be retuned live. See
+  [§"Reading the flake ledger"](#reading-the-flake-ledger). Normative home:
+  `orchestrator/src/orchestrator/config.py::FlakeLedgerConfig`.
 - `verify_task_host_policy`, `verify_task_remote_modules`,
   `verify_task_remote_red_confirms_locally` and
   `verify_task_remote_cross_check_every_n` (task 6670; default `local`, which

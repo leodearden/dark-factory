@@ -19,7 +19,6 @@ from shared.task_submit import looks_like_task_id
 from shared.usage_gate import UsageGate
 
 from orchestrator.agents.briefing import BriefingAssembler
-from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.config import (
     BackendsConfig,
     BudgetsConfig,
@@ -84,6 +83,7 @@ from .metrics import (
     RoleUnderTest,
     TaintStamps,
     bridge_stamps,
+    candidate_usage,
     compute_composite,
     dispatched_models,
     is_false_green,
@@ -91,9 +91,10 @@ from .metrics import (
     is_proxied_endpoint,
     off_pin_roles,
     reached_done,
-    resolve_cost_usd,
     review_round_records,
     review_round_stamps,
+    role_usage,
+    sum_role_usage,
     workflow_taint_stamps,
 )
 from .profile import apply_eval_profile
@@ -891,36 +892,23 @@ async def collect_metrics(
     # Inference speed metrics
     duration_secs = wf_metrics.total_duration_ms / 1000 if wf_metrics.total_duration_ms else 0.0
     tps = wf_metrics.total_output_tokens / duration_secs if duration_secs > 0 else 0.0
-    # Via the shared predicate, NOT an inline env read: the same signal decides
-    # whether build_eval_orch_config seeds the proxied price table, so the two
-    # must not be able to drift apart (see is_proxied_endpoint).
+    # A persisted stamp, not a pricing input: whether env_overrides, and so the
+    # config.py::ENV_OVERRIDE_ROLES roles, reached a proxied endpoint. It reads
+    # the predicate build_eval_orch_config seeds the proxied price table by.
     cli_cost_untrusted = is_proxied_endpoint(workflow.config.env_overrides)
 
-    # Cost provenance (Invariant P5): the CLI's own cost figure is wrong for a
-    # proxied endpoint, so resolve cost from the config price table by the run's
-    # model, tracking which source was used. The workflow totals include every
-    # role's tokens (judge and reviewer too), cache reads and writes included,
-    # and all of them are priced at config.models.implementer whatever *role*
-    # the cell is stamped with; per-role pricing is task 9968.
-    # ``run_architect_eval`` resolves through this SAME seam (task 3656) — with
-    # ``model=EvalConfig.model`` and ``prices`` from its own eval orch config,
-    # the leaves that actually produced its tokens — and then composes its
-    # two-component (architect + plan-judge) label via ``compose_cost_source``.
-    # So both eval paths share ONE cost-provenance seam rather than one
-    # resolving and one copying the raw CLI number.
-    run_model = workflow.config.models.implementer
-    resolved_cost, cost_source = resolve_cost_usd(
-        TokenUsage(
-            input_tokens=wf_metrics.total_input_tokens,
-            output_tokens=wf_metrics.total_output_tokens,
-            cache_read_tokens=wf_metrics.total_cache_read_tokens,
-            cache_create_tokens=wf_metrics.total_cache_create_tokens,
-        ),
-        model=run_model,
+    # Cost provenance (Invariant P5): each role is priced at its own route's
+    # model, its CLI figure trusted or not per role
+    # (metrics.py::role_cli_cost_untrusted), and cost_usd is the sum over every
+    # role. run_architect_eval still resolves its single architect component
+    # through resolve_cost_usd.
+    usage_by_role = role_usage(
+        wf_metrics.invocation_usages,
         prices=workflow.config.prices,
-        cli_cost_usd=wf_metrics.total_cost_usd,
-        cli_cost_untrusted=cli_cost_untrusted,
+        env_overrides=workflow.config.env_overrides,
+        role_env_overrides=workflow.config.role_env_overrides,
     )
+    cell_usage = sum_role_usage(usage_by_role.values())
     dispatched = dispatched_models(wf_metrics.dispatched_routes, workflow.config.models)
     taint = workflow_taint_stamps(wf_metrics.failed_invocations)
 
@@ -930,8 +918,8 @@ async def collect_metrics(
         typecheck_clean=(not verification.type_output) if verification else False,
         plan_completion_pct=plan_completion,
         plan_steps=total_steps,
-        cost_usd=resolved_cost,
-        cost_source=cost_source,
+        cost_usd=cell_usage['cost_usd'],
+        cost_source=cell_usage['cost_source'],
         workflow_duration_ms=wf_metrics.total_duration_ms,
         turns_used=wf_metrics.total_turns,
         iterations=wf_metrics.execute_iterations,
@@ -958,6 +946,8 @@ async def collect_metrics(
         **bridge_stamps(wf_metrics.bridge_settings),
         **taint,
         dispatched_models=dispatched,
+        role_usage=usage_by_role,
+        candidate_usage=candidate_usage(usage_by_role, role),
     )
     _warn_off_pin_dispatch(task.get('id', '?'), dispatched)
     _warn_refused_cell(task.get('id', '?'), taint)

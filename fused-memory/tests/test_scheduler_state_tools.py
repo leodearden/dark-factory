@@ -93,6 +93,8 @@ _COLD_START = {
     'held_by_task': {},
     'holder_limits': {},
     'successor_of': {},
+    'holder_roles': {},
+    'built_on': {},
     'lock_depth': None,
     'is_paused': False,
     'pause_reason': None,

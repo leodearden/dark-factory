@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Literal, TypeVar
 
 from shared.asyncio_tasks import cancel_bounded
+from shared.quality_series.rows import CharterClass
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import (
     ActorClass,
@@ -164,6 +165,9 @@ class TerminalReport:
     # ``retry_cap_trip`` facts.  UNCLASSIFIED on every exit whose producer
     # stamps none.
     requeue_cause: RequeueCause = RequeueCause.UNCLASSIFIED
+    # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block
+    # cause, carried to TaskReport by Harness._run_slot.
+    charter_class: CharterClass | None = None
 
 
 class RequeueKind(enum.Enum):

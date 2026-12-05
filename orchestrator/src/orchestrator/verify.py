@@ -8807,8 +8807,9 @@ async def run_verification(
     ) -> CheckRun:
         """One leg invocation under its own fresh REIFY_VERIFY_EVENT_LOG channel,
         read back onto ``CheckRun.event_channel``, and its own private
-        PYTEST_DEBUG_TEMPROOT, removed once the leg has ended; ``CheckRun.skipped``
-        when *cmd* is None.
+        PYTEST_DEBUG_TEMPROOT, removed once the leg has ended; every pytest
+        session in the leg keeps its tree until then (task 11079).
+        ``CheckRun.skipped`` when *cmd* is None.
         """
         if cmd is None:
             return CheckRun.skipped(label)
@@ -8816,7 +8817,9 @@ async def run_verification(
             with allocate_verify_event_log(role=role) as event_log:
                 run = await _run_leg_command(
                     cmd, label=label, current_attempt=current_attempt,
-                    leg_env=temp_root.export_into(event_log.export_into(verify_env)),
+                    leg_env=temp_root.export_into(
+                        event_log.export_into(verify_env), overlaid_on=os.environ,
+                    ),
                 )
                 channel = event_log.read()
         _log_event_channel(label, channel)

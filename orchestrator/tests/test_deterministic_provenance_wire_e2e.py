@@ -179,3 +179,19 @@ class TestDeterministicProvenanceOverTheWire:
         refusal = response['result']['structuredContent']
         assert refusal.get('error_type') == 'DeterministicProvenanceCallerNotPermitted', refusal
         assert (await rig.read_fresh(task_id))['status'] != 'done'
+
+    async def test_a_resolved_gate_closes_though_its_declared_files_are_gone(
+        self, rig: _Rig,
+    ) -> None:
+        added = await rig.backend.add_task(
+            project_root=rig.project_root,
+            title='Operator gate',
+            metadata=json.dumps({'files': ['ops/moved_script.sh']}),
+        )
+        task_id = str(added['id'])
+
+        await rig.scheduler.set_task_status(task_id, 'done', done_provenance=_gate_provenance())
+
+        persisted = await rig.read_fresh(task_id)
+        assert persisted['status'] == 'done'
+        assert persisted['metadata']['done_provenance']['kind'] == 'deterministic-gate'

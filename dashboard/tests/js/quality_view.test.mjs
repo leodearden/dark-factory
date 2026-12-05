@@ -54,6 +54,7 @@ const {
   snapshotLabel,
   snapshotHeading,
   snapshotDiffText,
+  gitCheckText,
 } = view;
 const { markHover } = loadedWindow.DF_CHART_MARKS;
 
@@ -67,7 +68,7 @@ test('quality_view.js assigns window.DF_QUALITY_VIEW to its module surface', () 
   assert.equal(loadedWindow.DF_QUALITY_VIEW, view);
   assert.deepEqual(Object.keys(view).sort(), [
     'QUALITY_LAYOUT', 'alarmVerdict', 'beforeAfterText', 'chartAxis', 'chartSeries', 'costModelReadings',
-    'headlineText', 'indexMarkers', 'instrumentText', 'metricTitle', 'qualityMarks', 'ruleCaption',
+    'gitCheckText', 'headlineText', 'indexMarkers', 'instrumentText', 'metricTitle', 'qualityMarks', 'ruleCaption',
     'snapshotAxis', 'snapshotCharts', 'snapshotDiffText', 'snapshotHeading', 'snapshotLabel', 'snapshotMarks',
     'snapshotTable',
   ]);
@@ -576,4 +577,20 @@ test('a ready diff reads as its text verbatim, every other state as its reason',
     const reason = `the ${state} reason`;
     assert.equal(snapshotDiffText({ point_id: 'n', previous_id: null, state, text: null, reason }), reason, state);
   }
+});
+
+// QualitySeries.to_wire's git_check: decision 1's cross-check, taken from the
+// newest value sample's emitted range, so the text never claims the window.
+test('the git cross-check reads the newest sample’s served counts field by field, and says when none is sampled yet', () => {
+  assert.equal(gitCheckText(null), 'git first-parent cross-check: not sampled yet');
+  assert.equal(
+    gitCheckText({ off_first_parent: 1, merges_without_landing: 2, late_claims: 0, disagreement: 3 }),
+    'runs.db landings; git first-parent disagreement in the newest sample: 3 '
+      + '(1 off first-parent, 2 merges without a landing, 0 late claims)',
+  );
+  assert.equal(
+    gitCheckText({ off_first_parent: 4, merges_without_landing: 5, late_claims: 6, disagreement: 15 }),
+    'runs.db landings; git first-parent disagreement in the newest sample: 15 '
+      + '(4 off first-parent, 5 merges without a landing, 6 late claims)',
+  );
 });
