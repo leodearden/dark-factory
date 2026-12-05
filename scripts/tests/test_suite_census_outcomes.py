@@ -113,6 +113,42 @@ class TestRanking:
         assert _cost(census, a).total_s == 2.0
 
 
+class TestCosts:
+    def test_a_test_that_failed_once_is_costed_but_not_ranked(self):
+        f = _test('t.py::test_f')
+        census = _census([
+            _obs('r1', f, PASSED, 2.0), _obs('r2', f, FAILED, 4.0), _obs('r3', f, PASSED, 3.0),
+        ])
+        assert census.costs == (oc.TestCost(test=f, runs=3, median_s=3.0, max_s=4.0, total_s=9.0),)
+        assert census.ranking == ()
+
+    def test_a_test_that_only_ever_skipped_is_not_costed(self):
+        s, a = _test('t.py::test_s'), _test('t.py::test_a')
+        census = _census([_obs('r1', s, SKIPPED, 0.01), _obs('r1', a, PASSED, 1.0)])
+        assert [cost.test for cost in census.costs] == [a]
+
+    def test_order_is_median_then_total_then_name(self):
+        w, x, y, z = (_test(f't.py::test_{n}') for n in 'wxyz')
+        census = _census([
+            _obs('r1', w, FAILED, 10.0),
+            _obs('r1', x, PASSED, 3.0),
+            _obs('r1', z, PASSED, 4.0),
+            _obs('r1', y, FAILED, 4.0),
+            _obs('r2', x, PASSED, 5.0),
+        ])
+        assert [cost.test for cost in census.costs] == [w, x, y, z]
+
+    def test_every_ranked_test_carries_its_costs_entry(self):
+        a, b, c = (_test(f't.py::test_{n}') for n in 'abc')
+        census = _census([
+            _obs('r1', a, PASSED, 1.0), _obs('r1', b, FAILED, 2.0), _obs('r1', c, PASSED, 3.0),
+            _obs('r2', a, PASSED, 2.0), _obs('r2', b, PASSED, 1.0), _obs('r2', c, PASSED, 1.0),
+        ])
+        costs = {cost.test: cost for cost in census.costs}
+        assert [cost.test for cost in census.ranking] == [c, a]
+        assert all(costs[cost.test] == cost for cost in census.ranking)
+
+
 class TestPackageSummary:
     def test_hand_computed_three_test_package(self):
         census = _census([
