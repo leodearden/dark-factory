@@ -24,7 +24,7 @@ from .cell_admission import (
     plan_quality_score,
     plan_rate,
 )
-from .metrics import blend_composite, reached_done
+from .metrics import blend_composite, reached_done, summarize_cost_sources
 from .plan_predicates import produced_a_plan
 from .prices import format_price_table_section
 from .stats import mean_ci95
@@ -45,19 +45,6 @@ def _ratio_score(value: float, best: float) -> float:
     if best <= 0 or value <= 0:
         return 1.0
     return min(max(best / value, 0.0), 1.0)
-
-
-def _summarize_cost_source(sources: set[str]) -> str:
-    """One row-level label for the cost sources of a config's measured trials.
-
-    Exactly one distinct source is that source, more than one is ``'mixed'``, and
-    none (every trial unmeasurable, so ``cost_usd`` is ``None``) is ``'cli'``.
-    """
-    if not sources:
-        return 'cli'
-    if len(sources) == 1:
-        return next(iter(sources))
-    return 'mixed'
 
 
 # ``(fixture, role_group)``: the key of every efficiency baseline map. Module-level
@@ -266,7 +253,7 @@ def build_composite_report(
                 else acc['passes'] / acc['measured_trials']
             ),
             'cost_usd': cost_ci['mean'] if measured else None,
-            'cost_source': _summarize_cost_source(acc['cost_sources']),
+            'cost_source': summarize_cost_sources(acc['cost_sources']),
             'latency_secs': latency_ci['mean'] if measured else None,
             'trials': trials,
             'fixtures': len(acc['fixtures']),

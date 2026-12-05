@@ -4418,6 +4418,10 @@ class UnlimitedHolderLocksConfig(BaseModel):
 # --- Top-level ---
 
 
+# The roles whose agents run under OrchestratorConfig.env_overrides.
+ENV_OVERRIDE_ROLES: frozenset[str] = frozenset({'implementer', 'debugger'})
+
+
 class OrchestratorConfig(BaseSettings):
     """Orchestrator configuration with YAML and environment support."""
 
@@ -6548,7 +6552,7 @@ class OrchestratorConfig(BaseSettings):
     # Autonomous dry-run unblock hook
     unblock_auto: UnblockAutoConfig = Field(default_factory=UnblockAutoConfig)
 
-    # Environment overrides forwarded to agent invocations
+    # Environment overrides forwarded to the ENV_OVERRIDE_ROLES agents' invocations
     env_overrides: dict[str, str] = Field(default_factory=dict)
 
     # Per-role OPT-IN endpoint-env map (e.g. ANTHROPIC_BASE_URL /

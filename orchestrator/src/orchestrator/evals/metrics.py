@@ -15,6 +15,7 @@ from shared.vllm_bridge_route import BridgeSettings
 # agents.token_pricing, a leaf module that invoke._estimate_cost prices through
 # too, so runtime and eval figures cannot drift apart.
 from orchestrator.agents.token_pricing import FALLBACK_PRICE, TokenUsage, price_tokens
+from orchestrator.config import ENV_OVERRIDE_ROLES
 from orchestrator.routing import configured_model
 from orchestrator.shadow_types import ReferenceKind
 from orchestrator.workflow_types import WorkflowOutcome
@@ -34,7 +35,7 @@ if TYPE_CHECKING:
     from orchestrator.config import ModelsConfig
     from orchestrator.review_outcome import ReviewRoundCounts
     from orchestrator.routing import DispatchedRoute
-    from orchestrator.workflow import FailedInvocation
+    from orchestrator.workflow import FailedInvocation, InvocationUsage
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +99,14 @@ CANDIDATE_ROLES: frozenset[RoleUnderTest] = frozenset({
     RoleUnderTest.IMPLEMENTER, RoleUnderTest.ARCHITECT, RoleUnderTest.JUDGE,
 })
 
+# Per role under test, the workflow roles whose spend is the candidate's.
+CANDIDATE_WORKFLOW_ROLES: Mapping[RoleUnderTest, frozenset[str]] = MappingProxyType({
+    RoleUnderTest.IMPLEMENTER: frozenset({'implementer', 'debugger'}),
+    RoleUnderTest.ARCHITECT: frozenset({'architect'}),
+    RoleUnderTest.JUDGE: frozenset({'judge'}),
+    RoleUnderTest.END_TO_END: frozenset({'architect', 'implementer', 'debugger'}),
+})
+
 
 class DispatchRecord(TypedDict):
     """The persisted, JSON-safe form of one distinct route a role ran on."""
@@ -118,6 +127,19 @@ class ReviewRoundRecord(TypedDict):
 
     blocking: int
     suggestions: int
+
+
+class RoleUsage(TypedDict):
+    """The persisted, JSON-safe usage of one workflow role, or of several roles summed."""
+
+    invocations: int
+    turns: int
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+    cache_create_tokens: int
+    cost_usd: float
+    cost_source: str
 
 
 @dataclass
@@ -986,3 +1008,110 @@ def compose_cost_source(primary: str, *, secondary_cost_usd: float) -> str:
     if secondary_cost_usd <= 0.0:
         return primary
     return primary if primary == 'cli' else 'mixed'
+
+
+def summarize_cost_sources(sources: Iterable[str]) -> str:
+    """One label for a figure that sums components of these cost *sources*.
+
+    Exactly one distinct source is that source, more than one is ``'mixed'``, and
+    none is ``'cli'``.
+    """
+    distinct = set(sources)
+    if not distinct:
+        return 'cli'
+    if len(distinct) == 1:
+        return next(iter(distinct))
+    return 'mixed'
+
+
+def role_cli_cost_untrusted(
+    role_name: str,
+    *,
+    env_overrides: Mapping[str, str] | None,
+    role_env_overrides: Mapping[str, Mapping[str, str]],
+) -> bool:
+    """Whether the env workflow.py::TaskWorkflow._build_agent_env gives *role_name*
+    points it at a proxied endpoint, whose CLI cost figure is untrusted."""
+    cell_env = (env_overrides or {}) if role_name in ENV_OVERRIDE_ROLES else {}
+    return is_proxied_endpoint({**cell_env, **role_env_overrides.get(role_name, {})})
+
+
+def role_usage(
+    usages: tuple[InvocationUsage, ...],
+    *,
+    prices: dict[str, Any] | None,
+    env_overrides: Mapping[str, str] | None,
+    role_env_overrides: Mapping[str, Mapping[str, str]],
+) -> dict[str, RoleUsage]:
+    """Per role, in first-dispatch order, what its *usages* spent, each model's share
+    priced at that model by :func:`resolve_cost_usd`.
+
+    Raises TypeError for anything that is not a tuple.
+    """
+    if not isinstance(usages, tuple):
+        raise TypeError(f'not a tuple of invocation usages: {usages!r}')
+    by_route: dict[tuple[str, str], list[InvocationUsage]] = {}
+    for usage in usages:
+        by_route.setdefault((usage.route.role_name, usage.route.decision.model), []).append(usage)
+    shares: dict[str, list[RoleUsage]] = {}
+    for (role, model), group in by_route.items():
+        untrusted = role_cli_cost_untrusted(
+            role, env_overrides=env_overrides, role_env_overrides=role_env_overrides,
+        )
+        shares.setdefault(role, []).append(
+            _priced_share(group, model=model, prices=prices, cli_cost_untrusted=untrusted),
+        )
+    return {role: sum_role_usage(records) for role, records in shares.items()}
+
+
+def _priced_share(
+    group: list[InvocationUsage],
+    *,
+    model: str,
+    prices: dict[str, Any] | None,
+    cli_cost_untrusted: bool,
+) -> RoleUsage:
+    tokens = TokenUsage(
+        input_tokens=sum(usage.tokens.input_tokens for usage in group),
+        output_tokens=sum(usage.tokens.output_tokens for usage in group),
+        cache_read_tokens=sum(usage.tokens.cache_read_tokens for usage in group),
+        cache_create_tokens=sum(usage.tokens.cache_create_tokens for usage in group),
+    )
+    cost_usd, cost_source = resolve_cost_usd(
+        tokens,
+        model=model,
+        prices=prices,
+        cli_cost_usd=sum((usage.cli_cost_usd for usage in group), 0.0),
+        cli_cost_untrusted=cli_cost_untrusted,
+    )
+    return RoleUsage(
+        invocations=len(group),
+        turns=sum(usage.turns for usage in group),
+        input_tokens=tokens.input_tokens,
+        output_tokens=tokens.output_tokens,
+        cache_read_tokens=tokens.cache_read_tokens,
+        cache_create_tokens=tokens.cache_create_tokens,
+        cost_usd=cost_usd,
+        cost_source=cost_source,
+    )
+
+
+def sum_role_usage(records: Iterable[RoleUsage]) -> RoleUsage:
+    """Every count and cost of *records* added up, labelled by :func:`summarize_cost_sources`."""
+    rows = list(records)
+    return RoleUsage(
+        invocations=sum(row['invocations'] for row in rows),
+        turns=sum(row['turns'] for row in rows),
+        input_tokens=sum(row['input_tokens'] for row in rows),
+        output_tokens=sum(row['output_tokens'] for row in rows),
+        cache_read_tokens=sum(row['cache_read_tokens'] for row in rows),
+        cache_create_tokens=sum(row['cache_create_tokens'] for row in rows),
+        cost_usd=sum((row['cost_usd'] for row in rows), 0.0),
+        cost_source=summarize_cost_sources(row['cost_source'] for row in rows),
+    )
+
+
+def candidate_usage(by_role: Mapping[str, RoleUsage], role: RoleUnderTest) -> RoleUsage:
+    """The summed usage of the workflow roles whose spend is *role*'s candidate's."""
+    candidate_roles = CANDIDATE_WORKFLOW_ROLES[role]
+    return sum_role_usage(usage for name, usage in by_role.items() if name in candidate_roles)
