@@ -15,6 +15,7 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import _repo_root as _repo_root
@@ -252,13 +253,27 @@ def _declared(source: _Source, located: Located) -> dict[FunctionRef, CostClass]
     }
 
 
-def declared_classes(text: str, functions: Iterable[FunctionRef]) -> dict[FunctionRef, CostClass]:
+@dataclass(frozen=True)
+class Declared:
+    """Each named function's declared class, and the unlocated ones *text* does not define where they are named."""
+
+    classes: MappingProxyType[FunctionRef, CostClass]
+    unlocated: frozenset[FunctionRef]
+
+
+def declared_classes(text: str, functions: Iterable[FunctionRef]) -> Declared:
     """The class *text* declares for each named test function, read statically from its marks.
 
-    A function *text* does not define (an inherited or renamed method) gets the module's class.
+    A function its named class's own body does not define (an inherited method, wherever its base
+    is) is unlocated, and so is one *text* does not define at all. It takes the module's class
+    alone: neither its own decorators nor its enclosing classes' marks are seen.
     """
     source = _Source(text)
-    return _declared(source, {name: _locate(source.tree, name) for name in functions})
+    located = {name: _locate(source.tree, name) for name in functions}
+    return Declared(
+        classes=MappingProxyType(_declared(source, located)),
+        unlocated=frozenset(name for name, found in located.items() if found is None),
+    )
 
 
 def plan_marks(text: str, needs: Mapping[FunctionRef, CostClass]) -> MarkPlan:

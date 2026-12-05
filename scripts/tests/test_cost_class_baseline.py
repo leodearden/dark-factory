@@ -47,6 +47,24 @@ class TestHosted:
         pass
 '''
 
+INHERIT = 'orchestrator/tests/test_inherit.py'
+_TEST_INHERIT = '''import pytest
+
+pytestmark = pytest.mark.medium
+
+
+class _Base:
+    @pytest.mark.large
+    def test_inherited(self):
+        pass
+
+
+@pytest.mark.host
+class TestChild(_Base):
+    def test_own(self):
+        pass
+'''
+
 _PLAIN_FUNCTIONS = tuple(f'test_f{n:02d}' for n in range(1, 12))
 _TEST_PLAIN = ''.join(f'def {name}():\n    pass\n\n\n' for name in _PLAIN_FUNCTIONS)
 
@@ -151,6 +169,26 @@ class TestClassAndModule:
         assert dup == ccb.PassCost(test=f'{DUP}::test_d', case_seconds=3.0, runs=2, total_s=6.0)
         assert all(cell.tests == 0 for cell in baseline.cells['scripts'].values())
 
+    def test_an_inherited_method_takes_its_modules_class_and_is_counted(self, tmp_path):
+        project = git_tree(tmp_path / 'inherit', {
+            'orchestrator/orchestrator.yaml': '', INHERIT: _TEST_INHERIT,
+        })
+        write_gz(
+            project / 'data' / 'verify-logs' / 'T1' / 'attempt-1.orchestrator.junit-20261201T000000_1Z.xml.gz',
+            junit_xml('2026-12-01T00:00:00+00:00', [
+                ('tests.test_inherit.TestChild', 'test_inherited', 2.0, 'pass'),
+                ('tests.test_inherit.TestChild', 'test_own', 1.0, 'pass'),
+            ]),
+        )
+        measured = ccb.measure(project, project)
+        cells = measured.cells['orchestrator']
+        assert set(_top(cells[MEDIUM])) == {f'{INHERIT}::TestChild::test_inherited'}
+        assert set(_top(cells[HOST])) == {f'{INHERIT}::TestChild::test_own'}
+        assert measured.module_class_fallback == 1
+
+    def test_no_test_of_a_tree_without_inheritance_is_classed_by_fallback(self, baseline):
+        assert baseline.module_class_fallback == 0
+
     def test_every_module_carries_every_class_with_explicit_zero_cells(self, baseline):
         assert tuple(baseline.cells) == MODULES
         assert all(tuple(classes) == tuple(CostClass) for classes in baseline.cells.values())
@@ -224,6 +262,7 @@ class TestRenderJson:
             'runs': 5,
             'unresolved_testcases': 1,
             'unattributed_tests': 1,
+            'module_class_fallback_tests': 0,
             'measured_on': MEASURED_ON,
         }
 

@@ -60,8 +60,10 @@ BASELINE_README = (
     'runs that timed it; total_s is the window-wide sum. It counts once, under the verify module '
     'owning its FILE (the longest directory holding an orchestrator.yaml that prefixes its path), '
     'however many gate legs ran it. Its class is the MAX of the cost marks the MEASURED tree declares '
-    'on its module, its enclosing classes and itself, read statically. A decorator on a method '
-    'inherited from another file is not seen, so that class is a lower bound. A cell\'s case_seconds '
+    'on its module, its enclosing classes and itself, read statically. An inherited method is not '
+    'located in the class that runs it, wherever its base is defined, so it takes its module\'s class '
+    'alone: neither its own decorators nor its class\'s marks are seen, and its class is a lower bound. '
+    'evidence.module_class_fallback_tests counts the tests classed that way. A cell\'s case_seconds '
     'is the sum of its tests\' per-pass costs, one full pass of that module x class; p50_s and p90_s '
     'are the median and inclusive 90th percentile of those per-test costs, and top lists the '
     f'{TOP} costliest. A test the window never timed is absent. A junit case naming a function the '
@@ -115,6 +117,7 @@ class Baseline:
     runs: int
     unresolved: int
     unattributed: int
+    module_class_fallback: int
     cells: Mapping[str, Mapping[CostClass, ClassCell]]
     classes: Mapping[CostClass, ClassCell]
 
@@ -134,16 +137,21 @@ def _ref(function: PytestFunction) -> FunctionRef:
     return FunctionRef(function.classes, function.function)
 
 
-def _declared(tree_root: Path, functions: Iterable[PytestFunction]) -> dict[PytestFunction, CostClass]:
-    """Each function's declared class, reading each file of *tree_root* once for all its functions."""
+def _declared(
+    tree_root: Path, functions: Iterable[PytestFunction],
+) -> tuple[dict[PytestFunction, CostClass], int]:
+    """Each function's declared class, reading each file of *tree_root* once for all its functions,
+    and how many of them are unlocated, so classed by their module's marks alone."""
     by_path: defaultdict[str, list[PytestFunction]] = defaultdict(list)
     for function in functions:
         by_path[function.path].append(function)
     declared: dict[PytestFunction, CostClass] = {}
+    unlocated = 0
     for path, in_file in by_path.items():
-        classes = declared_classes((tree_root / path).read_text(encoding='utf-8'), map(_ref, in_file))
-        declared.update((function, classes[_ref(function)]) for function in in_file)
-    return declared
+        found = declared_classes((tree_root / path).read_text(encoding='utf-8'), map(_ref, in_file))
+        declared.update((function, found.classes[_ref(function)]) for function in in_file)
+        unlocated += len(found.unlocated)
+    return declared, unlocated
 
 
 def _pass_cost(cost: TestCost) -> PassCost:
@@ -205,7 +213,7 @@ def measure(project_root: Path, tree_root: Path) -> Baseline:
         (module, function, cost) for function, cost in located
         if (module := _owner(function.path, modules)) is not None
     ]
-    declared = _declared(tree_root, (function for _, function, _ in owned))
+    declared, unlocated = _declared(tree_root, (function for _, function, _ in owned))
     priced = tuple(_Priced(module, declared[function], _pass_cost(cost)) for module, function, cost in owned)
     tally = _tally(census.sources)
     return Baseline(
@@ -213,6 +221,7 @@ def measure(project_root: Path, tree_root: Path) -> Baseline:
         runs=tally.runs,
         unresolved=tally.unresolved,
         unattributed=len(located) - len(owned),
+        module_class_fallback=unlocated,
         cells=_cells(modules, priced),
         classes=_classes(priced),
     )
@@ -245,7 +254,8 @@ def _evidence_json(baseline: Baseline, measured_on: str) -> dict[str, object]:
     return {
         'pattern': window.pattern, 'artefacts': window.artefacts, 'first': window.first, 'last': window.last,
         'runs': baseline.runs, 'unresolved_testcases': baseline.unresolved,
-        'unattributed_tests': baseline.unattributed, 'measured_on': measured_on,
+        'unattributed_tests': baseline.unattributed,
+        'module_class_fallback_tests': baseline.module_class_fallback, 'measured_on': measured_on,
     }
 
 
@@ -306,7 +316,8 @@ def _header(baseline: Baseline, measured_on: str, command: str) -> str:
         f'- Command: `{command}`\n'
         f'- Evidence: `{window.pattern}`, {window.artefacts} artefacts, {baseline.runs} runs, '
         f'{window.first or "—"} .. {window.last or "—"}\n'
-        f'- Unresolved testcases: {baseline.unresolved}; tests under no verify module: {baseline.unattributed}'
+        f'- Unresolved testcases: {baseline.unresolved}; tests under no verify module: {baseline.unattributed}; '
+        f'tests classed by their module\'s marks alone: {baseline.module_class_fallback}'
     )
 
 
