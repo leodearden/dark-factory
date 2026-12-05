@@ -31,6 +31,8 @@ from orchestrator.event_store import EventType
 from orchestrator.merge_lane.worker import MergeOutcome
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 
 @dataclass
 class _Fixture:

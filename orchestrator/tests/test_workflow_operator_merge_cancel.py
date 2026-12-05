@@ -27,7 +27,7 @@ from orchestrator.merge_lane import MergeLane
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 
 def _config(tmp_path: Path) -> OrchestratorConfig:

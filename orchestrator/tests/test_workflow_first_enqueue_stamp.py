@@ -26,6 +26,8 @@ from orchestrator.merge_lane.types import QueuedBranch
 from orchestrator.merge_lane.worker import MergeOutcome, MergeRequest
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 # ---------------------------------------------------------------------------
 # Shared fixture builder (mirrors test_workflow_merge_thrash._make)
 # ---------------------------------------------------------------------------

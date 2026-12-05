@@ -38,6 +38,8 @@ from orchestrator.merge_lane.worker import MergeOutcome
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 MAIN_SHA = 'deadbeef1234567890'
 
 

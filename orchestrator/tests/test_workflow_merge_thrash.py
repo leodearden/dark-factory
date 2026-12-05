@@ -33,6 +33,8 @@ from orchestrator.merge_lane import POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX
 from orchestrator.merge_lane.worker import DROPPED_PLAN_TARGETS_REASON_PREFIX, MergeOutcome
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
+pytestmark = pytest.mark.medium
+
 
 @dataclass
 class _Fixture:

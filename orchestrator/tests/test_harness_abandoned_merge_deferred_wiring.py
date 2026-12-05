@@ -27,6 +27,8 @@ from orchestrator.harness import Harness
 from orchestrator.merge_lane import InFlightMergeRegistry, MemberRedriveOutcome, MergeOutcome
 from orchestrator.merge_lane.worker import SpeculativeMergeWorker
 
+pytestmark = pytest.mark.medium
+
 
 @pytest.fixture
 def sched() -> ParkedScheduler:
