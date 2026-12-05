@@ -1585,6 +1585,82 @@ class TestLockKeysFollowDeclaredFiles:
         assert scheduler._get_modules(row) == assignment.modules
         assert await scheduler.acquire_next() is None
 
+    _NEEDED_FILE = 'crates/b/src/mod.rs'
+
+    @staticmethod
+    def _scheduler_on_clock(clock: list[float]) -> Scheduler:
+        scheduler = Scheduler(
+            OrchestratorConfig(max_per_module=1),
+            event_store=_RecordingEventStore(),
+            time_source=lambda: clock[0],
+        )
+        scheduler.finish_startup()
+        return scheduler
+
+    async def _requeue_onto_a_held_file(
+        self, scheduler: Scheduler, row: dict, clock: list[float]
+    ) -> None:
+        """Dispatch *row*'s task, then requeue it by widening onto a file 'other' holds."""
+        scheduler.get_tasks = AsyncMock(return_value=[row])
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.task_id == row['id']
+
+        needed_key = normalize_lock(self._NEEDED_FILE, scheduler.config.lock_depth)
+        assert scheduler.lock_table.try_acquire('other', [needed_key])
+        scheduler.get_task = AsyncMock(return_value=row)
+        scheduler.set_task_status = AsyncMock(return_value=None)
+
+        result = await scheduler.handle_blast_radius_expansion(
+            row['id'],
+            current=assignment.modules,
+            needed=[self._NEEDED_FILE],
+            persist_files=[self._NEEDED_FILE],
+        )
+        assert result.applied is False
+        clock[0] += scheduler.config.requeue_cooldown_secs + 1.0
+
+    @pytest.mark.defect('followup:12717:a7a3e3f6acc622c6')
+    @pytest.mark.asyncio
+    async def test_requeued_task_with_persisted_files_follows_a_later_files_rewrite(
+        self,
+    ):
+        clock = [1000.0]
+        scheduler = self._scheduler_on_clock(clock)
+        row = self._row('936', ['crates/a/src/lib.rs'])
+
+        async def record_metadata(task_id: str, metadata: dict) -> bool:
+            row['metadata'] = dict(metadata)
+            return True
+
+        scheduler.update_task = AsyncMock(side_effect=record_metadata)
+        await self._requeue_onto_a_held_file(scheduler, row, clock)
+        assert row['metadata']['files'] == [self._NEEDED_FILE]
+
+        row['metadata'] = {'files': ['crates/c/src/new.rs']}
+        assignment = await scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == '936'
+        assert assignment.modules == derive_modules(
+            ['crates/c/src/new.rs'], scheduler.config.lock_depth, task_id='936'
+        )
+        assert scheduler.lock_table.is_held('other')
+
+    @pytest.mark.asyncio
+    async def test_widened_keys_survive_a_failed_persist(self):
+        clock = [1000.0]
+        scheduler = self._scheduler_on_clock(clock)
+        row = self._row('936', ['crates/a/src/lib.rs'])
+        scheduler.update_task = AsyncMock(return_value=False)
+        await self._requeue_onto_a_held_file(scheduler, row, clock)
+        assert row['metadata'] == {'files': ['crates/a/src/lib.rs']}
+
+        scheduler.release('other')
+        assignment = await scheduler.acquire_next()
+
+        depth = scheduler.config.lock_depth
+        assert assignment is not None and assignment.task_id == '936'
+        assert assignment.modules == sorted({normalize_lock(self._NEEDED_FILE, depth)})
+
 
 class TestUpdateTaskMetadataSerialization:
     """Regression tests for update_task dict->JSON string coercion."""
