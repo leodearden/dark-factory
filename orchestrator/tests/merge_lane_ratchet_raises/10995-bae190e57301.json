@@ -1,0 +1,18 @@
+{
+  "task_id": "10995",
+  "reason": "Review fix on task 10995: types.py::chain_links_vouch replaces tip_vouch_of (cognitive 1 -> 3, types.py 115 -> 117) by adding the fall-back to the adopting verify's verdict, so an adopted chain owner's links land vouched (WANTED (g)). It sits beside landing_typecheck_coverage so worker.py::_finalize_inflight's cognitive stays flat.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 115,
+      "current": 117
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5745,
+      "current": 5747
+    }
+  ]
+}
