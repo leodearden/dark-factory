@@ -7,7 +7,8 @@ contract is the files it writes and the markers it registers. Each child
 inherits no ``PYTEST_*`` setting but the private temp root verify gives each leg
 (orchestrator/src/orchestrator/pytest_temp_root.py), and runs under its own
 basetemp beside its project, so its exit never sweeps that root;
-TestAChildLeavesTheTempRootItInheritsUntouched holds that. It runs with plugin
+TestAChildLeavesTheTempRootItInheritsUntouched holds that, and
+TestRunPytestOwnsTheChildsBasetemp keeps a caller from naming another. It runs with plugin
 autoload off and loads only the plugin and xdist, so no other plugin in this
 venv runs in it; TestNoInstalledPluginButXdistLoads holds that. The module fixtures hand out
 runs from _project_a_runs and _outcome_runs, which spawn a fixture-project child
@@ -29,7 +30,6 @@ installed. The interpreter running these cases DOES have it, so every run puts a
 from __future__ import annotations
 
 import functools
-import getpass
 import itertools
 import json
 import os
@@ -47,6 +47,7 @@ import pytest
 from shared.defect_plugin_location import DEFECT_PLUGIN_DIR
 from shared.defects import SideOutcome
 from shared.testing_own_time import WallLimitExceeded, run_on_own_time
+from shared.testing_pytest_temp_root import listing, seed_dead_session_dirs
 
 pytestmark = pytest.mark.timeout(300)
 
@@ -400,26 +401,13 @@ class TestNoInstalledPluginButXdistLoads:
         assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _seed_dead_session_dirs(root: Path) -> None:
-    """A finished session's ``pytest-0..3`` under *root*: a child that adds
-    ``pytest-4`` and sweeps at exit deletes ``pytest-0`` and ``pytest-1``."""
-    user_root = root / f'pytest-of-{getpass.getuser()}'
-    for n in range(4):
-        (user_root / f'pytest-{n}').mkdir(parents=True)
-    (user_root / 'pytest-0' / 'leftover').write_text('x')
-
-
-def _listing(root: Path) -> list[str]:
-    return sorted(str(path.relative_to(root)) for path in root.rglob('*'))
-
-
 class TestAChildLeavesTheTempRootItInheritsUntouched:
     """A child keeps the leg's PYTEST_DEBUG_TEMPROOT but not its PYTEST_ADDOPTS retention option (task 11079)."""
 
     def test_under_xdist(self, tmp_path, monkeypatch, item_deadline):
         inherited_root = tmp_path / 'inherited-root'
-        _seed_dead_session_dirs(inherited_root)
-        before = _listing(inherited_root)
+        seed_dead_session_dirs(inherited_root)
+        before = listing(inherited_root)
         monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(inherited_root))
         project = _write_project(
             tmp_path / 'unit',
@@ -429,11 +417,13 @@ class TestAChildLeavesTheTempRootItInheritsUntouched:
         result = _run_pytest(project, *_XDIST_ARGS['xdist'], deadline=item_deadline)
 
         assert result.returncode == 0, result.stdout + result.stderr
-        after = _listing(inherited_root)
+        after = listing(inherited_root)
         assert after == before, (
             f'the child swept the temp root it inherited\nbefore: {before}\nafter:  {after}'
         )
 
+
+class TestRunPytestOwnsTheChildsBasetemp:
     @pytest.mark.parametrize('args', [('--basetemp', 'elsewhere'), ('--basetemp=elsewhere',)], ids=['split', 'joined'])
     def test_a_caller_cannot_name_another_basetemp(self, tmp_path, args):
         with pytest.raises(ValueError, match='may not set one'):
