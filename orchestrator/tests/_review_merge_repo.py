@@ -56,3 +56,12 @@ def commit_on_main(repo: Path, files: Mapping[str, str], message: str) -> str:
     git_out(repo, 'checkout', '-q', 'main')
     _write_and_commit(repo, files, message)
     return git_out(repo, 'rev-parse', 'HEAD')
+
+
+def commit_off_main(repo: Path, start: str, files: Mapping[str, str], message: str) -> str:
+    """Commit *files* on a branch from *start* that main never merges; return the commit SHA."""
+    git_out(repo, 'checkout', '-q', '-B', 'off-main', start)
+    _write_and_commit(repo, files, message)
+    sha = git_out(repo, 'rev-parse', 'HEAD')
+    git_out(repo, 'checkout', '-q', 'main')
+    return sha

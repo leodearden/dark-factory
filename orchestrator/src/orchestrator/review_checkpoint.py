@@ -284,7 +284,9 @@ class ReviewCheckpoint:
         review_id = datetime.now(UTC).strftime('%Y%m%dT%H%M%S')
         start = self._clock()
 
-        scope = await read_merge_window(self.config.project_root, merges)
+        scope = await read_merge_window(
+            self.config.project_root, self.config.git.main_branch, merges,
+        )
         if merges and scope is None:
             logger.warning(
                 'Review checkpoint [%s]: merge window of %d merge(s) unreadable; '
