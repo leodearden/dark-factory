@@ -68,6 +68,10 @@ from fused_memory.memory_metadata import (
     TRIAGE_CONTESTED_METADATA_KEY,
 )
 from fused_memory.middleware.agent_filing_routing_guard import route_agent_filing
+from fused_memory.middleware.cross_project_provenance import (
+    no_reconciliation_runs,
+    with_cross_project_provenance,
+)
 from fused_memory.middleware.deferral_gate import StatusWriteScope
 from fused_memory.middleware.deterministic_task_guard import (
     deterministic_task_error,
@@ -9810,6 +9814,11 @@ def create_mcp_server(
                 deliberately. Write-time-only — it is stripped before
                 persistence, so it never enters the task metadata vocabulary.
 
+                A filing whose origin project differs from the project_root's
+                project is stamped with ``metadata.filed_from_project`` and
+                gets a cross-project line prepended to its description
+                (docs/task-authoring.md §1 "Filing into another project").
+
                 complexity (optional): set to "simple" to route this task to
                 the single-agent fast path (one Sonnet agent explores, plans,
                 edits, and commits; the architect+implementer pair is skipped,
@@ -10158,6 +10167,16 @@ def create_mcp_server(
 
         if _gitignored_finding is not None and gitignored_deliverable_enforced():
             return gitignored_deliverable_reject(_gitignored_finding)
+
+        _filing = with_cross_project_provenance(
+            description, metadata,
+            project_root=project_root, known_projects=_kp,
+            run_project=(
+                reconciliation_harness.project_of_run
+                if reconciliation_harness is not None else no_reconciliation_runs
+            ),
+        )
+        description, metadata = _filing.description, _filing.metadata
 
         result = await task_interceptor.submit_task(
             project_root=project_root,

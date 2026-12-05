@@ -3595,6 +3595,10 @@ class ReconciliationHarness:
         """
         return self._active_runs.snapshot()
 
+    def project_of_run(self, run_id: str) -> str | None:
+        """The project of the in-flight cycle whose run id, or whose executing stage's run id, is run_id."""
+        return self._active_runs.project_of(run_id)
+
     async def check_cycle_progress(self) -> list[CycleStall]:
         """Run one cycle-progress alarm check; return the stalls it filed."""
         return await self._cycle_progress_alarm.check_once()
