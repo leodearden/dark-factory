@@ -31,8 +31,8 @@ contention with the γ/W6 normalization work landing in graphiti_client.py
 concurrently (PRD G4). Every budget's ``op`` names the public function that
 was running; a private helper takes it from its caller.
 
-Every public mutator holds ``GraphitiBackend.identity_locks`` over each graph
-it touches. The hold is in-process only: scripts run in their own processes,
+Every public mutator holds ``GraphitiBackend.identity_locks`` over each
+project graph it touches. The hold is in-process only: scripts run in their own processes,
 and the cross-process design is gate σ.
 """
 
@@ -47,14 +47,21 @@ from typing import Any
 
 from fused_memory.backends.graph_access import GraphHandle
 from fused_memory.backends.graphiti_client import NodeNotFoundError
+from fused_memory.utils.validation import is_path_shaped_name
 
 logger = logging.getLogger(__name__)
 
 
 def _identity_locks(graphiti: Any, *graphs: str) -> contextlib.AbstractAsyncContextManager[None]:
-    """``graphiti.identity_locks`` over *graphs*, bounded by the live config."""
+    """``graphiti.identity_locks`` over *graphs*, bounded by the live config.
+
+    A path-shaped leak graph is skipped: ``identity_lock`` refuses path-shaped
+    ids, as every writer does, so no in-process holder can lock it and skipping
+    it gives up no serialization.
+    """
+    project_graphs = tuple(g for g in graphs if not is_path_shaped_name(g))
     return graphiti.identity_locks(
-        graphs, timeout=graphiti.config.identity_lock.acquire_timeout_seconds,
+        project_graphs, timeout=graphiti.config.identity_lock.acquire_timeout_seconds,
     )
 
 
