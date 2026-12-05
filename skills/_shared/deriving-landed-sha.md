@@ -153,8 +153,9 @@ whose newest `--grep` hit is not a subject match, **8 of them shadowing a genuin
 `task/77`, `task/321`, `task/777`, `task/2637`, `task/3446`, `task/3698`, `task/4181`, `task/5668`.
 For `task/4181` the shadowed marker is `d25b24468c`; for `task/5668` the shadowing commit is a
 `Revert "Merge task/5668 into main"`, a reminder that locating a marker is not on its own proof the
-work is still present — that is what [step 2](#step-2)'s containment check and the server's
-effect-present check are for.
+work is still present. Neither [step 2](#step-2)'s containment check nor the server's marker check
+sees a revert: beyond locating the marker, even a reverted one, the server confirms only that the
+marker's own change is non-empty and that it is in main's history (task 12742).
 
 Reading a subject back with `git log -1 --format=%s "<sha>"` is still the right spot check when you
 are holding a sha from somewhere else and want to know whether it is a marker. It is not a
