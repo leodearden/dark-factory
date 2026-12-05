@@ -93,6 +93,58 @@ class TestEntries:
         assert recorded.entry_id != evicted.entry_id
 
 
+def _test_key(n: int) -> keys.UnitKey:
+    return _key(f'test:alpha/tests/test_a.py::test_t{n}', UnitTier.TEST)
+
+
+class TestBatchedGreens:
+    @pytest.mark.asyncio
+    async def test_a_batch_records_one_entry_per_key_in_input_order(self, store):
+        batch = [_test_key(n) for n in range(300)]
+
+        recorded = await store.record_greens(batch, evidence_event_id=7, run_id='r1', sha='abc')
+        view = await store.view(batch)
+
+        assert [(entry.unit_id, entry.key) for entry in recorded] == [(key.unit_id, key.key) for key in batch]
+        assert {(entry.evidence_event_id, entry.run_id, entry.sha) for entry in recorded} == {(7, 'r1', 'abc')}
+        assert view.entries == {(entry.unit_id, entry.key): entry for entry in recorded}
+
+    @pytest.mark.asyncio
+    async def test_a_batch_is_stamped_with_one_recorded_at(self, db_path):
+        store = _ticking_registry(db_path)
+
+        first = await store.record_greens(
+            [_test_key(n) for n in range(3)], evidence_event_id=7, run_id='r1', sha='abc',
+        )
+        second = await store.record_greens(
+            [_test_key(n) for n in range(3, 6)], evidence_event_id=8, run_id='r2', sha='def',
+        )
+
+        assert {entry.recorded_at for entry in first} == {_NOW}
+        assert {entry.recorded_at for entry in second} == {_NOW + timedelta(minutes=1)}
+
+    @pytest.mark.asyncio
+    async def test_a_batch_is_one_transaction(self, store, db_path):
+        batch = [_test_key(n) for n in range(1, 4)]
+        await store.policy_state()
+        _write_raw(
+            db_path,
+            f"CREATE TRIGGER refuse_t3 BEFORE INSERT ON entries WHEN NEW.unit_id = '{batch[2].unit_id}' "
+            "BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            (),
+        )
+
+        with pytest.raises(registry.RegistryError, match='refused'):
+            await store.record_greens(batch, evidence_event_id=7, run_id='r1', sha='abc')
+
+        assert (await store.view(batch[:2])).entries == {}
+
+    @pytest.mark.asyncio
+    async def test_an_empty_batch_records_nothing_and_opens_no_store(self, store, db_path):
+        assert await store.record_greens([], evidence_event_id=7, run_id='r1', sha='abc') == ()
+        assert not db_path.exists()
+
+
 class TestCandidates:
     @pytest.mark.asyncio
     async def test_each_asked_unit_yields_its_most_recent_greens_first(self, db_path):
@@ -309,7 +361,7 @@ class TestStoreFile:
         assert summary.entries_by_tier == {UnitTier.TREE: 1, UnitTier.MODULE: 1, UnitTier.TEST: 0}
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('operation', ['view', 'record_green', 'summary', 'candidates'])
+    @pytest.mark.parametrize('operation', ['view', 'record_green', 'record_greens', 'summary', 'candidates'])
     @pytest.mark.parametrize('damage', ['garbage', 'directory'])
     async def test_a_damaged_store_is_a_registry_error_naming_it(self, db_path, operation, damage):
         if damage == 'garbage':
@@ -320,6 +372,7 @@ class TestStoreFile:
         calls = {
             'view': lambda: store.view([_key()]),
             'record_green': lambda: store.record_green(_key(), evidence_event_id=7, run_id='r1', sha='abc'),
+            'record_greens': lambda: store.record_greens([_key()], evidence_event_id=7, run_id='r1', sha='abc'),
             'summary': store.summary,
             'candidates': lambda: store.candidates(['module:alpha:test'], per_unit=16),
         }
