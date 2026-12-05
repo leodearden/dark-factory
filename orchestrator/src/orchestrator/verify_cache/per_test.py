@@ -9,18 +9,28 @@ manifest test ran.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Iterator, Mapping
+import logging
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 
-from orchestrator.verify_cache.keys import UnitKey
-from orchestrator.verify_cache.policy import CacheDecision, Decision
+from orchestrator.config import VerifyCacheConfig
+from orchestrator.verify_cache import keys, policy, recording, tree_objects
+from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
+from orchestrator.verify_cache.modes import VerifyRole
+from orchestrator.verify_cache.policy import CacheDecision, Decision, Unavailable
 from orchestrator.verify_cache.recorder import PerTestVerdict, ReplayedTest
 from orchestrator.verify_cache.recording import OUTCOMES, Outcome
+from orchestrator.verify_cache.registry import Registry, RegistryView
+from orchestrator.verify_cache.toolchain import ToolchainFingerprint
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 from orchestrator.verify_plan import PlannedRun
+
+logger = logging.getLogger(__name__)
 
 #: Mirrors of df_verify_cache_plugin.py's replay names, which cannot import this
 #: package; test_verify_cache_per_test.py::TestContract pins their equality.
@@ -79,6 +89,99 @@ class PerTestDecisions:
         }
         path.write_text(json.dumps(manifest, indent=1, sort_keys=True), encoding='utf-8')
         return MappingProxyType({REPLAY_ENV: str(path)})
+
+
+@dataclass(frozen=True)
+class ModuleTestKeys:
+    """The key of each live recorded test of *module*'s test *run* in one tree, by
+    repo nodeid; why each other recording keys nothing; and how the keying fared."""
+
+    module: str
+    run: PlannedRun
+    keys: Mapping[str, UnitKey]
+    unkeyed: Mapping[str, str]
+    reason: str
+
+
+async def key_module_tests(
+    registry: Registry,
+    worktree: Path,
+    tree: str,
+    module: str,
+    run: PlannedRun,
+    toolchain: ToolchainFingerprint,
+    now: datetime,
+) -> ModuleTestKeys:
+    """Key *module*'s recorded tests in tree oid *tree* of *worktree*, under the
+    module's own *toolchain*, reading every path in one batch. Never raises (I2):
+    a failure keys no test, and its reason says why."""
+    try:
+        keyed, unkeyed = await _keyed_tests(registry, worktree, tree, module, run, toolchain, now)
+    except Exception as exc:
+        logger.warning('verify_cache.per_test: keying module %s failed: %s: %s', module, type(exc).__name__, exc)
+        failed = f'per-test keying of module {module} failed: {type(exc).__name__}: {exc}'
+        return ModuleTestKeys(module, run, MappingProxyType({}), MappingProxyType({}), failed)
+    keyed_of = f'keyed {len(keyed)} of {len(keyed) + len(unkeyed)} recorded tests of module {module}'
+    return ModuleTestKeys(module, run, MappingProxyType(keyed), MappingProxyType(unkeyed), keyed_of)
+
+
+async def _keyed_tests(
+    registry: Registry,
+    worktree: Path,
+    tree: str,
+    module: str,
+    run: PlannedRun,
+    toolchain: ToolchainFingerprint,
+    now: datetime,
+) -> tuple[dict[str, UnitKey], dict[str, str]]:
+    live: dict[str, RecordedInputs] = {}
+    unkeyed: dict[str, str] = {}
+    for nodeid, stored in (await registry.test_recordings(module)).items():
+        alive = recording.liveness(stored, toolchain, now)
+        if alive.inputs is None:
+            unkeyed[nodeid] = alive.reason or 'not live'
+        else:
+            live[nodeid] = alive.inputs
+    if not live:
+        return {}, unkeyed
+    oids = await tree_objects.keyed_ids(worktree, tree, sorted({path for inputs in live.values() for path in inputs.paths}))
+    prints = await _import_prints(
+        worktree, tree, sorted({path for inputs in live.values() for path in inputs.import_paths}),
+    )
+    keyed: dict[str, UnitKey] = {}
+    for nodeid, inputs in live.items():
+        key = keys.test_unit_key(nodeid, inputs, oids, prints, run, toolchain)
+        if key is None:
+            unkeyed[nodeid] = 'its test file or a conftest changed since it was recorded (A4: re-record, never key)'
+        else:
+            keyed[nodeid] = key
+    return keyed, unkeyed
+
+
+async def _import_prints(worktree: Path, tree: str, paths: Iterable[str]) -> dict[str, str | None]:
+    """keys.py::read_import_prints, with the AST work off the event loop (INV-8)."""
+    contents = await tree_objects.blob_bytes(worktree, tree, paths)
+    return await asyncio.to_thread(_prints_of, contents)
+
+
+def _prints_of(contents: Mapping[str, bytes | None]) -> dict[str, str | None]:
+    return {path: None if source is None else keys.import_print(source) for path, source in contents.items()}
+
+
+def decide_module_tests(
+    keyed: ModuleTestKeys,
+    modes: VerifyCacheConfig,
+    role: VerifyRole,
+    view: RegistryView | Unavailable,
+    now: datetime,
+) -> PerTestDecisions:
+    """Each keyed test of *keyed* decided against *view*, the verify's one consulted
+    view. A never-cache module is never keyed, so no test here is never-cache."""
+    decided = {
+        nodeid: UnitDecision(key, policy.decide(modes, role, key, view, never_cache=False, now=now))
+        for nodeid, key in keyed.keys.items()
+    }
+    return PerTestDecisions(keyed.module, keyed.run, MappingProxyType(decided), len(keyed.unkeyed), keyed.reason)
 
 
 def _manifest_entry(key: UnitKey, decision: CacheDecision) -> dict[str, object]:
