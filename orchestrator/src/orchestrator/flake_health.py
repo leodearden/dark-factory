@@ -30,6 +30,7 @@ from orchestrator.flake_ledger import NEVER_WIDEN_A_TIMEOUT, FlakeLedgerTaskClie
 from orchestrator.flake_report import (
     FlakeLedgerReport,
     GateBlindCounter,
+    SystemicCounter,
     build_configured_report,
     corroborate_owners,
 )
@@ -66,7 +67,8 @@ def _token(text: str) -> str:
 @dataclass(frozen=True)
 class HealthAlarm:
     """One ledger-health condition, ready to file.  *sentinel* is the record's task_id
-    and the dedup key: one record per subject per window."""
+    and the dedup key: one record per subject per window.  A record of any
+    *also_covered_by* sentinel answers the alarm too."""
 
     category: EscalationCategory
     sentinel: str
@@ -74,6 +76,7 @@ class HealthAlarm:
     detail: str
     suggested_action: str
     evidence: tuple[EvidenceEntry, ...]
+    also_covered_by: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -143,6 +146,69 @@ def gate_blind_alarms(report: FlakeLedgerReport, now: datetime) -> list[HealthAl
     ]
 
 
+# --- class 3: the host, not the suite ------------------------------------------
+
+
+def systemic_read_hours(cfg: FlakeLedgerConfig) -> int:
+    """The class-3 occurrence read: one systemic window plus one sweep interval, so no
+    spike falls between two passes, and an old escalated peak cannot mask a new one."""
+    return math.ceil((cfg.systemic_window_minutes * 60 + cfg.health_sweep_interval_secs) / 3600)
+
+
+def _systemic_alarm(call_site: str, sy: SystemicCounter, peak_start: datetime) -> HealthAlarm:
+    bucket = math.floor(peak_start.timestamp() / (sy.window_minutes * 60))
+    stem = f'flake-ledger-systemic-{_token(call_site)}-w'
+    psi = 'n/a (not measured)' if sy.peak_window_psi is None else f'{sy.peak_window_psi:.1f}'
+    return HealthAlarm(
+        category=EscalationCategory.FLAKE_LEDGER_SYSTEMIC,
+        sentinel=f'{stem}{bucket}',
+        summary=(
+            f'Systemic flake pressure at {call_site}: {sy.peak_distinct_tests} distinct tests '
+            f'suppressed within {sy.window_minutes}m (threshold {sy.threshold})'
+        ),
+        detail=(
+            f'Call site {call_site} suppressed {sy.peak_distinct_tests} distinct tests (each '
+            f'passed in isolation) inside the {sy.window_minutes}-minute window starting '
+            f'{sy.peak_window_start}, at or over the threshold {sy.threshold}. Peak CPU PSI '
+            f'(some avg10) recorded on that window\'s rows: {psi}. That many different tests '
+            'at once points at the host rather than at the tests, so de-flaking them one by '
+            'one would treat the symptom.'
+        ),
+        suggested_action=(
+            'Look at host pressure over that window (shared.psi readings, concurrent verifies '
+            'and memory) before touching the tests; `orchestrator flake-ledger` lists them.'
+        ),
+        evidence=(
+            {
+                'observation': (
+                    f'{call_site}: {sy.peak_distinct_tests} distinct suppressed tests, '
+                    f'threshold {sy.threshold}, peak psi_cpu_some10 {psi}'
+                ),
+                'measured_at': f'{sy.window_minutes}m window starting {sy.peak_window_start}',
+                'ref': 'orchestrator flake-ledger',
+            },
+        ),
+        also_covered_by=(f'{stem}{bucket - 1}',),
+    )
+
+
+def systemic_alarms(report: FlakeLedgerReport) -> list[HealthAlarm]:
+    """One class-3 alarm per call site whose peak window holds enough distinct tests.
+
+    The distinct-test count is the whole predicate; PSI is quoted as evidence only.  The
+    sentinel's window is the ``window_minutes`` bucket of the peak's start, and the
+    previous bucket also covers it, so one episode whose peak start drifts across a
+    bucket boundary files once.
+    """
+    if not report.measured:
+        return []
+    return [
+        _systemic_alarm(call_site, sy, datetime.fromisoformat(sy.peak_window_start))
+        for call_site, sy in report.systemic_by_call_site.items()
+        if sy.exceeds_threshold and sy.peak_window_start is not None
+    ]
+
+
 # --- filing --------------------------------------------------------------------
 
 
@@ -151,10 +217,12 @@ def _is_own_record(esc: Any) -> bool:
 
 
 def _already_filed(alarm: HealthAlarm, queue: Any) -> bool:
-    """A pending L2 or a terminal record of this sentinel already answers *alarm*: a
-    resolved record still covers its window, or the next pass would re-file it."""
-    return bool(queue.get_by_task(alarm.sentinel, status='pending', level=2)) or (
-        queue.newest_terminal_by_task(alarm.sentinel, alarm.category, _is_own_record) is not None
+    """A pending L2 or a terminal record of any of *alarm*'s sentinels already answers
+    it: a resolved record still covers its window, or the next pass would re-file it."""
+    return any(
+        queue.get_by_task(sentinel, status='pending', level=2)
+        or queue.newest_terminal_by_task(sentinel, alarm.category, _is_own_record) is not None
+        for sentinel in (alarm.sentinel, *alarm.also_covered_by)
     )
 
 
@@ -252,10 +320,13 @@ class FlakeHealthSweep:
         filing_claimant_run_id: str | None,
     ) -> HealthPassReport:
         report = await asyncio.to_thread(build_configured_report, db_path, cfg, now=now)
+        recent = await asyncio.to_thread(
+            build_configured_report, db_path, cfg, now=now, window_hours=systemic_read_hours(cfg),
+        )
         report = await corroborate_owners(report, task_client.get_statuses)
         filed: list[str] = []
         deduped = 0
-        for alarm in gate_blind_alarms(report, now):
+        for alarm in [*gate_blind_alarms(report, now), *systemic_alarms(recent)]:
             if _file(alarm, escalation_queue, filing_claimant_run_id):
                 filed.append(alarm.sentinel)
             elif escalation_queue is not None:

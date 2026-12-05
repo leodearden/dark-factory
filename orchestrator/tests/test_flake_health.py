@@ -365,16 +365,17 @@ class TestSystemic:
         assert _pending(fx.queue, SYSTEMIC) == []
 
     async def test_one_spike_files_once_across_passes_and_a_bucket_boundary(self, fx):
-        # Peak start 11:50 at the first pass; at 12:55 five more tests make the window
-        # starting 12:51 the peak, in the next hour bucket.  Still one episode.
+        # Peak start 11:50 at the first pass.  Five more tests from 12:57, past the end of
+        # every window holding the first four, make the window starting 12:57 the peak:
+        # the next hour bucket.  Still one episode.
         _seed_spike(fx.db_path, _tests(4), start=NOW - timedelta(minutes=10))
         await fx.tick(_cfg())
         fx.clock.advance(seconds=901)
         await fx.tick(_cfg())
         assert len(_pending(fx.queue, SYSTEMIC)) == 1
 
-        _seed_spike(fx.db_path, _tests(5, 'later'), start=NOW + timedelta(minutes=51), step_minutes=1)
-        fx.clock.now = NOW + timedelta(minutes=55)
+        _seed_spike(fx.db_path, _tests(5, 'later'), start=NOW + timedelta(minutes=57), step_minutes=1)
+        fx.clock.now = NOW + timedelta(minutes=62)
         report = await fx.tick(_cfg())
 
         assert len(_pending(fx.queue, SYSTEMIC)) == 1
