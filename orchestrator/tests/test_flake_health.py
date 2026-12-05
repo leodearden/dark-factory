@@ -413,7 +413,9 @@ class TestSystemic:
         (record,) = _pending(fx.queue, SYSTEMIC)
         assert fresh.isoformat() in record.detail
 
-    async def test_fresh_debt_on_the_spiking_tests_is_systemic_not_non_convergence(self, fx):
+    async def test_b11_fresh_debt_on_spiking_tests_files_systemic_alone_as_class_2_is_age_only(
+        self, fx,
+    ):
         spiking = _tests(4)
         for test_id in spiking:
             seed_debt(fx.db_path, test_id=test_id,
