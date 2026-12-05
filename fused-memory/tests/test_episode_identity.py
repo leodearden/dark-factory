@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import json
 import logging
 import types
 from datetime import UTC, datetime
@@ -31,8 +30,6 @@ from fused_memory.services.episode_identity import (
     IdentityCounts,
     IdentityLockNotHeld,
     ReconcileStats,
-    ReferentRepair,
-    RepairOutcome,
 )
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.canonical_labels import Referent
@@ -208,24 +205,6 @@ class TestEpisodeWriteResult:
 
     def test_an_episode_property_that_raises_gives_none(self):
         assert EpisodeWriteResult.from_graphiti(_RaisingEpisode()).episode_uuid is None
-
-
-class TestRepairOutcome:
-    """The closed vocabulary of what the repair pass did about one finding."""
-
-    def test_the_vocabulary_and_its_order(self):
-        assert tuple(RepairOutcome) == ('repaired', 'unrepairable', 'degenerate', 'failed')
-
-    def test_to_dict_serializes_the_outcome_as_a_plain_str(self):
-        record = ReferentRepair(
-            edge_uuid='e-1', which_end='source', outcome=RepairOutcome.REPAIRED,
-            old_endpoint_uuid='n-1', check='set-membership',
-        )
-
-        payload = record.to_dict()
-
-        assert type(payload['outcome']) is str
-        assert json.loads(json.dumps(payload))['outcome'] == 'repaired'
 
 
 class TestIdentityCounts:

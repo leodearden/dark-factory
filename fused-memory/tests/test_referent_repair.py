@@ -166,6 +166,7 @@ class TestReferentRepairRecordVocabulary:
             'deleted_emptied_node': 'n-3129',
             'reason': '',
         }
+        assert type(payload['outcome']) is str
         # The tuple renders as a LIST — the escalation detail carries this
         # verbatim through `json.dumps`, and a tuple is not JSON.
         assert isinstance(payload['summaries_refreshed'], list)
