@@ -168,6 +168,9 @@ class TerminalReport:
     # PRD plans/quality-dashboard-prd.md decision 9: the architect-stage block
     # cause, carried to TaskReport by Harness._run_slot.
     charter_class: CharterClass | None = None
+    # The merge commit this run landed on main (TaskWorkflow._merge_sha), None
+    # when it landed none; the harness hands it to ReviewCheckpoint.record_merge.
+    merge_sha: str | None = None
 
 
 class RequeueKind(enum.Enum):

@@ -4152,7 +4152,7 @@ class TaskWorkflow:
             outcome = await self._finalise_cancellation(wc.kind)
         finally:
             self._record_abandoned_cleanup(scope.abandoned_entries)
-        report = (
+        report = replace(
             self._terminal_report
             if (
                 self._terminal_report is not None
@@ -4161,7 +4161,8 @@ class TaskWorkflow:
             else TerminalReport(
                 outcome=outcome, reason='', phase=self.machine.state,
                 detail='', category=None,
-            )
+            ),
+            merge_sha=self._merge_sha,
         )
         status_row, write_failure = await self._exit_status_facts(cancel_kind)
         record_exit_verdict(
