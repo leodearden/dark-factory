@@ -377,14 +377,18 @@ class TestReconcileOneStrandedGroundTruthMarkDone:
 # main's history.  Line survival at main HEAD is never asked.
 # ---------------------------------------------------------------------------
 
-def _marker_landing(harness: Harness, tid: str, marker_sha: str, status: str) -> None:
+def _marker_landing(
+    harness: Harness, tid: str, marker_sha: str, status: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A stranded *status* task whose branch ref is gone and whose merge marker is *marker_sha*."""
-    harness.scheduler.get_statuses.return_value = ({tid: status}, None)  # type: ignore[attr-defined]
-    harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
+    scheduler = cast(MagicMock, harness.scheduler)
+    scheduler.get_statuses.return_value = ({tid: status}, None)
+    scheduler.get_task = AsyncMock(
         return_value={'status': status, 'metadata': {}},
     )
-    harness.git_ops.resolve_branch_sha = AsyncMock(return_value=None)  # type: ignore[attr-defined]
-    harness.git_ops.find_merge_marker = AsyncMock(return_value=marker_sha)  # type: ignore[attr-defined]
+    monkeypatch.setattr(harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=None))
+    monkeypatch.setattr(harness.git_ops, 'find_merge_marker', AsyncMock(return_value=marker_sha))
 
 
 @pytest.mark.asyncio
@@ -408,7 +412,7 @@ class TestReconcileOneStrandedLandingCommitCheck:
         result = await harness._reconcile_stranded_in_progress()
 
         harness.scheduler.mark_done.assert_not_called()  # type: ignore[attr-defined]
-        harness.git_ops.net_diff_is_empty.assert_awaited_once_with(  # type: ignore[attr-defined]
+        cast(AsyncMock, harness.git_ops.net_diff_is_empty).assert_awaited_once_with(
             f'{recovered_sha}^1', recovered_sha, probe=ANY,
         )
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -417,7 +421,7 @@ class TestReconcileOneStrandedLandingCommitCheck:
         assert result == 1
 
     async def test_marker_landing_marks_done_whatever_survival_would_say(
-        self, harness: Harness,
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch,
     ):
         """A branch-deleted merge marker whose own change is non-empty and on
         main is marked done on the marker sha, even when the survival check
@@ -425,8 +429,10 @@ class TestReconcileOneStrandedLandingCommitCheck:
         main edit cannot unland."""
         tid = '9011'
         marker_sha = 'c3' * 20
-        _marker_landing(harness, tid, marker_sha, 'in-progress')
-        harness.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)  # type: ignore[attr-defined]
+        _marker_landing(harness, tid, marker_sha, 'in-progress', monkeypatch)
+        monkeypatch.setattr(
+            harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=False),
+        )
 
         result = await harness._reconcile_stranded_in_progress()
 
@@ -438,21 +444,21 @@ class TestReconcileOneStrandedLandingCommitCheck:
                 'note': ANY,
             },
         )
-        harness.git_ops.net_diff_is_empty.assert_awaited_once_with(  # type: ignore[attr-defined]
+        cast(AsyncMock, harness.git_ops.net_diff_is_empty).assert_awaited_once_with(
             f'{marker_sha}^1', marker_sha, probe=ANY,
         )
-        harness.git_ops.commit_effect_present_in_main.assert_not_awaited()  # type: ignore[attr-defined]
+        cast(AsyncMock, harness.git_ops.commit_effect_present_in_main).assert_not_awaited()
         assert result == 1
 
     async def test_empty_marker_in_progress_reverts_instead_of_marking_done(
-        self, harness: Harness,
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch,
     ):
         """The task-1175 shape reproduced inside the sweep: a branch-deleted
         merge marker whose own change is empty must NOT be marked done.  An
         in-progress task with no live claimant reverts to pending instead —
         symmetric with the ON_MAIN case above."""
         tid = '9012'
-        _marker_landing(harness, tid, 'c4' * 20, 'in-progress')
+        _marker_landing(harness, tid, 'c4' * 20, 'in-progress', monkeypatch)
         stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
 
         result = await harness._reconcile_stranded_in_progress()
@@ -464,7 +470,7 @@ class TestReconcileOneStrandedLandingCommitCheck:
         assert result == 1
 
     async def test_empty_marker_blocked_leaves_task_untouched(
-        self, harness: Harness,
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch,
     ):
         """Same task-1175 shape but for a stranded 'blocked' task reaching
         MARK_DONE_WITH_PROVENANCE via the R4 sweep-side upgrade: blocked
@@ -473,7 +479,7 @@ class TestReconcileOneStrandedLandingCommitCheck:
         case), so an empty marker must resolve to no action at all rather
         than a phantom mark_done."""
         tid = '9013'
-        _marker_landing(harness, tid, 'c5' * 20, 'blocked')
+        _marker_landing(harness, tid, 'c5' * 20, 'blocked', monkeypatch)
         stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
 
         result = await harness._reconcile_stranded_in_progress()
@@ -527,13 +533,7 @@ def _blocked_empty_marker(
     harness: Harness, tid: str, marker_sha: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A blocked task whose branch ref is gone and whose merge marker's own change is empty."""
-    scheduler = cast(MagicMock, harness.scheduler)
-    scheduler.get_statuses.return_value = ({tid: 'blocked'}, None)
-    scheduler.get_task = AsyncMock(
-        return_value={'status': 'blocked', 'metadata': {}},
-    )
-    monkeypatch.setattr(harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=None))
-    monkeypatch.setattr(harness.git_ops, 'find_merge_marker', AsyncMock(return_value=marker_sha))
+    _marker_landing(harness, tid, marker_sha, 'blocked', monkeypatch)
     monkeypatch.setattr(
         harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=True),
     )
