@@ -10,9 +10,10 @@ from typing import Any
 
 from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_cache.decisions import UnitDecision
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.modes import CacheMode
-from orchestrator.verify_cache.per_test import PerTestDecisions, UnitDecision
+from orchestrator.verify_cache.per_test import PerTestDecisions
 from orchestrator.verify_cache.policy import CacheDecision, Decision, LegResult
 from orchestrator.verify_cache.registry import Candidate, Entry, Registry
 from orchestrator.verify_cache.replay import ReplayPlan

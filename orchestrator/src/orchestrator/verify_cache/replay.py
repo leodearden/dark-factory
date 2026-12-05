@@ -18,9 +18,10 @@ from shared.git_async import run_git
 from orchestrator import deployed_sha, verify_evidence, verify_plan
 from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig
 from orchestrator.verify_cache import keys, per_test, policy, toolchain, tree_objects
+from orchestrator.verify_cache.decisions import UnitDecision, settled_outcome
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
-from orchestrator.verify_cache.per_test import PerTestDecisions, UnitDecision, settled_outcome
+from orchestrator.verify_cache.per_test import PerTestDecisions
 from orchestrator.verify_cache.policy import CacheDecision, Decision, LegResult, Unavailable
 from orchestrator.verify_cache.recorder import CacheRecord, LegRun, RecordedUnit
 from orchestrator.verify_cache.registry import (

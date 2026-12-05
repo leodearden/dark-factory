@@ -22,6 +22,7 @@ from types import MappingProxyType
 
 from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify_cache import keys, policy, recording, tree_objects
+from orchestrator.verify_cache.decisions import UnitDecision, settled_outcome
 from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
 from orchestrator.verify_cache.modes import VerifyRole
 from orchestrator.verify_cache.policy import Admission, CacheDecision, Decision, Unavailable
@@ -56,14 +57,6 @@ _REPLAYED_FIELDS = frozenset({'nodeid', 'key', 'evidence_event_id'})
 _PLUGIN_DECISION: Mapping[Decision, str] = MappingProxyType({Decision.HIT: 'hit', Decision.WOULD_HIT: 'would_hit'})
 #: When chained sessions report one test twice, the worse outcome stands.
 _OUTCOME_RANK: Mapping[Outcome, int] = MappingProxyType({'skipped': 0, 'passed': 1, 'failed': 2})
-
-
-@dataclass(frozen=True)
-class UnitDecision:
-    """One unit's key (None when it has none) and its decision."""
-
-    key: UnitKey | None
-    decision: CacheDecision
 
 
 @dataclass(frozen=True)
@@ -296,19 +289,6 @@ def _replay_disagreement(decided: UnitDecision | None, test: ReplayedTest) -> st
     if evidence != test.evidence_event_id:
         return f'{test.nodeid} was replayed citing evidence {test.evidence_event_id} but decided citing {evidence}'
     return None
-
-
-def settled_outcome(decision: CacheDecision, ran: UnitOutcome | None) -> tuple[UnitOutcome, int | None]:
-    """A unit's outcome from its decision and how it ran (None: it did not run, so it replayed)."""
-    evidence = None if decision.entry is None else decision.entry.evidence_event_id
-    if ran is None:
-        return UnitOutcome.CACHE_HIT, evidence
-    green = ran in GREEN_OUTCOMES
-    if decision.decision is Decision.WOULD_HIT:
-        return (UnitOutcome.WOULD_HIT if green else UnitOutcome.RAN_RED), evidence
-    if decision.decision in (Decision.UNAVAILABLE, Decision.DISABLED):
-        return (UnitOutcome.UNAVAILABLE if green else UnitOutcome.RAN_RED), None
-    return (UnitOutcome.RAN_GREEN if green else UnitOutcome.RAN_RED), None
 
 
 _RAN: Mapping[Outcome, UnitOutcome] = MappingProxyType({'passed': UnitOutcome.RAN_GREEN, 'failed': UnitOutcome.RAN_RED})

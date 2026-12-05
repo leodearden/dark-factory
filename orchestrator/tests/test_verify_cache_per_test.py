@@ -48,8 +48,8 @@ from orchestrator.config import VerifyCacheConfig
 from orchestrator.event_store import EventStore
 from orchestrator.verify import VerifyResult, is_no_verdict_summary, run_scoped_verification
 from orchestrator.verify_cache import per_test, policy, recording, toolchain, tree_objects
+from orchestrator.verify_cache.decisions import UnitDecision
 from orchestrator.verify_cache.keys import UnitKey
-from orchestrator.verify_cache.per_test import UnitDecision
 from orchestrator.verify_cache.policy import Decision
 from orchestrator.verify_cache.recorder import (
     LegRun,
