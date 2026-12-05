@@ -1302,7 +1302,8 @@ all), not in days. Opening it, or changing the project, window or module, reads
 `GET /api/v2/dashboard/quality?project=&window=&module=` once; the tab is never polled. The project
 selector starts at the first configured project and remembers the last one chosen in the browser's
 localStorage (`df.quality.project`). Every figure comes from `data/burndown/quality.db`, which the
-dashboard's 600 s quality loop fills from each project's runs.db and git
+dashboard's 600 s quality loop fills from each project's runs.db and git, its quality-metrics
+snapshot files and `dashboard/regime-markers.yaml`
 (`dashboard/src/dashboard/loops.py::_quality_loop`; `plans/quality-dashboard-prd.md` decision 14 and
 its β Correction).
 
