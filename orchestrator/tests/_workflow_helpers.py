@@ -33,6 +33,7 @@ from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.locking import normalize_lock
 from shared.task_submit import SubmitFailed, SubmitOutcome
 from shared.testing import make_gate_mock
+from shared.testing_parking_gate import make_parking_gate_mock
 
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.invoke import AgentResult
@@ -500,24 +501,23 @@ def start_session(iwcr_kwargs: dict[str, Any]) -> str:
     return session_id
 
 
+def _invoke_gate_attrs() -> dict[str, Any]:
+    """What ``TaskWorkflow._invoke`` reads off its usage gate beyond ``make_gate_mock``'s defaults."""
+    return {'scope_capacity_snapshot': MagicMock(return_value={})}
+
+
+def open_usage_gate() -> MagicMock:
+    """A usage gate that grants ``TaskWorkflow._invoke`` a slot at once."""
+    return make_gate_mock(**_invoke_gate_attrs())
+
+
 def parking_usage_gate() -> tuple[MagicMock, asyncio.Event]:
     """A usage gate whose slot entry parks forever, as the cap wait does.
 
     The returned event is set once a call has parked, so a test can cancel a
     ``TaskWorkflow._invoke`` that never got a slot.
     """
-    parked = asyncio.Event()
-
-    async def _park(**_kwargs: Any) -> str:
-        parked.set()
-        await asyncio.Event().wait()
-        raise AssertionError('unreachable')
-
-    gate = make_gate_mock(
-        before_invoke=AsyncMock(side_effect=_park),
-        scope_capacity_snapshot=MagicMock(return_value={}),
-    )
-    return gate, parked
+    return make_parking_gate_mock(**_invoke_gate_attrs())
 
 
 def invoke_stub_awaiting_builder(result: AgentResult) -> AsyncMock:

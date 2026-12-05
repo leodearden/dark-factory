@@ -30,6 +30,7 @@ from shared.cli_invoke import (
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CLI_INPUT_REQUIRED_MARKERS
 from shared.testing import make_gate_mock
+from shared.testing_parking_gate import make_parking_gate_mock
 from shared.testing_resume_rejection import measured_resume_rejection
 
 _SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
@@ -109,18 +110,6 @@ def _assert_each_dispatch_announced_its_session(events: list[tuple[str, Any]]) -
         assert prev_sid == (kwargs.get('resume_session_id') or kwargs.get('session_id'))
 
 
-def _parking_gate() -> tuple[MagicMock, asyncio.Event]:
-    """A gate whose slot entry parks forever, as the cap wait does."""
-    parked = asyncio.Event()
-
-    async def _park(**_kwargs: Any) -> str:
-        parked.set()
-        await asyncio.Event().wait()
-        raise AssertionError('unreachable')
-
-    return make_gate_mock(before_invoke=AsyncMock(side_effect=_park)), parked
-
-
 @pytest.mark.asyncio
 class TestOnSessionStart:
     async def test_fresh_call_announces_its_session_before_the_dispatch(self):
@@ -136,7 +125,7 @@ class TestOnSessionStart:
 
     async def test_a_call_parked_in_the_gate_never_announces_a_session(self):
         rec = _Recorder(_ok())
-        gate, parked = _parking_gate()
+        gate, parked = make_parking_gate_mock()
 
         call = asyncio.create_task(invoke_with_cap_retry(
             gate, 'lbl-parked', invoke_fn=rec.invoke_fn,
@@ -212,3 +201,19 @@ class TestOnSessionStart:
         assert rec.starts == []
         rec.invoke_fn.assert_awaited_once()
         assert 'on_session_start' not in rec.invokes[0]
+
+    async def test_a_raising_callback_fails_the_call_before_its_dispatch(self):
+        rec = _Recorder(_ok())
+        gate = make_gate_mock()
+
+        def _refuse(_session_id: str) -> None:
+            raise OSError('sidecar write failed')
+
+        with pytest.raises(OSError, match='sidecar write failed'):
+            await invoke_with_cap_retry(
+                gate, 'lbl-raises', invoke_fn=rec.invoke_fn,
+                on_session_start=_refuse, prompt=_PROMPT, session_id='s1',
+            )
+
+        rec.invoke_fn.assert_not_awaited()
+        gate.release_probe_slot.assert_called_once_with('tok')

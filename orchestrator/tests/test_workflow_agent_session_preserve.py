@@ -18,7 +18,7 @@ import asyncio
 import logging
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
@@ -28,12 +28,13 @@ from _workflow_helpers import (
     FakeMcp,
     FakeScheduler,
     fixed_prompt,
+    open_usage_gate,
     parking_usage_gate,
     start_session,
 )
 from shared.config_dir import TaskConfigDir
-from shared.testing import make_gate_mock
 from shared.testing_resume_rejection import measured_resume_rejection
+from shared.transcript_archive import durable_archive_path
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import SIMPLE_TASK
@@ -90,7 +91,8 @@ def _config(git_repo: Path, **overrides) -> OrchestratorConfig:
         ),
         # Keep these probes hermetic: the sidecar is the unit under test, not
         # the transcript producer hook (its own finally arm is covered by
-        # test_transcript_archive_producer_hook.py).
+        # test_transcript_archive_producer_hook.py). The one row about WHICH
+        # session gets archived turns it back on.
         transcript_archive={'enabled': False},
     )
     kwargs.update(overrides)
@@ -129,17 +131,22 @@ async def _invoke(workflow: TaskWorkflow, cwd: Path) -> AgentResult:
 
 
 def _last_invoked_session(workflow: TaskWorkflow) -> str | None:
-    """The session id _invoke's archive hook and zero-output evidence will name."""
+    """The session _capture_zero_output_evidence and the progress-resume re-arm name after _invoke returns."""
     return workflow._last_invoke_session_id
+
+
+def _write_transcript(config_dir: Path, session_id: str) -> None:
+    """Lay *session_id*'s transcript where the CLI writes it under *config_dir*."""
+    transcript = config_dir / 'projects' / '-enc-cwd' / f'{session_id}.jsonl'
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text('{"type": "user"}\n')
 
 
 def _seed_transcript(workflow: TaskWorkflow, session_id: str) -> None:
     """Lay *session_id*'s transcript where _invoke's resume corroboration looks."""
     config_dir = workflow._config_dir
     assert config_dir is not None
-    transcript = config_dir.path / 'projects' / '-enc-cwd' / f'{session_id}.jsonl'
-    transcript.parent.mkdir(parents=True, exist_ok=True)
-    transcript.write_text('{"type": "user"}\n')
+    _write_transcript(config_dir.path, session_id)
 
 
 @pytest.mark.asyncio
@@ -293,7 +300,7 @@ class TestPreserveOnCancellation:
         # declare them — read via getattr with a default, matching
         # ``_preserve_records`` above (the default also keeps ruff B009 happy).
         assert getattr(rec, 'task_id', None) == str(workflow.task_id)
-        assert getattr(rec, 'session_id', None) == _last_invoked_session(workflow)
+        assert getattr(rec, 'session_id', None) == started[0]
         assert getattr(rec, 'role', None) == SIMPLE_TASK.name
 
     async def test_non_cancelled_exception_clears_sidecar(
@@ -328,10 +335,6 @@ def _cancelled_before_start_records(caplog) -> list[logging.LogRecord]:
         r for r in caplog.records
         if getattr(r, 'event', None) == 'agent_cancelled_before_start'
     ]
-
-
-def _open_gate() -> MagicMock:
-    return make_gate_mock(scope_capacity_snapshot=MagicMock(return_value={}))
 
 
 async def _cancel_while_parked(workflow: TaskWorkflow, cwd: Path, parked: asyncio.Event) -> None:
@@ -414,7 +417,7 @@ class TestSidecarFollowsTheStartedSession:
     ):
         caplog.set_level(logging.INFO)
         workflow, cwd = await _make_workflow(_config(git_repo), git_ops, task_assignment)
-        workflow.usage_gate = _open_gate()
+        workflow.usage_gate = open_usage_gate()
         artifacts = workflow.artifacts
         assert artifacts is not None
         seen: dict[str, Any] = {}
@@ -440,14 +443,15 @@ class TestSidecarFollowsTheStartedSession:
             seen['session_id'],
         ]
 
-    async def test_a_fresh_retry_after_a_rejected_resume_names_the_session_that_ran(
+    async def test_a_fresh_retry_after_a_rejected_resume_is_recorded_and_archived(
         self, git_repo, git_ops, task_assignment,
     ):
+        config = _config(git_repo, transcript_archive={'enabled': True})
         workflow, cwd = await _make_workflow(
-            _config(git_repo), git_ops, task_assignment, resume_session_id=dict(_PRIOR),
+            config, git_ops, task_assignment, resume_session_id=dict(_PRIOR),
         )
         _seed_transcript(workflow, 'prior-sid')
-        workflow.usage_gate = _open_gate()
+        workflow.usage_gate = open_usage_gate()
         artifacts = workflow.artifacts
         assert artifacts is not None
         calls: list[dict[str, Any]] = []
@@ -460,6 +464,7 @@ class TestSidecarFollowsTheStartedSession:
             })
             if len(calls) == 1:
                 return measured_resume_rejection('prior-sid')
+            _write_transcript(Path(kwargs['config_dir']), kwargs['session_id'])
             return AgentResult(success=True, output='')
 
         with (
@@ -477,4 +482,8 @@ class TestSidecarFollowsTheStartedSession:
         assert (retry['midflight'].session_id, retry['midflight'].resume_count) == (
             retry['session_id'], 0,
         )
+        archive_root = config.project_root / config.transcript_archive.root
+        task_id = task_assignment.task_id
+        assert durable_archive_path(archive_root, task_id, retry['session_id']) is not None
+        assert durable_archive_path(archive_root, task_id, 'prior-sid') is None
         assert _last_invoked_session(workflow) == retry['session_id']

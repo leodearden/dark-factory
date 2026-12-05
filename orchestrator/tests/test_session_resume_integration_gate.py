@@ -2136,14 +2136,26 @@ async def test_b12_cap_parked_sigterm_leaves_no_sidecar_and_no_fallback_next_boo
     started a session, so it leaves no sidecar, and the next boot has nothing
     to adopt and nothing to report as a ``no_transcript`` fallback.
 
-    Two-way (producer + consumer):
+    Two-way over ONE lane: the producer's ``TaskArtifacts`` is the warm lane
+    the harness then recovers, so the consumer boots over exactly what the
+    producer left.
       PRODUCER: a REAL ``_invoke`` over the REAL ``invoke_with_cap_retry``,
-        parked in the gate's slot entry and then cancelled (a SIGTERM shutdown),
-        leaves ``read_agent_session()`` None, even over a stale sidecar a prior
-        invocation left behind.
-      CONSUMER: that no-sidecar state boots as plan-only: no adopted session,
-        and no ``session_resume*`` event of any reason at dispatch.
+        parked in the gate's slot entry and then cancelled (a SIGTERM
+        shutdown). The lane starts with a prior invocation's sidecar and no
+        transcript, the shape that boots into a ``no_transcript`` fallback.
+      CONSUMER: the lane boots as plan-only: no adopted session, and no
+        ``session_resume*`` event of any reason at dispatch.
     """
+    task_id, prior_session_id = '51', 'uuid-b12-prior'
+    lane = _setup_warm_lane_session(
+        harness, task_id, prior_session_id, role='implementer',
+        with_sidecar=False, with_transcript=False,
+    )
+    lane_artifacts = TaskArtifacts.for_task(lane, task_id)
+    lane_artifacts.write_agent_session(
+        prior_session_id, IMPLEMENTER.name, datetime.now(UTC).isoformat(), task_id=task_id,
+    )
+
     # ── PRODUCER: parked in the cap wait, then SIGTERM ──
     require_code_default_config()
     repo = seed_repo(tmp_path / 'resume-repo-b12', LIB_FUNCTION_SEED)
@@ -2155,12 +2167,9 @@ async def test_b12_cap_parked_sigterm_leaves_no_sidecar_and_no_fallback_next_boo
         repo,
     )
     workflow, cwd = await _make_resumed_workflow(
-        _config(repo), git_ops, _resume_assignment('42'), None,
+        _config(repo), git_ops, _resume_assignment(task_id), None,
     )
-    assert workflow.artifacts is not None
-    workflow.artifacts.write_agent_session(
-        'stale-sid', IMPLEMENTER.name, '2026-01-01T00:00:00+00:00', task_id='42',
-    )
+    workflow.artifacts = lane_artifacts
     workflow.usage_gate, parked = parking_usage_gate()
 
     with patch('orchestrator.workflow.invoke_agent', new_callable=AsyncMock) as spawn:
@@ -2171,17 +2180,13 @@ async def test_b12_cap_parked_sigterm_leaves_no_sidecar_and_no_fallback_next_boo
             await invocation
 
     spawn.assert_not_awaited()
-    assert workflow.artifacts.read_agent_session() is None
 
-    # ── CONSUMER: no sidecar → nothing adopted, no fallback of any reason ──
-    task_id, session_id = '51', 'uuid-b12-never-started'
-    _setup_warm_lane_session(
-        harness, task_id, session_id, role='implementer', with_sidecar=False,
-    )
+    # ── CONSUMER: the same lane boots with nothing adopted, no fallback ──
     harness.config.session_resume = SessionResumeConfig()
 
     rec = await _recover(harness, task_id)
 
+    assert rec.plan is not None
     assert rec.session is None
     cap = await _dispatch_capture(harness, task_id)
     assert cap.emits == []
