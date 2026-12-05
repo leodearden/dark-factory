@@ -9,14 +9,18 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
+from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.middleware.host_half_successor_escalation import (
     ANCHOR_TASK_ID,
     file_host_half_successor_failure,
 )
+
+pytestmark = pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
 
 _AUDIT_SCRIPT = 'fused-memory/scripts/audit_found_on_main_host_half.py'
 
