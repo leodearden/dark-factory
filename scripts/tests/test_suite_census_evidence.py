@@ -180,6 +180,16 @@ class TestArchivedJunitSeams:
             with pytest.raises(FrozenInstanceError):
                 setattr(function, field.name, getattr(function, field.name))
 
+    @pytest.mark.parametrize('name', [
+        'orchestrator/tests/test_a.py',
+        'crate::bin test_x',
+        'orchestrator/tests/test_a.py::Test X::test_p',
+        'orchestrator/tests/test_a.py::test_p[1]',
+    ])
+    def test_of_refuses_a_name_that_is_no_pytest_function(self, name):
+        with pytest.raises(ValueError, match='names no pytest function'):
+            ev.PytestFunction.of(oc.TestId('orchestrator', name))
+
     def test_of_inverts_test_id(self, root):
         test = oc.TestId('orchestrator', f'{TEST_A}::TestX::test_p')
         assert ev.PytestFunction.of(test) == ev.PytestFunction(TEST_A, ('TestX',), 'test_p')

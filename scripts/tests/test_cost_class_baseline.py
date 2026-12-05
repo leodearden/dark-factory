@@ -176,6 +176,20 @@ class TestClassAndModule:
         assert dup == ccb.PassCost(test=f'{DUP}::test_d', case_seconds=3.0, runs=2, total_s=6.0)
         assert all(cell.tests == 0 for cell in baseline.cells['scripts'].values())
 
+    def test_a_file_belongs_to_the_longest_verify_module_holding_it(self, tmp_path):
+        project = git_tree(tmp_path / 'nested', {
+            'tests/orchestrator.yaml': '', 'tests/scripts/orchestrator.yaml': '',
+            'tests/scripts/test_n.py': 'def test_n():\n    pass\n',
+        })
+        write_gz(
+            project / 'data' / 'verify-logs' / 'T1' / 'attempt-1.tests.junit-20261201T000000_1Z.xml.gz',
+            junit_xml('2026-12-01T00:00:00+00:00', [('scripts.test_n', 'test_n', 2.0, 'pass')]),
+        )
+        cells = ccb.measure(project, project).cells
+        assert tuple(cells) == ('tests', 'tests/scripts')
+        assert [cost.test for cost in cells['tests/scripts'][SMALL].top] == ['tests/scripts/test_n.py::test_n']
+        assert all(cell.tests == 0 for cell in cells['tests'].values())
+
     def test_an_inherited_method_takes_its_modules_class_and_is_counted(self, tmp_path):
         project = git_tree(tmp_path / 'inherit', {
             'orchestrator/orchestrator.yaml': '', INHERIT: _TEST_INHERIT,

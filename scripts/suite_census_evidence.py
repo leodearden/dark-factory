@@ -145,10 +145,12 @@ class PytestFunction:
 
     @classmethod
     def of(cls, test: TestId) -> PytestFunction:
-        parts = test.name.split('::')
-        if len(parts) < 2:
-            raise ValueError(f'{test.name!r} names no pytest function: it has no "::"')
-        return cls(parts[0], tuple(parts[1:-1]), parts[-1])
+        path, *names = test.name.split('::')
+        if not (path.endswith('.py') and names and all(name.isidentifier() for name in names)):
+            raise ValueError(
+                f'{test.name!r} names no pytest function: expected <path>.py[::<Class>...]::<function>',
+            )
+        return cls(path, tuple(names[:-1]), names[-1])
 
 
 def _join(base: str, relative: str) -> str:
