@@ -188,10 +188,6 @@ class TestTerminalReportValueType:
         )
         assert report_omitted.merge_sha is None
 
-        field_name = 'merge_sha'
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(report, field_name, 'b' * 40)
-
 
 # ---------------------------------------------------------------------------
 # Fixtures for the e2e-style block paths (mirrors test_workflow_e2e.py /

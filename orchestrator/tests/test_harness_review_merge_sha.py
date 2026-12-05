@@ -1,19 +1,19 @@
 """The review checkpoint hears the merge commit each DONE landed, carried from the workflow through the harness.
 
-``Harness._run_slot`` maps ``TerminalReport.merge_sha`` onto ``TaskReport``,
-and the real ``Harness.run`` loop hands each DONE's SHA to
-``ReviewCheckpoint.record_merge``.
+``Harness._run_slot`` maps ``TerminalReport.merge_sha`` onto ``TaskReport``; a
+launched slot's done-callback hands a DONE's SHA to
+``ReviewCheckpoint.record_merge``; and so does the real ``Harness.run`` loop.
 """
 
 from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, call, patch
+from unittest.mock import MagicMock, call
 
 import pytest
-from _recording_event_store import _RecordingEventStore
 from _run_loop_board import build_board_harness, fleet_dir_env, plain, run_driven
+from _run_slot_driver import build_slot_harness, launch_slot, run_slot
 
 from orchestrator.harness import Harness, TaskReport
 from orchestrator.review_checkpoint import ReviewCheckpoint
@@ -34,22 +34,7 @@ def fleet_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def harness(mock_orch_config: MagicMock) -> Harness:
-    with (
-        patch('orchestrator.harness.McpLifecycle'),
-        patch('orchestrator.harness.OverrideStore'),
-        patch('orchestrator.harness.Scheduler'),
-        patch('orchestrator.harness.BriefingAssembler'),
-    ):
-        h = Harness(mock_orch_config)
-    h.scheduler = MagicMock()
-    h.scheduler.is_deterministic = MagicMock(return_value=False)
-    h.scheduler.get_status = AsyncMock(return_value='in-progress')
-    h.scheduler.set_task_status = AsyncMock()
-    h.scheduler.update_task = AsyncMock(return_value=True)
-    h.scheduler.get_task = AsyncMock(return_value={'id': _TASK_ID, 'metadata': {}})
-    h.scheduler.release = MagicMock()
-    h.event_store = _RecordingEventStore()
-    return h
+    return build_slot_harness(mock_orch_config, task_id=_TASK_ID)
 
 
 def _done(*, merge_sha: str | None = None) -> TerminalReport:
@@ -59,37 +44,31 @@ def _done(*, merge_sha: str | None = None) -> TerminalReport:
     )
 
 
-async def _drive_slot(harness: Harness, terminal: TerminalReport) -> TaskReport:
-    """Run ``_run_slot`` with ``build_workflow`` patched to a workflow whose run returns *terminal*."""
-    assignment = TaskAssignment(task_id=_TASK_ID, task={'title': f'task {_TASK_ID}'}, modules=[])
-    with patch('orchestrator.harness.build_workflow') as build_workflow:
-        workflow = AsyncMock()
-        workflow.artifacts = None
-        workflow.run.return_value = terminal
-        workflow.state = WorkflowState.DONE
-        workflow.metrics = MagicMock(
-            total_cost_usd=0.0, total_duration_ms=0, agent_invocations=0,
-            execute_iterations=0, verify_attempts=0, review_cycles=0,
-        )
-        workflow._steward = None
-        build_workflow.return_value = workflow
-        report = await harness._run_slot(
-            assignment, SlotLease(assignment.task_id, harness.scheduler, MagicMock()),
-        )
-    assert report is not None, 'expected _run_slot to return a TaskReport'
-    return report
-
-
 class TestRunSlotMapsTheMergeSha:
     async def test_a_done_that_landed_a_merge_reports_its_sha(self, harness: Harness) -> None:
-        report = await _drive_slot(harness, _done(merge_sha='a' * 40))
+        report = await run_slot(harness, _done(merge_sha='a' * 40), task_id=_TASK_ID)
 
         assert report.merge_sha == 'a' * 40
 
     async def test_a_done_that_landed_no_merge_reports_none(self, harness: Harness) -> None:
-        report = await _drive_slot(harness, _done())
+        report = await run_slot(harness, _done(), task_id=_TASK_ID)
 
         assert report.merge_sha is None
+
+
+class TestALaunchedSlotFeedsTheReviewCheckpoint:
+    @pytest.mark.parametrize('merge_sha', ['a' * 40, None], ids=['landed', 'landed-none'])
+    async def test_a_done_slot_hands_its_merge_sha_to_record_merge(
+        self, harness: Harness, merge_sha: str | None,
+    ) -> None:
+        review = MagicMock(spec=ReviewCheckpoint)
+        review.should_trigger.return_value = False
+        harness.review_checkpoint = review
+
+        reports = await launch_slot(harness, _done(merge_sha=merge_sha), task_id=_TASK_ID)
+
+        assert [report.merge_sha for report in reports] == [merge_sha]
+        review.record_merge.assert_called_once_with(merge_sha)
 
 
 @pytest.mark.host
