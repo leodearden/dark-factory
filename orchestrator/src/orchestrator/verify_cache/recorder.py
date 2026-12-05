@@ -16,7 +16,7 @@ from orchestrator.verify_cache.policy import Admission, LegResult
 from orchestrator.verify_cache.recording import Outcome
 from orchestrator.verify_cache.registry import Candidate, Entry, Registry
 from orchestrator.verify_cache.wire import typed_field, wire_fields
-from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit
+from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit, per_test_unit_id
 
 logger = logging.getLogger(__name__)
 
@@ -291,7 +291,7 @@ def _carries_its_tests(record: CacheRecord, module: RecordedUnit) -> bool:
     }
     tally = module.unit.tests
     return tally is not None and all(
-        (f'test:{hit.nodeid}', hit.evidence_event_id) in replayed_tests for hit in tally.hits
+        (per_test_unit_id(hit.nodeid), hit.evidence_event_id) in replayed_tests for hit in tally.hits
     )
 
 

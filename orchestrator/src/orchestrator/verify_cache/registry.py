@@ -21,7 +21,7 @@ from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
 from orchestrator.verify_cache.wire import typed_field, wire_fields
-from orchestrator.verify_evidence import UnitTier
+from orchestrator.verify_evidence import UnitTier, per_test_unit_id
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +185,7 @@ class TestRecording:
 
     @property
     def unit_id(self) -> str:
-        return f'test:{self.nodeid}'
+        return per_test_unit_id(self.nodeid)
 
 
 @dataclass(frozen=True)

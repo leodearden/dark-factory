@@ -166,10 +166,6 @@ class Modes:
     def observes(self) -> bool:
         return self.record_dir is not None or self.enforce
 
-    @property
-    def inert(self) -> bool:
-        return not self.observes and self.replay is None
-
 
 class _Place(Enum):
     TEST_TMP = 'the session basetemp'

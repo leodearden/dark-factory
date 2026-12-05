@@ -202,6 +202,11 @@ def module_leg_name(module_prefix: str | None, leg: str) -> str:
     return f'module:{module_prefix or GLOBAL_MODULE}:{leg}'
 
 
+def per_test_unit_id(nodeid: str) -> str:
+    """The unit name of one recorded test, by its repo nodeid."""
+    return f'test:{nodeid}'
+
+
 def red_module_legs(units: Iterable[VerifyUnit]) -> frozenset[str]:
     """The unit names of *units*' ran_red module legs."""
     return frozenset(

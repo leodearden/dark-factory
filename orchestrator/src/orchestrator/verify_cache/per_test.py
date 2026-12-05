@@ -55,6 +55,7 @@ _VERDICT_FIELDS = frozenset({'format', 'replayed', 'outcomes', 'ran_unlisted'})
 _REPLAYED_FIELDS = frozenset({'nodeid', 'key', 'evidence_event_id'})
 #: The plugin deselects a HIT and runs every other test, so any decision but these reads as a miss.
 _PLUGIN_DECISION: Mapping[Decision, str] = MappingProxyType({Decision.HIT: 'hit', Decision.WOULD_HIT: 'would_hit'})
+_OUTCOME_OF: Mapping[str, Outcome] = MappingProxyType({outcome: outcome for outcome in OUTCOMES})
 #: When chained sessions report one test twice, the worse outcome stands.
 _OUTCOME_RANK: Mapping[Outcome, int] = MappingProxyType({'skipped': 0, 'passed': 1, 'failed': 2})
 
@@ -259,10 +260,10 @@ def _replayed(raw: object, where: str) -> ReplayedTest:
 
 
 def _outcome(raw: object, where: str) -> Outcome:
-    for outcome in OUTCOMES:
-        if raw == outcome:
-            return outcome
-    raise ValueError(f'{where} is {raw!r}, not one of {OUTCOMES}')
+    outcome = _OUTCOME_OF.get(raw) if isinstance(raw, str) else None
+    if outcome is None:
+        raise ValueError(f'{where} is {raw!r}, not one of {OUTCOMES}')
+    return outcome
 
 
 def check(decisions: PerTestDecisions, verdict: PerTestVerdict) -> str | None:

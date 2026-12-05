@@ -242,15 +242,13 @@ class TestModesFromEnviron:
     def test_no_variables_are_inert(self):
         modes = plugin.modes_from_environ({})
 
-        assert modes.inert
-        assert modes.record_dir is None
-        assert not modes.enforce
+        assert modes == plugin.Modes(record_dir=None, enforce=False, replay=None)
 
     def test_record_with_an_absolute_dir_records(self, tmp_path):
         modes = plugin.modes_from_environ({plugin.RECORD_ENV: '1', plugin.RECORD_DIR_ENV: str(tmp_path)})
 
         assert modes.record_dir == tmp_path
-        assert not modes.inert
+        assert modes.observes
 
     @pytest.mark.parametrize(('role', 'enforced'), [('task', True), ('merge', False)])
     def test_enforcement_is_armed_for_the_task_role_only(self, role, enforced):
@@ -1101,8 +1099,7 @@ class TestReplayModes:
     def test_an_absolute_manifest_path_arms_replay(self, tmp_path):
         modes = plugin.modes_from_environ({plugin.REPLAY_ENV: str(tmp_path / 'manifest.json')})
 
-        assert modes.replay == tmp_path / 'manifest.json'
-        assert not modes.inert
+        assert modes == plugin.Modes(record_dir=None, enforce=False, replay=tmp_path / 'manifest.json')
 
     def test_a_relative_manifest_path_is_a_usage_error_naming_the_variable(self):
         with pytest.raises(pytest.UsageError, match=plugin.REPLAY_ENV):
