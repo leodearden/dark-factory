@@ -11733,7 +11733,7 @@ class TaskWorkflow:
         logger.warning(
             'Task %s: %d consecutive identical infra-transient verify failures '
             '(sig=%r); transient hypothesis falsified at attempt %d/%d, '
-            'routing to normal category handling',
+            'returning the failure to the debugfix loop',
             self.task_id, repeat, failure_signature(result), attempts_used, max_attempts,
         )
         if self.event_store:
