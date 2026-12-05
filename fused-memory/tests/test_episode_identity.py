@@ -218,7 +218,8 @@ class TestRepairOutcome:
     def test_an_unregistered_outcome_is_refused_naming_every_member(self):
         with pytest.raises(ValueError, match='partially-repaired') as refused:
             ReferentRepair(
-                edge_uuid='e-1', which_end='source', outcome='partially-repaired',
+                edge_uuid='e-1', which_end='source',
+                outcome='partially-repaired',  # pyright: ignore[reportArgumentType]
                 old_endpoint_uuid='n-1', check='set-membership',
             )
 
@@ -318,9 +319,11 @@ class TestTheWritePathDrivesTheReconciler:
 
         assert returned is result
         run.assert_awaited_once()
-        assert run.await_args.args == (result,)
-        assert run.await_args.kwargs['group_id'] == GROUP
-        assert run.await_args.kwargs['content'] == 'Alpha uses Beta'
+        await_args = run.await_args
+        assert await_args is not None
+        assert await_args.args == (result,)
+        assert await_args.kwargs['group_id'] == GROUP
+        assert await_args.kwargs['content'] == 'Alpha uses Beta'
 
 
 def _episode_touching_every_pass() -> MockAddEpisodeResult:
