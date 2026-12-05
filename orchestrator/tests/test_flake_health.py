@@ -196,14 +196,14 @@ class _SweepFixture:
         cfg: FlakeLedgerConfig,
         *,
         db_path: Path | None = None,
-        queue: EscalationQueue | None | str = 'default',
+        without_queue: bool = False,
     ):
         return await self.sweep.run_tick(
             self.db_path if db_path is None else db_path,
             PROJECT,
             cfg,
             task_client=self.tasks,
-            escalation_queue=self.queue if queue == 'default' else queue,
+            escalation_queue=None if without_queue else self.queue,
             filing_claimant_run_id=None,
         )
 
@@ -328,7 +328,7 @@ class TestTickGating:
         _seed_unconfirmable(fx.db_path, 8)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.flake_health'):
-            await fx.tick(_cfg(), queue=None)
+            await fx.tick(_cfg(), without_queue=True)
 
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert any('merge_gate' in m and GATE_BLIND in m for m in warnings), warnings
