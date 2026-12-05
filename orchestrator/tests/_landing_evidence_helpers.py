@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from unittest.mock import AsyncMock
 
 from orchestrator.delivered_checks import DeliveredCheckResult
@@ -35,14 +35,25 @@ async def differential_confirms(
     return DeliveredCheckResult.FAILED if ref.endswith('^1') else DeliveredCheckResult.DELIVERED
 
 
+class LandingCommitCheckStubs(NamedTuple):
+    net_diff_is_empty: AsyncMock
+    is_ancestor_checked: AsyncMock
+
+
 def stub_landing_commit_check(
     git_ops: Any, *, net_diff_empty: bool | None = False, on_main: bool | None = True,
-) -> None:
+) -> LandingCommitCheckStubs:
     """Stub the two GitOps ports the patch-id commit check reads (task 12742).
 
     ``net_diff_empty`` answers the no-op guard on the commit's own change and
     ``on_main`` its containment on main; ``None`` is git failing to answer.
     *git_ops* is a ``MagicMock`` or a real ``GitOps`` whose ports are replaced.
+    Returns the installed mocks, so a test asserts on them without a cast.
     """
-    git_ops.net_diff_is_empty = AsyncMock(return_value=net_diff_empty)
-    git_ops.is_ancestor_checked = AsyncMock(return_value=on_main)
+    stubs = LandingCommitCheckStubs(
+        net_diff_is_empty=AsyncMock(return_value=net_diff_empty),
+        is_ancestor_checked=AsyncMock(return_value=on_main),
+    )
+    git_ops.net_diff_is_empty = stubs.net_diff_is_empty
+    git_ops.is_ancestor_checked = stubs.is_ancestor_checked
+    return stubs

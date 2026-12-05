@@ -382,10 +382,12 @@ def _marker_landing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A stranded *status* task whose branch ref is gone and whose merge marker is *marker_sha*."""
-    scheduler = cast(MagicMock, harness.scheduler)
-    scheduler.get_statuses.return_value = ({tid: status}, None)
-    scheduler.get_task = AsyncMock(
-        return_value={'status': status, 'metadata': {}},
+    monkeypatch.setattr(
+        harness.scheduler, 'get_statuses', AsyncMock(return_value=({tid: status}, None)),
+    )
+    monkeypatch.setattr(
+        harness.scheduler, 'get_task',
+        AsyncMock(return_value={'status': status, 'metadata': {}}),
     )
     monkeypatch.setattr(harness.git_ops, 'resolve_branch_sha', AsyncMock(return_value=None))
     monkeypatch.setattr(harness.git_ops, 'find_merge_marker', AsyncMock(return_value=marker_sha))
@@ -407,12 +409,12 @@ class TestReconcileOneStrandedLandingCommitCheck:
         )
         harness.git_ops.is_ancestor = AsyncMock(return_value=True)  # type: ignore[attr-defined]
         harness.git_ops.resolve_branch_sha = AsyncMock(return_value=recovered_sha)  # type: ignore[attr-defined]
-        stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
+        commit_check = stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
 
         result = await harness._reconcile_stranded_in_progress()
 
         harness.scheduler.mark_done.assert_not_called()  # type: ignore[attr-defined]
-        cast(AsyncMock, harness.git_ops.net_diff_is_empty).assert_awaited_once_with(
+        commit_check.net_diff_is_empty.assert_awaited_once_with(
             f'{recovered_sha}^1', recovered_sha, probe=ANY,
         )
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -430,9 +432,9 @@ class TestReconcileOneStrandedLandingCommitCheck:
         tid = '9011'
         marker_sha = 'c3' * 20
         _marker_landing(harness, tid, marker_sha, 'in-progress', monkeypatch)
-        monkeypatch.setattr(
-            harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=False),
-        )
+        commit_check = stub_landing_commit_check(harness.git_ops)
+        survival = AsyncMock(return_value=False)
+        monkeypatch.setattr(harness.git_ops, 'commit_effect_present_in_main', survival)
 
         result = await harness._reconcile_stranded_in_progress()
 
@@ -444,10 +446,10 @@ class TestReconcileOneStrandedLandingCommitCheck:
                 'note': ANY,
             },
         )
-        cast(AsyncMock, harness.git_ops.net_diff_is_empty).assert_awaited_once_with(
+        commit_check.net_diff_is_empty.assert_awaited_once_with(
             f'{marker_sha}^1', marker_sha, probe=ANY,
         )
-        cast(AsyncMock, harness.git_ops.commit_effect_present_in_main).assert_not_awaited()
+        survival.assert_not_awaited()
         assert result == 1
 
     async def test_empty_marker_in_progress_reverts_instead_of_marking_done(
@@ -566,7 +568,8 @@ class TestReconcileOneStrandedLandingRejectEmission:
         assert data['branch_tip_sha'] == _RECOVERED_SHA
 
     async def test_a_git_error_is_recorded_and_neither_marks_nor_reverts(
-        self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        self, harness: Harness, scheduler_double: MagicMock, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         """Git failing to answer is no claim either way: the revert would
         reap the worktree and re-dispatch landed work, so the task is left
@@ -577,9 +580,8 @@ class TestReconcileOneStrandedLandingRejectEmission:
 
         await _reconcile_stranded(harness, tid, 'in-progress')
 
-        scheduler = cast(MagicMock, harness.scheduler)
-        scheduler.mark_done.assert_not_called()
-        cast(AsyncMock, scheduler.set_task_status).assert_not_awaited()
+        scheduler_double.mark_done.assert_not_called()
+        scheduler_double.set_task_status.assert_not_awaited()
         [row] = landing_reject_rows(store)
         assert row['data']['reason'] == 'git_error'
         assert row['data']['git_error_stage'] == 'net_diff_is_empty'
@@ -662,6 +664,8 @@ class TestReconcileSweepDecidesByThePatchIdCommitCheck:
         tid = '9030'
         store = _bind_event_store(harness, tmp_path)
         arrange(harness, tid, monkeypatch)
+        survival = AsyncMock(return_value=True)
+        monkeypatch.setattr(harness.git_ops, 'commit_effect_present_in_main', survival)
 
         await _reconcile_stranded(harness, tid, status)
 
@@ -669,7 +673,7 @@ class TestReconcileSweepDecidesByThePatchIdCommitCheck:
         assert row['data']['site'] == 'reconcile_sweep'
         assert row['data']['method'] == 'merge_marker'
         assert row['data']['reason'] == 'no_op_landing'
-        cast(AsyncMock, harness.git_ops.commit_effect_present_in_main).assert_not_awaited()
+        survival.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
