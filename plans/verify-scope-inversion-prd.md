@@ -305,6 +305,16 @@ No reciprocal-ownership ambiguity: every seam has exactly one owner.
   counter, dispatch no debugger, and consume no merge verify attempt at
   either consumer; they requeue/hold via existing pathways
   (infra-hold/requeue), preserving loud escalation on exhaustion.
+  *Amended by task 3678 for the task-verify consumer:* once
+  `verify_infra_retry_max_signature_repeat` (default 2) consecutive attempts
+  return an identical normalised `(category, cause_hint)` signature, the
+  transient hypothesis is falsified and the failure falls through to normal
+  category routing (debugfix), consuming attempts from that point.
+  Two kinds of repeat keep the full window and the loud hold:
+  a verdict-indeterminate category (`infra_kill`), and a cause_hint that
+  classifies alone as its own category, i.e. the host's report of the
+  condition (a slot-acquire timeout line, an ENOSPC error), which a
+  persistent condition repeats verbatim.
 
 **Trains (λ/σ)**
 - **T1:** `_do_train_merge`'s verify and single-merge verify run the same
@@ -320,7 +330,7 @@ No reciprocal-ownership ambiguity: every seam has exactly one owner.
 | 3 | Docs-only | .md-only diff, both roles | TRIVIAL, zero commands executed (R2) |
 | 4 | New-vs-preexisting | baseline has module-X red; branch adds NEW failure in module Y | branch blocked citing only Y; X routes MAIN_HEALTH_RED (B1) |
 | 5 | Wholly pre-existing | baseline red only, branch clean | MAIN_HEALTH_RED path, branch not charged, no debugfix dispatch; second merge same main SHA hits baseline cache (B1/B2) |
-| 6 | Infra non-consumption | semaphore-timeout-shaped output (2549 pattern) at task verify AND merge verify | attempt counters unchanged, no debugger; requeue/hold taken (I1) |
+| 6 | Infra non-consumption | semaphore-timeout-shaped output (2549 pattern) at task verify AND merge verify | attempt counters unchanged, no debugger; requeue/hold taken (I1) for varying failures and for a repeated host report of the condition; a repeated identical normalised signature with a branch-diagnostic hint falsifies and routes to debugfix (task 3678) |
 | 7 | Train amortization | 3 line-stackable members, breadth=full | exactly ONE full-breadth verify of the train tip; per-module commands, not the opaque chain (T1) |
 | 8 | Rollback path | breadth='scoped' | merge-role plan byte-identical to legacy goldens (R4) |
 | 9 | Fallback narrowing | diff touching only tests/scripts/ (registered scripts module), role='task' | scoped commands only — the whole-repo fan-out chain never appears in the plan (the wall-clock win, asserted structurally) |

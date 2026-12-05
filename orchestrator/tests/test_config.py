@@ -2918,6 +2918,31 @@ class TestVerifyInfraRetryConfig:
         config = OrchestratorConfig()
         assert config.verify_infra_retry_max_backoff_secs == 60.0
 
+    @pytest.mark.usefixtures("code_default_config")
+    def test_verify_infra_retry_max_signature_repeat_default(self):
+        """verify_infra_retry_max_signature_repeat defaults to 2."""
+        config = OrchestratorConfig()
+        assert config.verify_infra_retry_max_signature_repeat == 2
+
+    def test_verify_infra_retry_max_signature_repeat_ge_2_rejects_one(self):
+        """A repeat of 1 must raise ValidationError (ge=2).
+
+        "N consecutive identical signatures" needs at least two observations.
+        """
+        with pytest.raises(ValidationError):
+            OrchestratorConfig(verify_infra_retry_max_signature_repeat=1)
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_verify_infra_retry_max_signature_repeat_from_defaults_yaml(self):
+        """The defaults.yaml stanza and the Field default agree (expected 2)."""
+        config = OrchestratorConfig()
+        defaults = load_packaged_defaults()
+        assert (
+            config.verify_infra_retry_max_signature_repeat
+            == defaults['verify_infra_retry_max_signature_repeat']
+            == 2
+        )
+
     def test_verify_infra_retry_max_attempts_ge_1_rejects_zero(self):
         """verify_infra_retry_max_attempts=0 must raise ValidationError (ge=1)."""
         with pytest.raises(ValidationError):

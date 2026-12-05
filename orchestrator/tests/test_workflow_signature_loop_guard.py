@@ -10,7 +10,8 @@ sequences, collapses whitespace, and lowercases the hint so superficial
 textual variation (shifting line numbers, colour codes) does not defeat the
 equality check.
 
-Two test classes:
+Two test classes (the signature itself is tested in
+test_verify_repeat_guard.py):
   TestNormalizeCauseHint  — pure-unit tests for the normaliser helper.
   TestSignatureRepeatLoopGuard — integration tests driving
     ``_verify_debugfix_loop`` with injected VerifyResult sequences, mirroring
@@ -30,7 +31,11 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify import VerifyResult
-from orchestrator.workflow import TaskWorkflow, WorkflowOutcome, _normalize_cause_hint
+from orchestrator.workflow import (
+    TaskWorkflow,
+    WorkflowOutcome,
+    _normalize_cause_hint,
+)
 
 pytestmark = pytest.mark.medium
 
