@@ -5229,13 +5229,22 @@ directly, not just interactive sessions. Treat it accordingly:
     (`scripts/hook_module_checks.py::root_units`). A root module other than
     `conftest.py` also runs the type check of every registered module, as
     `shared/` and `escalation/` do.
+  - **A staged file `scripts/hook_file_readers.yaml` maps** — each
+    matching entry's `reader:<id>` unit runs the tests that read that
+    file: the entry module's `test_command` scoped to its node ids, serial
+    (task 12714). Measured on a loaded host on 2026-12-04:
+    `dark-factory-orchestrator.yaml` runs the lifecycle-registry tests,
+    about 35-75 s; `fused-memory/config/config.yaml` about 10-30 s; a
+    `*.json`/`*.jsonl`/`*.csv` about 7 s; an edit to the map itself about
+    50 s. A file the map does not name costs what it did before, and a
+    mapped file the screen also reads runs both.
   - **A staged file under `plans/`, `docs/` or `review/`, or a
     `*.yaml`/`*.json`/`*.md` outside a workspace package** — the
     whole-tree screen runs the `scripts/merge_screen.yaml` checks: about
     10 s warm and 45 s cold, as measured in
     `plans/merge-pre-verify-screen-prd.md` §3, decision 4.
   - **Nothing above** — the hook prints `pre-commit: merge-gate checks
-    skipped (no staged file maps to a module or the screen) in Ns`. A
+    skipped (no staged file maps to a module, a reader or the screen) in Ns`. A
     commit like that needs no bumped timeout: reach for a plain gated
     `git commit --only <paths>` first.
 
@@ -5257,8 +5266,11 @@ directly, not just interactive sessions. Treat it accordingly:
   no-code change. Reach for `--only` first regardless. A docs-only commit
   pays for the screen (about 10 s warm) when it stages anything under
   `plans/`, `docs/` or `review/`, or a `*.yaml`/`*.json`/`*.md` outside a
-  workspace package, root-level docs such as this file included. Other
-  docs-only commits skip the merge-gate checks. Either way, `--no-verify`
+  workspace package, root-level docs such as this file included. A
+  yaml or data file the reader map names also runs its `reader:` unit, up
+  to about a minute for `dark-factory-orchestrator.yaml`, so pass a
+  `300000` ms timeout for that commit. Other docs-only commits skip the
+  merge-gate checks. Either way, `--no-verify`
   is a last resort for genuine index-lock contention, not a way to dodge
   a slow hook.
 

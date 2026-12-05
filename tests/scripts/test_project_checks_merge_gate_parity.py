@@ -7,8 +7,9 @@ in a throwaway repo through the real hooks/pre-commit and hooks/project-checks;
 the stub ``uv`` from ``hook_checks_fixture`` runs real pyright and real pytest,
 so the refusals are genuine failures rather than stub verdicts. A staged
 repo-root ``.py``, which no module owns, is refused the same way under the
-hook's own ``root:type`` unit. The hook runs
-at most ``GATE_SLOTS`` units at once, and an interrupted commit stops them.
+hook's own ``root:type`` unit. A staged file the reader map names is refused
+when a test that reads it fails, under that entry's ``reader:<id>`` unit. The
+hook runs at most ``GATE_SLOTS`` units at once, and an interrupted commit stops them.
 """
 from __future__ import annotations
 
@@ -32,6 +33,7 @@ from hook_checks_fixture import (
     REPO_ROOT,
     SCRIPTS,
     SHARED,
+    TOP_CONFIG_NAME,
     HookRepo,
     ModuleSpec,
     make_hook_repo,
@@ -200,6 +202,68 @@ def test_row_11_control_a_tree_read_file_the_screen_accepts_lands(tmp_path: Path
     _assert_lands(repo, before, landed)
     assert f'ok screen:{SCREEN_CHECK_ID}' in landed.stdout
     assert TIMED_LINE.search(landed.stdout), landed.stdout
+
+
+LIFECYCLE_READER_ID = 'top_config_lifecycle_registry'
+LIFECYCLE_TEST = 'tests/test_harness_lifecycle_registry.py'
+LIFECYCLE_READER_MAP = yaml.safe_dump({
+    'readers': [{
+        'id': LIFECYCLE_READER_ID,
+        'module': ORCHESTRATOR.prefix,
+        'paths': [TOP_CONFIG_NAME],
+        'node_ids': [LIFECYCLE_TEST],
+    }],
+})
+BREAKING_MARKER = '# lifecycle-registry: a change its reader rejects'
+LIFECYCLE_STAND_IN = f"""from pathlib import Path
+
+TOP_CONFIG = Path(__file__).parents[2] / {TOP_CONFIG_NAME!r}
+
+
+def test_the_top_config_carries_no_breaking_marker():
+    assert {BREAKING_MARKER!r} not in TOP_CONFIG.read_text(encoding='utf-8').splitlines()
+"""
+
+
+def _reader_repo(tmp_path: Path) -> HookRepo:
+    """The screen repo plus a reader entry routing the top config to a stand-in lifecycle-registry test."""
+    repo = make_hook_repo(
+        tmp_path, SCREEN_MODULES,
+        screen_manifest=SCREEN_MANIFEST, reader_map=LIFECYCLE_READER_MAP, copies=CAPABILITY_TEST_COPIES,
+    )
+    repo.stage(f'{ORCHESTRATOR.prefix}/{LIFECYCLE_TEST}', LIFECYCLE_STAND_IN)
+    _assert_lands(repo, repo.head(), repo.commit('--no-verify'))
+    return repo
+
+
+def _stage_top_config_with(repo: HookRepo, line: str) -> None:
+    top_config = (repo.root / TOP_CONFIG_NAME).read_text(encoding='utf-8')
+    repo.stage(TOP_CONFIG_NAME, f'{top_config}{line}\n')
+
+
+def test_a_staged_file_a_reader_rejects_is_refused_naming_the_test(tmp_path: Path) -> None:
+    repo = _reader_repo(tmp_path)
+    before = repo.head()
+    _stage_top_config_with(repo, BREAKING_MARKER)
+
+    refused = repo.commit()
+
+    out = refused.stdout
+    _assert_refused(repo, before, refused)
+    assert _failure_line(f'reader:{LIFECYCLE_READER_ID}').search(out), out
+    assert re.search(r'^FAILED \S*test_harness_lifecycle_registry\.py::test_\w+', out, re.MULTILINE), out
+    assert TIMED_LINE.search(out), out
+
+
+def test_a_staged_file_its_reader_accepts_lands(tmp_path: Path) -> None:
+    repo = _reader_repo(tmp_path)
+    before = repo.head()
+    _stage_top_config_with(repo, '# an unrelated comment')
+
+    landed = repo.commit()
+
+    _assert_lands(repo, before, landed)
+    assert f'ok reader:{LIFECYCLE_READER_ID}' in landed.stdout
 
 
 def test_a_commit_with_nothing_to_check_runs_no_check(tmp_path: Path) -> None:
