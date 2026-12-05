@@ -22,7 +22,7 @@ from escalation.queue import EscalationQueue
 from shared.psi import resolve_own_cgroup
 
 from orchestrator.artifacts import AgentSession
-from orchestrator.config import TranscriptArchiveConfig
+from orchestrator.config import ProjectSliceConfig, TranscriptArchiveConfig
 from orchestrator.event_store import EventType
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.liveness import MergeLivenessConfigError
@@ -426,6 +426,7 @@ class TestProjectSliceWeightIsOptIn:
         self, make_startup_harness,
     ) -> None:
         h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+        h.config.project_slice = ProjectSliceConfig(cpu_weight=250, service_cpu_weight=40)
         ensure = AsyncMock(return_value=SliceWeightOutcome.APPLIED)
 
         with patch('orchestrator.harness.ensure_project_slice_weight', ensure):
@@ -436,3 +437,5 @@ class TestProjectSliceWeightIsOptIn:
         project_id, own_cgroup_path = ensure.await_args.args
         assert project_id == 'test'
         assert own_cgroup_path == resolve_own_cgroup(None).path
+        assert ensure.await_args.kwargs['slice_cpu_weight'] == 250
+        assert ensure.await_args.kwargs['service_cpu_weight'] == 40

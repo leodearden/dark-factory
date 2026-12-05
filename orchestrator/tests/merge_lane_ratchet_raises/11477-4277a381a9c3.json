@@ -1,0 +1,18 @@
+{
+  "task_id": "11477",
+  "reason": "Task 11477 review fix: the none_declared delivered-checks block no longer promises that declaring a check could accept a reported landing the patch-id check refused after attribution (no_op_landing, not_landed); one new guarded sentence helper, _what_declaring_a_check_would_change",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py",
+      "baseline": 196,
+      "current": 198
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5706,
+      "current": 5708
+    }
+  ]
+}

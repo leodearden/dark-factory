@@ -35,7 +35,7 @@ _XDIST_GROUP_SUFFIX = re.compile(r'@[^@\[\]]*$')
 
 
 class JunitRow(Protocol):
-    """The two junit attributes a row is resolved by; ``verify_log_junits.JunitCase`` is one."""
+    """The two junit attributes a row is resolved by; ``shared.junit_cases.JunitCase`` is one."""
 
     @property
     def classname(self) -> str: ...

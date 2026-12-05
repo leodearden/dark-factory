@@ -106,7 +106,7 @@ def _arm_gate(
     wf.merge_queue = merge_queue
 
     # A corroborated landing claim: the reported commit touches the one file
-    # the task declares and its effect survives at main.
+    # the task declares, changes something, and is on main.
     wf.task = {
         'id': _TASK_ID, 'title': 'T', 'description': 'd',
         'metadata': {'files': ['a.py']},
@@ -116,7 +116,7 @@ def _arm_gate(
     wf.git_ops.get_main_sha = AsyncMock(return_value='mainsha0001')
     wf.git_ops.is_ancestor_checked = AsyncMock(return_value=commit_on_main)
     wf.git_ops.get_merge_commit_diff_files = AsyncMock(return_value=(['a.py'], None))
-    wf.git_ops.commit_effect_present_in_main = AsyncMock(return_value=True)
+    wf.git_ops.net_diff_is_empty = AsyncMock(return_value=False)
     monkeypatch.setattr(wf, '_reconcile_metadata_files_for_done', AsyncMock())
 
     mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)

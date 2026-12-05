@@ -5,10 +5,12 @@ PRD: plans/remote-task-leg-verify-prd.md §4.2, §5.3.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from pathlib import Path
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.leg_timings import case_timings_of
 from orchestrator.task_verify_spec import TaskVerifySpec, apply_task_verify_spec
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_cache.replay import CacheAccess
@@ -43,7 +45,9 @@ async def run_task_verify_on_worktree(
     typecheck, no flake suppression.  It decides against the registry view the
     dispatcher shipped and writes nothing, since a registry is the dispatcher's
     (I8); its report of its units is what the dispatcher records.  The returned log
-    paths are this host's, meaningless to the dispatcher, so both lists are emptied.
+    paths are this host's, meaningless to the dispatcher, so both lists are emptied;
+    its test legs' junit reports cross instead as their per-test timings tables,
+    read here while the worktree still holds them.
     """
     prepare_task_verify_worktree(worktree)
     applied, modules = apply_task_verify_spec(config, spec)
@@ -59,4 +63,9 @@ async def run_task_verify_on_worktree(
         role='task',
         verify_cache=await CacheAccess.on_runner(spec.verify_cache),
     )
-    return dataclasses.replace(with_cache_report(result), worktree_log_paths=[], archive_log_paths=[])
+    return dataclasses.replace(
+        with_cache_report(result),
+        worktree_log_paths=[],
+        archive_log_paths=[],
+        case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports),
+    )

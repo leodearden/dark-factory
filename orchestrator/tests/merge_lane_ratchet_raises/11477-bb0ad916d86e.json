@@ -1,0 +1,18 @@
+{
+  "task_id": "11477",
+  "reason": "Task 11477 review fix: a delivered-checks rescue now requires a recorded survival rejection, and a checks-attributed reported landing gets its own patch-id disclosure (_checks_attribution_disclosure, _confirmed_check_names) instead of a false survival claim",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py",
+      "baseline": 196,
+      "current": 198
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5706,
+      "current": 5708
+    }
+  ]
+}

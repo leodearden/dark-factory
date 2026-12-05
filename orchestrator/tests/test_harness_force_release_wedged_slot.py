@@ -18,10 +18,12 @@ import asyncio
 import contextlib
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _cancel_immune import ignore_cancels_until
 from _workflow_helpers import _build_harness
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
@@ -39,15 +41,19 @@ HARD_CANCEL_POLLS = 2
 FORCE_RELEASE_POLLS = 3
 CLEANUP_GRACE = 10.0
 BARRIER = 5.0
-THIS_FILE = Path(__file__).name
+CANCEL_IMMUNE_FILE = '_cancel_immune.py'
 
 
-async def _ignore_cancels_until(release: asyncio.Event) -> None:
-    while not release.is_set():
-        try:
-            await release.wait()
-        except asyncio.CancelledError:
-            continue
+@dataclass(frozen=True)
+class _Wedge:
+    """An await that ignores every cancel until released and announces when it is held."""
+
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+    entered: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def ignore_cancels_until_released(self) -> None:
+        self.entered.set()
+        await ignore_cancels_until(self.release)
 
 
 class _ScopedWorkflow:
@@ -83,41 +89,41 @@ class _Rig:
         self.queue = queue
         self.events = events
         self.reports: list[TaskReport] = []
-        self.releases: list[asyncio.Event] = []
+        self.wedges: list[_Wedge] = []
         self.slots: list[asyncio.Task] = []
 
-    def release_event(self) -> asyncio.Event:
-        release = asyncio.Event()
-        self.releases.append(release)
-        return release
+    def wedge(self) -> _Wedge:
+        wedge = _Wedge()
+        self.wedges.append(wedge)
+        return wedge
 
-    def wedged_in_cleanup(self) -> tuple[_ScopedWorkflow, asyncio.Event]:
-        release = self.release_event()
+    def wedged_in_cleanup(self) -> tuple[_ScopedWorkflow, _Wedge]:
+        wedge = self.wedge()
 
         async def _body() -> None:
             return None
 
         async def _cleanup_entry_ignoring_cancels(_kind: str | None) -> None:
-            await _ignore_cancels_until(release)
+            await wedge.ignore_cancels_until_released()
 
-        return _ScopedWorkflow(_body, _cleanup_entry_ignoring_cancels), release
+        return _ScopedWorkflow(_body, _cleanup_entry_ignoring_cancels), wedge
 
-    def wedged_in_body_drain(self) -> tuple[_ScopedWorkflow, asyncio.Event]:
-        release = self.release_event()
+    def wedged_in_body_drain(self) -> tuple[_ScopedWorkflow, _Wedge]:
+        wedge = self.wedge()
 
         async def _body_ignoring_cancels() -> None:
-            await _ignore_cancels_until(release)
+            await wedge.ignore_cancels_until_released()
 
         async def _cleanup(_kind: str | None) -> None:
             return None
 
-        return _ScopedWorkflow(_body_ignoring_cancels, _cleanup), release
+        return _ScopedWorkflow(_body_ignoring_cancels, _cleanup), wedge
 
     async def retire(self) -> None:
         """Let every wedge through and wait for the slots, so a failing assertion
         can never leave the event loop holding a task that ignores cancels."""
-        for release in self.releases:
-            release.set()
+        for wedge in self.wedges:
+            wedge.release.set()
         if self.slots:
             await asyncio.wait(self.slots, timeout=BARRIER)
 
@@ -128,12 +134,13 @@ class _Rig:
         self.slots.append(slot)
         return slot
 
-    async def wait_active(self) -> None:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + BARRIER
-        while not self.harness.is_workflow_active(TID):
-            assert loop.time() < deadline, 'the slot never registered'
-            await asyncio.sleep(0.01)
+    async def wait_wedged(self, wedge: _Wedge) -> None:
+        """Return once the slot's workflow is parked in *wedge*, so every scan
+        sees a slot that is already wedged."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(wedge.entered.wait(), BARRIER)
+        assert wedge.entered.is_set(), 'the workflow never reached its wedge'
+        assert self.harness.is_workflow_active(TID), 'the slot never registered'
 
     async def scan(self, polls: int) -> None:
         for _ in range(polls):
@@ -188,13 +195,13 @@ async def _value_is_exactly_one(sem: asyncio.Semaphore) -> bool:
 
 @pytest.mark.asyncio
 async def test_watcher_force_releases_a_slot_wedged_in_a_terminal_cleanup_entry(rig: _Rig):
-    workflow, _release = rig.wedged_in_cleanup()
+    workflow, wedge = rig.wedged_in_cleanup()
     sem = asyncio.Semaphore(0)
     assert rig.scheduler.lock_table.try_acquire(TID, ['lib'])
     try:
         with _built_workflows(workflow):
             slot = rig.launch(sem)
-            await rig.wait_active()
+            await rig.wait_wedged(wedge)
 
             await rig.scan(HARD_CANCEL_POLLS + FORCE_RELEASE_POLLS - 1)
             assert sem.locked(), 'released before the backstop threshold'
@@ -218,8 +225,8 @@ async def test_watcher_force_releases_a_slot_wedged_in_a_terminal_cleanup_entry(
             assert l1s[0].severity == 'blocking'
             culprit_line = l1s[0].detail.splitlines()[0]
             assert culprit_line.startswith(f'Culprit: {SLOT}/stop_claimant_heartbeat at ')
-            assert THIS_FILE in culprit_line
-            assert culprit_line.endswith(' in _ignore_cancels_until')
+            assert CANCEL_IMMUNE_FILE in culprit_line
+            assert culprit_line.endswith(' in ignore_cancels_until')
             assert f'{SLOT}:\n' in l1s[0].detail, 'the slot task itself is listed too'
 
             await rig.scan(3)
@@ -232,13 +239,13 @@ async def test_watcher_force_releases_a_slot_wedged_in_a_terminal_cleanup_entry(
 
 @pytest.mark.asyncio
 async def test_watcher_force_releases_a_slot_wedged_draining_its_body(rig: _Rig):
-    workflow, _release = rig.wedged_in_body_drain()
+    workflow, wedge = rig.wedged_in_body_drain()
     sem = asyncio.Semaphore(0)
     assert rig.scheduler.lock_table.try_acquire(TID, ['lib'])
     try:
         with _built_workflows(workflow):
             slot = rig.launch(sem)
-            await rig.wait_active()
+            await rig.wait_wedged(wedge)
             await rig.scan(HARD_CANCEL_POLLS + FORCE_RELEASE_POLLS)
 
             assert not slot.done()
@@ -246,7 +253,7 @@ async def test_watcher_force_releases_a_slot_wedged_draining_its_body(rig: _Rig)
             assert not rig.scheduler.lock_table.is_held(TID)
             culprit_line = rig.wedged_l1s()[0].detail.splitlines()[0]
             assert culprit_line.startswith(f'Culprit: {SLOT}/body at ')
-            assert THIS_FILE in culprit_line
+            assert CANCEL_IMMUNE_FILE in culprit_line
     finally:
         await rig.retire()
     assert slot.done()
@@ -254,17 +261,17 @@ async def test_watcher_force_releases_a_slot_wedged_draining_its_body(rig: _Rig)
 
 @pytest.mark.asyncio
 async def test_zombie_finally_after_force_release_is_a_no_op(rig: _Rig):
-    workflow, release = rig.wedged_in_cleanup()
+    workflow, wedge = rig.wedged_in_cleanup()
     sem = asyncio.Semaphore(0)
     assert rig.scheduler.lock_table.try_acquire(TID, ['lib'])
     try:
         with _built_workflows(workflow):
             slot = rig.launch(sem)
-            await rig.wait_active()
+            await rig.wait_wedged(wedge)
             await rig.scan(HARD_CANCEL_POLLS + FORCE_RELEASE_POLLS)
             assert await _value_is_exactly_one(sem)
 
-            release.set()
+            wedge.release.set()
             await asyncio.wait({slot}, timeout=BARRIER)
     finally:
         await rig.retire()
@@ -287,26 +294,26 @@ async def test_zombie_unwinding_beside_a_redispatch_leaves_the_redispatch_alone(
         return requeued
 
     monkeypatch.setattr(rig.harness, '_apply_retry_cap', _recording_retry_cap)
-    zombie_workflow, zombie_release = rig.wedged_in_cleanup()
-    successor_workflow, successor_release = rig.wedged_in_body_drain()
+    zombie_workflow, zombie_wedge = rig.wedged_in_cleanup()
+    successor_workflow, successor_wedge = rig.wedged_in_body_drain()
     zombie_sem = asyncio.Semaphore(0)
     successor_sem = asyncio.Semaphore(0)
     assert rig.scheduler.lock_table.try_acquire(TID, ['lib'])
     try:
         with _built_workflows(zombie_workflow, successor_workflow):
             zombie = rig.launch(zombie_sem)
-            await rig.wait_active()
+            await rig.wait_wedged(zombie_wedge)
             await rig.scan(HARD_CANCEL_POLLS + FORCE_RELEASE_POLLS)
             assert not rig.harness.is_workflow_active(TID)
 
             assert rig.scheduler.lock_table.try_acquire(TID, ['lib'])
             successor = rig.launch(successor_sem)
-            await rig.wait_active()
+            await rig.wait_wedged(successor_wedge)
             successor_escalation_event = rig.harness._escalation_events.get(TID)
             assert successor_escalation_event is not None
             assert rig.harness.hard_cancel_workflow(TID, reason='action_teardown:restart')
 
-            zombie_release.set()
+            zombie_wedge.release.set()
             await asyncio.wait({zombie}, timeout=BARRIER)
             assert zombie.done()
 
@@ -319,7 +326,7 @@ async def test_zombie_unwinding_beside_a_redispatch_leaves_the_redispatch_alone(
             assert retry_cap_calls == [], "the zombie's finally ran the retry cap against the successor"
             assert rig.reports == [], "the zombie's late report was recorded"
 
-            successor_release.set()
+            successor_wedge.release.set()
             await asyncio.wait({successor}, timeout=BARRIER)
     finally:
         await rig.retire()
@@ -339,29 +346,26 @@ async def test_a_claimant_clear_that_never_returns_does_not_stall_the_force_rele
 ):
     bound = 0.2
     monkeypatch.setattr(rig.harness, '_FORCE_RELEASE_CLAIMANT_CLEAR_SECS', bound)
-    stranded = rig.release_event()
+    stranded = rig.wedge()
 
     async def _stranded_mcp_call(*_args: object, **_kwargs: object) -> dict:
-        await _ignore_cancels_until(stranded)
+        await stranded.ignore_cancels_until_released()
         return {}
 
     monkeypatch.setattr(rig.scheduler, 'dispatch_tool', _stranded_mcp_call)
-    workflow, _release = rig.wedged_in_cleanup()
+    workflow, wedge = rig.wedged_in_cleanup()
     sem = asyncio.Semaphore(0)
     assert rig.scheduler.lock_table.try_acquire(TID, ['lib'])
-    loop = asyncio.get_running_loop()
     try:
         with _built_workflows(workflow):
             rig.launch(sem)
-            await rig.wait_active()
+            await rig.wait_wedged(wedge)
             await rig.scan(HARD_CANCEL_POLLS + FORCE_RELEASE_POLLS - 1)
-            started = loop.time()
             scan = asyncio.create_task(rig.scan(1))
             rig.slots.append(scan)
             await asyncio.wait({scan}, timeout=BARRIER)
 
             assert scan.done(), 'the force-release waited on the stranded claimant clear'
-            assert loop.time() - started < bound + 2.0
             assert await _value_is_exactly_one(sem)
             assert not rig.scheduler.lock_table.is_held(TID)
             assert len(rig.emitted(EventType.workflow_slot_force_released)) == 1

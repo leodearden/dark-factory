@@ -82,8 +82,10 @@ there is reify task 9998.
 
 Startup step `1c1i`
 (`orchestrator/src/orchestrator/project_slice_weight.py::ensure_project_slice_weight`)
-runs `systemctl --user set-property --runtime <slice> CPUWeight=100`. It acts
-only when both of these hold:
+runs two `systemctl --user set-property --runtime` calls. One sets
+`CPUWeight=<project_slice.cpu_weight>` on the slice, the other
+`CPUWeight=<project_slice.service_cpu_weight>` on the daemon's own
+`orchestrator-<project>.service`. It acts only when both of these hold:
 
 - (i) `Harness.run` got `apply_project_slice_weight=True`. Only
   `orchestrator/src/orchestrator/cli.py::run`, every unit's ExecStart, passes
@@ -97,21 +99,48 @@ only when both of these hold:
   nesting, or a `daemon` cgroup under anything but such a service fails it.
   When it fails, the step logs one WARNING and changes nothing.
 
+Either `set-property` failing is logged and returned as FAILED, never raised,
+and does not skip the other unit.
+
 About the property itself:
 
-- 100 is systemd's default. What matters is that the property is present: a
-  fresh slice has no `cpu.weight` until some CPU property is set on it.
+- Its presence vivifies `cpu.weight`: a fresh slice has no `cpu.weight` until
+  some CPU property is set on it.
 - `--runtime` writes the drop-in under `$XDG_RUNTIME_DIR`, so it ends with the
   user manager. The next daemon start sets it again.
-- Choosing per-project values is dark_factory task 9984.
+- Both knobs (`orchestrator/src/orchestrator/config.py::ProjectSliceConfig`)
+  are restart-tier: the step runs once per daemon start.
+
+### Values
+
+The numbers are config defaults, and their one home is the code:
+`orchestrator/src/orchestrator/config.py::ProjectSliceConfig` for the slice and
+the service, and `orchestrator/src/orchestrator/config.py::OrchestratorConfig`'s
+`verify_cgroup_cpu_weight_*` fields for the verify scopes. The evidence and the
+pre-registered readout are in `plans/9984-slice-cpu-weights.md`. The policy:
+
+- **Cross-project:** every project slice has the same weight. An unequal ratio
+  ranks projects, which is Leo's decision, set per project with
+  `project_slice.cpu_weight`.
+- **Intra-slice:** the merge scopes, the service, the task scopes and the
+  background scopes are siblings. Merge:service equals merge:task. The daemon
+  keeps its floor inside the service by nice.
+- **Governed sub-slices**, where present, are further siblings of the service:
+  the topmost one, such as `df-reify-governed.slice`, sits directly under the
+  project slice (§Governed sub-slices). Their weights are reify's
+  (`scripts/lib_cgroup.sh::cgroup_set_slice_weight`), not this config's, so
+  activating them (reify task 5908) changes the service's share.
 
 ## Consequences
 
-- **(a) Two layers of weight.** Task 5205's per-role scope weights (merge 100,
-  task 33, background 10) now split ONE project's slice among its verify scopes
-  and its daemon. The slice weights set the split between projects.
-  Re-deriving both layers is dark_factory task 9984. The measured share of a
-  merge scope under load, per level: `plans/7112-verify-scope-weight-share/REPORT.md`.
+- **(a) Two layers of weight.** The slice weight,
+  `project_slice.cpu_weight`, is the cross-project layer. The intra-slice
+  layer is task 5205's per-role scope weights
+  (`verify_cgroup_cpu_weight_merge/task/background`) plus the service's
+  `project_slice.service_cpu_weight`, which
+  together split ONE project's slice among its verify scopes and its daemon.
+  The measured share of a merge scope under load, per level:
+  `plans/7112-verify-scope-weight-share/REPORT.md`.
 - **(b) Policy: factory work against the desktop.** `df.slice` is a sibling of
   `app.slice` under `user@UID.service`. Under contention, all factory work
   together therefore shares one weight against the desktop and interactive
@@ -122,8 +151,8 @@ About the property itself:
 ## Laptop and remote verify hosts
 
 Verify scopes there land under `df-<project_id>.slice` too, because the name
-comes from the requesting project's config. No daemon runs there to set that
-slice's weight, so it keeps systemd's default.
+comes from the requesting project's config. No daemon runs there, so neither
+weight is set: the slice keeps systemd's default and holds only verify scopes.
 
 ## Rollout
 

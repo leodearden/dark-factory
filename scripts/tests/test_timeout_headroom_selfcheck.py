@@ -15,17 +15,19 @@ import pytest
 import timeout_headroom_selfcheck as selfcheck
 from escalation.queue import EscalationQueue
 from fake_git_cat_file import install_fake_cat_file
+from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_ceiling_anchors import (
     CeilingAnchor,
     Population,
     PopulationKind,
+    evidence_floor_secs,
     registered_anchors,
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import SiteKind, TimeoutSite
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT, min_leg_budget_for_family
 from verify_budget_census import Corpus, Record, RecordPath, sanitise_prefix
-from verify_log_junits import CaseOutcome, JunitCase, JunitRun, TreeRef, TreeSource
+from verify_log_junits import JunitRun, TreeRef, TreeSource
 
 pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -41,17 +43,23 @@ _BIG_SITE = TimeoutSite('<module>', SiteKind.MODULE_PYTESTMARK, None, 3, 'BIG', 
 _OTHER_SITE = TimeoutSite('<module>', SiteKind.MODULE_PYTESTMARK, None, 3, 'OTHER', 'OTHER')
 
 
-def _run(task_id: str = '7011', infix: str = 'fused-memory') -> JunitRun:
+def _run(task_id: str = '7011', infix: str = 'fused-memory', *, runner: str | None = None) -> JunitRun:
+    name = (
+        f'attempt-1.{infix}.junit-20261120T145849Z.xml.gz'
+        if runner is None
+        else f'attempt-1.remote-{runner}.{infix}.timings-20261120T145849Z.json'
+    )
     return JunitRun(
         task_id=task_id,
         attempt=1,
         infix=infix,
         segment=None,
         stamp=datetime(2026, 11, 20, 14, 58, 49, tzinfo=UTC),
-        path=Path(f'/archive/{task_id}/attempt-1.{infix}.junit-20261120T145849Z.xml.gz'),
+        path=Path(f'/archive/{task_id}/{name}'),
         tree=TreeRef('a' * 40, TreeSource.TIP),
         cases=(),
         rows_below_floor=0,
+        runner=runner,
     )
 
 
@@ -164,9 +172,44 @@ def test_a_per_test_finding_carries_the_anchor_and_the_worst_row() -> None:
             'junit_path': '/archive/7011/attempt-1.fused-memory.junit-20261120T145849Z.xml.gz',
             'tree_sha': 'a' * 40,
             'tree_source': 'tip',
+            'runner': None,
         },
     }
     assert (report.finding.subject, report.finding.bound, report.finding.required) == ('big_family', 800, 4440)
+
+
+def test_each_runner_reports_its_own_worst_and_the_finding_judges_the_overall_worst() -> None:
+    laptop = _observation(300.0, name='test_on_the_laptop', run=_run(runner='laptop'))
+    report = _report(
+        _observation(100.0, name='test_here'),
+        laptop,
+        _observation(20.0, name='test_quick_on_the_laptop', run=_run(runner='laptop')),
+        _observation(150.0, name='test_on_the_desktop', run=_run(runner='desktop')),
+    )
+
+    assert report.worst == selfcheck.WorstRow.of(laptop)
+    assert report.worst is not None
+    assert report.worst.runner == 'laptop'
+    assert report.finding is not None
+    assert report.finding.record()['evidence']['observed_worst_secs'] == 300.0
+    assert [(row.runner, row.seconds) for row in report.worst_by_runner] == [
+        (None, 100.0),
+        ('desktop', 150.0),
+        ('laptop', 300.0),
+    ]
+    assert [row['runner'] for row in report.record()['worst_by_runner']] == [None, 'desktop', 'laptop']
+
+
+def test_a_runners_censored_or_timed_out_rows_are_listed_never_its_worst() -> None:
+    report = _report(
+        _observation(30.0),
+        _observation(900.0, name='test_hung', outcome=CaseOutcome.TIMED_OUT, run=_run(runner='laptop')),
+        _observation(0.02, name='test_crashed', outcome=CaseOutcome.CENSORED, run=_run(runner='laptop')),
+    )
+
+    assert [(row.runner, row.seconds) for row in report.worst_by_runner] == [(None, 30.0)]
+    assert [row.runner for row in report.timed_out] == ['laptop']
+    assert [row.runner for row in report.censored] == ['laptop']
 
 
 # ---------------------------------------------------------------------------
@@ -381,7 +424,10 @@ def _git(root: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _project(tmp_path: Path, *, scan_seconds: float) -> Path:
+def _project(
+    tmp_path: Path, *, scan_seconds: float, remote: bool = False, remote_floor_secs: float | None = None
+) -> Path:
+    """A project whose one family member ran for *scan_seconds*, in a local junit or, *remote*, a laptop's timings table."""
     root = tmp_path / 'project'
     (root / 'pkg' / 'tests').mkdir(parents=True)
     (root / 'pkg' / 'tests' / 'test_m.py').write_text(textwrap.dedent(_FAMILY_MODULE), encoding='utf-8')
@@ -395,17 +441,35 @@ def _project(tmp_path: Path, *, scan_seconds: float) -> Path:
     tip = _git(root, 'rev-parse', 'HEAD')
     task_dir = root / 'data' / 'verify-logs' / '7011'
     task_dir.mkdir(parents=True)
-    xml = (
-        '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest">'
-        f'<testcase classname="tests.test_m" name="test_scan" time="{scan_seconds}" />'
-        '</testsuite></testsuites>'
-    )
-    with gzip.open(task_dir / 'attempt-1.pkg.junit-20261120T145849_000001Z.xml.gz', 'wt', encoding='utf-8') as handle:
-        handle.write(xml)
+    if remote:
+        _write_scan_timings(task_dir, scan_seconds, floor_secs=remote_floor_secs)
+    else:
+        _write_scan_junit(task_dir, scan_seconds)
     (task_dir / 'attempt-1.dispatch-20261120T150000Z.json').write_text(
         json.dumps({'base_sha': tip, 'tip_sha': tip}), encoding='utf-8'
     )
     return root
+
+
+def _write_scan_junit(task_dir: Path, seconds: float) -> None:
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="pytest">'
+        f'<testcase classname="tests.test_m" name="test_scan" time="{seconds}" />'
+        '</testsuite></testsuites>'
+    )
+    with gzip.open(task_dir / 'attempt-1.pkg.junit-20261120T145849_000001Z.xml.gz', 'wt', encoding='utf-8') as handle:
+        handle.write(xml)
+
+
+def _write_scan_timings(task_dir: Path, seconds: float, *, floor_secs: float | None) -> None:
+    table = CaseTimingTable(
+        floor_secs=evidence_floor_secs(registered_anchors()) if floor_secs is None else floor_secs,
+        rows_below_floor=0,
+        cases=(JunitCase('tests.test_m', 'test_scan', seconds, CaseOutcome.PASSED),),
+    )
+    (task_dir / 'attempt-1.remote-laptop.pkg.timings-20261120T145849_000002Z.json').write_text(
+        json.dumps(table.to_wire()), encoding='utf-8'
+    )
 
 
 def _leg_summary(root: Path, *, infix: str, seconds: float, cmd: str) -> None:
@@ -490,6 +554,51 @@ def test_a_breach_with_no_history_files_exactly_one_escalate_info_in_its_slot(tm
     assert isinstance(evidence, list) and evidence
     assert all(set(entry) == {'observation', 'measured_at', 'ref'} for entry in evidence)
     assert result.filed == (finding.slot(),)
+
+
+def test_a_breach_on_a_remote_runner_is_filed_once_in_the_anchors_unchanged_slot(tmp_path: Path) -> None:
+    local_slot = _selfcheck_run(
+        _project(tmp_path / 'local', scan_seconds=200.0), _Escalations(), dry_run=True
+    ).findings[0].slot()
+    root = _project(tmp_path / 'remote', scan_seconds=200.0, remote=True)
+    escalations = _minting(tmp_path)
+
+    result = _selfcheck_run(root, escalations)
+
+    assert result.ok, result.failure
+    assert result.filed == (local_slot,)
+    assert local_slot == 'timeout-headroom:per_test_headroom:whole_tree_family:1200'
+    (args,) = [args for tool, args in escalations.calls if tool == 'escalate_info']
+    evidence = args['evidence']
+    assert isinstance(evidence, list)
+    assert 'runner laptop' in evidence[0]['observation']
+    stamp = json.loads(_config(root).stamp_path.read_text(encoding='utf-8'))
+    (anchor,) = [entry for entry in stamp['report']['anchors'] if entry['anchor_id'] == 'whole_tree_family']
+    assert [(row['runner'], row['seconds']) for row in anchor['worst_by_runner']] == [('laptop', 200.0)]
+
+
+@pytest.mark.parametrize(
+    ('remote_floor_secs', 'coarse_runs'), [(None, 0), (100.0, 1)], ids=['at-the-read-floor', 'coarser']
+)
+def test_the_corpus_tally_counts_remote_runs_and_runs_cut_coarser_than_the_read_floor(
+    tmp_path: Path, remote_floor_secs: float | None, coarse_runs: int
+) -> None:
+    root = _project(tmp_path, scan_seconds=200.0, remote=True, remote_floor_secs=remote_floor_secs)
+    _write_scan_junit(root / 'data' / 'verify-logs' / '7011', 60.0)
+
+    result = _selfcheck_run(root, _Escalations(), dry_run=True)
+
+    assert result.report is not None
+    corpus = result.report.corpus
+    assert (dict(corpus.remote_runs), corpus.coarse_runs) == ({'laptop': 1}, coarse_runs)
+    assert corpus.record()['remote_runs'] == {'laptop': 1}
+    assert corpus.record()['coarse_runs'] == coarse_runs
+    lines = result.lines()
+    (anchor_line,) = [line for line in lines if line.startswith('anchor whole_tree_family:')]
+    assert 'per runner: local 60.0s, laptop 200.0s' in anchor_line
+    (corpus_line,) = [line for line in lines if line.startswith('read ')]
+    assert 'remote runs: laptop 1' in corpus_line
+    assert f'{coarse_runs} cut coarser than the read floor' in corpus_line
 
 
 def test_a_breaching_leg_whose_prefix_spans_directories_is_filed(tmp_path: Path) -> None:

@@ -2308,9 +2308,9 @@ class TestAcquireWarmLaneResetInPlace:
         await git_ops.warm_lane_pool.release(lane_path)
 
         # Inject _seed_warm_lane returning 127 (absent seed script sentinel).
-        # Called as self._seed_warm_lane(lane, '--fresh-checkout'), so the
-        # instance-attribute override receives (lane, mode) positionally.
-        async def fake_seed_absent(lane_dir: Path, mode: str) -> int:
+        # Called as self._seed_warm_lane(lane, '--fresh-checkout', lane_lock=...),
+        # so the instance-attribute override receives (lane, mode) positionally.
+        async def fake_seed_absent(lane_dir: Path, mode: str, **_kwargs: object) -> int:
             return 127
 
         monkeypatch.setattr(git_ops, '_seed_warm_lane', fake_seed_absent)

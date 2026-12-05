@@ -2476,6 +2476,12 @@ Off `local`, each verify the dispatcher considers leaves
 `data/verify-logs/<task>/attempt-N.dispatch-<stamp>.json`. Its `decision`
 (`remote`/`local`), `runner` and `reason` say where the verdict came from,
 and a remote run's streams sit beside it as `attempt-N.remote-<host>.*`.
+Every parsed remote verdict, task or merge, also leaves
+`attempt-N.remote-<host>[.<module>][.<segment>].timings-<stamp>.json`: its test
+legs' per-test rows at or above
+`shared/src/shared/testing_ceiling_anchors.py::evidence_floor_secs`, plus every
+timed-out or crashed row, which `scripts/timeout_headroom_selfcheck.py` judges
+beside the local junits and reports per runner.
 The workflow's `workflow_verify` row records the same `runner`. **Rollback**
 is one edit, `verify_task_host_policy: local`, then
 `mcp__escalation__reload_config`. The next dispatch runs locally, and a leg

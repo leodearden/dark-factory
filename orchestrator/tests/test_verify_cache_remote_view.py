@@ -1293,8 +1293,11 @@ class TestARemoteTaskVerifyThroughTheRealRemoteRunner:
         admitted = {
             unit.unit.unit for unit in result.cache_report.units if unit.admission is not None and unit.admission.admitted
         }
-        assert {'module:beta:lint', 'module:beta:type'} <= admitted
-        assert {entry.unit_id for entry in outcome.recorded} == admitted
+        # The runner writes its test leg's cost junit, so beta's test count is
+        # known and its green admitted, and with every ran unit admitted the
+        # tree green is recorded too (task 11794; task 11656's defect).
+        assert {'module:beta:lint', 'module:beta:type', 'module:beta:test'} <= admitted
+        assert {entry.unit_id for entry in outcome.recorded} == admitted | {'tree'}
         assert not module_units('alpha') & admitted
         assert {entry.evidence_event_id for entry in outcome.recorded} == {row_id}
 
