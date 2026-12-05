@@ -92,13 +92,69 @@ def counts_as_branch_verdict(data: Mapping[str, Any]) -> bool:
 
 
 @dataclass(frozen=True)
+class PerTestHit:
+    """One test of a module whose recorded green a replay served, or would have served."""
+
+    nodeid: str
+    evidence_event_id: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {'nodeid': self.nodeid, 'evidence_event_id': self.evidence_event_id}
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> PerTestHit:
+        return cls(nodeid=d['nodeid'], evidence_event_id=d['evidence_event_id'])
+
+
+@dataclass(frozen=True)
+class PerTestTally:
+    """How a module's test leg reached its verdict test by test: counts per outcome,
+    each replayed test, and each would_hit test that ran red (a log-mode leak)."""
+
+    cache_hit: int
+    would_hit: int
+    ran_green: int
+    ran_red: int
+    hits: tuple[PerTestHit, ...]
+    leaks: tuple[PerTestHit, ...]
+
+    def __post_init__(self) -> None:
+        if len(self.hits) != self.cache_hit:
+            raise ValueError(f'a per-test tally lists one hit per cache_hit: cache_hit={self.cache_hit}, hits={len(self.hits)}')
+        if len(self.leaks) > self.ran_red:
+            raise ValueError(f'every per-test leak is a ran_red test: leaks={len(self.leaks)}, ran_red={self.ran_red}')
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'cache_hit': self.cache_hit,
+            'would_hit': self.would_hit,
+            'ran_green': self.ran_green,
+            'ran_red': self.ran_red,
+            'hits': [hit.to_dict() for hit in self.hits],
+            'leaks': [leak.to_dict() for leak in self.leaks],
+        }
+
+    @classmethod
+    def from_dict(cls, d: Mapping[str, Any]) -> PerTestTally:
+        return cls(
+            cache_hit=d['cache_hit'],
+            would_hit=d['would_hit'],
+            ran_green=d['ran_green'],
+            ran_red=d['ran_red'],
+            hits=tuple(PerTestHit.from_dict(hit) for hit in d['hits']),
+            leaks=tuple(PerTestHit.from_dict(leak) for leak in d['leaks']),
+        )
+
+
+@dataclass(frozen=True)
 class VerifyUnit:
     """One verified unit and how its verdict was reached; ``key`` is its cache key, when it has one.
 
     ran_red is every red. would_hit and unavailable imply the leg ran green.
     ``evidence_event_id`` is the replayed green (cache_hit), the green a replay
     would have served (would_hit), or, on ran_red, the green a log-mode replay
-    would have wrongly served.
+    would have wrongly served. ``tests`` is a module test leg's per-test tally,
+    when some of its tests were decided one by one.
     """
 
     unit: str
@@ -107,13 +163,18 @@ class VerifyUnit:
     outcome: UnitOutcome
     evidence_event_id: int | None = None
     reason: str | None = None
+    tests: PerTestTally | None = None
 
     @property
     def would_have_leaked(self) -> bool:
         return self.outcome is UnitOutcome.RAN_RED and self.evidence_event_id is not None
 
+    @property
+    def replayed_through_tests(self) -> bool:
+        return self.tests is not None and bool(self.tests.hits)
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        fields = {
             'unit': self.unit,
             'tier': str(self.tier),
             'key': self.key,
@@ -121,15 +182,29 @@ class VerifyUnit:
             'evidence_event_id': self.evidence_event_id,
             'reason': self.reason,
         }
+        if self.tests is not None:
+            fields['tests'] = self.tests.to_dict()
+        return fields
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> VerifyUnit:
-        return cls(**{**d, 'tier': UnitTier(d['tier']), 'outcome': UnitOutcome(d['outcome'])})
+        tests = d.get('tests')
+        return cls(**{
+            **d,
+            'tier': UnitTier(d['tier']),
+            'outcome': UnitOutcome(d['outcome']),
+            'tests': None if tests is None else PerTestTally.from_dict(tests),
+        })
 
 
 def module_leg_name(module_prefix: str | None, leg: str) -> str:
     """The unit name of one module leg, e.g. ``module:scripts:type``."""
     return f'module:{module_prefix or GLOBAL_MODULE}:{leg}'
+
+
+def per_test_unit_id(nodeid: str) -> str:
+    """The unit name of one recorded test, by its repo nodeid."""
+    return f'test:{nodeid}'
 
 
 def red_module_legs(units: Iterable[VerifyUnit]) -> frozenset[str]:

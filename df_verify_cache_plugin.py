@@ -1,6 +1,8 @@
 """The verify-result cache's per-test observer: what each test read, as keyable
 repository inputs or as an unkeyable access, recorded for the offline lane and
-enforced on the task role (plans/verify-result-cache-prd.md § Per-test tier).
+enforced on the task role (plans/verify-result-cache-prd.md § Per-test tier);
+and its replayer, which deselects the tests a dispatcher's manifest decided to
+replay and reports what the session replayed and ran.
 
 Why recording rides coverage started at interpreter startup, what a
 recording keys a test by (session inputs and shared-fixture setups among
@@ -34,7 +36,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from functools import cached_property
 from pathlib import Path
-from types import FrameType, ModuleType
+from types import FrameType, MappingProxyType, ModuleType
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -47,15 +49,21 @@ RECORD_DIR_ENV = 'DF_VERIFY_CACHE_RECORD_DIR'
 ENFORCE_ENV = 'DF_VERIFY_CACHE_ENFORCE_REPO_STATE'
 ROLE_ENV = 'DF_VERIFY_ROLE'
 COVERAGE_ENV = 'COVERAGE_PROCESS_START'
+REPLAY_ENV = 'DF_VERIFY_CACHE_REPLAY'
+REPLAY_MANIFEST_FORMAT = 1
+VERDICT_FORMAT = 1
 REPO_STATE_MARKER = 'repo_state'
 SHARD_FORMAT = 2
 REPO_ROOT = Path(__file__).resolve().parent
 
 #: The plugin's own environment contract, hidden from every test so its child
-#: processes neither record nor enforce; DF_VERIFY_ROLE is verify's, not ours.
-_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV)
+#: processes neither record, enforce nor replay; DF_VERIFY_ROLE is verify's, not ours.
+_SESSION_ONLY_ENV = (RECORD_ENV, RECORD_DIR_ENV, ENFORCE_ENV, COVERAGE_ENV, REPLAY_ENV)
 
 PLUGIN_NAME = 'df-verify-cache'
+REPLAY_PLUGIN_NAME = 'df-verify-cache-replay'
+#: The config.workeroutput key an xdist worker hands its replayed nodeids to the controller under.
+_WORKER_REPLAYED = 'df_verify_cache_replayed'
 _MARKER_LINE = (
     f'{REPO_STATE_MARKER}: the test reads state outside the tracked tree (home, data/, the network, '
     'a subprocess in the repo); the verify-result cache never records or replays it'
@@ -147,14 +155,16 @@ class Access:
 
 @dataclass(frozen=True)
 class Modes:
-    """What the environment asks of this session: record into *record_dir*, enforce, or neither."""
+    """What the environment asks of this session: record into *record_dir*,
+    enforce, replay the manifest at *replay*, or none of these."""
 
     record_dir: Path | None
     enforce: bool
+    replay: Path | None
 
     @property
-    def inert(self) -> bool:
-        return self.record_dir is None and not self.enforce
+    def observes(self) -> bool:
+        return self.record_dir is not None or self.enforce
 
 
 class _Place(Enum):
@@ -257,18 +267,21 @@ def modes_from_environ(environ: Mapping[str, str]) -> Modes:
     """The session's modes; a malformed variable is a usage error naming it."""
     record = _switch(environ, RECORD_ENV)
     enforce = _switch(environ, ENFORCE_ENV) and environ.get(ROLE_ENV) == 'task'
-    return Modes(_record_dir(environ) if record else None, enforce)
+    return Modes(_record_dir(environ) if record else None, enforce, _replay_manifest_path(environ))
 
 
 def arm_verify_cache_plugin(config: pytest.Config) -> None:
-    """Register the ``repo_state`` marker, and the observer when the environment
-    asks to record or enforce, from every test root's ``pytest_configure``."""
+    """Register the ``repo_state`` marker, the observer when the environment asks
+    to record or enforce, and the replayer when it names a replay manifest, from
+    every test root's ``pytest_configure``."""
     if config.pluginmanager.has_plugin(PLUGIN_NAME) or _MARKER_LINE in config.getini('markers'):
         return
     config.addinivalue_line('markers', _MARKER_LINE)
     modes = modes_from_environ(os.environ)
-    if not modes.inert:
+    if modes.observes:
         config.pluginmanager.register(_VerifyCachePlugin(modes), PLUGIN_NAME)
+    if modes.replay is not None:
+        config.pluginmanager.register(_ReplayPlugin(read_replay_manifest(modes.replay), config), REPLAY_PLUGIN_NAME)
 
 
 Classify = Callable[[ObservationScope], Access]
@@ -607,6 +620,159 @@ class _Recorder:
             self._conftests = _loaded_conftests(item.config)
         item_path = os.path.realpath(item.path)
         return tuple(sorted(relpath for directory, relpath in self._conftests if _under_root(item_path, directory)))
+
+
+class ReplayDecision(StrEnum):
+    """A test's decision in a replay manifest; only HIT is deselected."""
+
+    HIT = 'hit'
+    WOULD_HIT = 'would_hit'
+    MISS = 'miss'
+
+
+@dataclass(frozen=True)
+class ReplayEntry:
+    """One manifest test: its decision, its key, and the recorded green a HIT
+    replays or a WOULD_HIT would have replayed."""
+
+    decision: ReplayDecision
+    key: str
+    evidence_event_id: int | None
+
+    def __post_init__(self) -> None:
+        if (self.evidence_event_id is None) != (self.decision is ReplayDecision.MISS):
+            raise ValueError(f'a {self.decision} test cannot carry evidence_event_id {self.evidence_event_id!r}')
+
+
+@dataclass(frozen=True)
+class ReplayManifest:
+    """The dispatcher's decisions for one session's tests by repo nodeid, and
+    the directory its verdict goes to."""
+
+    verdict_dir: Path
+    tests: Mapping[str, ReplayEntry]
+
+
+def read_replay_manifest(path: Path) -> ReplayManifest:
+    """The manifest at *path*; a usage error naming REPLAY_ENV and *path* when it cannot be read."""
+    try:
+        return _parse_manifest(json.loads(path.read_text(encoding='utf-8')))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise pytest.UsageError(f'{REPLAY_ENV}={path}: unreadable replay manifest: {type(exc).__name__}: {exc}') from exc
+
+
+def _parse_manifest(document: Any) -> ReplayManifest:
+    if not isinstance(document, dict):
+        raise TypeError(f'a replay manifest is a JSON object, got {type(document).__name__}')
+    if document.get('format') != REPLAY_MANIFEST_FORMAT:
+        raise ValueError(f'replay manifest format {document.get("format")!r}, expected {REPLAY_MANIFEST_FORMAT}')
+    verdict_dir, tests = document['verdict_dir'], document['tests']
+    if not isinstance(verdict_dir, str) or not os.path.isabs(verdict_dir):
+        raise ValueError(f'verdict_dir must be an absolute path, got {verdict_dir!r}')
+    if not isinstance(tests, dict):
+        raise TypeError(f'tests must map nodeids to decisions, got {type(tests).__name__}')
+    return ReplayManifest(
+        Path(verdict_dir), MappingProxyType({nodeid: _replay_entry(nodeid, raw) for nodeid, raw in tests.items()}),
+    )
+
+
+def _replay_entry(nodeid: str, raw: Any) -> ReplayEntry:
+    if not isinstance(raw, dict):
+        raise TypeError(f'{nodeid}: a test decision is a JSON object, got {type(raw).__name__}')
+    key, evidence = raw['key'], raw['evidence_event_id']
+    if not isinstance(key, str) or not (evidence is None or (isinstance(evidence, int) and not isinstance(evidence, bool))):
+        raise TypeError(f'{nodeid}: key is a string and evidence_event_id an integer or null, got {key!r}, {evidence!r}')
+    return ReplayEntry(ReplayDecision(raw['decision']), key, evidence)
+
+
+class _ReplayPlugin:
+    """Deselects the tests the manifest decided HIT, and has the reporting
+    process (the only process, or the xdist controller) write the session's
+    replays, each other manifest test's outcome and how many tests outside the
+    manifest ran as one verdict file.
+
+    xdist workers collect but never report, so each hands its replays to the
+    controller through config.workeroutput. The controller collects nothing,
+    so it learns outcomes from the reports workers forward. A session whose
+    every collected test replayed exits OK: pytest alone would call it empty."""
+
+    def __init__(self, manifest: ReplayManifest, config: pytest.Config) -> None:
+        self._manifest = manifest
+        self._config = config
+        self._workeroutput: dict[str, Any] | None = getattr(config, 'workeroutput', None)
+        self._replayed: dict[str, ReplayEntry] = {}
+        self._outcomes: dict[str, set[str]] = {}
+        self._ran_unlisted: set[str] = set()
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_collection_modifyitems(self, session: pytest.Session, config: pytest.Config, items: list[pytest.Item]) -> None:
+        kept: list[pytest.Item] = []
+        replayed: list[pytest.Item] = []
+        for item in items:
+            nodeid = repo_nodeid(item)
+            entry = self._manifest.tests.get(nodeid)
+            if entry is not None and entry.decision is ReplayDecision.HIT:
+                self._replayed[nodeid] = entry
+                replayed.append(item)
+            else:
+                kept.append(item)
+        if replayed:
+            config.hook.pytest_deselected(items=replayed)
+            items[:] = kept
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> Generator[None, object, object]:
+        hidden = _hide_session_env()
+        try:
+            return (yield)
+        finally:
+            os.environ.update(hidden)
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if self._workeroutput is not None:
+            return
+        nodeid = _repo_node_path(self._config, report.nodeid)
+        if nodeid not in self._manifest.tests:
+            self._ran_unlisted.add(nodeid)
+            return
+        phases = self._outcomes.setdefault(nodeid, set())
+        if report.failed or report.outcome == 'rerun':
+            phases.add('failed')
+        elif report.when == 'call' and report.passed:
+            phases.add('passed')
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node: Any, error: object) -> None:
+        for nodeid in getattr(node, 'workeroutput', {}).get(_WORKER_REPLAYED, ()):
+            entry = self._manifest.tests.get(nodeid)
+            if entry is not None and entry.decision is ReplayDecision.HIT:
+                self._replayed[nodeid] = entry
+
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        if self._workeroutput is not None:
+            self._workeroutput[_WORKER_REPLAYED] = sorted(self._replayed)
+            return
+        _write_atomically(self._manifest.verdict_dir / f'verdict-{os.getpid()}.json', self._verdict())
+        if session.exitstatus == pytest.ExitCode.NO_TESTS_COLLECTED and self._replayed:
+            session.exitstatus = pytest.ExitCode.OK
+
+    def _verdict(self) -> dict[str, Any]:
+        return {
+            'format': VERDICT_FORMAT,
+            'replayed': [
+                {'nodeid': nodeid, 'key': entry.key, 'evidence_event_id': entry.evidence_event_id}
+                for nodeid, entry in sorted(self._replayed.items())
+            ],
+            'outcomes': {nodeid: _folded_outcome(phases) for nodeid, phases in sorted(self._outcomes.items())},
+            'ran_unlisted': len(self._ran_unlisted),
+        }
+
+
+def _folded_outcome(phases: Collection[str]) -> str:
+    """'failed' if any phase failed or was rerun, else 'passed' if the call passed, else 'skipped'."""
+    if 'failed' in phases:
+        return 'failed'
+    return 'passed' if 'passed' in phases else 'skipped'
 
 
 def repo_nodeid(item: pytest.Item) -> str:
@@ -1306,4 +1472,13 @@ def _record_dir(environ: Mapping[str, str]) -> Path:
     raw = environ.get(RECORD_DIR_ENV, '')
     if not os.path.isabs(raw):
         raise pytest.UsageError(f'{RECORD_ENV}=1 needs {RECORD_DIR_ENV} set to an absolute directory, got {raw!r}')
+    return Path(raw)
+
+
+def _replay_manifest_path(environ: Mapping[str, str]) -> Path | None:
+    raw = environ.get(REPLAY_ENV)
+    if raw is None:
+        return None
+    if not os.path.isabs(raw):
+        raise pytest.UsageError(f'{REPLAY_ENV} names a replay manifest by absolute path, got {raw!r}')
     return Path(raw)

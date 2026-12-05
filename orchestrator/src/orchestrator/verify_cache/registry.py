@@ -21,7 +21,7 @@ from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
 from orchestrator.verify_cache.wire import typed_field, wire_fields
-from orchestrator.verify_evidence import UnitTier
+from orchestrator.verify_evidence import UnitTier, per_test_unit_id
 
 logger = logging.getLogger(__name__)
 
@@ -185,7 +185,7 @@ class TestRecording:
 
     @property
     def unit_id(self) -> str:
-        return f'test:{self.nodeid}'
+        return per_test_unit_id(self.nodeid)
 
 
 @dataclass(frozen=True)
@@ -299,8 +299,21 @@ class Registry:
         return await self._call(lambda conn: _candidates(conn, wanted, per_unit))
 
     async def record_green(self, key: UnitKey, *, evidence_event_id: int, run_id: str, sha: str) -> Entry:
+        recorded = await self.record_greens((key,), evidence_event_id=evidence_event_id, run_id=run_id, sha=sha)
+        return recorded[0]
+
+    async def record_greens(
+        self, keys: Iterable[UnitKey], *, evidence_event_id: int, run_id: str, sha: str,
+    ) -> tuple[Entry, ...]:
+        """Record a green for each of *keys*, in one transaction stamped with
+        one recorded_at; their entries in input order. No keys opens no store."""
+        batch = tuple(keys)
+        if not batch:
+            return ()
         now = self._clock()
-        return await self._call(lambda conn: _record_green(conn, key, evidence_event_id, run_id, sha, now))
+        return await self._call(
+            lambda conn: tuple(_record_green(conn, key, evidence_event_id, run_id, sha, now) for key in batch),
+        )
 
     async def consume(self, landing_sha: str, entries: Iterable[Entry]) -> None:
         consumed, now = tuple(entries), self._clock()

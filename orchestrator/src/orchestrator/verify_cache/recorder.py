@@ -4,28 +4,57 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import NamedTuple, TypeVar
 
 from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify_cache import policy
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
 from orchestrator.verify_cache.policy import Admission, LegResult
+from orchestrator.verify_cache.recording import Outcome
 from orchestrator.verify_cache.registry import Candidate, Entry, Registry
 from orchestrator.verify_cache.wire import typed_field, wire_fields
-from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit
+from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit, per_test_unit_id
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar('_T')
+
+
+@dataclass(frozen=True)
+class ReplayedTest:
+    """A test the plugin deselected because its manifest decided it HIT, with the key and green it cited."""
+
+    nodeid: str
+    key: str
+    evidence_event_id: int
+
+
+@dataclass(frozen=True)
+class PerTestVerdict:
+    """What the plugin reported of a module's test leg: the tests it replayed, the
+    outcome of each other test the manifest decided, by repo nodeid, and how many
+    tests the manifest does not list ran."""
+
+    replayed: tuple[ReplayedTest, ...]
+    outcomes: Mapping[str, Outcome]
+    ran_unlisted: int
+
+    def __post_init__(self) -> None:
+        if self.ran_unlisted < 0:
+            raise ValueError(f'a verdict counts ran_unlisted={self.ran_unlisted} tests: a count is never negative')
 
 
 @dataclass(frozen=True)
 class LegRun:
-    """One leg that ran, under the unit id it verifies."""
+    """One leg that ran, under the unit id it verifies; *tests* is what the plugin
+    reported of a test leg whose tests were decided one by one."""
 
     unit_id: str
     leg: LegResult
+    tests: PerTestVerdict | None = None
 
 
 @dataclass(frozen=True)
@@ -143,7 +172,7 @@ class ConsumeOutcome:
     @classmethod
     def refused(cls, unbacked: Sequence[CitedReplay], why: str) -> ConsumeOutcome:
         """Nothing consumed, because *why* holds for each of *unbacked*."""
-        return cls((), tuple(unbacked), None, f'{why}: {", ".join(replay.described() for replay in unbacked)}')
+        return cls((), tuple(unbacked), None, f'{why}: {_listed(unbacked, CitedReplay.described, ", ")}')
 
     @property
     def backs_every_hit(self) -> bool:
@@ -182,7 +211,7 @@ def cache_report_from_wire(raw: object) -> CacheReport | None:
 async def record_greens(
     registry: Registry, record: CacheRecord, *, flake_suppressed: bool, evidence: VerifyEvidenceRef | None,
 ) -> RecordOutcome:
-    """Record every admitted green of *record*, citing *evidence*; never raises."""
+    """Record every admitted green of *record* in one registry write, citing *evidence*; never raises."""
     if evidence is None:
         uncited = 'no verify evidence event id: the store returned no row for a green to cite'
         return RecordOutcome((), uncited, Admission(False, uncited))
@@ -192,14 +221,16 @@ async def record_greens(
     if tree.admitted and record.tree is not None and record.tree.key is not None:
         keys.append(record.tree.key)
     try:
-        recorded = tuple([
-            await registry.record_green(key, evidence_event_id=evidence.event_id, run_id=evidence.run_id, sha=evidence.sha)
-            for key in keys
-        ])
+        recorded = await registry.record_greens(
+            keys, evidence_event_id=evidence.event_id, run_id=evidence.run_id, sha=evidence.sha,
+        )
     except Exception as exc:
         logger.warning('verify_cache.record_greens failed: %s: %s', type(exc).__name__, exc)
         return RecordOutcome((), f'registry unwritable: {type(exc).__name__}: {exc}', tree)
-    refused = '; '.join(f'{unit.unit.unit}: {admission.reason}' for unit, admission in admissions if not admission.admitted)
+    refused = _listed(
+        [(unit, admission) for unit, admission in admissions if not admission.admitted],
+        lambda refusal: f'{refusal[0].unit.unit}: {refusal[1].reason}', '; ',
+    )
     return RecordOutcome(recorded, f'recorded {len(recorded)}; refused [{refused}]; tree: {tree.reason}', tree)
 
 
@@ -207,9 +238,14 @@ async def consume_replayed(registry: Registry, record: CacheRecord, *, landing_s
     """Check that a live entry backs every replayed unit of *record*, naming the evidence event
     the unit names, and write those entries as consumed for *landing_sha* (I6); with no
     landing, only check. Never raises."""
-    hits = [unit for unit in (*record.units, *_tree_of(record)) if unit.unit.outcome is UnitOutcome.CACHE_HIT]
-    if not hits:
+    replayed = [unit for unit in (*record.units, *_tree_of(record)) if unit.unit.outcome is UnitOutcome.CACHE_HIT]
+    if not replayed:
         return ConsumeOutcome((), (), None, 'no replayed unit to consume')
+    through_tests = [unit for unit in replayed if unit.unit.replayed_through_tests]
+    lacking = [_replay_of(unit) for unit in through_tests if not _carries_its_tests(record, unit)]
+    if lacking:
+        return ConsumeOutcome.refused(lacking, 'the record lacks a replayed test of')
+    hits = [unit for unit in replayed if not unit.unit.replayed_through_tests]
     cited = dict.fromkeys(pair for unit in hits if (pair := _cited(unit)) is not None)
     try:
         live = {
@@ -233,6 +269,30 @@ async def consume_replayed(registry: Registry, record: CacheRecord, *, landing_s
         error = f'{type(exc).__name__}: {exc}'
         return ConsumeOutcome((), (), error, f'registry unreadable: {error}')
     return ConsumeOutcome(backing, (), None, f'consumed {len(backing)} entries for {landing_sha}')
+
+
+#: How many items a reason names before it only counts the rest: a verify can settle thousands of test units.
+_NAMED_IN_REASON = 10
+
+
+def _listed(items: Sequence[_T], describe: Callable[[_T], str], separator: str) -> str:
+    """The first _NAMED_IN_REASON of *items* described and joined by *separator*, then a count of the rest."""
+    named = separator.join(describe(item) for item in items[:_NAMED_IN_REASON])
+    rest = len(items) - _NAMED_IN_REASON
+    return f'{named} … and {rest} more' if rest > 0 else named
+
+
+def _carries_its_tests(record: CacheRecord, module: RecordedUnit) -> bool:
+    """Whether *record* holds a replayed TEST unit, citing the same evidence, for
+    each test *module* was replayed through; those units back its replay."""
+    replayed_tests = {
+        (unit.unit.unit, unit.unit.evidence_event_id) for unit in record.units
+        if unit.unit.tier is UnitTier.TEST and unit.unit.outcome is UnitOutcome.CACHE_HIT
+    }
+    tally = module.unit.tests
+    return tally is not None and all(
+        (per_test_unit_id(hit.nodeid), hit.evidence_event_id) in replayed_tests for hit in tally.hits
+    )
 
 
 def _cited(unit: RecordedUnit) -> tuple[str, str] | None:
