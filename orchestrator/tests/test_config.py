@@ -24,6 +24,7 @@ from orchestrator.config import (
     BackendsConfig,
     BudgetsConfig,
     ConfigRequiredError,
+    ConfigYamlLoadError,
     CpuPriorityConfig,
     EffortConfig,
     JobserverConfig,
@@ -688,6 +689,96 @@ class TestModuleConfigDiscovery:
         assert 'backend' in config._module_configs
         assert config._module_configs['backend'].test_command == 'cargo test'
         assert config._module_configs['backend'].max_per_module == 2
+
+    @staticmethod
+    def _beside_a_valid_module(tmp_path: Path) -> Path:
+        ok = tmp_path / 'ok'
+        ok.mkdir()
+        (ok / 'orchestrator.yaml').write_text(yaml.dump({'test_command': 'pytest'}))
+        bad = tmp_path / 'bad'
+        bad.mkdir()
+        return bad / 'orchestrator.yaml'
+
+    @pytest.mark.parametrize(
+        'content',
+        [b'test_command: [unclosed\n', b'test_command: \xff\n'],
+        ids=['syntax-error', 'non-utf8'],
+    )
+    def test_discover_raises_naming_path_and_parse_error_for_malformed_yaml(
+        self, tmp_path: Path, content: bytes,
+    ):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        bad_yaml.write_bytes(content)
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert str(bad_yaml) in str(excinfo.value)
+        assert isinstance(excinfo.value.__cause__, yaml.YAMLError)
+        assert str(excinfo.value.__cause__) in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        ('content', 'type_name'),
+        [('- test_command\n', 'list'), ('just a string\n', 'str')],
+        ids=['list', 'str'],
+    )
+    def test_discover_raises_for_non_mapping_top_level(
+        self, tmp_path: Path, content: str, type_name: str,
+    ):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        bad_yaml.write_text(content)
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert str(bad_yaml) in str(excinfo.value)
+        assert type_name in excinfo.value.reason
+
+    def test_discover_raises_for_unreadable_yaml(self, tmp_path: Path):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        os.symlink(tmp_path / 'missing-target.yaml', bad_yaml)
+        with pytest.raises(ConfigYamlLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert isinstance(excinfo.value.__cause__, OSError)
+
+    def test_load_config_refuses_a_malformed_module_yaml(self, tmp_path: Path):
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump({'project_root': str(tmp_path)}))
+        backend = tmp_path / 'backend'
+        backend.mkdir()
+        (backend / 'orchestrator.yaml').write_text('test_command: [unclosed\n')
+        with pytest.raises(ConfigYamlLoadError):
+            load_config(config_path)
+
+    @pytest.mark.parametrize(
+        ('content', 'unrecognised_keys'),
+        [
+            ('', ()),
+            (yaml.dump({'models': {'architect': 'sonnet'}, 'tset_command': 'pytest'}), ('models', 'tset_command')),
+            ('on: push\nfoo: bar\n', ('foo',)),
+        ],
+        ids=['empty', 'only-unrecognised-keys', 'mixed-type-keys'],
+    )
+    def test_discover_warns_when_module_yaml_sets_no_overridable_field(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        content: str,
+        unrecognised_keys: tuple[str, ...],
+    ):
+        mod = tmp_path / 'mod'
+        mod.mkdir()
+        (mod / 'orchestrator.yaml').write_text(content)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
+            configs = _discover_module_configs(tmp_path)
+        assert 'mod' not in configs
+        yaml_path = str(mod / 'orchestrator.yaml')
+        warnings_for_file = [
+            r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING and yaml_path in r.getMessage()
+        ]
+        assert warnings_for_file, f'no WARNING names {yaml_path}; got {[r.getMessage() for r in caplog.records]}'
+        for key in unrecognised_keys:
+            assert any(key in msg for msg in warnings_for_file), f'{key!r} not named in {warnings_for_file}'
 
     def test_discover_finds_nested_orchestrator_yaml_at_depth_2(self, tmp_path: Path):
         """_discover_module_configs finds orchestrator.yaml at depth >= 2."""
@@ -2773,6 +2864,35 @@ class TestTransientRequeueBackoffConfig:
         entry would silently no-op inside diff_config/apply_reload.
         """
         assert getattr(OrchestratorConfig(), leaf) > 0.0
+
+
+class TestRequeueAndDispatchCooldownTier:
+    """The flat requeue/dispatch scheduler scalars beside the transient backoff pair (task 5309)."""
+
+    _NEW_VALUES = {
+        'requeue_cooldown_secs': 5.0,
+        'dispatch_cooldown_secs': 600.0,
+        'requeue_cap': 3,
+        'transient_requeue_cap': 4,
+    }
+
+    @pytest.mark.parametrize('leaf', sorted(_NEW_VALUES))
+    def test_leaves_are_green_tier_reloadable(self, leaf):
+        assert leaf in RELOADABLE_FIELDS, (
+            f"'{leaf}' must be in RELOADABLE_FIELDS (green-tier hot-reloadable, "
+            'in the # Scheduler tuning slice alongside the transient backoff pair)'
+        )
+
+    @pytest.mark.usefixtures('code_default_config')
+    def test_apply_reload_applies_all_four_in_place(self):
+        live = OrchestratorConfig()
+        fresh = OrchestratorConfig(**self._NEW_VALUES)
+        report = apply_reload(live, fresh)
+        assert report['reloaded'] is True
+        assert report['restart_required'] == {}
+        assert set(report['applied']) == set(self._NEW_VALUES)
+        for leaf, value in self._NEW_VALUES.items():
+            assert getattr(live, leaf) == value
 
 
 class TestVerifyInfraRetryConfig:
