@@ -6,6 +6,7 @@ import asyncio
 import json
 import socket
 import subprocess
+import zlib
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -970,7 +971,7 @@ def test_env():
 
 
 def _replay_entry(nodeid: str, decision: str) -> dict[str, object]:
-    evidence = None if decision == 'miss' else 100 + sorted(_ALL_REPLAY_NODES).index(nodeid)
+    evidence = None if decision == 'miss' else zlib.crc32(nodeid.encode())
     return {'decision': decision, 'key': f'key:{nodeid}', 'evidence_event_id': evidence}
 
 
