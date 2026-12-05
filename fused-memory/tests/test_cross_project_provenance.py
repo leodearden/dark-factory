@@ -1,0 +1,112 @@
+"""The cross-project provenance stamp a submit_task filing gets (task 4868).
+
+A filing whose origin project differs from the project it goes into carries
+``metadata.filed_from_project`` and opens with a line naming both projects, so
+nobody reading it later mistakes another project's reconciliation filing for
+this project's own (the task-3057 defect).
+"""
+from __future__ import annotations
+
+import pytest
+from shared.filing_origin import FILED_FROM_PROJECT_KEY
+
+from fused_memory.middleware.cross_project_provenance import (
+    StampedFiling,
+    cross_project_line,
+    no_reconciliation_runs,
+    with_cross_project_provenance,
+)
+
+KNOWN = {'dark_factory': '/srv/dark-factory', 'reify': '/srv/reify'}
+RUNS = {'run-reify': 'reify', 'run-df': 'dark_factory'}
+DF_ROOT = KNOWN['dark_factory']
+REIFY_PROSE = 'Filed by reify reconciliation Stage 2 (run run-reify) from Stage 1 finding f-1'
+
+
+def _stamp(description, metadata, *, project_root=DF_ROOT, run_project=RUNS.get):
+    return with_cross_project_provenance(
+        description, metadata,
+        project_root=project_root, known_projects=KNOWN, run_project=run_project,
+    )
+
+
+def test_a_reconciliation_run_filing_into_another_project_is_stamped():
+    stamped = _stamp(REIFY_PROSE, {'_causation_id': 'run-reify'})
+
+    assert stamped.metadata[FILED_FROM_PROJECT_KEY] == 'reify'
+    assert stamped.description == cross_project_line('reify', 'dark_factory') + '\n\n' + REIFY_PROSE
+    line = cross_project_line('reify', 'dark_factory')
+    assert 'reify' in line
+    assert 'dark_factory' in line
+    assert '/' not in line, 'the prose path-scope guard must not read the line as a foreign path'
+
+
+def test_a_run_filing_into_its_own_project_is_unchanged():
+    metadata = {'_causation_id': 'run-df'}
+
+    stamped = _stamp('Own work', metadata)
+
+    assert stamped == StampedFiling('Own work', metadata)
+    assert FILED_FROM_PROJECT_KEY not in stamped.metadata
+
+
+def test_a_declared_origin_is_stamped_normalised_when_no_run_matches():
+    stamped = _stamp('Work', {FILED_FROM_PROJECT_KEY: 'Reify'})
+
+    assert stamped.metadata[FILED_FROM_PROJECT_KEY] == 'reify'
+    assert stamped.description == cross_project_line('reify', 'dark_factory') + '\n\nWork'
+
+
+def test_the_run_lookup_wins_over_a_conflicting_declared_origin():
+    stamped = _stamp('Work', {'_causation_id': 'run-reify', FILED_FROM_PROJECT_KEY: 'autotrade'})
+
+    assert stamped.metadata[FILED_FROM_PROJECT_KEY] == 'reify'
+    assert stamped.description.startswith(cross_project_line('reify', 'dark_factory'))
+
+
+@pytest.mark.parametrize('metadata', [
+    {'_causation_id': 'run-unknown'},
+    {},
+    {'_causation_id': 42},
+])
+def test_a_filing_naming_no_origin_is_unchanged(metadata):
+    stamped = _stamp('Work', metadata)
+
+    assert stamped == StampedFiling('Work', metadata)
+
+
+def test_a_root_outside_known_projects_resolves_its_target_by_basename():
+    stamped = _stamp('Work', {'_causation_id': 'run-reify'}, project_root='/x/Some-Proj')
+
+    assert stamped.metadata[FILED_FROM_PROJECT_KEY] == 'reify'
+    assert stamped.description.startswith(cross_project_line('reify', 'some_proj'))
+    assert 'some_proj' in cross_project_line('reify', 'some_proj')
+
+
+@pytest.mark.parametrize('description', [None, ''])
+def test_a_filing_with_no_description_text_gets_the_metadata_stamp_only(description):
+    stamped = _stamp(description, {'_causation_id': 'run-reify'})
+
+    assert stamped.metadata[FILED_FROM_PROJECT_KEY] == 'reify'
+    assert stamped.description == description
+
+
+def test_stamping_a_stamped_filing_again_changes_nothing():
+    once = _stamp(REIFY_PROSE, {'_causation_id': 'run-reify'})
+
+    twice = _stamp(once.description, once.metadata)
+
+    assert twice == once
+
+
+def test_the_callers_metadata_is_not_mutated():
+    metadata = {'_causation_id': 'run-reify'}
+
+    stamped = _stamp(REIFY_PROSE, metadata)
+
+    assert metadata == {'_causation_id': 'run-reify'}
+    assert stamped.metadata is not metadata
+
+
+def test_a_server_without_reconciliation_knows_no_runs():
+    assert no_reconciliation_runs('anything') is None
