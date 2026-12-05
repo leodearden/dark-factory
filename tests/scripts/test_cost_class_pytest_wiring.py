@@ -449,6 +449,7 @@ def test_enforcement_not_advice_is_the_default(inner: pytest.Pytester) -> None:
     result.stdout.fnmatch_lines(['*CostClassViolation*spawn `true` requires medium*'])
 
 
+@pytest.mark.defect('review:8398:23c57d1cdc78')
 def test_resolving_a_spawned_program_reads_nothing_on_the_tests_behalf(
     inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

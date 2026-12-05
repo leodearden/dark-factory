@@ -7,6 +7,7 @@ sleeps, connects or walks. The definition of each class lives in
 
 from __future__ import annotations
 
+import os
 import socket
 from pathlib import Path
 
@@ -182,6 +183,16 @@ class TestClassifySpawn:
     def test_a_host_executable_given_by_absolute_path_is_host(self, roots: dict[str, Path]) -> None:
         real = _executable(roots['host_bin'], 'systemctl')
         assert _spawn([str(real), 'status'], roots) is CostClass.HOST
+
+    @pytest.mark.defect('review:8398:23c57d1cdc78')
+    def test_a_tests_own_fake_filesystem_probes_do_not_steer_resolution(
+        self, roots: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _executable(roots['host_bin'], 'systemctl')
+        monkeypatch.setattr(os, 'access', lambda *_args, **_kwargs: False)
+        monkeypatch.setattr(os.path, 'exists', lambda *_args, **_kwargs: False)
+        monkeypatch.setattr(os.path, 'isdir', lambda *_args, **_kwargs: False)
+        assert _spawn(['systemctl', 'status'], roots, path_env=str(roots['host_bin'])) is CostClass.HOST
 
     @pytest.mark.parametrize('where', ['temp', 'repo'])
     def test_the_same_name_resolving_to_a_fake_is_medium(self, where: str, roots: dict[str, Path]) -> None:
