@@ -14,18 +14,31 @@ import pytest
 import pytest_asyncio
 from _git_fixtures import RepoSeed, build_repo
 from _verify_cache_fixtures import LOG_MODES, ON_MODES, commit_edit
-from _verify_cache_units import record_entry, unit_decision, unit_key
+from _verify_cache_units import (
+    clean_leg,
+    merge_replay,
+    ran_unit,
+    record_entry,
+    unit_decision,
+    unit_key,
+)
 
 from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify_cache import per_test, policy, recording, toolchain, tree_objects
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.per_test import UnitDecision
 from orchestrator.verify_cache.policy import Decision
-from orchestrator.verify_cache.recorder import PerTestVerdict, ReplayedTest
+from orchestrator.verify_cache.recorder import (
+    LegRun,
+    PerTestVerdict,
+    ReplayedTest,
+    VerifyEvidenceRef,
+    record_greens,
+)
 from orchestrator.verify_cache.recording import Outcome
 from orchestrator.verify_cache.registry import Candidate, Entry, PolicyState, Registry
 from orchestrator.verify_cmd import parse_config_command
-from orchestrator.verify_evidence import UnitTier
+from orchestrator.verify_evidence import Leg, PerTestHit, PerTestTally, UnitOutcome, UnitTier
 from orchestrator.verify_plan import PlannedRun, ScopeKind
 
 _A = 'alpha/tests/test_a.py::test_t'
@@ -368,3 +381,126 @@ class TestDecideModuleTests:
         assert dict(decided.decided) == {}
         assert 'per-test keying of module alpha failed' in decided.reason
         assert 'TreeReadError' in decided.reason
+
+
+_MODULE_TEST = 'module:alpha:test'
+
+
+def _settle_decisions(**decided: UnitDecision) -> per_test.PerTestDecisions:
+    """Per-test decisions of module alpha, by test number (``t1=...``)."""
+    return per_test.PerTestDecisions(
+        module='alpha', run=_TEST_RUN,
+        decided=MappingProxyType({f'{_A}{name.removeprefix("t")}': d for name, d in decided.items()}),
+        unkeyed=0, reason='keyed every recorded test',
+    )
+
+
+#: t1 HIT (evidence 11), t2 MISS, t3 WOULD_HIT (evidence 13).
+_MIXED = {'t1': _decided(Decision.HIT, 1, 11), 't2': _decided(Decision.MISS, 2), 't3': _decided(Decision.WOULD_HIT, 3, 13)}
+
+
+def _settled(
+    decided: dict[str, UnitDecision], verdict: PerTestVerdict | None, *, rc: int = 0, **leg: int | None,
+):
+    """Settle module alpha's test leg, run with exit status *rc* and *leg*'s junit counts, against *decided*."""
+    replay = merge_replay(
+        {_MODULE_TEST: unit_decision(Decision.MISS, key=unit_key(_MODULE_TEST))},
+        tests={'alpha': _settle_decisions(**decided)},
+    )
+    leg_run = LegRun(_MODULE_TEST, clean_leg(Leg.TEST, rc=rc, **leg), tests=verdict)
+    return replay.settle((ran_unit(_MODULE_TEST, rc),), (leg_run,))
+
+
+def _record_units(record) -> dict:
+    return {recorded.unit.unit: recorded for recorded in record.units}
+
+
+_REPLAYED_T1 = {f'{_A}1': (_key(1).key, 11)}
+
+
+class TestSettle:
+    def test_a_partly_replayed_module_ran_and_tallies_each_test(self):
+        units, record = _settled(_MIXED, _verdict(_REPLAYED_T1, {f'{_A}2': 'passed', f'{_A}3': 'passed'}))
+
+        module = {unit.unit: unit for unit in units}[_MODULE_TEST]
+        assert module.outcome is UnitOutcome.RAN_GREEN
+        assert module.tests == PerTestTally(
+            cache_hit=1, would_hit=1, ran_green=1, ran_red=0, hits=(PerTestHit(f'{_A}1', 11),), leaks=(),
+        )
+        assert all(unit.tier is not UnitTier.TEST for unit in units)
+
+    def test_each_reported_test_is_a_record_unit(self):
+        _units, record = _settled(_MIXED, _verdict(_REPLAYED_T1, {f'{_A}2': 'passed', f'{_A}3': 'passed'}))
+
+        recorded = _record_units(record)
+        t1, t2, t3 = (recorded[f'test:{_A}{n}'] for n in (1, 2, 3))
+        assert (t1.unit.outcome, t1.unit.evidence_event_id, t1.entry) == (
+            UnitOutcome.CACHE_HIT, 11, _MIXED['t1'].decision.entry,
+        )
+        assert (t2.unit.outcome, t2.unit.key, t2.key) == (UnitOutcome.RAN_GREEN, _key(2).key, _key(2))
+        assert (t3.unit.outcome, t3.unit.evidence_event_id) == (UnitOutcome.WOULD_HIT, 13)
+
+    def test_a_module_with_a_replayed_test_refuses_its_own_green(self):
+        _units, record = _settled(_MIXED, _verdict(_REPLAYED_T1, {f'{_A}2': 'passed', f'{_A}3': 'passed'}))
+
+        admission = _record_units(record)[_MODULE_TEST].admission
+        assert admission is not None
+        assert not admission.admitted
+        assert 'replay' in admission.reason
+
+    def test_a_module_whose_every_test_replayed_and_none_ran_is_a_cache_hit(self):
+        every = {'t1': _decided(Decision.HIT, 1, 11), 't2': _decided(Decision.HIT, 2, 12)}
+        verdict = _verdict({f'{_A}1': (_key(1).key, 11), f'{_A}2': (_key(2).key, 12)}, {})
+
+        units, _record = _settled(every, verdict, junit_tests=0, collected=None)
+
+        module = {unit.unit: unit for unit in units}[_MODULE_TEST]
+        assert module.outcome is UnitOutcome.CACHE_HIT
+        assert module.tests is not None
+        assert module.tests.hits == (PerTestHit(f'{_A}1', 11), PerTestHit(f'{_A}2', 12))
+        assert module.replayed_through_tests
+
+    def test_a_would_hit_test_that_failed_is_a_leak(self):
+        units, record = _settled(_MIXED, _verdict(_REPLAYED_T1, {f'{_A}2': 'passed', f'{_A}3': 'failed'}), rc=1)
+
+        t3 = _record_units(record)[f'test:{_A}3'].unit
+        assert (t3.outcome, t3.evidence_event_id, t3.would_have_leaked) == (UnitOutcome.RAN_RED, 13, True)
+        module = {unit.unit: unit for unit in units}[_MODULE_TEST]
+        assert module.outcome is UnitOutcome.RAN_RED
+        assert module.tests is not None
+        assert module.tests.leaks == (PerTestHit(f'{_A}3', 13),)
+
+    def test_a_skipped_test_is_no_record_unit(self):
+        _units, record = _settled(_MIXED, _verdict(_REPLAYED_T1, {f'{_A}2': 'skipped', f'{_A}3': 'passed'}))
+
+        assert f'test:{_A}2' not in _record_units(record)
+
+    def test_a_leg_without_a_verdict_settles_as_the_module_tier_does(self):
+        units, record = _settled(_MIXED, None)
+
+        assert [unit.tests for unit in units] == [None, None]
+        assert [recorded.unit.unit for recorded in record.units] == [_MODULE_TEST]
+
+
+_EVIDENCE = VerifyEvidenceRef(41, 'r', 'sha-first', True)
+
+
+class TestRecordPerTestGreens:
+    @pytest.mark.asyncio
+    async def test_a_ran_green_test_is_recorded_and_the_replays_and_their_module_are_not(self, tmp_path):
+        _units, record = _settled(_MIXED, _verdict(_REPLAYED_T1, {f'{_A}2': 'passed', f'{_A}3': 'passed'}))
+
+        outcome = await record_greens(Registry(tmp_path / 'r.db'), record, flake_suppressed=False, evidence=_EVIDENCE)
+
+        recorded = {entry.unit_id for entry in outcome.recorded}
+        assert f'test:{_A}2' in recorded
+        assert {f'test:{_A}1', _MODULE_TEST}.isdisjoint(recorded)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('leg', [{'junit_tests': 1, 'collected': 2}, {'rc': 1}])
+    async def test_a_truncated_or_red_module_leg_records_no_test(self, tmp_path, leg):
+        _units, record = _settled(_MIXED, _verdict(_REPLAYED_T1, {f'{_A}2': 'passed', f'{_A}3': 'passed'}), **leg)
+
+        outcome = await record_greens(Registry(tmp_path / 'r.db'), record, flake_suppressed=False, evidence=_EVIDENCE)
+
+        assert [entry.unit_id for entry in outcome.recorded if entry.unit_id.startswith('test:')] == []

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from pathlib import Path
@@ -27,15 +28,23 @@ from orchestrator.verify_cache.recorder import (
     CacheReport,
     CitedReplay,
     LegRun,
+    RecordedUnit,
     ReportedUnit,
     VerifyEvidenceRef,
     consume_replayed,
     record_greens,
     report_of,
 )
-from orchestrator.verify_cache.registry import Registry
+from orchestrator.verify_cache.registry import Entry, Registry
 from orchestrator.verify_cache.replay import ReplayPlan
-from orchestrator.verify_evidence import Leg, UnitOutcome, VerifyUnit
+from orchestrator.verify_evidence import (
+    Leg,
+    PerTestHit,
+    PerTestTally,
+    UnitOutcome,
+    UnitTier,
+    VerifyUnit,
+)
 from orchestrator.verify_runner import (
     result_from_dict,
     result_from_json,
@@ -180,6 +189,29 @@ def _keys_of(replay: ReplayPlan) -> list[UnitKey]:
     return [decided.key for decided in replay.modules.values() if decided.key is not None]
 
 
+_REPLAYED_TESTS = ('alpha/tests/test_a.py::test_t1', 'alpha/tests/test_a.py::test_t2')
+
+
+def _replayed_through_tests(keys_: dict[str, UnitKey], entries: dict[str, Entry]) -> CacheRecord:
+    """A record whose module test unit replayed through its tests: no entry of its own,
+    and a CACHE_HIT TEST unit citing each of *entries*."""
+    hits = tuple(PerTestHit(nodeid, entry.evidence_event_id) for nodeid, entry in entries.items())
+    tally = PerTestTally(cache_hit=len(hits), would_hit=0, ran_green=0, ran_red=0, hits=hits, leaks=())
+    module = VerifyUnit(
+        'module:alpha:test', UnitTier.MODULE, None, UnitOutcome.CACHE_HIT, None, 'replayed through its tests', tally,
+    )
+    tests = tuple(
+        RecordedUnit(
+            VerifyUnit(f'test:{nodeid}', UnitTier.TEST, keys_[nodeid].key, UnitOutcome.CACHE_HIT, entry.evidence_event_id),
+            keys_[nodeid], clean_leg(Leg.TEST), entry,
+        )
+        for nodeid, entry in entries.items()
+    )
+    return CacheRecord(
+        role='merge', modes=MERGE_ON, legs=(), units=(RecordedUnit(module, None, clean_leg(Leg.TEST), None), *tests),
+    )
+
+
 class TestConsumeReplayed:
     @pytest.mark.asyncio
     async def test_the_live_entries_of_every_hit_are_consumed_for_the_landing(self, registry):
@@ -226,6 +258,40 @@ class TestConsumeReplayed:
         assert outcome.unbacked == (CitedReplay('module:alpha:test', ('module:alpha:test', key.key)),)
         assert 'another evidence event' in outcome.reason
         assert await registry.consumed_for('land-1') == ()
+
+    @pytest.mark.asyncio
+    async def test_a_module_replayed_through_its_tests_is_backed_by_their_entries(self, registry):
+        keys_ = {nodeid: unit_key(f'test:{nodeid}', tier=UnitTier.TEST) for nodeid in _REPLAYED_TESTS}
+        entries = {nodeid: await record_entry(registry, key, evidence=30 + n) for n, (nodeid, key) in enumerate(keys_.items())}
+
+        outcome = await consume_replayed(registry, _replayed_through_tests(keys_, entries), landing_sha='land-1')
+
+        assert outcome.backs_every_hit, outcome.reason
+        assert set(await registry.consumed_for('land-1')) == set(entries.values())
+
+    @pytest.mark.asyncio
+    async def test_a_test_replay_citing_an_evicted_entry_is_unbacked(self, registry):
+        keys_ = {nodeid: unit_key(f'test:{nodeid}', tier=UnitTier.TEST) for nodeid in _REPLAYED_TESTS}
+        entries = {nodeid: await record_entry(registry, key, evidence=30 + n) for n, (nodeid, key) in enumerate(keys_.items())}
+        evicted = _REPLAYED_TESTS[1]
+        await registry.evict_key(keys_[evicted].key, 'test eviction')
+
+        outcome = await consume_replayed(registry, _replayed_through_tests(keys_, entries), landing_sha='land-1')
+
+        assert outcome.unbacked == (CitedReplay(f'test:{evicted}', (f'test:{evicted}', keys_[evicted].key)),)
+        assert await registry.consumed_for('land-1') == ()
+
+    @pytest.mark.asyncio
+    async def test_a_module_replayed_through_tests_its_record_lacks_is_unbacked(self, registry):
+        keys_ = {nodeid: unit_key(f'test:{nodeid}', tier=UnitTier.TEST) for nodeid in _REPLAYED_TESTS}
+        entries = {nodeid: await record_entry(registry, key, evidence=30 + n) for n, (nodeid, key) in enumerate(keys_.items())}
+        record = _replayed_through_tests(keys_, entries)
+        lacking = dataclasses.replace(record, units=record.units[:-1])
+
+        outcome = await consume_replayed(registry, lacking, landing_sha='land-1')
+
+        assert not outcome.backs_every_hit
+        assert [replay.unit_id for replay in outcome.unbacked] == ['module:alpha:test']
 
     @pytest.mark.asyncio
     async def test_an_unreadable_registry_consumes_nothing(self, registry, tmp_path):
