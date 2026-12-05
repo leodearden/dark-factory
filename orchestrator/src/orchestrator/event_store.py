@@ -501,6 +501,9 @@ class EventType(StrEnum):
 
     # Task lifecycle
     task_started = 'task_started'
+    # Payload: outcome, the seven counters, reason, block_phase and charter_class
+    # (a shared/src/shared/quality_series/rows.py::CharterClass value, or null when
+    # the block has no architect-stage class).
     task_completed = 'task_completed'
 
     # Zero-progress requeue backstop (task 3068, origin incident reify

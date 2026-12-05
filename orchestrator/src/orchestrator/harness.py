@@ -11208,6 +11208,7 @@ class Harness:
                 # to the transient bucket (INV-1).
                 api_error_status=terminal_report.api_error_status,
                 requeue_cause=terminal_report.requeue_cause,
+                charter_class=terminal_report.charter_class,
             )
 
             if self.event_store:
@@ -11247,6 +11248,11 @@ class Harness:
                         # requeue-cap path itself already uses.
                         'reason': report.block_reason,
                         'block_phase': report.block_phase,
+                        # Task 8462: present-and-null when unclassified.
+                        'charter_class': (
+                            None if report.charter_class is None
+                            else report.charter_class.value
+                        ),
                     },
                 )
 
@@ -11353,6 +11359,10 @@ class Harness:
                             'steward_invocations': report.steward_invocations,
                             'reason': report.block_reason,
                             'block_phase': report.block_phase,
+                            'charter_class': (
+                                None if report.charter_class is None
+                                else report.charter_class.value
+                            ),
                         },
                     )
             except Exception as emit_exc:  # pragma: no cover - defensive
