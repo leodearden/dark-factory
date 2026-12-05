@@ -3406,9 +3406,10 @@ a bind change is restart-only in both processes (the orchestrator's
 - `identity_lock.acquire_timeout_seconds` — the bound (default 5.0 s) on the
   wait for the per-`group_id` write-identity lock, taken by `merge_entities`,
   `rename_entity`, `delete_entity`, `reassign_edge`, `ensure_entity_node` and
-  the cross-graph moves. On expiry the call returns an `IdentityLockBusy`
-  refusal naming the group and changes nothing. Read per call, so a reload
-  applies from the next call.
+  the cross-graph moves. On expiry an MCP tool returns an `IdentityLockBusy`
+  refusal naming the group and changes nothing. The cross-graph moves, which
+  scripts call in-process, raise `IdentityLockBusy` before touching any graph.
+  Read per call, so a reload applies from the next call.
 - `reconciliation.live_workflow_max_worktree_age_hours` — the age (default
   168 h, 7 days) past which a registered task worktree whose branch has no
   recent own commit counts as stale (task 4341). Staleness downgrades

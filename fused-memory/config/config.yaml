@@ -756,10 +756,11 @@ link_heal:
 #   # merge_entities, rename_entity, delete_entity, reassign_edge,
 #   # ensure_entity_node and the cross-graph moves. Bounded because the
 #   # episode-ingest queue worker holds that lock across a full LLM extraction.
-#   # On expiry the call returns an IdentityLockBusy refusal naming the group
-#   # and changes nothing. Raise it if you see that refusal under heavy ingest;
-#   # lower it to fail faster. Green-tier: reload_config applies it to the
-#   # next call.
+#   # On expiry an MCP tool returns an IdentityLockBusy refusal naming the
+#   # group and changes nothing; the cross-graph moves, which scripts call
+#   # in-process, raise IdentityLockBusy before touching any graph. Raise it if
+#   # you see that refusal under heavy ingest; lower it to fail faster.
+#   # Green-tier: reload_config applies it to the next call.
 #   acquire_timeout_seconds: 5.0
 
 # Deterministic auto-consolidation of Mem0 near-duplicate clusters (task 5237,
