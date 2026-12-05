@@ -1,10 +1,14 @@
 """The 64-hex digest of a role's constant prompt text, carried as routing_decision.data.prompt_digest.
 
 A role's constant prompt text is the system prompt it is dispatched with plus
-the template text compiled into the briefing builders that assemble its task
-prompt. Task values are excluded, so the digest changes when the prompt a role
-runs under changes and at no other time. See plans/quality-dashboard-prd.md
-decision 10.
+the string constants compiled into the briefing builders that assemble its task
+prompt, into the orchestrator functions those builders name, transitively, and
+into the module constants any of them name. Task values are excluded.
+
+The digest errs toward moving: a log or error string inside a followed function
+moves it as surely as template text does. It misses text a builder reaches only
+through a function outside the orchestrator package. See
+plans/quality-dashboard-prd.md decision 10.
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from types import CodeType, FunctionType, MappingProxyType
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.triage import build_triage_prompt
 from orchestrator.module_tagger_prompt import build_tagger_prompt
+from orchestrator.review_suggestions.prior_round import build_resettled_adjudicator_prompt
 
 _B = BriefingAssembler
 
@@ -48,6 +53,7 @@ ROLE_BRIEFINGS: Mapping[str, tuple[Callable[..., object], ...]] = MappingProxyTy
     'steward': (_B.build_steward_initial_prompt, _B.build_steward_continuation_prompt),
     'triage': (build_triage_prompt,),
     'module_tagger': (build_tagger_prompt,),
+    'resettled_adjudicator': (build_resettled_adjudicator_prompt,),
 })
 """Role name to the briefing builders that role is dispatched with.
 
@@ -55,7 +61,7 @@ deep_reviewer and unblock_auto are absent: their briefings are assembled in
 modules that import routing_dispatch, which imports this one.
 """
 
-_FOLLOWED_MODULE_PREFIX = 'orchestrator.agents'
+_FOLLOWED_PACKAGE = 'orchestrator'
 
 
 def prompt_digest(system_prompt: str, briefings: Iterable[Callable[..., object]]) -> str:
@@ -122,7 +128,7 @@ def _resolve(fn: FunctionType, name: str) -> object:
 
 def _is_followed(fn: FunctionType, root_module: str) -> bool:
     module = fn.__module__ or ''
-    return module == root_module or module.startswith(_FOLLOWED_MODULE_PREFIX)
+    return module == root_module or module.partition('.')[0] == _FOLLOWED_PACKAGE
 
 
 def _str_leaves(value: object) -> Iterator[str]:

@@ -812,10 +812,15 @@ are in `dashboard/src/dashboard/data/quality_markers.py`.
 - `prompt_digest` is emitted by both `routing_decision` writers:
   `TaskWorkflow._record_routing_decision` and
   `orchestrator/src/orchestrator/routing_dispatch.py::resolve_and_record_route`. It covers the
-  resolved system prompt (artifact pins included) plus the compiled template text of the role's
-  briefing builders (`orchestrator/src/orchestrator/agents/prompt_digest.py::ROLE_BRIEFINGS`).
+  resolved system prompt (artifact pins included) plus the string constants compiled into the role's
+  briefing builders (`orchestrator/src/orchestrator/agents/prompt_digest.py::ROLE_BRIEFINGS`), into
+  the orchestrator-package functions they name, transitively, and into the module constants any of
+  them name.
 - `deep_reviewer` and `unblock_auto` digest their system prompt alone, because their briefings are
   assembled in modules that import `routing_dispatch`.
+- Text a builder reaches only through a function outside the orchestrator package (`shared`, the
+  stdlib) is not digested, so an edit there moves no digest. Log and error strings inside followed
+  functions are digested, so the digest errs toward moving.
 - An interpreter upgrade can step every digest once.
 
 ### Snapshot identity (`scripts/quality_metrics_snapshot.py`)
