@@ -443,7 +443,11 @@ def flake_ledger_cmd(config: OrchestratorConfig):
     """
     # Named flake_ledger_cmd so the function does not shadow the flake_ledger module.
     from orchestrator.flake_ledger import ledger_db_path
-    from orchestrator.flake_report import build_report, corroborate_owners, render_report
+    from orchestrator.flake_report import (
+        build_configured_report,
+        corroborate_owners,
+        render_report,
+    )
 
     # Built only when there are owners to read, so an absent ledger never builds one.
     async def read_statuses(ids: list[str]) -> tuple[dict[str, str], Exception | None]:
@@ -453,7 +457,7 @@ def flake_ledger_cmd(config: OrchestratorConfig):
         client = SchedulerChronicFlakeTaskClient(Scheduler(config), config.project_root)
         return await client.get_statuses(ids)
 
-    report = build_report(ledger_db_path(Path(config.project_root)))
+    report = build_configured_report(ledger_db_path(Path(config.project_root)), config.flake_ledger)
     report = asyncio.run(corroborate_owners(report, read_statuses))
     click.echo(render_report(report))
 

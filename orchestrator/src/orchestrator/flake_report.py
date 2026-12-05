@@ -32,11 +32,12 @@ exists to prevent, one layer down.  :func:`probe_ledger` classifies the file fir
 :func:`render_report` says loudly when the counters are not a measurement.
 
 THRESHOLDS ARE PARAMETERS, not hardcoded comparisons.  The ``DEFAULT_*`` constants below
-mirror PRD §10's defaults, and every counter function takes them as keyword arguments.
-Task θ's ``FlakeLedgerConfig`` (§10) can then pass its configured values into these same
-functions instead of re-deriving any counter at a second site — INV-5
-(no-lockstep-duplication) is the failure mode this PRD exists to fix, and two sites
-computing one rate slightly differently is exactly how it recurs.
+are read off ``FlakeLedgerConfig``'s code defaults (PRD §10), and every counter function
+takes them as keyword arguments.  :func:`build_configured_report` passes a configured
+``FlakeLedgerConfig`` into these same functions for both the CLI and the health sweep,
+instead of re-deriving any counter at a second site — INV-5 (no-lockstep-duplication) is
+the failure mode this PRD exists to fix, and two sites computing one rate slightly
+differently is exactly how it recurs.
 
 LAYERING.  Aggregation and rendering are not storage, so they do not live in α's module.
 :func:`render_report` returns a string and imports no ``click``; the CLI command only
@@ -56,6 +57,7 @@ from types import MappingProxyType
 
 from shared.task_statuses import OwnerLiveness, owner_liveness
 
+from orchestrator.config import FlakeLedgerConfig
 from orchestrator.flake_ledger import (
     DUE_ITEM_STALE_AFTER,
     DUE_ITEM_STALE_MINUTES,
@@ -74,28 +76,27 @@ from orchestrator.flake_ledger import (
 
 # --- PRD §10 defaults --------------------------------------------------------
 #
-# Mirrored here as module constants so ι has no dependency on task θ's config model
-# (which does not exist yet, and whose dependency edge runs θ → η, i.e. DOWNSTREAM of
-# this task).  Every one is a keyword parameter at the function that uses it.
+# Their one home is orchestrator.config.FlakeLedgerConfig; read off its code defaults.
+_CODE_DEFAULTS = FlakeLedgerConfig()
 
 # §5.6 class 2 BACKSTOP: an open debt row older than this is over age.
-DEFAULT_DEBT_AGE_ESCALATE_DAYS = 3
+DEFAULT_DEBT_AGE_ESCALATE_DAYS = _CODE_DEFAULTS.debt_age_escalate_days
 
 # §5.6 class 1: unconfirmable / (unconfirmable + confirmed) above this rate is
-# "the gate has gone blind".
-DEFAULT_GATE_BLIND_RATE_THRESHOLD = 0.25
+# "the gate has gone blind" ...
+DEFAULT_GATE_BLIND_RATE_THRESHOLD = _CODE_DEFAULTS.gate_blind_rate_threshold
 
 # ... but only once the window carries at least this many observations, so the class
 # cannot fire on 1-of-2.
-DEFAULT_GATE_BLIND_MIN_OBSERVATIONS = 8
+DEFAULT_GATE_BLIND_MIN_OBSERVATIONS = _CODE_DEFAULTS.gate_blind_min_observations
 
-# The window the class-1 rate is computed over (7 days).
-DEFAULT_GATE_BLIND_WINDOW_HOURS = 168
+# The window the class-1 rate is computed over.
+DEFAULT_GATE_BLIND_WINDOW_HOURS = _CODE_DEFAULTS.gate_blind_window_hours
 
 # §5.6 class 3: this many DISTINCT tests suppressed inside one window is systemic
 # host pressure, not N independent flaky tests.
-DEFAULT_SYSTEMIC_DISTINCT_TESTS = 4
-DEFAULT_SYSTEMIC_WINDOW_MINUTES = 60
+DEFAULT_SYSTEMIC_DISTINCT_TESTS = _CODE_DEFAULTS.systemic_distinct_tests
+DEFAULT_SYSTEMIC_WINDOW_MINUTES = _CODE_DEFAULTS.systemic_window_minutes
 
 # The occurrence read is bounded (``flake_occurrence`` is append-only and unpruned by
 # design — α's module docstring, §11 Q1).  A read that fills this limit is surfaced as
@@ -215,14 +216,15 @@ def format_age(delta: timedelta | None) -> str:
     return f'{total_hours // 24}d {total_hours % 24}h'
 
 
-def _is_over_age(age: timedelta | None, age_days: int) -> bool:
+def is_over_age(age: timedelta | None, age_days: int) -> bool:
     """The §5.6 class-2 age BACKSTOP predicate — the ONE site this comparison is spelled.
 
     Both the ``over_age=N`` summary and the per-row ``OVER-AGE`` marker on the same page
-    come from here.  They previously compared independently, which is INV-5's failure
-    mode in miniature: they agreed only by coincidence, and a single later change (an
-    inclusive bound, a per-test threshold from θ's config) would have desynchronised a
-    row's marker from the count of marked rows in the same render.
+    come from here, and so does the health sweep's class-2 backstop.  The summary and the
+    marker previously compared independently, which is INV-5's failure mode in
+    miniature: they agreed only by coincidence, and a single later change (an inclusive
+    bound, a per-test threshold) would have desynchronised a row's marker from the count
+    of marked rows in the same render.
 
     Strictly greater: a row opened exactly *age_days* ago has not yet EXCEEDED the bound.
     An unknown age is NOT over age — see :func:`_parse_stamp` on why degrading to unknown
@@ -410,8 +412,8 @@ def compute_non_convergence(
         if age < timedelta(0):
             future_dated += 1
         # Shared with the renderer's per-row marker, so the count and the marked rows
-        # can never disagree — see :func:`_is_over_age`.
-        if _is_over_age(age, age_days):
+        # can never disagree — see :func:`is_over_age`.
+        if is_over_age(age, age_days):
             over_age += 1
         if oldest is None or age > oldest:
             oldest = age
@@ -561,7 +563,7 @@ def _chain_universe(
 
     :func:`build_chains` iterates it and :func:`build_report` pre-fetches debt for it,
     and those two sets must not merely happen to agree.  INV-5 (no-lockstep-duplication)
-    is the failure this module's docstrings already name twice, and :func:`_is_over_age`
+    is the failure this module's docstrings already name twice, and :func:`is_over_age`
     was extracted here for exactly this reason after a count and a per-row marker
     "agreed only by coincidence".  Spelled twice, a later change to the universe — say,
     including tests named only by a RESOLVED debt row — would desynchronise the
@@ -951,6 +953,32 @@ def build_report(
     )
 
 
+def build_configured_report(
+    db_path: Path,
+    cfg: FlakeLedgerConfig,
+    *,
+    now: datetime | None = None,
+    window_hours: int | None = None,
+) -> FlakeLedgerReport:
+    """:func:`build_report` against *cfg*'s thresholds — the ONE mapping from config
+    leaves to its keywords.
+
+    The CLI and the health sweep both build their report here, so the operator report
+    and the sweep agree on what "over threshold" means.  *window_hours* overrides
+    ``cfg.gate_blind_window_hours`` as the bound of the occurrence read.
+    """
+    return build_report(
+        db_path,
+        now=now,
+        window_hours=cfg.gate_blind_window_hours if window_hours is None else window_hours,
+        age_days=cfg.debt_age_escalate_days,
+        gate_blind_threshold=cfg.gate_blind_rate_threshold,
+        gate_blind_min_observations=cfg.gate_blind_min_observations,
+        systemic_distinct_tests=cfg.systemic_distinct_tests,
+        systemic_window_minutes=cfg.systemic_window_minutes,
+    )
+
+
 # --- live owner corroboration -----------------------------------------------
 
 # The FlakeLedgerTaskClient.get_statuses shape: a SchedulerChronicFlakeTaskClient's bound
@@ -1204,7 +1232,7 @@ def render_report(report: FlakeLedgerReport) -> str:
         owner = _owner_cell(row, report.owner_read)
         # Same predicate the `over_age=N` summary below counts with — never a second
         # spelling of the comparison (INV-5).
-        over = ' OVER-AGE' if _is_over_age(row.age, nc.age_threshold_days) else ''
+        over = ' OVER-AGE' if is_over_age(row.age, nc.age_threshold_days) else ''
         lines.append(
             f'  {d.test_id}  age={format_age(row.age)}  {owner}  '
             f'open_count={d.open_count}{over}'

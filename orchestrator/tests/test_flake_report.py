@@ -1733,6 +1733,9 @@ class TestFlakeLedgerCommand:
         db_path = project / 'data' / 'orchestrator' / 'runs.db'
         db_path.parent.mkdir(parents=True)
         ensure_schema(db_path)
+        # A call site that has never written a row renders no thresholds at all.
+        seed_occurrence(db_path, test_id='tests/test_a.py::test_one',
+                        observed_at=datetime.now(UTC).isoformat())
         result = CliRunner().invoke(main, ['flake-ledger', '--config', str(cfg)])
         assert result.exit_code == 0, result.output
         assert 'age backstop 5d' in result.output, result.output
