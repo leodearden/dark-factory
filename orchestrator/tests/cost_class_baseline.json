@@ -1,0 +1,2216 @@
+{
+  "_README": "This is a committed REPORT, not a gate: what each test cost class costs per verify module, priced from the retained verify junit archive. Nothing reads it to refuse a landing. Leo's ruling of 2026-11-04 (the test-selection follow-up of the 2026-11-01 portfolio review, \u00a77.2 enforcement item 3 and \u00a79 option 4) adopted the cost-class taxonomy and its runtime raiser and DEFERRED refusal power, so a rise here blocks nothing.\nHOW IT IS MEASURED: a test FUNCTION's per-run cost is the sum of its parametrized cases' junit seconds in that run. Its per-pass cost, case_seconds, is the median of that over the archived runs that timed it; total_s is the window-wide sum. It counts once, under the verify module owning its FILE (the longest directory holding an orchestrator.yaml that prefixes its path), however many gate legs ran it. Its class is the MAX of the cost marks the MEASURED tree declares on its module, its enclosing classes and itself, read statically. A decorator on a method inherited from another file is not seen, so that class is a lower bound. A cell's case_seconds is the sum of its tests' per-pass costs, one full pass of that module x class; p50_s and p90_s are the median and inclusive 90th percentile of those per-test costs, and top lists the 10 costliest. A test the window never timed is absent. A junit case naming a function the measured tree does not define counts in evidence.unresolved_testcases, and a test under no verify module in evidence.unattributed_tests.\nTHE SHAPE A RATCHET WOULD FREEZE: the ratchet block, {module: {class: case_seconds}}, written by the same renderer from the same cells as modules, never by hand. Every module carries all four classes, so a 0 -> N rise of large or host in a module is a changed value, not a new key.\nHOW A RAISE WOULD BE AUTHORIZED, if refusal is ever ruled in: the merge-lane ratchet's convention, reused. A raise is recorded with --write-baseline <path> --authorize-raise <task-id> --reason \"<why>\", which writes ONE append-only file per authorization into a sibling raises directory, as orchestrator/tests/merge_lane_ratchet_raises/_README.json describes. None of it is built: there is no --authorize-raise flag and no check mode.\nOPEN QUESTIONS such a ratchet needs ruled first. (1) scripts/merge_lane_ratchet.py ratchets integer counts, but case-seconds are noisy floats that move with host load and parallelism, so a refusal needs a tolerance, and choosing it is a decision. (2) large and host run off the gate since task 8398, so once this window rotates out their cells are priced only if the offline lane's junits, written under each pass's own directory, are read too.\nWritten by scripts/cost_class_baseline.py (docs/test-cost-classes.md, \"Measuring what each class costs\"): regenerate it, never hand-edit it.",
+  "evidence": {
+    "artefacts": 2049,
+    "first": "2026-11-25T14:27:35Z",
+    "last": "2026-12-05T13:43:55Z",
+    "measured_on": "2026-12-05",
+    "pattern": "data/verify-logs/*/attempt-*.junit-*.xml.gz",
+    "runs": 2032,
+    "unattributed_tests": 0,
+    "unresolved_testcases": 93328
+  },
+  "modules": {
+    "client-feed": {
+      "host": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "large": {
+        "case_seconds": 13.998,
+        "p50_s": 13.998,
+        "p90_s": 13.998,
+        "tests": 1,
+        "top": [
+          {
+            "case_seconds": 13.998,
+            "runs": 162,
+            "test": "client-feed/tests/test_cli_criteria_results.py::test_end_to_end_the_suites_own_marked_test_reaches_the_feed",
+            "total_s": 4444.967
+          }
+        ]
+      },
+      "medium": {
+        "case_seconds": 277.358,
+        "p50_s": 0.13,
+        "p90_s": 1.605,
+        "tests": 486,
+        "top": [
+          {
+            "case_seconds": 23.748,
+            "runs": 146,
+            "test": "client-feed/tests/test_isolation.py::test_b22_a_snapshot_of_this_checkout_over_its_live_slice_is_valid_and_leaks_nothing",
+            "total_s": 3888.839
+          },
+          {
+            "case_seconds": 7.875,
+            "runs": 165,
+            "test": "client-feed/tests/test_publisher.py::test_publish_rereads_every_task_on_its_first_pass_and_then_every_rescan_cadence",
+            "total_s": 1587.421
+          },
+          {
+            "case_seconds": 6.473,
+            "runs": 165,
+            "test": "client-feed/tests/test_sources_tree.py::test_the_commit_under_test_lists_only_the_source_and_test_trees",
+            "total_s": 1837.568
+          },
+          {
+            "case_seconds": 6.303,
+            "runs": 165,
+            "test": "client-feed/tests/test_cli_publish.py::test_publish_loops_until_sigterm_then_exits_0",
+            "total_s": 1126.345
+          },
+          {
+            "case_seconds": 3.699,
+            "runs": 146,
+            "test": "client-feed/tests/test_isolation.py::test_b2_a_snapshot_of_a_carries_nothing_of_b_and_nothing_a_hides",
+            "total_s": 629.143
+          },
+          {
+            "case_seconds": 3.616,
+            "runs": 165,
+            "test": "client-feed/tests/test_publisher.py::test_a_rescan_while_the_escalation_queue_is_unreadable_holds_the_escalated_tasks_waiting_on",
+            "total_s": 771.074
+          },
+          {
+            "case_seconds": 3.272,
+            "runs": 165,
+            "test": "client-feed/tests/test_validate_feed.py::test_the_installed_console_script_validates_every_fixture",
+            "total_s": 625.474
+          },
+          {
+            "case_seconds": 3.253,
+            "runs": 165,
+            "test": "client-feed/tests/test_cli_publish.py::test_a_publisher_killed_mid_run_is_recovered_by_the_next_snapshot",
+            "total_s": 628.53
+          },
+          {
+            "case_seconds": 3.205,
+            "runs": 146,
+            "test": "client-feed/tests/test_isolation.py::test_b15_hostile_reveal_requests_are_refused_and_never_opened",
+            "total_s": 538.634
+          },
+          {
+            "case_seconds": 3.06,
+            "runs": 146,
+            "test": "client-feed/tests/test_isolation.py::test_b1_a_snapshot_touches_only_its_own_root_out_and_in_dirs_and_policy",
+            "total_s": 571.49
+          }
+        ]
+      },
+      "small": {
+        "case_seconds": 38.147,
+        "p50_s": 0.013,
+        "p90_s": 0.24,
+        "tests": 374,
+        "top": [
+          {
+            "case_seconds": 1.467,
+            "runs": 140,
+            "test": "client-feed/tests/test_filer.py::test_a_refusal_at_any_filing_step_counts_one_attempt_and_takes_no_fallback",
+            "total_s": 296.992
+          },
+          {
+            "case_seconds": 1.378,
+            "runs": 165,
+            "test": "client-feed/tests/test_sources_events.py::TestLandedCommits::test_a_done_row_without_a_positive_integer_task_id_lands_no_task",
+            "total_s": 337.861
+          },
+          {
+            "case_seconds": 1.367,
+            "runs": 165,
+            "test": "client-feed/tests/test_sources_tasks.py::TestDefectCarriers::test_every_status_but_deferred_makes_a_carrier",
+            "total_s": 331.495
+          },
+          {
+            "case_seconds": 1.192,
+            "runs": 140,
+            "test": "client-feed/tests/test_sources_tasks.py::TestDefectCarriers::test_an_unfinished_carrier_behind_a_deferred_gate_for_its_ref_waits_on_it",
+            "total_s": 260.956
+          },
+          {
+            "case_seconds": 1.178,
+            "runs": 165,
+            "test": "client-feed/tests/test_fold.py::test_folding_from_a_watermark_equals_folding_the_whole_feed",
+            "total_s": 248.502
+          },
+          {
+            "case_seconds": 1.114,
+            "runs": 165,
+            "test": "client-feed/tests/test_sources_tasks.py::TestDefectCarriers::test_metadata_off_the_shape_yields_no_carrier_and_raises_nothing",
+            "total_s": 286.234
+          },
+          {
+            "case_seconds": 1.055,
+            "runs": 165,
+            "test": "client-feed/tests/test_sources_events.py::TestLandedCommits::test_a_merge_finalized_that_did_not_land_is_dropped_not_skipped",
+            "total_s": 280.469
+          },
+          {
+            "case_seconds": 1.039,
+            "runs": 160,
+            "test": "client-feed/tests/test_filer.py::test_b29_every_crash_point_converges_to_one_gated_fix",
+            "total_s": 217.537
+          },
+          {
+            "case_seconds": 0.968,
+            "runs": 165,
+            "test": "client-feed/tests/test_sources_events.py::TestReviewCounts::test_a_row_that_fails_the_shape_is_not_a_recorded_review",
+            "total_s": 222.141
+          },
+          {
+            "case_seconds": 0.925,
+            "runs": 160,
+            "test": "client-feed/tests/test_filer.py::test_a_fallback_class_refusal_after_the_fix_is_retried_and_never_a_second_fallback",
+            "total_s": 228.105
+          }
+        ]
+      }
+    },
+    "cockpit": {
+      "host": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "large": {
+        "case_seconds": 7.752,
+        "p50_s": 1.942,
+        "p90_s": 1.953,
+        "tests": 4,
+        "top": [
+          {
+            "case_seconds": 1.954,
+            "runs": 159,
+            "test": "cockpit/tests/test_smoke_marker_config.py::TestSmokeMarkerDeselection::test_smoke_marked_tests_deselected_by_default",
+            "total_s": 371.137
+          },
+          {
+            "case_seconds": 1.95,
+            "runs": 159,
+            "test": "cockpit/tests/test_root_config_smoke_deselection.py::test_smoke_tests_are_collectible_when_root_addopts_is_overridden",
+            "total_s": 368.963
+          },
+          {
+            "case_seconds": 1.933,
+            "runs": 159,
+            "test": "cockpit/tests/test_smoke_marker_config.py::TestSmokeMarkerDeselection::test_smoke_marked_tests_selected_with_marker_override",
+            "total_s": 367.813
+          },
+          {
+            "case_seconds": 1.915,
+            "runs": 159,
+            "test": "cockpit/tests/test_root_config_smoke_deselection.py::test_repo_root_pytest_config_deselects_smoke_and_registers_marker",
+            "total_s": 361.503
+          }
+        ]
+      },
+      "medium": {
+        "case_seconds": 65.286,
+        "p50_s": 0.406,
+        "p90_s": 0.711,
+        "tests": 160,
+        "top": [
+          {
+            "case_seconds": 8.964,
+            "runs": 162,
+            "test": "cockpit/tests/test_collection_preloads_capped_test_imports.py::test_collecting_the_module_loads_what_its_capped_tests_import",
+            "total_s": 1671.482
+          },
+          {
+            "case_seconds": 1.056,
+            "runs": 162,
+            "test": "cockpit/tests/test_app.py::TestUIConfigWriteDebounce::test_rebuild_bearing_poll_ticks_write_once",
+            "total_s": 203.886
+          },
+          {
+            "case_seconds": 1.031,
+            "runs": 162,
+            "test": "cockpit/tests/test_app.py::TestBoostReordersAndPersists::test_boost_and_digit_reorder_live_and_persist",
+            "total_s": 190.385
+          },
+          {
+            "case_seconds": 0.867,
+            "runs": 162,
+            "test": "cockpit/tests/test_app_spawn.py::TestSpawnTreeEnterFocus::test_enter_resolves_against_the_opened_snapshot_not_live_records",
+            "total_s": 160.581
+          },
+          {
+            "case_seconds": 0.84,
+            "runs": 162,
+            "test": "cockpit/tests/test_app_spawn.py::TestSpawnBar::test_action_new_session_seeds_skip_perms_checkbox_from_env_true",
+            "total_s": 157.457
+          },
+          {
+            "case_seconds": 0.81,
+            "runs": 162,
+            "test": "cockpit/tests/test_app.py::TestToggleHistory::test_h_toggles_terminal_sessions_and_round_trips",
+            "total_s": 157.908
+          },
+          {
+            "case_seconds": 0.806,
+            "runs": 162,
+            "test": "cockpit/tests/test_app_weight_editor.py::TestWeightEditor::test_submit_reads_edited_input_into_new_priorities",
+            "total_s": 163.469
+          },
+          {
+            "case_seconds": 0.798,
+            "runs": 162,
+            "test": "cockpit/tests/test_app_weight_editor.py::TestWeightEditor::test_submit_skips_project_input_retyped_to_its_seeded_value",
+            "total_s": 159.981
+          },
+          {
+            "case_seconds": 0.795,
+            "runs": 162,
+            "test": "cockpit/tests/test_app_weight_editor.py::TestWeightEditor::test_duplicate_project_names_are_deduped_without_clobbering",
+            "total_s": 157.21
+          },
+          {
+            "case_seconds": 0.79,
+            "runs": 162,
+            "test": "cockpit/tests/test_app.py::TestDroppedOverlayExpiresWithTheAsk::test_dropped_session_key_does_not_suppress_a_later_unrelated_ask",
+            "total_s": 152.035
+          }
+        ]
+      },
+      "small": {
+        "case_seconds": 13.131,
+        "p50_s": 0.003,
+        "p90_s": 0.01,
+        "tests": 356,
+        "top": [
+          {
+            "case_seconds": 3.01,
+            "runs": 162,
+            "test": "cockpit/tests/test_priority.py::TestScorePureFloat::test_score_is_pure",
+            "total_s": 548.432
+          },
+          {
+            "case_seconds": 2.849,
+            "runs": 162,
+            "test": "cockpit/tests/test_priority.py::TestDroppedBelowOpen::test_dropped_scores_below_open",
+            "total_s": 519.798
+          },
+          {
+            "case_seconds": 2.71,
+            "runs": 162,
+            "test": "cockpit/tests/test_priority.py::TestMonotonicBoost::test_score_nondecreasing_in_boost",
+            "total_s": 516.661
+          },
+          {
+            "case_seconds": 2.279,
+            "runs": 162,
+            "test": "cockpit/tests/test_priority.py::TestDroppedBelowOpen::test_answered_scores_below_open",
+            "total_s": 435.514
+          },
+          {
+            "case_seconds": 0.221,
+            "runs": 162,
+            "test": "cockpit/tests/test_weight_editor.py::TestKnownProjectsOffersCanonicalNamesOnly::test_whitespace_only_name_folds_to_empty_and_is_excluded",
+            "total_s": 62.074
+          },
+          {
+            "case_seconds": 0.216,
+            "runs": 162,
+            "test": "cockpit/tests/test_priority.py::TestMonotonicAge::test_score_nondecreasing_in_age",
+            "total_s": 59.355
+          },
+          {
+            "case_seconds": 0.166,
+            "runs": 162,
+            "test": "cockpit/tests/test_weight_editor.py::TestKnownProjectsOffersCanonicalNamesOnly::test_result_stays_sorted_and_deduped_after_folding",
+            "total_s": 49.143
+          },
+          {
+            "case_seconds": 0.113,
+            "runs": 162,
+            "test": "cockpit/tests/test_weight_editor.py::TestKnownProjectsOffersCanonicalNamesOnly::test_distinct_tokens_stay_distinct",
+            "total_s": 42.732
+          },
+          {
+            "case_seconds": 0.042,
+            "runs": 162,
+            "test": "cockpit/tests/test_priority.py::TestProjectWeightKeysOfAnyYamlType::test_a_non_str_key_beside_a_variant_key_loads_instead_of_raising",
+            "total_s": 29.5
+          },
+          {
+            "case_seconds": 0.028,
+            "runs": 162,
+            "test": "cockpit/tests/test_session_table.py::TestFocusMarker::test_agrees_with_resolve_target",
+            "total_s": 15.476
+          }
+        ]
+      }
+    },
+    "dashboard": {
+      "host": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "large": {
+        "case_seconds": 115.674,
+        "p50_s": 0.145,
+        "p90_s": 1.666,
+        "tests": 57,
+        "top": [
+          {
+            "case_seconds": 51.958,
+            "runs": 173,
+            "test": "dashboard/tests/test_boundary_js.py::test_the_boundary_suite_covers_every_sketch_row",
+            "total_s": 9371.329
+          },
+          {
+            "case_seconds": 31.211,
+            "runs": 173,
+            "test": "dashboard/tests/test_graph_layout_js.py::test_graph_layout_js_suite_passes",
+            "total_s": 5779.963
+          },
+          {
+            "case_seconds": 11.356,
+            "runs": 173,
+            "test": "dashboard/tests/test_tab_tasks_deferral.py::test_collected_holds_render_in_the_tasks_tab_with_the_shared_count",
+            "total_s": 2112.235
+          },
+          {
+            "case_seconds": 4.681,
+            "runs": 173,
+            "test": "dashboard/tests/test_datum_access_paths.py::test_no_served_script_binds_a_retired_client_name",
+            "total_s": 879.883
+          },
+          {
+            "case_seconds": 2.832,
+            "runs": 173,
+            "test": "dashboard/tests/test_lock_chip_state.py::TestHeatmapCellIsTheLockChip::test_every_lock_state_classifies_as_the_chip_does",
+            "total_s": 580.856
+          },
+          {
+            "case_seconds": 2.172,
+            "runs": 173,
+            "test": "dashboard/tests/test_lock_chip_state.py::TestLockChipStateFor::test_classifies",
+            "total_s": 460.578
+          },
+          {
+            "case_seconds": 1.329,
+            "runs": 173,
+            "test": "dashboard/tests/test_lock_chip_state.py::test_is_lock_holder_and_lock_held_against",
+            "total_s": 267.628
+          },
+          {
+            "case_seconds": 1.092,
+            "runs": 173,
+            "test": "dashboard/tests/test_park_entry_label.py::test_park_entry_label",
+            "total_s": 248.077
+          },
+          {
+            "case_seconds": 0.58,
+            "runs": 173,
+            "test": "dashboard/tests/test_datum_access_paths.py::test_client_bindings_reports_only_top_level_names",
+            "total_s": 121.09
+          },
+          {
+            "case_seconds": 0.491,
+            "runs": 173,
+            "test": "dashboard/tests/test_lock_chip_state.py::TestHeatmapCellIsTheLockChip::test_a_module_the_row_does_not_lock_is_not_in_set",
+            "total_s": 116.287
+          }
+        ]
+      },
+      "medium": {
+        "case_seconds": 716.502,
+        "p50_s": 0.029,
+        "p90_s": 0.913,
+        "tests": 1312,
+        "top": [
+          {
+            "case_seconds": 68.263,
+            "runs": 176,
+            "test": "dashboard/tests/test_payload_budget_sweep.py::test_request_is_within_its_budget",
+            "total_s": 14143.773
+          },
+          {
+            "case_seconds": 22.313,
+            "runs": 176,
+            "test": "dashboard/tests/test_boundary_js.py::test_sketch_9_a_window_counts_its_own_merges_and_each_attempt_once",
+            "total_s": 4290.085
+          },
+          {
+            "case_seconds": 19.28,
+            "runs": 176,
+            "test": "dashboard/tests/test_boundary_js.py::test_the_served_landing_rate_is_a_trailing_rate_ending_at_the_request_instant",
+            "total_s": 3526.832
+          },
+          {
+            "case_seconds": 19.111,
+            "runs": 176,
+            "test": "dashboard/tests/test_boundary_js.py::test_sketch_2_an_unmeasured_census_is_unknown_and_says_why",
+            "total_s": 3307.269
+          },
+          {
+            "case_seconds": 19.105,
+            "runs": 176,
+            "test": "dashboard/tests/test_boundary_js.py::test_sketch_1_the_served_census_is_the_measured_one",
+            "total_s": 3406.569
+          },
+          {
+            "case_seconds": 19.035,
+            "runs": 176,
+            "test": "dashboard/tests/test_boundary_js.py::test_sketch_10_the_pill_and_the_strip_count_one_walk_whatever_its_ttl",
+            "total_s": 3525.136
+          },
+          {
+            "case_seconds": 18.894,
+            "runs": 176,
+            "test": "dashboard/tests/test_boundary_js.py::test_sketch_5_each_of_the_nine_members_is_counted_once",
+            "total_s": 2959.538
+          },
+          {
+            "case_seconds": 18.828,
+            "runs": 176,
+            "test": "dashboard/tests/test_quality_api.py::test_a_diff_with_nothing_to_serve_answers_absent_naming_what_is_missing",
+            "total_s": 3520.738
+          },
+          {
+            "case_seconds": 18.626,
+            "runs": 176,
+            "test": "dashboard/tests/test_boundary_js.py::test_sketch_4_every_root_census_partitions_its_total",
+            "total_s": 3210.784
+          },
+          {
+            "case_seconds": 18.237,
+            "runs": 176,
+            "test": "dashboard/tests/test_boundary_js.py::test_the_served_depth_labels_are_spaced_at_the_windows_width",
+            "total_s": 3638.431
+          }
+        ]
+      },
+      "small": {
+        "case_seconds": 330.296,
+        "p50_s": 0.028,
+        "p90_s": 0.315,
+        "tests": 2682,
+        "top": [
+          {
+            "case_seconds": 18.413,
+            "runs": 176,
+            "test": "dashboard/tests/test_escalation_analytics.py::TestBuildEscalationAnalyticsPerf::test_cold_10k_archive_cpu_budget",
+            "total_s": 4014.35
+          },
+          {
+            "case_seconds": 6.072,
+            "runs": 176,
+            "test": "dashboard/tests/test_mcp_write_proxy.py::test_failure_names_its_type_once_capped_in_the_502_detail_but_whole_in_the_warning",
+            "total_s": 1221.484
+          },
+          {
+            "case_seconds": 5.966,
+            "runs": 176,
+            "test": "dashboard/tests/test_mcp_write_proxy.py::test_ambiguous_failure_on_the_first_url_is_never_repeated_on_the_next",
+            "total_s": 1157.156
+          },
+          {
+            "case_seconds": 3.955,
+            "runs": 176,
+            "test": "dashboard/tests/test_metrics_data.py::test_downsample_keeps_one_row_per_old_hour",
+            "total_s": 817.943
+          },
+          {
+            "case_seconds": 3.564,
+            "runs": 176,
+            "test": "dashboard/tests/test_dashboard_endpoints_survive_hung_mcp.py::test_every_dashboard_endpoint_survives_a_hung_fetch_tasks",
+            "total_s": 646.712
+          },
+          {
+            "case_seconds": 3.426,
+            "runs": 176,
+            "test": "dashboard/tests/test_costs_data.py::TestAggregateNowThreading::test_injected_now_threaded_identically",
+            "total_s": 745.413
+          },
+          {
+            "case_seconds": 3.409,
+            "runs": 176,
+            "test": "dashboard/tests/test_mcp_write_proxy.py::test_undelivered_failure_on_the_first_url_fails_over_to_the_next",
+            "total_s": 689.0
+          },
+          {
+            "case_seconds": 3.325,
+            "runs": 176,
+            "test": "dashboard/tests/test_costs_data.py::TestAggregateNowThreading::test_default_now_resolved_once_and_shared",
+            "total_s": 702.478
+          },
+          {
+            "case_seconds": 3.003,
+            "runs": 176,
+            "test": "dashboard/tests/test_route_clock.py::test_a_route_serves_at_the_installed_clock",
+            "total_s": 721.946
+          },
+          {
+            "case_seconds": 2.777,
+            "runs": 176,
+            "test": "dashboard/tests/test_model_role_data.py::TestWindowFollowsDigestBounds::test_invocation_rows",
+            "total_s": 596.675
+          }
+        ]
+      }
+    },
+    "escalation": {
+      "host": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "large": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "medium": {
+        "case_seconds": 336.462,
+        "p50_s": 0.062,
+        "p90_s": 0.85,
+        "tests": 936,
+        "top": [
+          {
+            "case_seconds": 42.366,
+            "runs": 183,
+            "test": "escalation/tests/test_category_census.py::TestRepositoryCensus::test_every_filed_category_is_registered",
+            "total_s": 8259.171
+          },
+          {
+            "case_seconds": 8.782,
+            "runs": 183,
+            "test": "escalation/tests/test_merge_status_boundary.py::test_a_branch_key_in_either_spelling_answers_what_the_task_id_key_answers",
+            "total_s": 1764.406
+          },
+          {
+            "case_seconds": 8.712,
+            "runs": 183,
+            "test": "escalation/tests/test_merge_status_boundary.py::test_consumer_skill_branches_on_the_server_answer",
+            "total_s": 1872.954
+          },
+          {
+            "case_seconds": 8.444,
+            "runs": 183,
+            "test": "escalation/tests/test_merge_status_boundary.py::test_unknown_is_produced_by_b8_alone",
+            "total_s": 1806.095
+          },
+          {
+            "case_seconds": 7.631,
+            "runs": 183,
+            "test": "escalation/tests/test_markup_middleware_registration.py::TestCorpusReplayAgainstRealServer::test_specimen",
+            "total_s": 1544.445
+          },
+          {
+            "case_seconds": 7.451,
+            "runs": 183,
+            "test": "escalation/tests/test_merge_status_boundary.py::test_task_id_keyed_rows_names_every_scene_keyed_by_task_id",
+            "total_s": 1585.545
+          },
+          {
+            "case_seconds": 3.261,
+            "runs": 183,
+            "test": "escalation/tests/test_watcher_rearm.py::test_exclude_file_ownership_suppresses",
+            "total_s": 633.977
+          },
+          {
+            "case_seconds": 3.186,
+            "runs": 183,
+            "test": "escalation/tests/test_queue.py::TestPatchResolutionMetadataLock::test_patch_holds_the_lock_across_its_whole_read_modify_write",
+            "total_s": 601.441
+          },
+          {
+            "case_seconds": 2.98,
+            "runs": 183,
+            "test": "escalation/tests/test_queue.py::TestMakeIdCounterConcurrency::test_concurrent_make_id_no_collision",
+            "total_s": 805.998
+          },
+          {
+            "case_seconds": 2.957,
+            "runs": 183,
+            "test": "escalation/tests/test_store_identity_boundary.py::test_b3_omitted_assertion_is_byte_identical",
+            "total_s": 605.007
+          }
+        ]
+      },
+      "small": {
+        "case_seconds": 195.249,
+        "p50_s": 0.025,
+        "p90_s": 0.279,
+        "tests": 1692,
+        "top": [
+          {
+            "case_seconds": 4.228,
+            "runs": 183,
+            "test": "escalation/tests/test_server.py::TestMergeStatus::test_event_store_state_mapping",
+            "total_s": 922.385
+          },
+          {
+            "case_seconds": 2.237,
+            "runs": 183,
+            "test": "escalation/tests/test_merge_status_tiers.py::TestProbeFailureEndsTheWalk::test_each_read_a_request_id_poll_makes_reports_its_own_failure",
+            "total_s": 473.29
+          },
+          {
+            "case_seconds": 1.874,
+            "runs": 183,
+            "test": "escalation/tests/test_merge_status_tiers.py::TestCurrentRunTierCarriesTheRowsMergeSha::test_a_done_finalized_this_run_answers_with_its_merge_sha",
+            "total_s": 432.515
+          },
+          {
+            "case_seconds": 1.611,
+            "runs": 183,
+            "test": "escalation/tests/test_server.py::TestMergeStatus::test_live_snapshot_phase_mapping",
+            "total_s": 343.425
+          },
+          {
+            "case_seconds": 1.578,
+            "runs": 183,
+            "test": "escalation/tests/test_project_root_assertion.py::TestReconciliationStore::test_any_assertion_is_refused_as_the_reconciliation_store",
+            "total_s": 355.379
+          },
+          {
+            "case_seconds": 1.558,
+            "runs": 183,
+            "test": "escalation/tests/test_project_root_assertion.py::TestProjectStoreMismatch::test_mismatched_root_is_refused_before_any_read_or_write",
+            "total_s": 328.376
+          },
+          {
+            "case_seconds": 1.329,
+            "runs": 183,
+            "test": "escalation/tests/test_merge_status_tiers.py::TestJournalTier::test_b3_journal_only_is_journaled",
+            "total_s": 314.243
+          },
+          {
+            "case_seconds": 1.276,
+            "runs": 183,
+            "test": "escalation/tests/test_server.py::TestEscalateBlockerLevelParam::test_out_of_range_level_rejected",
+            "total_s": 303.907
+          },
+          {
+            "case_seconds": 1.246,
+            "runs": 183,
+            "test": "escalation/tests/test_merge_status_tiers.py::TestProbeFailureEndsTheWalk::test_an_unreadable_event_store_is_an_event_store_probe_failure",
+            "total_s": 323.395
+          },
+          {
+            "case_seconds": 1.217,
+            "runs": 183,
+            "test": "escalation/tests/test_write_path_scans_off_loop.py::TestMintScanThread::test_mint_recovery_scan_does_not_run_on_the_loop_thread",
+            "total_s": 280.678
+          }
+        ]
+      }
+    },
+    "fused-memory": {
+      "host": {
+        "case_seconds": 23.524,
+        "p50_s": 1.669,
+        "p90_s": 1.848,
+        "tests": 17,
+        "top": [
+          {
+            "case_seconds": 3.639,
+            "runs": 173,
+            "test": "fused-memory/tests/test_operational_routing_boundary_matrix.py::test_normal_submit_unconverted_ticket_carries_no_routing_notice_or_stamp",
+            "total_s": 758.973
+          },
+          {
+            "case_seconds": 1.902,
+            "runs": 173,
+            "test": "fused-memory/tests/test_declared_scope_stamp.py::test_a_fileless_normal_submission_is_stamped_undeclared",
+            "total_s": 422.559
+          },
+          {
+            "case_seconds": 1.812,
+            "runs": 173,
+            "test": "fused-memory/tests/test_operational_routing_boundary_matrix.py::test_untagged_legacy_ask_still_routed_by_curator_fallback",
+            "total_s": 370.976
+          },
+          {
+            "case_seconds": 1.778,
+            "runs": 173,
+            "test": "fused-memory/tests/test_declared_scope_stamp.py::test_a_normal_submission_counts_its_declared_files",
+            "total_s": 380.4
+          },
+          {
+            "case_seconds": 1.773,
+            "runs": 173,
+            "test": "fused-memory/tests/test_operational_routing_boundary_matrix.py::test_normal_submit_operational_stamp_reaches_stored_task",
+            "total_s": 359.914
+          },
+          {
+            "case_seconds": 1.764,
+            "runs": 173,
+            "test": "fused-memory/tests/test_operational_routing_boundary_matrix.py::test_normal_submit_operational_gate_coerces_to_pure_gate",
+            "total_s": 414.983
+          },
+          {
+            "case_seconds": 1.7,
+            "runs": 173,
+            "test": "fused-memory/tests/test_declared_scope_stamp.py::test_only_tasks_filed_after_the_stamp_carry_it",
+            "total_s": 389.894
+          },
+          {
+            "case_seconds": 1.672,
+            "runs": 173,
+            "test": "fused-memory/tests/test_declared_scope_stamp.py::test_a_submission_without_metadata_is_stamped_undeclared",
+            "total_s": 380.88
+          },
+          {
+            "case_seconds": 1.669,
+            "runs": 173,
+            "test": "fused-memory/tests/test_operational_routing_boundary_matrix.py::test_normal_submit_operational_ticket_response_carries_routing_notice",
+            "total_s": 356.429
+          },
+          {
+            "case_seconds": 1.664,
+            "runs": 173,
+            "test": "fused-memory/tests/test_operational_routing_boundary_matrix.py::test_untagged_declared_gate_routed_by_registry_is_not_stamped",
+            "total_s": 346.402
+          }
+        ]
+      },
+      "large": {
+        "case_seconds": 123.047,
+        "p50_s": 8.76,
+        "p90_s": 15.209,
+        "tests": 14,
+        "top": [
+          {
+            "case_seconds": 20.117,
+            "runs": 173,
+            "test": "fused-memory/tests/test_integration_marker_real_service.py::test_refresh_entity_summary_live_class_gated",
+            "total_s": 3870.877
+          },
+          {
+            "case_seconds": 15.216,
+            "runs": 173,
+            "test": "fused-memory/tests/test_integration_marker_real_service.py::test_mem0_client_qdrant_probe_gated",
+            "total_s": 3011.39
+          },
+          {
+            "case_seconds": 15.193,
+            "runs": 173,
+            "test": "fused-memory/tests/test_integration_marker_config.py::test_real_embedder_test_gated_by_default_and_selectable_via_marker",
+            "total_s": 2902.817
+          },
+          {
+            "case_seconds": 10.361,
+            "runs": 173,
+            "test": "fused-memory/tests/test_integration_marker_real_service.py::test_merge_entities_live_class_gated",
+            "total_s": 2005.632
+          },
+          {
+            "case_seconds": 10.111,
+            "runs": 173,
+            "test": "fused-memory/tests/test_integration_marker_real_service.py::test_startup_identity_scan_live_classes_gated",
+            "total_s": 1999.428
+          },
+          {
+            "case_seconds": 9.965,
+            "runs": 173,
+            "test": "fused-memory/tests/test_integration_marker_real_service.py::test_graph_access_live_socket_timeout_test_gated",
+            "total_s": 1988.318
+          },
+          {
+            "case_seconds": 9.887,
+            "runs": 173,
+            "test": "fused-memory/tests/test_integration_marker_real_service.py::test_list_indices_integration_module_gated",
+            "total_s": 1909.152
+          },
+          {
+            "case_seconds": 7.633,
+            "runs": 226,
+            "test": "fused-memory/tests/test_worker_id_fixture.py::test_worker_id_survives_the_lanes_serial_confirm_rerun",
+            "total_s": 6412.946
+          },
+          {
+            "case_seconds": 5.135,
+            "runs": 173,
+            "test": "fused-memory/tests/test_integration_marker_config.py::TestIntegrationMarkerDeselection::test_integration_marked_tests_deselected_by_default",
+            "total_s": 1000.54
+          },
+          {
+            "case_seconds": 5.0,
+            "runs": 173,
+            "test": "fused-memory/tests/test_integration_marker_config.py::TestIntegrationMarkerDeselection::test_integration_marked_tests_selected_with_marker_override",
+            "total_s": 1012.891
+          }
+        ]
+      },
+      "medium": {
+        "case_seconds": 3306.396,
+        "p50_s": 0.052,
+        "p90_s": 0.72,
+        "tests": 9382,
+        "top": [
+          {
+            "case_seconds": 84.727,
+            "runs": 176,
+            "test": "fused-memory/tests/test_scripts_cli_boundary_wiring.py::test_an_unrecognized_flag_still_exits_two",
+            "total_s": 17193.654
+          },
+          {
+            "case_seconds": 82.923,
+            "runs": 230,
+            "test": "fused-memory/tests/test_check_bare_magicmock_config.py::TestAllScannedTestDirsClean::test_every_scanned_tests_directory_exits_zero",
+            "total_s": 20303.792
+          },
+          {
+            "case_seconds": 43.812,
+            "runs": 176,
+            "test": "fused-memory/tests/test_scripts_cli_boundary_wiring.py::TestHelp::test_on_a_healthy_stdout_exits_zero_with_the_full_usage",
+            "total_s": 8893.012
+          },
+          {
+            "case_seconds": 41.859,
+            "runs": 176,
+            "test": "fused-memory/tests/test_scripts_cli_boundary_wiring.py::TestHelp::test_into_a_closed_pipe_is_one_clean_stdout_failure",
+            "total_s": 8917.447
+          },
+          {
+            "case_seconds": 36.931,
+            "runs": 176,
+            "test": "fused-memory/tests/test_score_write_triage_reader.py::TestTheV2ScriptsImportOnlyDownward::test_a_module_loads_exactly_its_downward_closure",
+            "total_s": 7497.04
+          },
+          {
+            "case_seconds": 34.481,
+            "runs": 234,
+            "test": "fused-memory/tests/test_repo_wide_guard_family.py::test_every_repo_wide_test_module_is_a_guard_family_member",
+            "total_s": 8423.954
+          },
+          {
+            "case_seconds": 31.327,
+            "runs": 230,
+            "test": "fused-memory/tests/reconciliation/test_status_snapshot_extraction.py::TestExtractBlockedAssertionTaskIds::test_blocked_ids_are_always_a_subset_of_union_ids",
+            "total_s": 9610.654
+          },
+          {
+            "case_seconds": 25.155,
+            "runs": 230,
+            "test": "fused-memory/tests/test_operator_service_construction_guard.py::test_no_operator_script_constructs_a_memory_service",
+            "total_s": 6657.422
+          },
+          {
+            "case_seconds": 23.181,
+            "runs": 230,
+            "test": "fused-memory/tests/test_store_mutation_preflight_contract.py::TestNoHandRolledNeutraliseFixture::test_no_test_module_defines_its_own_neutralise_fixture",
+            "total_s": 5906.979
+          },
+          {
+            "case_seconds": 19.475,
+            "runs": 176,
+            "test": "fused-memory/tests/test_followup_items_submit.py::test_a_bundle_breaking_a_create_invariant_is_refused",
+            "total_s": 3737.008
+          }
+        ]
+      },
+      "small": {
+        "case_seconds": 3440.956,
+        "p50_s": 0.023,
+        "p90_s": 0.32,
+        "tests": 20367,
+        "top": [
+          {
+            "case_seconds": 167.591,
+            "runs": 176,
+            "test": "fused-memory/tests/test_write_triage_m3_levers_committed.py::TestTheCommittedLeverReport::test_each_lever_arm_reproduces",
+            "total_s": 45125.988
+          },
+          {
+            "case_seconds": 43.428,
+            "runs": 230,
+            "test": "fused-memory/tests/test_script_loader_routing_guard.py::test_loads_scripts_through_the_shared_helper",
+            "total_s": 14265.576
+          },
+          {
+            "case_seconds": 37.728,
+            "runs": 37,
+            "test": "fused-memory/tests/integration/test_followup_filing_shape.py::test_rows_17_and_14_the_deploy_day_stock_is_held_once_and_its_holder_refuses_a_bare_cancel",
+            "total_s": 1650.974
+          },
+          {
+            "case_seconds": 32.273,
+            "runs": 176,
+            "test": "fused-memory/tests/test_write_triage_m3_levers_committed.py::TestTheCommittedLeverReport::test_everything_but_the_lever_arms_reproduces",
+            "total_s": 9943.873
+          },
+          {
+            "case_seconds": 16.495,
+            "runs": 176,
+            "test": "fused-memory/tests/test_write_triage_v2_soak_v2_2_committed.py::TestTheCommittedV22SoakReport::test_rescoring_the_inputs_under_v2_2_reproduces_the_report",
+            "total_s": 3972.175
+          },
+          {
+            "case_seconds": 13.985,
+            "runs": 9,
+            "test": "fused-memory/tests/test_followup_parent_edge.py::test_a_followup_is_recorded_on_its_parent_whatever_the_parents_status",
+            "total_s": 167.598
+          },
+          {
+            "case_seconds": 12.84,
+            "runs": 230,
+            "test": "fused-memory/tests/test_eval_recon_triage_replay.py::TestTheCli::test_score_reruns_byte_identical_from_the_committed_files",
+            "total_s": 3198.531
+          },
+          {
+            "case_seconds": 10.929,
+            "runs": 133,
+            "test": "fused-memory/tests/test_followup_promotion.py::test_the_backfill_holds_exactly_what_a_dependent_in_that_status_would_not_promote",
+            "total_s": 1793.135
+          },
+          {
+            "case_seconds": 10.35,
+            "runs": 230,
+            "test": "fused-memory/tests/test_targeted.py::test_unblock_dependent_guards",
+            "total_s": 2960.651
+          },
+          {
+            "case_seconds": 9.743,
+            "runs": 123,
+            "test": "fused-memory/tests/test_event_buffer.py::test_only_rows_the_workers_will_finish_hold_reconciliation_off",
+            "total_s": 1635.956
+          }
+        ]
+      }
+    },
+    "orchestrator": {
+      "host": {
+        "case_seconds": 183.132,
+        "p50_s": 1.524,
+        "p90_s": 3.843,
+        "tests": 79,
+        "top": [
+          {
+            "case_seconds": 13.175,
+            "runs": 27,
+            "test": "orchestrator/tests/test_reserve_dispatch_hold.py::TestTheSlotWait::test_a_wait_ended_by_a_tick_that_picks_nothing_is_recorded_as_nothing_picked",
+            "total_s": 276.869
+          },
+          {
+            "case_seconds": 12.331,
+            "runs": 27,
+            "test": "orchestrator/tests/test_reserve_dispatch_hold.py::TestTheSlotWait::test_a_wait_whose_event_cannot_be_recorded_does_not_stop_the_loop",
+            "total_s": 304.054
+          },
+          {
+            "case_seconds": 12.255,
+            "runs": 27,
+            "test": "orchestrator/tests/test_reserve_dispatch_hold.py::TestTheSlotWait::test_c6_a_long_wait_is_recorded_per_wait_and_escalated_once_per_window",
+            "total_s": 310.686
+          },
+          {
+            "case_seconds": 7.879,
+            "runs": 111,
+            "test": "orchestrator/tests/test_verify_command_resources.py::TestRunCmdCapturesInItsRealScope::test_a_relocating_command_that_is_killed_reads_relocated",
+            "total_s": 905.566
+          },
+          {
+            "case_seconds": 7.176,
+            "runs": 111,
+            "test": "orchestrator/tests/test_verify_command_resources.py::TestRunCmdCapturesInItsRealScope::test_capture_on_timeout_is_read_before_the_kill",
+            "total_s": 859.569
+          },
+          {
+            "case_seconds": 5.941,
+            "runs": 182,
+            "test": "orchestrator/tests/test_verify_relocated_scope_reap.py::TestRealGovernedMergeLeg::test_timed_out_governed_merge_leg_leaves_no_survivors",
+            "total_s": 1138.561
+          },
+          {
+            "case_seconds": 5.842,
+            "runs": 111,
+            "test": "orchestrator/tests/test_verify_command_resources.py::TestRunCmdCapturesInItsRealScope::test_a_relocating_command_that_exits_reads_relocated",
+            "total_s": 712.973
+          },
+          {
+            "case_seconds": 5.135,
+            "runs": 27,
+            "test": "orchestrator/tests/test_reserve_dispatch_hold.py::TestTheSlotWait::test_a_wait_ended_by_a_put_back_is_recorded_as_put_back",
+            "total_s": 293.251
+          },
+          {
+            "case_seconds": 3.52,
+            "runs": 111,
+            "test": "orchestrator/tests/test_verify_command_resources.py::TestRunCmdCapturesInItsRealScope::test_capture_at_exit",
+            "total_s": 404.486
+          },
+          {
+            "case_seconds": 3.314,
+            "runs": 183,
+            "test": "orchestrator/tests/test_harness_main_health_fix_reserve.py::TestMainHealthFixReserve::test_fix_filed_while_host_psi_is_saturated_still_dispatches_on_the_reserve",
+            "total_s": 775.014
+          }
+        ]
+      },
+      "large": {
+        "case_seconds": 612.967,
+        "p50_s": 3.657,
+        "p90_s": 7.609,
+        "tests": 147,
+        "top": [
+          {
+            "case_seconds": 22.819,
+            "runs": 147,
+            "test": "orchestrator/tests/test_merge_screen_manifest_live.py::test_every_shipped_manifest_check_reaches_a_verdict_on_this_tree",
+            "total_s": 5051.752
+          },
+          {
+            "case_seconds": 15.879,
+            "runs": 183,
+            "test": "orchestrator/tests/test_leaked_task_drain.py::test_without_the_drain_the_leak_hangs_loop_teardown_until_killed",
+            "total_s": 2952.742
+          },
+          {
+            "case_seconds": 14.878,
+            "runs": 183,
+            "test": "orchestrator/tests/test_atomic_train_merge.py::TestScenario1HappyPath::test_happy_path_3_train_single_merge",
+            "total_s": 2912.685
+          },
+          {
+            "case_seconds": 11.123,
+            "runs": 183,
+            "test": "orchestrator/tests/test_atomic_train_merge.py::TestScenario5GroupMergeVerify::test_group_merge_workspace_verify_red",
+            "total_s": 2214.411
+          },
+          {
+            "case_seconds": 10.891,
+            "runs": 43,
+            "test": "orchestrator/tests/test_workflow_e2e.py::TestFailedInvocationsAreRecorded::test_a_refused_debugger_is_recorded_on_the_backend_it_ran_on",
+            "total_s": 471.247
+          },
+          {
+            "case_seconds": 9.688,
+            "runs": 183,
+            "test": "orchestrator/tests/test_atomic_train_merge.py::TestScenario8MainAdvances::test_main_advances_then_train_merges_clean",
+            "total_s": 1954.32
+          },
+          {
+            "case_seconds": 9.528,
+            "runs": 183,
+            "test": "orchestrator/tests/test_leaked_task_drain.py::test_with_the_drain_the_same_leak_is_harmless",
+            "total_s": 1894.257
+          },
+          {
+            "case_seconds": 9.145,
+            "runs": 183,
+            "test": "orchestrator/tests/test_atomic_train_merge.py::TestScenario5GroupMergeVerify::test_group_merge_workspace_verify_green",
+            "total_s": 1887.85
+          },
+          {
+            "case_seconds": 9.103,
+            "runs": 183,
+            "test": "orchestrator/tests/test_workflow_e2e.py::TestVerifyDebugfixLoop::test_debugger_receives_reify_debug_port",
+            "total_s": 1821.195
+          },
+          {
+            "case_seconds": 8.852,
+            "runs": 184,
+            "test": "orchestrator/tests/test_workflow_e2e.py::TestVerifyDebugfixLoop::test_first_verify_fails_debugger_fixes",
+            "total_s": 1762.552
+          }
+        ]
+      },
+      "medium": {
+        "case_seconds": 12688.186,
+        "p50_s": 0.186,
+        "p90_s": 1.617,
+        "tests": 17890,
+        "top": [
+          {
+            "case_seconds": 97.395,
+            "runs": 2,
+            "test": "orchestrator/tests/test_cost_class_lane_placement.py::test_off_gate_marks_run_on_exactly_one_lane_entry",
+            "total_s": 194.79
+          },
+          {
+            "case_seconds": 57.467,
+            "runs": 185,
+            "test": "orchestrator/tests/test_session_registry.py::TestStdlibOnlySelfContainment::test_forbidden_import_is_rejected",
+            "total_s": 11517.718
+          },
+          {
+            "case_seconds": 57.293,
+            "runs": 185,
+            "test": "orchestrator/tests/test_merge_queue_unchained_mark_restart.py::TestMarksSurviveARestart::test_marked_requests_dispatch_alone_after_a_restart_until_their_verdict",
+            "total_s": 12710.29
+          },
+          {
+            "case_seconds": 53.924,
+            "runs": 248,
+            "test": "orchestrator/tests/test_archive_sole_locator_gate.py::test_durable_archive_path_is_the_sole_archive_locator",
+            "total_s": 14318.327
+          },
+          {
+            "case_seconds": 52.24,
+            "runs": 248,
+            "test": "orchestrator/tests/test_code_default_hatch_guard.py::test_no_unhatched_code_default_assertions",
+            "total_s": 16141.493
+          },
+          {
+            "case_seconds": 49.639,
+            "runs": 185,
+            "test": "orchestrator/tests/test_merge_queue_rebased_landing_dead_base.py::TestRebasedHeadWaitsFirstForAHost::test_a_rebased_head_with_no_free_host_waits_first_in_line_and_takes_the_first_free_host",
+            "total_s": 9364.276
+          },
+          {
+            "case_seconds": 49.311,
+            "runs": 248,
+            "test": "orchestrator/tests/test_code_default_hatch_guard.py::test_no_cwd_dependent_config_isolation",
+            "total_s": 15353.029
+          },
+          {
+            "case_seconds": 42.184,
+            "runs": 186,
+            "test": "orchestrator/tests/test_plan_tools_markup_repair.py::TestRepairableFieldTable::test_an_undeclared_plan_writer_cannot_escape_the_sweep",
+            "total_s": 8903.585
+          },
+          {
+            "case_seconds": 38.412,
+            "runs": 248,
+            "test": "orchestrator/tests/test_merge_lane_ratchet.py::TestLanePatchTargets::test_real_tree_union_anchor",
+            "total_s": 10487.899
+          },
+          {
+            "case_seconds": 38.281,
+            "runs": 185,
+            "test": "orchestrator/tests/test_api_outage_phase1_integration_gate.py::test_incident_burst_rows_1_to_5_hold_in_one_harness_run",
+            "total_s": 7737.585
+          }
+        ]
+      },
+      "small": {
+        "case_seconds": 3053.982,
+        "p50_s": 0.05,
+        "p90_s": 0.463,
+        "tests": 14665,
+        "top": [
+          {
+            "case_seconds": 28.962,
+            "runs": 185,
+            "test": "orchestrator/tests/test_merge_status_boundary_b10.py::test_b10_cross_run_lookup_median_is_under_50_ms",
+            "total_s": 7163.152
+          },
+          {
+            "case_seconds": 26.772,
+            "runs": 189,
+            "test": "orchestrator/tests/test_scheduler_starvation.py::test_a_reload_that_stops_the_cohort_firing_resolves_the_cap_l1",
+            "total_s": 5540.258
+          },
+          {
+            "case_seconds": 19.901,
+            "runs": 185,
+            "test": "orchestrator/tests/test_merge_gate_implies_sweep_pin.py::test_a_record_that_needs_a_human_pins_whatever_sits_beside_it",
+            "total_s": 5013.03
+          },
+          {
+            "case_seconds": 15.95,
+            "runs": 18,
+            "test": "orchestrator/tests/test_merge_status_boundary_b10.py::test_b10_seeding_writes_the_store_once",
+            "total_s": 422.978
+          },
+          {
+            "case_seconds": 14.297,
+            "runs": 187,
+            "test": "orchestrator/tests/test_artifacts.py::TestWriteJsonIsAtomic::test_the_artifact_path_is_never_absent_mid_write",
+            "total_s": 3114.043
+          },
+          {
+            "case_seconds": 13.173,
+            "runs": 100,
+            "test": "orchestrator/tests/test_cli_describe_config_key.py::test_every_reloadable_path_is_a_green_key",
+            "total_s": 1744.288
+          },
+          {
+            "case_seconds": 12.176,
+            "runs": 185,
+            "test": "orchestrator/tests/test_park_precedence.py::test_no_reachable_park_state_has_a_wait_cycle",
+            "total_s": 2567.806
+          },
+          {
+            "case_seconds": 11.432,
+            "runs": 4,
+            "test": "orchestrator/tests/test_flake_health.py::TestNonConvergence::test_rows_past_the_cap_are_reached_once_the_oldest_are_covered",
+            "total_s": 44.234
+          },
+          {
+            "case_seconds": 10.467,
+            "runs": 47,
+            "test": "orchestrator/tests/test_scheduler_starvation.py::test_a_lapse_then_a_restart_keeps_the_pin_order",
+            "total_s": 657.972
+          },
+          {
+            "case_seconds": 9.926,
+            "runs": 189,
+            "test": "orchestrator/tests/test_scheduler_starvation.py::test_an_open_cap_l1_stays_open_across_a_restart",
+            "total_s": 2031.857
+          }
+        ]
+      }
+    },
+    "sampler": {
+      "host": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "large": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "medium": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "small": {
+        "case_seconds": 17.797,
+        "p50_s": 0.015,
+        "p90_s": 0.118,
+        "tests": 283,
+        "top": [
+          {
+            "case_seconds": 1.548,
+            "runs": 136,
+            "test": "sampler/tests/test_load_store.py::TestTrailingWindow::test_caps_at_window_minus_one_prior_rows",
+            "total_s": 272.457
+          },
+          {
+            "case_seconds": 1.381,
+            "runs": 136,
+            "test": "sampler/tests/test_load_store.py::TestTrailingWindow::test_each_leafs_trailing_window_spans_only_its_own_rows",
+            "total_s": 228.436
+          },
+          {
+            "case_seconds": 0.78,
+            "runs": 136,
+            "test": "sampler/tests/test_load_sampler.py::TestMainDegradesEachGroupIndependently::test_a_bare_main_call_ticks_every_live_group",
+            "total_s": 134.125
+          },
+          {
+            "case_seconds": 0.638,
+            "runs": 129,
+            "test": "sampler/tests/test_load_store.py::TestVacuumIsGatedOnThereBeingSomethingToReclaim::test_a_prune_spread_over_several_ticks_is_judged_whole",
+            "total_s": 112.253
+          },
+          {
+            "case_seconds": 0.637,
+            "runs": 136,
+            "test": "sampler/tests/test_load_sampler.py::TestMainDegradesEachGroupIndependently::test_a_failing_group_keeps_the_other_groups_rows",
+            "total_s": 119.094
+          },
+          {
+            "case_seconds": 0.494,
+            "runs": 136,
+            "test": "sampler/tests/test_load_store.py::TestTrailingWindow::test_a_sparse_keys_window_read_does_not_walk_a_busy_neighbours_history",
+            "total_s": 95.207
+          },
+          {
+            "case_seconds": 0.298,
+            "runs": 130,
+            "test": "sampler/tests/test_load_store.py::TestRetentionIsBoundedPerTick::test_a_budget_below_one_row_is_refused",
+            "total_s": 59.776
+          },
+          {
+            "case_seconds": 0.29,
+            "runs": 136,
+            "test": "sampler/tests/test_load_store.py::TestEveryConnectionGoesThroughTheInjectedConnect::test_every_connection_the_store_opens_goes_through_the_injected_connect",
+            "total_s": 55.586
+          },
+          {
+            "case_seconds": 0.265,
+            "runs": 136,
+            "test": "sampler/tests/test_load_store.py::TestLeafMigration::test_reopening_is_a_no_op_in_every_starting_state",
+            "total_s": 49.258
+          },
+          {
+            "case_seconds": 0.251,
+            "runs": 136,
+            "test": "sampler/tests/test_load_store.py::TestVacuumIsGatedOnThereBeingSomethingToReclaim::test_a_bulk_prune_is_still_compacted",
+            "total_s": 44.385
+          }
+        ]
+      }
+    },
+    "scripts": {
+      "host": {
+        "case_seconds": 24.737,
+        "p50_s": 1.7,
+        "p90_s": 7.644,
+        "tests": 8,
+        "top": [
+          {
+            "case_seconds": 7.741,
+            "runs": 166,
+            "test": "scripts/tests/test_remove_lms_dropin_wrapper.py::test_shell_selftest_passes",
+            "total_s": 1308.388
+          },
+          {
+            "case_seconds": 7.602,
+            "runs": 168,
+            "test": "scripts/tests/test_timeout_headroom_selfcheck.py::test_the_legs_adapters_read_this_checkouts_registered_legs",
+            "total_s": 1434.883
+          },
+          {
+            "case_seconds": 5.873,
+            "runs": 168,
+            "test": "scripts/tests/test_timeout_headroom_selfcheck.py::test_every_registered_leg_and_anchor_breach_has_a_slot_the_escalation_server_can_mint",
+            "total_s": 1188.187
+          },
+          {
+            "case_seconds": 3.352,
+            "runs": 171,
+            "test": "scripts/tests/test_build_cache_store.py::TestStoreInstall::test_apply_lays_out_store_credentials_and_pruner",
+            "total_s": 690.68
+          },
+          {
+            "case_seconds": 0.048,
+            "runs": 168,
+            "test": "scripts/tests/test_lms_ctl.py::test_wait_ready_is_true_when_health_is_200_and_models_lists_the_arm",
+            "total_s": 17.599
+          },
+          {
+            "case_seconds": 0.042,
+            "runs": 168,
+            "test": "scripts/tests/test_lms_ctl.py::test_wait_ready_returns_false_when_health_never_goes_green",
+            "total_s": 13.787
+          },
+          {
+            "case_seconds": 0.041,
+            "runs": 168,
+            "test": "scripts/tests/test_lms_ctl.py::test_wait_ready_returns_false_on_a_transport_error_rather_than_raising",
+            "total_s": 12.888
+          },
+          {
+            "case_seconds": 0.04,
+            "runs": 168,
+            "test": "scripts/tests/test_lms_ctl.py::test_wait_ready_is_false_when_models_lists_a_different_model",
+            "total_s": 14.946
+          }
+        ]
+      },
+      "large": {
+        "case_seconds": 1.013,
+        "p50_s": 0.507,
+        "p90_s": 0.751,
+        "tests": 2,
+        "top": [
+          {
+            "case_seconds": 0.812,
+            "runs": 168,
+            "test": "scripts/tests/test_load_threshold_calibration.py::test_the_real_defaults_shell_answers_on_this_host",
+            "total_s": 175.182
+          },
+          {
+            "case_seconds": 0.201,
+            "runs": 137,
+            "test": "scripts/tests/test_verify_host_observe.py::test_the_environment_facts_parse_back_strictly",
+            "total_s": 40.293
+          }
+        ]
+      },
+      "medium": {
+        "case_seconds": 2886.711,
+        "p50_s": 0.125,
+        "p90_s": 1.096,
+        "tests": 5641,
+        "top": [
+          {
+            "case_seconds": 51.147,
+            "runs": 12,
+            "test": "scripts/tests/test_restart_all_orchestrators.py::test_the_per_unit_verify_wait_cap_holds_when_every_interpreter_start_is_starved",
+            "total_s": 615.174
+          },
+          {
+            "case_seconds": 36.58,
+            "runs": 170,
+            "test": "scripts/tests/test_repaired_delivered_check_descriptors.py::test_done_producer_sidecar_descriptor_delivers_at_head",
+            "total_s": 6168.652
+          },
+          {
+            "case_seconds": 30.638,
+            "runs": 18,
+            "test": "scripts/tests/test_restart_all_orchestrators.py::test_the_request_sweep_completes_when_every_interpreter_start_is_starved",
+            "total_s": 551.643
+          },
+          {
+            "case_seconds": 27.47,
+            "runs": 170,
+            "test": "scripts/tests/test_check_write_triage_flip_preconditions.py::TestVerdictReadingIsNotRaceProne::test_repeated_runs_against_a_passing_judge_all_agree",
+            "total_s": 5553.977
+          },
+          {
+            "case_seconds": 25.534,
+            "runs": 170,
+            "test": "scripts/tests/test_foreign_producer_manifest_blocks.py::test_live_foreign_producer_block_contributes_no_audit_row",
+            "total_s": 4178.804
+          },
+          {
+            "case_seconds": 21.577,
+            "runs": 143,
+            "test": "scripts/tests/test_provision_verify_host.py::test_a_dry_run_names_each_step_and_touches_nothing",
+            "total_s": 3376.029
+          },
+          {
+            "case_seconds": 21.224,
+            "runs": 172,
+            "test": "scripts/tests/test_restart_all_orchestrators.py::test_the_awaited_verify_sweep_completes_when_every_interpreter_start_is_starved",
+            "total_s": 3839.003
+          },
+          {
+            "case_seconds": 20.953,
+            "runs": 14,
+            "test": "scripts/tests/test_restart_all_orchestrators.py::test_a_ceiling_spent_between_units_is_announced_when_every_interpreter_start_is_starved",
+            "total_s": 296.838
+          },
+          {
+            "case_seconds": 20.298,
+            "runs": 101,
+            "test": "scripts/tests/test_restart_all_orchestrators.py::test_the_in_loop_resume_completes_when_every_interpreter_start_is_starved",
+            "total_s": 2083.975
+          },
+          {
+            "case_seconds": 20.231,
+            "runs": 171,
+            "test": "scripts/tests/test_build_cache_drift_probe.py::TestDriftProbe::test_a_host_tree_change_changes_only_its_line",
+            "total_s": 3948.137
+          }
+        ]
+      },
+      "small": {
+        "case_seconds": 216.379,
+        "p50_s": 0.014,
+        "p90_s": 0.105,
+        "tests": 3352,
+        "top": [
+          {
+            "case_seconds": 7.598,
+            "runs": 170,
+            "test": "scripts/tests/test_live_codebook.py::test_live_codebook_is_v2_and_validates_green",
+            "total_s": 1462.927
+          },
+          {
+            "case_seconds": 7.295,
+            "runs": 140,
+            "test": "scripts/tests/test_review_model_admission.py::test_a_non_positive_window_length_is_rejected_at_the_boundary",
+            "total_s": 1240.193
+          },
+          {
+            "case_seconds": 6.729,
+            "runs": 170,
+            "test": "scripts/tests/test_live_codebook.py::test_live_codebook_carries_the_task_4892_corrections",
+            "total_s": 1091.399
+          },
+          {
+            "case_seconds": 6.537,
+            "runs": 170,
+            "test": "scripts/tests/test_live_codebook.py::test_live_codebook_withdraws_the_refuted_task_5120_framing",
+            "total_s": 962.687
+          },
+          {
+            "case_seconds": 6.53,
+            "runs": 170,
+            "test": "scripts/tests/test_live_codebook.py::test_live_codebook_has_no_pending_twin_of_an_adjudicated_candidate",
+            "total_s": 1013.867
+          },
+          {
+            "case_seconds": 5.906,
+            "runs": 170,
+            "test": "scripts/tests/test_live_codebook.py::test_live_codebook_withdraws_the_refuted_em_dash_framing",
+            "total_s": 864.319
+          },
+          {
+            "case_seconds": 5.707,
+            "runs": 170,
+            "test": "scripts/tests/test_live_codebook.py::test_live_codebook_reroutes_the_misfiled_census_verifier_sighting",
+            "total_s": 845.785
+          },
+          {
+            "case_seconds": 5.556,
+            "runs": 140,
+            "test": "scripts/tests/test_backfill_task_created_at.py::test_a_store_whose_write_lock_outlasts_the_busy_timeout_is_refused_untouched",
+            "total_s": 814.295
+          },
+          {
+            "case_seconds": 3.003,
+            "runs": 170,
+            "test": "scripts/tests/test_live_codebook.py::test_live_codebook_records_task_5687_as_a_correction_and_never_projects_it_fixed",
+            "total_s": 779.366
+          },
+          {
+            "case_seconds": 2.856,
+            "runs": 140,
+            "test": "scripts/tests/test_task_event_timeline.py::test_no_matching_events_is_a_loud_nonzero_exit",
+            "total_s": 494.501
+          }
+        ]
+      }
+    },
+    "shared": {
+      "host": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "large": {
+        "case_seconds": 31.768,
+        "p50_s": 0.931,
+        "p90_s": 3.116,
+        "tests": 24,
+        "top": [
+          {
+            "case_seconds": 6.562,
+            "runs": 122,
+            "test": "shared/tests/test_df_defect_plugin.py::TestOutcomeRecorder::test_test_phase_outcomes",
+            "total_s": 905.911
+          },
+          {
+            "case_seconds": 3.189,
+            "runs": 122,
+            "test": "shared/tests/test_df_defect_plugin.py::TestTargetsWithoutShared::test_shared_is_unimportable_in_every_process_the_plugin_runs_in",
+            "total_s": 453.147
+          },
+          {
+            "case_seconds": 3.181,
+            "runs": 122,
+            "test": "shared/tests/test_df_defect_plugin.py::TestMarkersAndCollectionMap::test_target_run_stays_green",
+            "total_s": 590.241
+          },
+          {
+            "case_seconds": 2.965,
+            "runs": 122,
+            "test": "shared/tests/test_df_defect_plugin.py::TestACrashedRunRecordsNothing::test_a_crash_writes_neither_file",
+            "total_s": 636.33
+          },
+          {
+            "case_seconds": 2.541,
+            "runs": 122,
+            "test": "shared/tests/test_df_defect_plugin.py::TestACrashedRunRecordsNothing::test_an_xdist_crash_removes_a_stale_file",
+            "total_s": 359.603
+          },
+          {
+            "case_seconds": 2.041,
+            "runs": 10,
+            "test": "shared/tests/test_df_defect_plugin.py::TestNoInstalledPluginButXdistLoads::test_in_every_process_the_plugin_runs_in",
+            "total_s": 20.495
+          },
+          {
+            "case_seconds": 1.91,
+            "runs": 122,
+            "test": "shared/tests/test_proc_group_mount_ns.py::TestScanThroughARealMountNamespace::test_holders_through_a_bind_are_found_and_the_unreadable_namespace_is_spared",
+            "total_s": 256.186
+          },
+          {
+            "case_seconds": 1.741,
+            "runs": 167,
+            "test": "shared/tests/test_root_config_integration_deselection.py::TestRootConfigIntegrationDeselection::test_live_cli_tests_deselected_under_root_config",
+            "total_s": 326.799
+          },
+          {
+            "case_seconds": 1.567,
+            "runs": 167,
+            "test": "shared/tests/test_root_config_integration_deselection.py::TestRootConfigIntegrationDeselection::test_integration_tests_still_selectable_via_marker_override",
+            "total_s": 275.811
+          },
+          {
+            "case_seconds": 1.239,
+            "runs": 5,
+            "test": "shared/tests/test_df_defect_plugin.py::TestAChildLeavesTheTempRootItInheritsUntouched::test_under_xdist",
+            "total_s": 6.635
+          }
+        ]
+      },
+      "medium": {
+        "case_seconds": 243.171,
+        "p50_s": 0.005,
+        "p90_s": 0.157,
+        "tests": 2711,
+        "top": [
+          {
+            "case_seconds": 30.034,
+            "runs": 124,
+            "test": "shared/tests/test_testing_own_time.py::test_a_run_whose_child_outspends_its_budget_is_killed_and_reports_what_it_wrote",
+            "total_s": 3727.341
+          },
+          {
+            "case_seconds": 11.289,
+            "runs": 169,
+            "test": "shared/tests/test_proc_group.py::TestTerminateProcessGroup::test_a_member_that_ignores_sigterm_is_sigkilled_after_the_leader_exits",
+            "total_s": 1976.745
+          },
+          {
+            "case_seconds": 6.461,
+            "runs": 126,
+            "test": "shared/tests/test_pure_stdlib_leaves.py::test_leaf_imports_without_third_party",
+            "total_s": 903.241
+          },
+          {
+            "case_seconds": 4.21,
+            "runs": 165,
+            "test": "shared/tests/test_repo_wide_guard_family.py::test_every_repo_wide_test_module_is_a_guard_family_member",
+            "total_s": 759.852
+          },
+          {
+            "case_seconds": 4.2,
+            "runs": 169,
+            "test": "shared/tests/test_merge_subject.py::TestMergeSubjectPatternAcrossEngines::test_git_and_python_select_the_same_subjects",
+            "total_s": 1010.682
+          },
+          {
+            "case_seconds": 4.176,
+            "runs": 126,
+            "test": "shared/tests/test_cli_invoke.py::TestStdinStarvationRace::test_concurrent_starved_spawns_each_receive_their_own_payload",
+            "total_s": 532.025
+          },
+          {
+            "case_seconds": 3.629,
+            "runs": 12,
+            "test": "shared/tests/test_cli_invoke.py::TestWatchdogKillAttribution::test_real_watchdog_over_the_corpus_pins_ruling_a",
+            "total_s": 44.004
+          },
+          {
+            "case_seconds": 3.078,
+            "runs": 169,
+            "test": "shared/tests/test_git_async.py::test_own_timeout_kills_a_helper_left_by_a_leader_that_already_exited",
+            "total_s": 526.232
+          },
+          {
+            "case_seconds": 2.973,
+            "runs": 169,
+            "test": "shared/tests/test_git_read_rules.py::TestGitPremises::test_abbreviated_flag_is_refused",
+            "total_s": 722.837
+          },
+          {
+            "case_seconds": 2.194,
+            "runs": 169,
+            "test": "shared/tests/test_quality_series_cli.py::TestSince::test_prints_one_row_per_landing_after_the_cursor",
+            "total_s": 538.683
+          }
+        ]
+      },
+      "small": {
+        "case_seconds": 41.464,
+        "p50_s": 0.001,
+        "p90_s": 0.018,
+        "tests": 4486,
+        "top": [
+          {
+            "case_seconds": 1.402,
+            "runs": 124,
+            "test": "shared/tests/test_mcp_markup_middleware_corpus.py::TestReplayIsDeterministic::test_two_sweeps_in_one_process_are_identical",
+            "total_s": 179.898
+          },
+          {
+            "case_seconds": 1.357,
+            "runs": 124,
+            "test": "shared/tests/test_mcp_markup_middleware_corpus.py::TestReplayCoverage::test_every_specimen_was_driven_under_every_tier",
+            "total_s": 176.116
+          },
+          {
+            "case_seconds": 1.011,
+            "runs": 124,
+            "test": "shared/tests/test_spawn_temp_files.py::test_a_cmdline_read_that_never_returns_deletes_nothing_at_the_deadline",
+            "total_s": 128.601
+          },
+          {
+            "case_seconds": 0.515,
+            "runs": 124,
+            "test": "shared/tests/test_secret_redaction.py::TestTruncatedPrefix::test_a_lone_prefix_straddling_any_read_boundary_is_found",
+            "total_s": 81.803
+          },
+          {
+            "case_seconds": 0.314,
+            "runs": 124,
+            "test": "shared/tests/test_task_claimant.py::TestCarriesClaimant::test_live_claimant_implies_carried",
+            "total_s": 110.205
+          },
+          {
+            "case_seconds": 0.313,
+            "runs": 124,
+            "test": "shared/tests/test_mcp_markup_middleware.py::TestB6DeliberateQuotingOverride::test_metadata_the_caller_also_sent_is_NOT_dropped",
+            "total_s": 46.85
+          },
+          {
+            "case_seconds": 0.307,
+            "runs": 124,
+            "test": "shared/tests/test_task_claimant.py::TestIsStrandedAnyStatus::test_stranded_unless_live_claimant_or_legacy_infra_hold",
+            "total_s": 114.569
+          },
+          {
+            "case_seconds": 0.305,
+            "runs": 124,
+            "test": "shared/tests/test_task_claimant.py::TestSpecialisationsDelegate::test_is_stranded_blocked_is_blocked_gate",
+            "total_s": 107.906
+          },
+          {
+            "case_seconds": 0.304,
+            "runs": 124,
+            "test": "shared/tests/test_task_claimant.py::TestCarriesClaimant::test_ignores_status_heartbeat_and_metadata",
+            "total_s": 109.646
+          },
+          {
+            "case_seconds": 0.3,
+            "runs": 124,
+            "test": "shared/tests/test_task_claimant.py::TestSpecialisationsDelegate::test_is_stranded_is_in_progress_gate",
+            "total_s": 109.336
+          }
+        ]
+      }
+    },
+    "tests/repo_guards": {
+      "host": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "large": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "medium": {
+        "case_seconds": 78.453,
+        "p50_s": 0.001,
+        "p90_s": 0.079,
+        "tests": 354,
+        "top": [
+          {
+            "case_seconds": 8.698,
+            "runs": 139,
+            "test": "tests/repo_guards/test_tree_scan_sharing.py::TestArchivalGateUsesTheSharedTree::test_prefilter_changes_no_answer",
+            "total_s": 1231.942
+          },
+          {
+            "case_seconds": 6.8,
+            "runs": 139,
+            "test": "tests/repo_guards/test_tree_scan_sharing.py::TestSilentFallthroughGateUsesTheSharedTree::test_output_parity_with_the_prefix_computation",
+            "total_s": 968.812
+          },
+          {
+            "case_seconds": 6.784,
+            "runs": 139,
+            "test": "tests/repo_guards/test_design_invariants_consistency.py::test_no_invariant_alias_contradicts_the_canonical_family",
+            "total_s": 939.268
+          },
+          {
+            "case_seconds": 6.715,
+            "runs": 126,
+            "test": "tests/repo_guards/test_orchestrator_rmtree_gate.py::test_no_orchestrator_coroutine_deletes_a_tree_inline",
+            "total_s": 852.769
+          },
+          {
+            "case_seconds": 4.814,
+            "runs": 139,
+            "test": "tests/repo_guards/test_checked_in_capability_manifests.py::TestCheckedInManifestCorpus::test_checked_in_manifest_prd_field_matches_its_own_filename",
+            "total_s": 783.961
+          },
+          {
+            "case_seconds": 4.754,
+            "runs": 139,
+            "test": "tests/repo_guards/test_checked_in_capability_manifests.py::TestSidecarPath::test_every_checked_in_sidecar_lives_where_its_prd_derives",
+            "total_s": 773.449
+          },
+          {
+            "case_seconds": 4.724,
+            "runs": 139,
+            "test": "tests/repo_guards/test_checked_in_capability_manifests.py::TestCheckedInManifestCorpus::test_checked_in_manifest_validates",
+            "total_s": 782.886
+          },
+          {
+            "case_seconds": 4.648,
+            "runs": 139,
+            "test": "tests/repo_guards/test_loop_blocking_gate.py::TestSweepIsNotVacuous::test_scanned_file_floor",
+            "total_s": 654.37
+          },
+          {
+            "case_seconds": 4.562,
+            "runs": 139,
+            "test": "tests/repo_guards/test_loop_blocking_gate.py::TestSweepUsesTheSharedTree::test_the_sweep_reads_nothing_and_parses_nothing",
+            "total_s": 662.115
+          },
+          {
+            "case_seconds": 4.491,
+            "runs": 139,
+            "test": "tests/repo_guards/test_tree_scan_sharing.py::TestSilentFallthroughGateUsesTheSharedTree::test_recorded_violations_survive_a_real_reparse",
+            "total_s": 638.51
+          }
+        ]
+      },
+      "small": {
+        "case_seconds": 5.343,
+        "p50_s": 0.001,
+        "p90_s": 0.019,
+        "tests": 29,
+        "top": [
+          {
+            "case_seconds": 5.148,
+            "runs": 139,
+            "test": "tests/repo_guards/test_checked_in_capability_manifest_twins.py::TestCheckedInManifestTwins::test_md_twin_mentions_every_sidecar_label",
+            "total_s": 849.558
+          },
+          {
+            "case_seconds": 0.094,
+            "runs": 139,
+            "test": "tests/repo_guards/test_timing_rule_wiring.py::test_every_scanned_package_registers_the_timing_marker",
+            "total_s": 14.427
+          },
+          {
+            "case_seconds": 0.023,
+            "runs": 139,
+            "test": "tests/repo_guards/test_merge_state_outcome_parity.py::TestMergeSubmitStatusEnum::test_exact_vocabulary",
+            "total_s": 4.924
+          },
+          {
+            "case_seconds": 0.018,
+            "runs": 139,
+            "test": "tests/repo_guards/test_merge_state_outcome_parity.py::TestSubmitPartitions::test_submit_terminal_matches_merge_outcome_status",
+            "total_s": 3.892
+          },
+          {
+            "case_seconds": 0.018,
+            "runs": 139,
+            "test": "tests/repo_guards/test_timing_rule_wiring.py::test_every_scanned_package_conftest_binds_fake_clock",
+            "total_s": 4.415
+          },
+          {
+            "case_seconds": 0.008,
+            "runs": 139,
+            "test": "tests/repo_guards/test_repo_guards_governed_lists.py::test_the_register_reads_every_declaration_here_as_it_evaluates",
+            "total_s": 2.162
+          },
+          {
+            "case_seconds": 0.008,
+            "runs": 139,
+            "test": "tests/repo_guards/test_upstream_parser_report.py::TestSpecimenAntiFabrication::test_production_repair_reproduces_the_claimed_drop",
+            "total_s": 3.359
+          },
+          {
+            "case_seconds": 0.004,
+            "runs": 139,
+            "test": "tests/repo_guards/test_upstream_parser_report.py::TestSpecimenAntiFabrication::test_specimen_is_detected_as_corrupted",
+            "total_s": 1.521
+          },
+          {
+            "case_seconds": 0.002,
+            "runs": 46,
+            "test": "tests/repo_guards/test_repo_guards_secret_env_scrub.py::test_a_secret_named_variable_set_before_a_repo_guards_test_is_absent_inside_it",
+            "total_s": 0.504
+          },
+          {
+            "case_seconds": 0.001,
+            "runs": 139,
+            "test": "tests/repo_guards/test_checked_in_capability_manifest_twins.py::TestCheckedInManifestTwins::test_corpus_discovery_is_not_vacuous",
+            "total_s": 1.048
+          }
+        ]
+      }
+    },
+    "tests/scripts": {
+      "host": {
+        "case_seconds": 0.0,
+        "p50_s": null,
+        "p90_s": null,
+        "tests": 0,
+        "top": []
+      },
+      "large": {
+        "case_seconds": 147.323,
+        "p50_s": 1.525,
+        "p90_s": 5.963,
+        "tests": 46,
+        "top": [
+          {
+            "case_seconds": 30.577,
+            "runs": 278,
+            "test": "tests/scripts/test_pyright_version_pin.py::test_npx_in_a_fresh_worktree_does_not_resolve_the_pin_on_its_own",
+            "total_s": 9660.747
+          },
+          {
+            "case_seconds": 14.747,
+            "runs": 278,
+            "test": "tests/scripts/test_repo_guards_module_placement.py::test_every_moved_guard_is_collected_from_the_module",
+            "total_s": 4489.505
+          },
+          {
+            "case_seconds": 9.038,
+            "runs": 278,
+            "test": "tests/scripts/test_timeout_method_policy.py::test_signal_timeout_fails_the_test_and_the_xdist_worker_survives",
+            "total_s": 2685.805
+          },
+          {
+            "case_seconds": 7.065,
+            "runs": 278,
+            "test": "tests/scripts/test_pyright_unnecessary_ignore_opt_in.py::test_opted_in_type_gate_reports_a_vestigial_suppression",
+            "total_s": 2206.811
+          },
+          {
+            "case_seconds": 6.788,
+            "runs": 278,
+            "test": "tests/scripts/test_xdist_worker_restart_policy.py::test_restarts_permitted_abort_the_session_unattributed",
+            "total_s": 2093.414
+          },
+          {
+            "case_seconds": 5.136,
+            "runs": 278,
+            "test": "tests/scripts/test_root_py_type_gate.py::test_repo_root_py_is_pyright_clean",
+            "total_s": 1628.751
+          },
+          {
+            "case_seconds": 4.849,
+            "runs": 278,
+            "test": "tests/scripts/test_xdist_worker_restart_policy.py::test_restarts_disabled_attribute_the_worker_death",
+            "total_s": 1493.213
+          },
+          {
+            "case_seconds": 4.03,
+            "runs": 278,
+            "test": "tests/scripts/test_timeout_method_policy.py::test_thread_timeout_kills_the_xdist_worker",
+            "total_s": 1211.298
+          },
+          {
+            "case_seconds": 3.905,
+            "runs": 279,
+            "test": "tests/scripts/test_merge_gate_parallelism_config.py::test_the_configured_pyright_actually_accepts_threads_eight",
+            "total_s": 1309.042
+          },
+          {
+            "case_seconds": 3.72,
+            "runs": 278,
+            "test": "tests/scripts/test_drain_process_leak_isolation.py::TestArmLeakedDrainProcessGuard::test_a_leak_under_an_armed_suite_fails_the_run",
+            "total_s": 1254.338
+          }
+        ]
+      },
+      "medium": {
+        "case_seconds": 2003.893,
+        "p50_s": 0.038,
+        "p90_s": 1.681,
+        "tests": 2824,
+        "top": [
+          {
+            "case_seconds": 199.104,
+            "runs": 283,
+            "test": "tests/scripts/test_spawn_claude.py::test_live_claude_without_transcript_is_not_flagged_when_payload_is_not_the_launchers_descendant",
+            "total_s": 57851.766
+          },
+          {
+            "case_seconds": 48.471,
+            "runs": 282,
+            "test": "tests/scripts/test_merge_gate_history_leg.py::test_the_sweep_reaches_every_gate_package",
+            "total_s": 14697.703
+          },
+          {
+            "case_seconds": 43.59,
+            "runs": 282,
+            "test": "tests/scripts/test_quality_metrics_snapshot.py::test_the_cluster_numbers_agree_with_the_ratchet",
+            "total_s": 13208.046
+          },
+          {
+            "case_seconds": 43.229,
+            "runs": 239,
+            "test": "tests/scripts/test_review_all_program_fixture_walk.py::test_a_third_party_import_fails_the_walk_at_b14",
+            "total_s": 11682.948
+          },
+          {
+            "case_seconds": 43.136,
+            "runs": 239,
+            "test": "tests/scripts/test_review_all_program_fixture_walk.py::test_the_walk_holds_every_expected_scenario",
+            "total_s": 11794.511
+          },
+          {
+            "case_seconds": 32.886,
+            "runs": 306,
+            "test": "tests/scripts/test_atomic_write_regrowth.py::TestNoRegrownAtomicWriters::test_no_unapproved_renamers_in_source_trees",
+            "total_s": 10534.363
+          },
+          {
+            "case_seconds": 21.804,
+            "runs": 283,
+            "test": "tests/scripts/test_spawn_claude.py::test_self_exit_input_stamps_the_record_and_gates_the_marker_instruction",
+            "total_s": 7331.552
+          },
+          {
+            "case_seconds": 19.377,
+            "runs": 283,
+            "test": "tests/scripts/test_spawn_claude.py::test_t3_lane_resolves_the_end_of_work_act_into_the_record_and_the_trailer",
+            "total_s": 6305.179
+          },
+          {
+            "case_seconds": 18.225,
+            "runs": 80,
+            "test": "tests/scripts/test_first_party_child_env_guard.py::test_the_live_scan_finds_the_first_party_children",
+            "total_s": 1551.284
+          },
+          {
+            "case_seconds": 18.125,
+            "runs": 282,
+            "test": "tests/scripts/test_hook_pyright_packages_drift.py::test_the_hooks_module_legs_are_the_gates",
+            "total_s": 5431.545
+          }
+        ]
+      },
+      "small": {
+        "case_seconds": 24.003,
+        "p50_s": 0.005,
+        "p90_s": 0.045,
+        "tests": 822,
+        "top": [
+          {
+            "case_seconds": 3.254,
+            "runs": 222,
+            "test": "tests/scripts/test_narrow_merge_gate_policy.py::test_a_file_tests_read_takes_the_full_gate",
+            "total_s": 842.989
+          },
+          {
+            "case_seconds": 2.046,
+            "runs": 222,
+            "test": "tests/scripts/test_narrow_merge_gate_policy.py::test_a_prose_file_takes_the_docs_gate",
+            "total_s": 513.011
+          },
+          {
+            "case_seconds": 1.424,
+            "runs": 2,
+            "test": "tests/scripts/test_cost_class_classifiers.py::TestClassifySpawn::test_a_toolchain_path_naming_no_file_is_medium",
+            "total_s": 2.849
+          },
+          {
+            "case_seconds": 0.681,
+            "runs": 282,
+            "test": "tests/scripts/test_unit_parity_cli_contract.py::test_every_output_line_carries_the_tag_consumers_grep_for",
+            "total_s": 426.309
+          },
+          {
+            "case_seconds": 0.65,
+            "runs": 282,
+            "test": "tests/scripts/test_unit_parity_cli_contract.py::test_cli_output_is_the_frozen_golden",
+            "total_s": 410.025
+          },
+          {
+            "case_seconds": 0.483,
+            "runs": 282,
+            "test": "tests/scripts/test_verify_command_invariants.py::test_covers_agrees_with_the_slashless_form_on_normpathed_targets",
+            "total_s": 254.985
+          },
+          {
+            "case_seconds": 0.442,
+            "runs": 282,
+            "test": "tests/scripts/test_orchestrator_restart_config_drift.py::test_binding_guard_bites_on_a_typod_key_and_on_a_renamed_field",
+            "total_s": 164.861
+          },
+          {
+            "case_seconds": 0.379,
+            "runs": 190,
+            "test": "tests/scripts/test_review_all_skill_text_cites_scripts.py::test_every_citation_resolves_to_a_program_script_and_its_symbol",
+            "total_s": 99.872
+          },
+          {
+            "case_seconds": 0.378,
+            "runs": 2,
+            "test": "tests/scripts/test_cost_class_classifiers.py::TestClassifySpawn::test_a_shell_script_after_leading_options_is_still_read",
+            "total_s": 0.756
+          },
+          {
+            "case_seconds": 0.311,
+            "runs": 282,
+            "test": "tests/scripts/test_orchestrator_restart_config_drift.py::test_orchestrator_restart_config_round_trips_through_config_model",
+            "total_s": 118.821
+          }
+        ]
+      }
+    }
+  },
+  "ratchet": {
+    "client-feed": {
+      "host": 0.0,
+      "large": 13.998,
+      "medium": 277.358,
+      "small": 38.147
+    },
+    "cockpit": {
+      "host": 0.0,
+      "large": 7.752,
+      "medium": 65.286,
+      "small": 13.131
+    },
+    "dashboard": {
+      "host": 0.0,
+      "large": 115.674,
+      "medium": 716.502,
+      "small": 330.296
+    },
+    "escalation": {
+      "host": 0.0,
+      "large": 0.0,
+      "medium": 336.462,
+      "small": 195.249
+    },
+    "fused-memory": {
+      "host": 23.524,
+      "large": 123.047,
+      "medium": 3306.396,
+      "small": 3440.956
+    },
+    "orchestrator": {
+      "host": 183.132,
+      "large": 612.967,
+      "medium": 12688.186,
+      "small": 3053.982
+    },
+    "sampler": {
+      "host": 0.0,
+      "large": 0.0,
+      "medium": 0.0,
+      "small": 17.797
+    },
+    "scripts": {
+      "host": 24.737,
+      "large": 1.013,
+      "medium": 2886.711,
+      "small": 216.379
+    },
+    "shared": {
+      "host": 0.0,
+      "large": 31.768,
+      "medium": 243.171,
+      "small": 41.464
+    },
+    "tests/repo_guards": {
+      "host": 0.0,
+      "large": 0.0,
+      "medium": 78.453,
+      "small": 5.343
+    },
+    "tests/scripts": {
+      "host": 0.0,
+      "large": 147.323,
+      "medium": 2003.893,
+      "small": 24.003
+    }
+  },
+  "schema_version": 1
+}
