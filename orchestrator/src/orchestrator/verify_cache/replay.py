@@ -20,6 +20,7 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheCon
 from orchestrator.verify_cache import keys, policy, toolchain, tree_objects
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
+from orchestrator.verify_cache.per_test import UnitDecision
 from orchestrator.verify_cache.policy import CacheDecision, Decision, LegResult, Unavailable
 from orchestrator.verify_cache.recorder import CacheRecord, LegRun, RecordedUnit
 from orchestrator.verify_cache.registry import (
@@ -130,14 +131,6 @@ def executed_spec_hash(plan: Mapping | None, executed: Sequence[ExecutedModule])
         'executed': [dataclasses.asdict(module) for module in executed],
     }
     return hashlib.sha256(canonical_json(spec).encode()).hexdigest()
-
-
-@dataclass(frozen=True)
-class UnitDecision:
-    """One unit's key (None when it has none) and its decision."""
-
-    key: UnitKey | None
-    decision: CacheDecision
 
 
 @dataclass(frozen=True)

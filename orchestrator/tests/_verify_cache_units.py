@@ -10,9 +10,10 @@ from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.modes import CacheMode
+from orchestrator.verify_cache.per_test import UnitDecision
 from orchestrator.verify_cache.policy import CacheDecision, Decision, LegResult
 from orchestrator.verify_cache.registry import Candidate, Entry, Registry
-from orchestrator.verify_cache.replay import ReplayPlan, UnitDecision
+from orchestrator.verify_cache.replay import ReplayPlan
 from orchestrator.verify_evidence import Leg, UnitTier, VerifyUnit, module_leg_unit
 
 MERGE_ON = VerifyCacheConfig(merge_mode=CacheMode.ON)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -13,11 +13,30 @@ from orchestrator.verify_cache import policy
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.modes import CacheMode, VerifyRole
 from orchestrator.verify_cache.policy import Admission, LegResult
+from orchestrator.verify_cache.recording import Outcome
 from orchestrator.verify_cache.registry import Candidate, Entry, Registry
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 from orchestrator.verify_evidence import UnitOutcome, UnitTier, VerifyUnit
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ReplayedTest:
+    """A test the plugin deselected because its manifest decided it HIT, with the key and green it cited."""
+
+    nodeid: str
+    key: str
+    evidence_event_id: int
+
+
+@dataclass(frozen=True)
+class PerTestVerdict:
+    """What the plugin reported of a module's test leg: the tests it replayed, and
+    the outcome of each other test the manifest decided, by repo nodeid."""
+
+    replayed: tuple[ReplayedTest, ...]
+    outcomes: Mapping[str, Outcome]
 
 
 @dataclass(frozen=True)

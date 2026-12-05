@@ -10,12 +10,13 @@ from types import MappingProxyType
 import df_verify_cache_plugin as plugin
 import pytest
 from _verify_cache_units import unit_decision, unit_key
-from orchestrator.verify_cache.per_test import UnitDecision
 
 from orchestrator.verify_cache import per_test
 from orchestrator.verify_cache.keys import UnitKey
+from orchestrator.verify_cache.per_test import UnitDecision
 from orchestrator.verify_cache.policy import Decision
 from orchestrator.verify_cache.recorder import PerTestVerdict, ReplayedTest
+from orchestrator.verify_cache.recording import Outcome
 from orchestrator.verify_cache.registry import Candidate
 from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_evidence import UnitTier
@@ -65,7 +66,7 @@ def _plugin_verdict(replayed: dict[str, tuple[str, int]], outcomes: dict[str, st
     }
 
 
-def _verdict(replayed: dict[str, tuple[str, int]], outcomes: dict[str, str]) -> PerTestVerdict:
+def _verdict(replayed: dict[str, tuple[str, int]], outcomes: dict[str, Outcome]) -> PerTestVerdict:
     return PerTestVerdict(
         replayed=tuple(ReplayedTest(nodeid, key, evidence) for nodeid, (key, evidence) in replayed.items()),
         outcomes=MappingProxyType(outcomes),
@@ -126,7 +127,7 @@ class TestWire:
         verdict = per_test.read_verdict(tmp_path)
 
         assert isinstance(verdict, PerTestVerdict)
-        assert sorted(verdict.replayed) == [ReplayedTest(f'{_A}1', 'k1', 11), ReplayedTest(f'{_A}5', 'k5', 15)]
+        assert verdict.replayed == (ReplayedTest(f'{_A}1', 'k1', 11), ReplayedTest(f'{_A}5', 'k5', 15))
         assert dict(verdict.outcomes) == {f'{_A}2': 'passed', f'{_A}3': 'failed'}
 
     @pytest.mark.parametrize(('document', 'named'), [
