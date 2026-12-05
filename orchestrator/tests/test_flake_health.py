@@ -84,7 +84,6 @@ class _OwnerTasks:
 
     def __init__(self, tasks: dict[str, dict] | None = None) -> None:
         self.tasks = dict(tasks or {})
-        self.unreachable = False
         self.statuses_unreachable = False
         self.task_unreachable = False
         self.on_call: Callable[[str], None] | None = None
@@ -98,14 +97,14 @@ class _OwnerTasks:
     async def get_statuses(self, ids: list[str]) -> tuple[dict[str, str], Exception | None]:
         self.statuses_calls.append(list(ids))
         self._enter('get_statuses')
-        if self.unreachable or self.statuses_unreachable:
+        if self.statuses_unreachable:
             return {}, ConnectionError('unreachable')
         return {i: self.tasks[i]['status'] for i in ids if i in self.tasks}, None
 
     async def get_task(self, task_id: str) -> tuple[dict | None, Exception | None]:
         self.task_calls.append(task_id)
         self._enter('get_task')
-        if self.unreachable or self.task_unreachable:
+        if self.task_unreachable:
             return None, ConnectionError('unreachable')
         task = self.tasks.get(task_id)
         if task is None:
@@ -578,6 +577,21 @@ class TestNonConvergence:
         await fx.tick(_cfg())
 
         assert _pending(fx.queue) == []
+        row = read_debt(fx.db_path, A)
+        assert row is not None
+        assert row.resolved_at is not None
+
+    async def test_a_done_owner_is_read_once_so_a_later_failed_read_cannot_escalate(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'done'}
+        fx.tasks.on_call = lambda method: setattr(
+            fx.tasks, 'task_unreachable', len(fx.tasks.task_calls) > 1,
+        )
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue) == []
+        assert fx.tasks.task_calls == ['9001']
         row = read_debt(fx.db_path, A)
         assert row is not None
         assert row.resolved_at is not None

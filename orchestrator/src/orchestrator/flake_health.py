@@ -36,11 +36,10 @@ from orchestrator.flake_ledger import (
     NOT_RECORDED,
     DebtRow,
     FlakeLedgerTaskClient,
+    attempt_resolve_debt,
     read_debt,
-    resolve_debt,
 )
 from orchestrator.flake_report import (
-    DEFAULT_OWNER_READ_BUDGET_SECS,
     DebtReportRow,
     FlakeLedgerReport,
     GateBlindCounter,
@@ -274,19 +273,6 @@ async def _same_open_cycle(db_path: Path, debt: DebtRow) -> DebtRow | None:
     return live if same == (debt.opened_at, debt.open_count, debt.owner_task_id) else None
 
 
-async def _read_owner(task_client: FlakeLedgerTaskClient, owner_task_id: str) -> dict | None:
-    """The owner read live; ``None`` is a corroborated absence.  Raises
-    :class:`_OwnerUnreadable` on a raise, an in-band error or the budget expiring."""
-    try:
-        async with asyncio.timeout(DEFAULT_OWNER_READ_BUDGET_SECS):
-            task, error = await task_client.get_task(owner_task_id)
-    except Exception as exc:
-        raise _OwnerUnreadable(f'{type(exc).__name__}: {exc}') from exc
-    if error is not None:
-        raise _OwnerUnreadable(f'{type(error).__name__}: {error}')
-    return task
-
-
 def _origin(owner: dict | None) -> dict[str, str]:
     extra: dict[str, Any] = {}
     if owner is not None:
@@ -352,21 +338,26 @@ async def _corroborated_alarm(
 ) -> HealthAlarm | None:
     """*row*'s class-2 alarm, only if a live re-read still finds it open (INV-3).
 
-    A DONE owner is closed through :func:`resolve_debt` first; only a cycle that still
-    will not close escalates.  Raises :class:`_OwnerUnreadable`.
+    An owned row goes through the ledger's own resolution first, whose single live owner
+    read both closes a done owner's cycle and is the owner the alarm names.  Raises
+    :class:`_OwnerUnreadable` when that read did not succeed and the cycle is unchanged.
     """
     debt = await _same_open_cycle(db_path, row.debt)
     if debt is None:
         return None
     owner = None
     if debt.owner_task_id is not None:
-        owner = await _read_owner(task_client, debt.owner_task_id)
-        if owner_liveness(None if owner is None else owner.get('status')) is OwnerLiveness.DONE:
-            if await resolve_debt(db_path, project_id, debt.test_id, task_client=task_client):
-                return None
-            debt = await _same_open_cycle(db_path, debt)
-            if debt is None:
-                return None
+        attempt = await attempt_resolve_debt(
+            db_path, project_id, debt.test_id, task_client=task_client,
+        )
+        if attempt.closed:
+            return None
+        debt = await _same_open_cycle(db_path, debt)
+        if debt is None:
+            return None
+        if attempt.owner_read is None:
+            raise _OwnerUnreadable(debt.owner_task_id)
+        owner = attempt.owner_read.task
     return _non_convergence_alarm(debt, row.age, owner, age_days, now)
 
 
@@ -475,8 +466,8 @@ async def _non_convergence_pass(
             )
         except _OwnerUnreadable as exc:
             logger.warning(
-                'flake_health: the owner of %s could not be read (%s); class 2 stops for '
-                'this pass', row.debt.test_id, exc,
+                'flake_health: owner %s of %s could not be read (the ledger logged why); '
+                'class 2 stops for this pass', exc, row.debt.test_id,
             )
             return
         if alarm is not None:
