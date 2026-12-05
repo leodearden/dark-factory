@@ -158,7 +158,7 @@ class TestIdentityLock:
             try:
                 async with backend.identity_lock('g1', timeout=1.0):
                     seen['error'] = None
-            except Exception as exc:  # noqa: BLE001 - the case records what the child got
+            except Exception as exc:
                 seen['error'] = exc
 
         async with asyncio.timeout(_HANG_GUARD_S):
