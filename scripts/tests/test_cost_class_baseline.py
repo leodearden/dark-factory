@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
@@ -136,6 +137,12 @@ def baseline(root: Path) -> ccb.Baseline:
     return ccb.measure(root, root)
 
 
+def _head(tree: Path) -> str:
+    return subprocess.run(
+        ['git', '-C', str(tree), 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+
 def _top(cell: ccb.ClassCell) -> dict[str, ccb.PassCost]:
     return {cost.test: cost for cost in cell.top}
 
@@ -227,6 +234,9 @@ class TestProvenance:
         assert baseline.unattributed == 1
         assert sum(cell.tests for classes in baseline.cells.values() for cell in classes.values()) == 16
 
+    def test_the_measured_trees_head_commit_is_recorded(self, root, baseline):
+        assert baseline.measured_tree_sha == _head(root)
+
     def test_the_window_and_runs_read(self, baseline):
         window = baseline.window
         assert (window.artefacts, window.first, window.last) == (5, '2026-12-01T00:00:00Z', '2026-12-05T00:00:00Z')
@@ -253,7 +263,7 @@ class TestRenderJson:
         assert isinstance(document['_README'], str) and document['_README']
         assert document['schema_version'] == 1
 
-    def test_the_evidence_block_matches_the_baseline(self, baseline):
+    def test_the_evidence_block_matches_the_baseline(self, root, baseline):
         assert _document(baseline)['evidence'] == {
             'pattern': baseline.window.pattern,
             'artefacts': 5,
@@ -263,6 +273,7 @@ class TestRenderJson:
             'unresolved_testcases': 1,
             'unattributed_tests': 1,
             'module_class_fallback_tests': 0,
+            'measured_tree_sha': _head(root),
             'measured_on': MEASURED_ON,
         }
 
@@ -331,9 +342,9 @@ def summary(baseline: ccb.Baseline) -> dict[str, list[list[str]]]:
 
 
 class TestRenderSummary:
-    def test_the_header_names_the_date_command_and_window(self, baseline):
+    def test_the_header_names_the_date_command_tree_commit_and_window(self, root, baseline):
         text = ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND)
-        assert MEASURED_ON in text and COMMAND in text
+        assert MEASURED_ON in text and COMMAND in text and f'`{_head(root)}`' in text
         assert baseline.window.pattern in text and '2026-12-01T00:00:00Z' in text
 
     def test_one_module_row_per_verify_module_with_a_total(self, summary):

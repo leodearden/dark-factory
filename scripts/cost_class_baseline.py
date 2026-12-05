@@ -33,7 +33,7 @@ from types import MappingProxyType
 import _checkout as _checkout
 import _repo_root as _repo_root
 from cost_class_census import FunctionRef, declared_classes
-from source_measures import MetricsError
+from source_measures import MetricsError, head_commit
 from suite_census_evidence import (
     ARCHIVED_JUNIT,
     PytestFunction,
@@ -60,7 +60,8 @@ BASELINE_README = (
     'runs that timed it; total_s is the window-wide sum. It counts once, under the verify module '
     'owning its FILE (the longest directory holding an orchestrator.yaml that prefixes its path), '
     'however many gate legs ran it. Its class is the MAX of the cost marks the MEASURED tree declares '
-    'on its module, its enclosing classes and itself, read statically. An inherited method is not '
+    'on its module, its enclosing classes and itself, read statically at the commit '
+    'evidence.measured_tree_sha names. An inherited method is not '
     'located in the class that runs it, wherever its base is defined, so it takes its module\'s class '
     'alone: neither its own decorators nor its class\'s marks are seen, and its class is a lower bound. '
     'evidence.module_class_fallback_tests counts the tests classed that way. A cell\'s case_seconds '
@@ -114,6 +115,7 @@ class Baseline:
     window that priced them."""
 
     window: SourceWindow
+    measured_tree_sha: str
     runs: int
     unresolved: int
     unattributed: int
@@ -206,6 +208,7 @@ def _window(windows: Iterable[SourceWindow]) -> SourceWindow:
 
 def measure(project_root: Path, tree_root: Path) -> Baseline:
     """Price *tree_root*'s tests by the junit archived under *project_root*."""
+    measured_tree_sha = head_commit(tree_root)
     census = census_outcomes(archived_junit_evidence(project_root, tree_root))
     modules = verify_modules(tree_root)
     located = [(PytestFunction.of(cost.test), cost) for cost in census.costs]
@@ -218,6 +221,7 @@ def measure(project_root: Path, tree_root: Path) -> Baseline:
     tally = _tally(census.sources)
     return Baseline(
         window=_window(census.windows),
+        measured_tree_sha=measured_tree_sha,
         runs=tally.runs,
         unresolved=tally.unresolved,
         unattributed=len(located) - len(owned),
@@ -255,7 +259,8 @@ def _evidence_json(baseline: Baseline, measured_on: str) -> dict[str, object]:
         'pattern': window.pattern, 'artefacts': window.artefacts, 'first': window.first, 'last': window.last,
         'runs': baseline.runs, 'unresolved_testcases': baseline.unresolved,
         'unattributed_tests': baseline.unattributed,
-        'module_class_fallback_tests': baseline.module_class_fallback, 'measured_on': measured_on,
+        'module_class_fallback_tests': baseline.module_class_fallback,
+        'measured_tree_sha': baseline.measured_tree_sha, 'measured_on': measured_on,
     }
 
 
@@ -314,6 +319,7 @@ def _header(baseline: Baseline, measured_on: str, command: str) -> str:
     return (
         f'# Cost-class baseline, {measured_on}\n\n'
         f'- Command: `{command}`\n'
+        f'- Measured tree at `{baseline.measured_tree_sha}`\n'
         f'- Evidence: `{window.pattern}`, {window.artefacts} artefacts, {baseline.runs} runs, '
         f'{window.first or "—"} .. {window.last or "—"}\n'
         f'- Unresolved testcases: {baseline.unresolved}; tests under no verify module: {baseline.unattributed}; '

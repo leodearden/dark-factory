@@ -186,6 +186,12 @@ checkout:
 uv run --project shared python scripts/cost_class_baseline.py --root <main checkout> --tree <checkout> [--date YYYY-MM-DD]
 ```
 
+`--tree` names the checkout whose marks class the tests. Both outputs land
+under it unless `--json` and `--summary` say otherwise. The report records that
+checkout's HEAD commit, so give it a checkout whose HEAD is a main commit, such
+as a detached worktree of `main`. A rebase replaces a task branch's commits, so
+a sha taken there names a commit main never contains.
+
 The baseline is a report: nothing enforces it. How it is measured, the shape a
 future ratchet would freeze and the questions that ratchet needs ruled are in
 the JSON's `_README`.
