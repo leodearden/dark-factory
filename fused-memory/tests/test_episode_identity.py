@@ -2431,7 +2431,7 @@ class TestIsDependencyFact:
 
     def test_none_value(self):
         from fused_memory.services.episode_identity import is_dependency_fact
-        assert is_dependency_fact(None) is False  # type: ignore[arg-type]
+        assert is_dependency_fact(None) is False
 
 
 class TestIsPriorityOverrideTtlFact:
@@ -2497,7 +2497,7 @@ class TestIsPriorityOverrideTtlFact:
 
     def test_none_value(self):
         from fused_memory.services.episode_identity import is_priority_override_ttl_fact
-        assert is_priority_override_ttl_fact(None) is False  # type: ignore[arg-type]
+        assert is_priority_override_ttl_fact(None) is False
 
 
 class TestIsPriorityOverrideReserveNowFact:
@@ -2578,7 +2578,7 @@ class TestIsPriorityOverrideReserveNowFact:
         from fused_memory.services.episode_identity import (
             is_priority_override_reserve_now_fact,
         )
-        assert is_priority_override_reserve_now_fact(None) is False  # type: ignore[arg-type]
+        assert is_priority_override_reserve_now_fact(None) is False
 
 
 class TestIsPriorityOverrideScalarFact:
@@ -2609,4 +2609,4 @@ class TestIsPriorityOverrideScalarFact:
 
     def test_none_value(self):
         from fused_memory.services.episode_identity import is_priority_override_scalar_fact
-        assert is_priority_override_scalar_fact(None) is False  # type: ignore[arg-type]
+        assert is_priority_override_scalar_fact(None) is False
