@@ -2156,12 +2156,22 @@ async def _make_gate_scene(
             'script has nowhere to be consumed on this arm'
         )
     elif not remote:
+        from orchestrator.verify import VerifyResult
+
         verdicts = list(script or [])
+        whole_tree_pass = VerifyResult(
+            passed=True, test_output='ok', lint_output='', type_output='',
+            summary='ok', category='',
+        )
 
         async def _oracle(_git_ops, _req, merge_wt, **kwargs):
             scene.posted.append({'merge_wt': merge_wt, **kwargs})
             passed = verdicts.pop(0) if verdicts else True
-            return None if passed else _fail_verify_result()
+            if not passed:
+                return _fail_verify_result()
+            if kwargs.get('on_result') is not None:
+                kwargs['on_result'](whole_tree_pass)
+            return None
 
         monkeypatch.setattr(
             'orchestrator.merge_lane.verify_dispatch.run_post_merge_verify', _oracle,
