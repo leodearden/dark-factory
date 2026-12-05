@@ -6,7 +6,10 @@ a close lands on a non-deterministic task whose ``metadata.files`` names
 host-install artifacts (rule: ``shared.host_half``), this module files that split
 at close time: one deterministic pure gate depending on the closed task, unless a
 deterministic task already depends on it or names it in ``spawned_from``. A
-filing failure is logged and never fails the status write that triggered it.
+filing failure, or a cancelled filing, is logged once and filed to the
+project's folded ``host_half_successor_failed`` escalation
+(``host_half_successor_escalation.py``), and never fails the status write that
+triggered it.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from shared.task_statuses import TaskStatus
 
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
+from fused_memory.middleware.host_half_successor_escalation import file_host_half_successor_failure
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 
 __all__ = [
@@ -162,15 +166,29 @@ async def file_host_half_successor(
     existing-successor scan and the insert are atomic with respect to other
     interceptor writers. Any failure is returned as ``FAILED`` after one
     ``host_half_successor_failed:`` ERROR line; cancellation logs that same
-    line and is re-raised.
+    line and is re-raised. Either way, once the lock is released, the failure
+    is filed to the project's folded ``host_half_successor_failed`` escalation.
     """
     try:
         async with write_lock:
-            return await _file(
+            outcome = await _file(
                 tm, parent_id=parent_id, project_root=project_root, tag=tag, host_paths=host_paths,
             )
     except asyncio.CancelledError:
         _failed(parent_id, 'cancelled')
+        await _escalate(project_root, tag, parent_id, host_paths, 'cancelled')
         raise
     except Exception as exc:
-        return _failed(parent_id, f'{type(exc).__name__}: {exc}', exc_info=True)
+        outcome = _failed(parent_id, f'{type(exc).__name__}: {exc}', exc_info=True)
+    if outcome.kind is HostHalfOutcomeKind.FAILED:
+        await _escalate(project_root, tag, parent_id, host_paths, str(outcome.detail))
+    return outcome
+
+
+async def _escalate(
+    project_root: str, tag: str | None, parent_id: str, host_paths: Sequence[str], reason: str,
+) -> None:
+    await asyncio.to_thread(
+        file_host_half_successor_failure,
+        project_root, parent_id=parent_id, tag=tag, host_paths=tuple(host_paths), reason=reason,
+    )

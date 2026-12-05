@@ -1477,9 +1477,15 @@ deterministic pure gate. The gate has `execution_class='operational'`,
 host-install paths, and a description that is its runbook. Nothing is filed
 when a deterministic task in the same tag already depends on the closed task
 or names it in `spawned_from`, at any status, so filing the host half yourself
-as above suppresses it. A filing failure logs `host_half_successor_failed:` and never
-fails the close
+as above suppresses it. A filing failure, or a cancelled filing, logs
+`host_half_successor_failed:` and files one folded `host_half_successor_failed`
+escalation under the anchor `host-half-successor-failure` in the project's
+queue
+(`fused-memory/src/fused_memory/middleware/host_half_successor_escalation.py::file_host_half_successor_failure`),
+and never fails the close
 (`fused-memory/src/fused_memory/middleware/host_half_successor.py::file_host_half_successor`).
+Later failures fold into the open record, so use the audit sweep below for the
+full list.
 `reconciliation.file_host_half_successors: false` in fused-memory's config
 switches it off. The read-only sweep
 `fused-memory/scripts/audit_found_on_main_host_half.py --project-root <main checkout>`
