@@ -919,7 +919,7 @@ class EpisodeIdentityReconciler:
         is the structured evidence eta acts on. A finding whose correct target
         cannot be determined is RECORDED and LEFT ALONE, never guessed at.
 
-        RUNS LAST in ``_reconcile_episode_identity``, and that ordering is
+        RUNS LAST in ``run()``, and that ordering is
         load-bearing in one direction: any repair eta performs, and the
         ``new_endpoint_uuid`` this pass resolves, must describe POST-normalization
         topology. Minting a 'Task N' node before ``_normalize_task_node_names``

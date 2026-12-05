@@ -21,7 +21,7 @@ does not retry — ``/reflect`` at session end is the named case — so the
 undeclared majority flows through untouched and pays for no scan at all.
 
 This module counts nothing.  PRD leaf iota owns the declaration-rate telemetry
-surface end to end (``write_ops.params`` plus ``_referent_source_counts``), and
+surface end to end (``write_ops.params`` plus ``EpisodeIdentityReconciler.counts.referent_sources``), and
 standing up a second counter here would fork that surface before iota has
 chosen its shape — the same INV-5 pressure that produced beta and gamma.  The
 structured block returned to the caller already satisfies INV-2

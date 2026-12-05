@@ -3,7 +3,7 @@
 Task families split when graphiti_core's LLM extraction mints a task node under
 whichever spelling the source text used: 'Task 605', 'task 605', 'tasks 605'
 and 'task #605' become four nodes for one task, splitting its edges four ways.
-``MemoryService._normalize_task_node_names`` repairs the families an episode
+``EpisodeIdentityReconciler._normalize_task_node_names`` repairs the families an episode
 TOUCHES, on the write path, as they are touched.
 
 This module reports the RESIDUE that fix can never reach: families belonging to

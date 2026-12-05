@@ -609,7 +609,7 @@ class AmbiguousEntityError(Exception):
     THEY ARE REQUIRED KEYWORD ARGUMENTS, NOT DEFAULTED ONES. A structured
     field present at one raise site and empty at another is not an invariant
     a consumer can key off, and this one HAS a consumer that keys off it:
-    ``MemoryService._repair_edge_findings`` composes its whole refusal record
+    ``EpisodeIdentityReconciler._repair_edge_findings`` composes its whole refusal record
     out of these three. Permissive defaults would let a future raise site —
     or any construction from a bare message — book a structurally valid
     ``'unrepairable'`` reading ``Repair target '' names a duplicate-name
@@ -1077,7 +1077,7 @@ def _as_sortable_utc(created_at: datetime) -> datetime:
 def _normalize_fact_for_grouping(fact: str | None) -> str:
     """Normalize an edge fact for duplicate-grouping comparison.
 
-    Mirrors ``MemoryService._normalize_fact`` (lowercase + collapse
+    Mirrors ``EpisodeIdentityReconciler._normalize_fact`` (lowercase + collapse
     whitespace) and graphiti-core's ``_normalize_string_exact`` — kept as a
     small local copy rather than an import because the backend layer must
     not depend on the services layer. A None/missing fact coerces to ''.
@@ -2780,7 +2780,7 @@ class GraphitiBackend:
         wholly invisible to every ``RELATES_TO``-typed query in this file.
 
         WHY THE ``episode_uuid`` EXCLUSION IS NARROW AND OPTIONAL.  It exists so
-        the single caller (``MemoryService._cleanup_emptied_nodes``) can ask "is
+        the single caller (``EpisodeIdentityReconciler._cleanup_emptied_nodes``) can ask "is
         this node attached to anything OTHER than the write currently in
         flight?".  graphiti_core's extraction mints a mis-resolved node AND its
         ``MENTIONS`` link from the same episodic node in the same
@@ -3121,7 +3121,7 @@ class GraphitiBackend:
         fact, this leaves the survivor with two distinct-uuid ``RELATES_TO``
         edges to the same neighbor sharing an identical (normalized) fact
         and ``valid_at`` — a duplicate that neither the pre-merge
-        ``MemoryService._dedup_episode_edges`` sweep nor graphiti-core's
+        ``EpisodeIdentityReconciler._dedup_episode_edges`` sweep nor graphiti-core's
         ``resolve_extracted_edges`` fast-path can catch, since those only
         see the edges before they converge onto the same node pair.
 
@@ -3961,7 +3961,7 @@ class GraphitiBackend:
         Sibling to resolve_entity_by_name / get_nodes_by_exact_name: same
         `MATCH (n:Entity {name: $name})` exact, case-sensitive match shape,
         but scoped to surfacing exact-name DUPLICATES for the post-write
-        node-dedup sweep (MemoryService._dedup_episode_nodes) rather than
+        node-dedup sweep (EpisodeIdentityReconciler._dedup_episode_nodes) rather than
         resolving a single canonical node. Results are ordered
         canonical-first — highest provenance_rank, then oldest created_at,
         then uuid — so callers can treat matches[0] as the merge survivor and
@@ -4062,7 +4062,7 @@ class GraphitiBackend:
         RELATES_TO-only meaning; see the sibling's docstring for the two
         consumers that require the split.
 
-        The write-path consequence is the point: ``MemoryService.
+        The write-path consequence is the point: ``EpisodeIdentityReconciler.
         _normalize_task_node_names`` reads only ``uuid`` and ``name`` and relies
         entirely on this row ORDER to pick ``members[0]`` as the survivor, so it
         now keeps the episode-richer node with no service-layer change at all.
@@ -4070,7 +4070,7 @@ class GraphitiBackend:
         A deliberately TASK-AGNOSTIC candidate-NARROWING primitive. It knows
         nothing about task labels or any other vocabulary: it hands back a
         superset and the CALLER applies its own precise membership test. The
-        sole caller today, MemoryService._normalize_task_node_names, probes with
+        sole caller today, EpisodeIdentityReconciler._normalize_task_node_names, probes with
         a task's verbatim digits to reach 'Task 605', 'task 605', 'tasks 605'
         and 'task #605' in one query, then filters the candidates through
         utils/task_naming.canonicalize_task_node_name — which is what keeps
@@ -4415,7 +4415,7 @@ class GraphitiBackend:
                 deliberate act, never a side effect (Ratified Decision 1).
 
                 The one current False caller is
-                ``services/memory_service.py::MemoryService._repair_edge_findings``
+                ``services/episode_identity.py::EpisodeIdentityReconciler._repair_edge_findings``
                 (the referent repair pass, which catches the refusal and books
                 the finding ``'unrepairable'`` rather than ``'failed'`` — the
                 backend did not fail, it declined).
@@ -4574,7 +4574,7 @@ class GraphitiBackend:
         blindly copies ``old.uuid`` onto redirected edges, a surviving node can
         end up with two distinct-uuid ``RELATES_TO`` edges to the same neighbor
         carrying an identical fact and ``valid_at`` — a parallel duplicate that
-        neither the pre-merge ``MemoryService._dedup_episode_edges`` sweep nor
+        neither the pre-merge ``EpisodeIdentityReconciler._dedup_episode_edges`` sweep nor
         graphiti-core's ``resolve_extracted_edges`` fast-path can catch, since
         they only converge onto the same node pair *after* the merge.
 
@@ -4806,7 +4806,7 @@ class GraphitiBackend:
         instead of the canonical 'Task 132' form (see
         ``fused_memory.utils.task_naming.canonicalize_task_node_name``). Both the
         write-path post-add_episode normalization hook
-        (``MemoryService._normalize_task_node_names``) and the operator-facing
+        (``EpisodeIdentityReconciler._normalize_task_node_names``) and the operator-facing
         ``rename_entity`` MCP tool delegate here.
 
         Validates that the node exists via ``get_node_text`` (which raises

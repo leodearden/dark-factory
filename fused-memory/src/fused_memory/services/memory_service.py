@@ -2995,7 +2995,7 @@ class MemoryService:
         a Mem0-primary write (``procedural_knowledge``,
         ``preferences_and_norms``, ``observations_and_summaries``) the
         ``resolve_referents`` call below never runs, no referent set is
-        encoded, and ``_referent_source_counts`` never increments. The
+        encoded, and ``EpisodeIdentityReconciler.counts.referent_sources`` never increments. The
         declaration is accepted and then discarded.
 
         That is deliberate, not an oversight, and it follows from where the

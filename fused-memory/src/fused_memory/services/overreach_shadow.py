@@ -366,7 +366,7 @@ def shadow_job_from_write(
 ) -> ShadowJob | None:
     """The job for a landed write, or None when the result names no episode.
 
-    Read defensively, as memory_service.py::_episode_uuid_of does: the write is
+    Read defensively, as episode_identity.py::EpisodeWriteResult.from_graphiti does: the write is
     already durable, so an unreadable result must cost the judgement, never
     the write.
     """

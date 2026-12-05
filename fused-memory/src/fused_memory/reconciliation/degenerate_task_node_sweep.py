@@ -31,7 +31,7 @@ Design decisions (captured in plan.json):
   are parameterized so future observed casings/singular forms can be added
   without a code change.
 - Best-effort throughout (modelled on
-  ``MemoryService._dedup_episode_nodes``, memory_service.py:473): a
+  ``services/episode_identity.py::EpisodeIdentityReconciler._dedup_episode_nodes``): a
   transient backend error scanning or deleting one task id/name must not
   abort the sweep for the remaining ids — it is tallied into
   ``stats['errors']`` and the loop continues.
@@ -132,7 +132,7 @@ async def sweep_degenerate_task_nodes(
             (default: ``DEFAULT_TASK_NODE_NAME_TEMPLATES``).
         log: Logger to use (default: this module's logger).
 
-    Best-effort (mirrors ``MemoryService._dedup_episode_nodes``): a transient
+    Best-effort (mirrors ``EpisodeIdentityReconciler._dedup_episode_nodes``): a transient
     backend error scanning (``find_duplicate_entity_nodes``) or deleting
     (``delete_entity_node``) is caught, logged, and tallied into
     ``stats['errors']`` — it never aborts the sweep for the remaining
