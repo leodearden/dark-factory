@@ -10,7 +10,15 @@ import json
 from pathlib import Path
 
 import pytest
-from cost_class_census import FunctionRef, apply_edits, declared_classes, main, plan_marks, read_rows, summarize
+from cost_class_census import (
+    FunctionRef,
+    apply_edits,
+    declared_classes,
+    main,
+    plan_marks,
+    read_rows,
+    summarize,
+)
 from shared.pytest_mark_grammar import marker_name, pytestmark_elements
 
 from df_pytest_cost_class import CostClass

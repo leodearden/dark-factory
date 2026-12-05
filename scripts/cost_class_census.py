@@ -236,17 +236,39 @@ def _module_class(needs: Mapping[FunctionRef, CostClass]) -> CostClass:
     return CostClass.MEDIUM if CostClass.MEDIUM in needs.values() else CostClass.SMALL
 
 
+Located = Mapping[FunctionRef, tuple[list[Owner], Function] | None]
+
+
+def _module_declared(source: _Source) -> CostClass:
+    return declared_cost_class(_mark_names(pytestmark_elements(source.tree.body)))
+
+
+def _declared(source: _Source, located: Located) -> dict[FunctionRef, CostClass]:
+    """MAX(module pytestmark, enclosing classes' and the function's own marks); the module's class when unlocated."""
+    module_declared = _module_declared(source)
+    return {
+        name: module_declared if found is None else max(module_declared, declared_cost_class(_item_marks(*found)))
+        for name, found in located.items()
+    }
+
+
+def declared_classes(text: str, functions: Iterable[FunctionRef]) -> dict[FunctionRef, CostClass]:
+    """The class *text* declares for each named test function, read statically from its marks.
+
+    A function *text* does not define (an inherited or renamed method) gets the module's class.
+    """
+    source = _Source(text)
+    return _declared(source, {name: _locate(source.tree, name) for name in functions})
+
+
 def plan_marks(text: str, needs: Mapping[FunctionRef, CostClass]) -> MarkPlan:
     """The edits that give each test function in *text* at least the class *needs* names for it."""
     source = _Source(text)
-    module_declared = declared_cost_class(_mark_names(pytestmark_elements(source.tree.body)))
+    module_declared = _module_declared(source)
     located = {name: _locate(source.tree, name) for name in needs}
     unlocated = sorted(name for name, found in located.items() if found is None)
-    declared = {
-        name: max(module_declared, declared_cost_class(_item_marks(*found))) for name, found in located.items()
-        if found is not None
-    }
-    if all(need <= declared.get(name, module_declared) for name, need in needs.items()):
+    declared = _declared(source, located)
+    if all(need <= declared[name] for name, need in needs.items()):
         return MarkPlan((), tuple(unlocated))
     module_target = max(module_declared, _module_class(needs))
     edits = _module_mark_edits(source, module_target) if module_target > module_declared else []
