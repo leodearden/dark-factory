@@ -930,3 +930,171 @@ class TestRecordModeReach:
 
         assert record['outcome'] == 'passed', record
         assert any('subprocess runs in the repository' in entry for entry in record['unkeyable']), record
+
+
+_RP = 'tests/test_r.py::test_t'
+_ENV_NODE = 'tests/test_env.py::test_env'
+_REPLAY_FIXTURE_FILES = {
+    'tests/test_r.py': '''\
+import pytest
+
+
+def test_t1():
+    pass
+
+
+def test_t2():
+    pass
+
+
+def test_t3():
+    pass
+
+
+def test_t4():
+    assert False
+
+
+@pytest.mark.skip(reason='fixture')
+def test_t5():
+    pass
+''',
+    'tests/test_env.py': '''\
+import os
+
+
+def test_env():
+    assert 'DF_VERIFY_CACHE_REPLAY' not in os.environ, os.environ['DF_VERIFY_CACHE_REPLAY']
+''',
+}
+
+
+def _replay_entry(nodeid: str, decision: str) -> dict[str, object]:
+    evidence = None if decision == 'miss' else 100 + sorted(_ALL_REPLAY_NODES).index(nodeid)
+    return {'decision': decision, 'key': f'key:{nodeid}', 'evidence_event_id': evidence}
+
+
+_ALL_REPLAY_NODES = (*(f'{_RP}{n}' for n in range(1, 6)), _ENV_NODE)
+
+
+class ReplayRepo:
+    def __init__(self, root: Path) -> None:
+        self.repo = PluginRepo.create(root / 'repo', _REPLAY_FIXTURE_FILES)
+        self._scratch = root
+        self._sessions = 0
+
+    def manifest(self, decisions: Mapping[str, str]) -> tuple[Path, Path]:
+        """A manifest deciding *decisions* (nodeid -> decision), and its verdict dir."""
+        self._sessions += 1
+        verdict_dir = self._scratch / f'verdicts-{self._sessions}'
+        manifest = self._scratch / f'manifest-{self._sessions}.json'
+        manifest.write_text(json.dumps({
+            'format': plugin.REPLAY_MANIFEST_FORMAT,
+            'verdict_dir': str(verdict_dir),
+            'tests': {nodeid: _replay_entry(nodeid, decision) for nodeid, decision in decisions.items()},
+        }))
+        return manifest, verdict_dir
+
+    def replay(
+        self, decisions: Mapping[str, str], *args: str, env: Mapping[str, str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+        manifest, verdict_dir = self.manifest(decisions)
+        done = self.repo.run({plugin.REPLAY_ENV: str(manifest), **(env or {})}, '-rA', *args)
+        verdicts = [json.loads(path.read_text()) for path in sorted(verdict_dir.glob('verdict-*.json'))]
+        return done, verdicts
+
+
+@pytest.fixture(scope='class')
+def replaying(tmp_path_factory: pytest.TempPathFactory) -> ReplayRepo:
+    return ReplayRepo(tmp_path_factory.mktemp('replay'))
+
+
+_MIXED = {
+    f'{_RP}1': 'hit', f'{_RP}2': 'hit', f'{_RP}3': 'would_hit', f'{_RP}4': 'miss', f'{_RP}5': 'miss',
+}
+
+
+class TestReplay:
+    def test_hit_tests_are_deselected_and_the_rest_run(self, replaying):
+        done, _verdicts = replaying.replay(_MIXED, '-n', '0')
+
+        assert outcomes(done.stdout) == {
+            f'{_RP}3': 'PASSED', f'{_RP}4': 'FAILED', _ENV_NODE: 'PASSED',
+        }, done.stdout + done.stderr
+        assert '1 skipped' in done.stdout, done.stdout
+
+    def test_one_verdict_names_each_replay_and_each_manifest_tests_outcome(self, replaying):
+        done, verdicts = replaying.replay(_MIXED, '-n', '0')
+
+        (verdict,) = verdicts
+        assert verdict['format'] == plugin.VERDICT_FORMAT
+        assert sorted(verdict['replayed'], key=lambda replayed: replayed['nodeid']) == [
+            {'nodeid': nodeid, **{k: v for k, v in _replay_entry(nodeid, 'hit').items() if k != 'decision'}}
+            for nodeid in (f'{_RP}1', f'{_RP}2')
+        ], done.stdout + done.stderr
+        assert verdict['outcomes'] == {f'{_RP}3': 'passed', f'{_RP}4': 'failed', f'{_RP}5': 'skipped'}
+
+    @pytest.mark.parametrize('workers', ['0', '2'])
+    def test_a_session_whose_every_collected_test_replayed_passes(self, replaying, workers):
+        done, verdicts = replaying.replay(dict.fromkeys(_ALL_REPLAY_NODES, 'hit'), '-n', workers)
+
+        assert done.returncode == pytest.ExitCode.OK, done.stdout + done.stderr
+        assert outcomes(done.stdout) == {}, done.stdout
+        (verdict,) = verdicts
+        assert sorted(replayed['nodeid'] for replayed in verdict['replayed']) == sorted(_ALL_REPLAY_NODES)
+        assert verdict['outcomes'] == {}
+
+    def test_an_uncollected_hit_replays_nothing_and_keeps_pytests_own_status(self, replaying):
+        done, verdicts = replaying.replay({'tests/test_gone.py::test_x': 'hit'}, '-n', '0', '-k', 'no_such_test')
+
+        assert done.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, done.stdout + done.stderr
+        (verdict,) = verdicts
+        assert verdict['replayed'] == []
+        assert verdict['outcomes'] == {}
+
+    def test_a_test_does_not_see_the_replay_variable(self, replaying):
+        done, _verdicts = replaying.replay({f'{_RP}1': 'hit'}, '-n', '0')
+
+        assert outcomes(done.stdout)[_ENV_NODE] == 'PASSED', done.stdout
+
+    @pytest.mark.parametrize('flaw', ['missing', 'not_json', 'wrong_format', 'unknown_decision'])
+    def test_an_unreadable_manifest_is_a_usage_error_naming_the_variable_and_file(self, replaying, tmp_path, flaw):
+        path = tmp_path / 'manifest.json'
+        manifest = {'format': plugin.REPLAY_MANIFEST_FORMAT, 'verdict_dir': str(tmp_path), 'tests': {
+            f'{_RP}1': {'decision': 'maybe' if flaw == 'unknown_decision' else 'hit', 'key': 'k', 'evidence_event_id': 1},
+        }}
+        if flaw == 'wrong_format':
+            manifest['format'] = plugin.REPLAY_MANIFEST_FORMAT + 1
+        if flaw != 'missing':
+            path.write_text('not json' if flaw == 'not_json' else json.dumps(manifest))
+
+        done = replaying.repo.run({plugin.REPLAY_ENV: str(path)}, '-n', '0')
+
+        assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
+        assert plugin.REPLAY_ENV in done.stderr and str(path) in done.stderr, done.stderr
+
+    def test_without_the_replay_variable_nothing_is_deselected(self, replaying):
+        done = replaying.repo.run({}, '-rA', '-n', '0')
+
+        assert '1 skipped' in done.stdout, done.stdout
+        assert set(outcomes(done.stdout)) == set(_ALL_REPLAY_NODES) - {f'{_RP}5'}, done.stdout
+        assert 'deselected' not in done.stdout
+
+    def test_replay_under_task_role_enforcement_still_deselects(self, replaying):
+        done, verdicts = replaying.replay(_MIXED, '-n', '0', env=_ENFORCE)
+
+        assert set(outcomes(done.stdout)) == {f'{_RP}3', f'{_RP}4', _ENV_NODE}, done.stdout
+        (verdict,) = verdicts
+        assert len(verdict['replayed']) == 2
+
+
+class TestReplayModes:
+    def test_an_absolute_manifest_path_arms_replay(self, tmp_path):
+        modes = plugin.modes_from_environ({plugin.REPLAY_ENV: str(tmp_path / 'manifest.json')})
+
+        assert modes.replay == tmp_path / 'manifest.json'
+        assert not modes.inert
+
+    def test_a_relative_manifest_path_is_a_usage_error_naming_the_variable(self):
+        with pytest.raises(pytest.UsageError, match=plugin.REPLAY_ENV):
+            plugin.modes_from_environ({plugin.REPLAY_ENV: 'manifest.json'})
