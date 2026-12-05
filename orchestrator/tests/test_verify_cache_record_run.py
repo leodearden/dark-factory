@@ -31,6 +31,8 @@ _FAKE_SESSION = '''\
 import json, os, pathlib, sys, time
 module = pathlib.Path(sys.argv[1])
 (module / 'env.json').write_text(json.dumps(dict(os.environ)))
+if (module / 'start_delay').exists():
+    time.sleep(float((module / 'start_delay').read_text()))
 if (module / 'progress').exists():
     sys.stdout.write((module / 'progress').read_text())
     sys.stdout.flush()
@@ -226,7 +228,8 @@ class TestRunRecord:
     @pytest.mark.timing(reason='the scaled module verify timeout expiring is the behaviour under test')
     async def test_a_timed_out_module_fails_the_run_and_quotes_the_end_of_its_output(self, tree, capsys):
         alpha = tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')),
-                            verify_command_timeout_secs=2)
+                            verify_command_timeout_secs=1)
+        (alpha / 'start_delay').write_text('2')
         (alpha / 'progress').write_text('.. [ 40%]\nstill going in tests/test_a.py::test_two\n')
         (alpha / 'sleep').write_text('60')
 
