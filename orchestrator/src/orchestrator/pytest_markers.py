@@ -41,6 +41,7 @@ import posixpath
 import re
 import shlex
 import tomllib
+import unicodedata
 from collections.abc import Callable, Iterator, Sequence
 
 from shared.pytest_mark_grammar import mark_elements, marker_name, pytestmark_elements
@@ -872,6 +873,25 @@ def marker_names_applied_anywhere(source: str | None) -> frozenset[str]:
         return frozenset()
     names = (marker_name(element) for element in _mark_elements_anywhere(tree))
     return frozenset(name for name in names if name is not None)
+
+
+def applies_any_marker_anywhere(source: str | None, marker_names: frozenset[str]) -> bool:
+    """True iff :func:`marker_names_applied_anywhere` of *source* meets *marker_names*, parsing only when it might.
+
+    ``pytest.mark.NAME`` reaches NAME through an attribute dot, so a source
+    that nowhere spells a dot then NAME (across whitespace, line continuations
+    and comments, after Python's NFKC identifier normalisation) cannot apply
+    it, and skips the parse that dominates a whole-tree scan.  Never raises.
+    """
+    if not source or not _spells_an_attribute_named(source, marker_names):
+        return False
+    return bool(marker_names_applied_anywhere(source) & marker_names)
+
+
+def _spells_an_attribute_named(source: str, names: frozenset[str]) -> bool:
+    text = source if source.isascii() else unicodedata.normalize('NFKC', source)
+    alternatives = '|'.join(re.escape(name) for name in sorted(names))
+    return re.search(rf'\.(?:[\s\\]|#.*)*(?:{alternatives})\b', text) is not None
 
 
 def _mark_elements_anywhere(tree: ast.Module) -> Iterator[ast.expr]:

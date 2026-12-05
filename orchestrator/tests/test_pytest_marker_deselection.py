@@ -73,6 +73,7 @@ from orchestrator.pytest_markers import (
     COST_CLASS_MARKER_NAMES,
     OFF_GATE_COST_CLASS_MARKER_NAMES,
     addopts_tokens,
+    applies_any_marker_anywhere,
     deselecting_expression_for_targets,
     expression_definitely_deselects,
     expression_definitely_selects,
@@ -3290,6 +3291,32 @@ class TestMarkerNamesAppliedAnywhere:
     @pytest.mark.parametrize('source', [None, '', 'def broken(:\n', 'import pytest\n'])
     def test_no_marks_or_unparseable_is_empty(self, source):
         assert marker_names_applied_anywhere(source) == frozenset()
+
+
+class TestAppliesAnyMarkerAnywhere:
+    @pytest.mark.parametrize('name', ['large', 'host', 'smoke', 'reads_git_history', 'nested_helper', 'absent'])
+    def test_it_agrees_with_the_full_reader(self, name):
+        names = frozenset({name})
+        expected = bool(marker_names_applied_anywhere(_MARKS_AT_EVERY_SCOPE_SOURCE) & names)
+        assert applies_any_marker_anywhere(_MARKS_AT_EVERY_SCOPE_SOURCE, names) is expected
+
+    @pytest.mark.parametrize('spelling', [
+        pytest.param('pytest.mark.large', id='plain'),
+        pytest.param('pytest.mark .  large', id='spaced'),
+        pytest.param('(pytest.mark.  # a comment\n    large)', id='comment'),
+        pytest.param('pytest.mark.\\\nlarge', id='continuation'),
+        pytest.param('pytest.mark.ｌａｒｇｅ', id='nfkc-identifier'),
+    ])
+    def test_every_spelling_python_accepts_is_found(self, spelling):
+        source = f'import pytest\n\n@{spelling}\ndef test_x():\n    pass\n'
+        assert marker_names_applied_anywhere(source) == {'large'}
+        assert applies_any_marker_anywhere(source, frozenset({'large'}))
+
+    @pytest.mark.parametrize('source', [
+        None, '', 'host = "localhost"\nlarge = 1\n', 'def broken(:\n    pytest.mark.large\n',
+    ])
+    def test_a_source_applying_none_of_them_is_false(self, source):
+        assert not applies_any_marker_anywhere(source, frozenset({'large', 'host'}))
 
 
 class TestCostClassVocabularyMirror:

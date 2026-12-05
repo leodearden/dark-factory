@@ -22,9 +22,9 @@ from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 from orchestrator.config import LaneCommand, OrchestratorConfig, _discover_module_configs
 from orchestrator.pytest_markers import (
     OFF_GATE_COST_CLASS_MARKER_NAMES,
+    applies_any_marker_anywhere,
     expression_definitely_deselects,
     expression_definitely_selects,
-    marker_names_applied_anywhere,
     resolve_marker_expression,
 )
 from orchestrator.verify_cache.modes import VERIFY_ROLES
@@ -141,7 +141,7 @@ def _off_gate_marked_files() -> set[str]:
         relpath
         for _, cmd in _pytest_modules().values()
         for relpath in _tracked_python_files(_Run.of(cmd))
-        if marker_names_applied_anywhere(_read(relpath)) & OFF_GATE_COST_CLASS_MARKER_NAMES
+        if applies_any_marker_anywhere(_read(relpath), OFF_GATE_COST_CLASS_MARKER_NAMES)
     }
 
 
