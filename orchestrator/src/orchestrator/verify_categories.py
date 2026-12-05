@@ -192,13 +192,23 @@ CATEGORY_POLICY: dict[FailureCategory, CategoryPolicy] = {
     # ``_assert_infra_transient_rows_archive``.
     #
     # verdict_indeterminate=False DESPITE is_infra_transient=True: this row
-    # fails predicate (2), NOT (3), and the distinction is worth keeping —
-    # its ENOSPC markers ARE reliable evidence that the disk really was full,
-    # so the classification is not in doubt. CAUSATION is: a diff that
-    # generates very large build artifacts, or whose new test emits a runaway
-    # log, can genuinely cause the ENOSPC itself. So the branch may well have
-    # caused this non-completion and a local disk_full keeps its veto over
-    # another host's PASS. Fail CLOSED; only the retry loop treats it as infra.
+    # fails BOTH predicate (2) and (3). (2): a diff that generates very large
+    # build artifacts, or whose new test emits a runaway log, can genuinely
+    # cause the ENOSPC itself. (3): the evidence is a text match, and a
+    # failing test that quotes the OS phrase classifies here too — the
+    # residual ``verify_classify.py::reports_disk_full`` documents. So a
+    # local disk_full keeps its veto over another host's PASS. Fail CLOSED;
+    # only the retry loop treats it as infra.
+    #
+    # For the same two reasons the row stays inside the infra-retry window's
+    # same-signature falsification guard (task 7415): only a repeated hint
+    # that is itself the OS's ENOSPC rendering keeps the full window and the
+    # infra-hold (``verify_repeat_guard.py::hint_reports_its_own_label``).
+    # Accepted residual: a genuinely full disk whose cause_hint lacks that
+    # rendering — the linker SIGBUS mode's "error: linking with `cc` failed:
+    # exit status: 1", or a "database or disk is full" test failure — is
+    # falsified at the second identical attempt and ends in the debugfix
+    # loop's signature-guard block instead of the infra-hold.
     FailureCategory.DISK_FULL: CategoryPolicy(
         severity_rank=2, archive=True, preexisting_probe=False,
         is_infra_transient=True, verdict_indeterminate=False,
@@ -550,10 +560,10 @@ INFRA_TRANSIENT_CATEGORIES: frozenset[FailureCategory] = frozenset(
 # into the row. Every other candidate was considered and excluded on its own
 # row, with the reasoning recorded there: INFRA_TIMEOUT and
 # PYTEST_INTERNALERROR fail (2) — a hang and a collection-time INTERNALERROR
-# are both non-completions a diff can genuinely CAUSE; DISK_FULL likewise
-# fails (2) — a diff can generate the artifacts that fill the disk;
-# SEMAPHORE_TIMEOUT and ENV_TRANSIENT fail (3), but on residuals documented
-# where each is actually adjudicated, not here: SEMAPHORE_TIMEOUT's on this
+# are both non-completions a diff can genuinely CAUSE; DISK_FULL fails (2)
+# and (3) — see its row comment; SEMAPHORE_TIMEOUT and ENV_TRANSIENT fail
+# (3), but on residuals documented where each is actually adjudicated, not
+# here: SEMAPHORE_TIMEOUT's on this
 # table's own FailureCategory.SEMAPHORE_TIMEOUT row comment (a real,
 # column-0 emitter line landing outside run_all's framing — the historical
 # gap verify_classify.py::_classify_environmental's docstring describes is
