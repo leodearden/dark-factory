@@ -10,8 +10,10 @@ manifest test ran.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
+from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -22,12 +24,20 @@ from orchestrator.config import VerifyCacheConfig
 from orchestrator.verify_cache import keys, policy, recording, tree_objects
 from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
 from orchestrator.verify_cache.modes import VerifyRole
-from orchestrator.verify_cache.policy import CacheDecision, Decision, Unavailable
-from orchestrator.verify_cache.recorder import PerTestVerdict, ReplayedTest
+from orchestrator.verify_cache.policy import Admission, CacheDecision, Decision, Unavailable
+from orchestrator.verify_cache.recorder import PerTestVerdict, RecordedUnit, ReplayedTest
 from orchestrator.verify_cache.recording import OUTCOMES, Outcome
 from orchestrator.verify_cache.registry import Registry, RegistryView
 from orchestrator.verify_cache.toolchain import ToolchainFingerprint
 from orchestrator.verify_cache.wire import typed_field, wire_fields
+from orchestrator.verify_evidence import (
+    GREEN_OUTCOMES,
+    PerTestHit,
+    PerTestTally,
+    UnitOutcome,
+    UnitTier,
+    VerifyUnit,
+)
 from orchestrator.verify_plan import PlannedRun
 
 logger = logging.getLogger(__name__)
@@ -282,3 +292,86 @@ def _replay_disagreement(decided: UnitDecision | None, test: ReplayedTest) -> st
     if evidence != test.evidence_event_id:
         return f'{test.nodeid} was replayed citing evidence {test.evidence_event_id} but decided citing {evidence}'
     return None
+
+
+def settled_outcome(decision: CacheDecision, ran: UnitOutcome | None) -> tuple[UnitOutcome, int | None]:
+    """A unit's outcome from its decision and how it ran (None: it did not run, so it replayed)."""
+    evidence = None if decision.entry is None else decision.entry.evidence_event_id
+    if ran is None:
+        return UnitOutcome.CACHE_HIT, evidence
+    green = ran in GREEN_OUTCOMES
+    if decision.decision is Decision.WOULD_HIT:
+        return (UnitOutcome.WOULD_HIT if green else UnitOutcome.RAN_RED), evidence
+    if decision.decision in (Decision.UNAVAILABLE, Decision.DISABLED):
+        return (UnitOutcome.UNAVAILABLE if green else UnitOutcome.RAN_RED), None
+    return (UnitOutcome.RAN_GREEN if green else UnitOutcome.RAN_RED), None
+
+
+_RAN: Mapping[Outcome, UnitOutcome] = MappingProxyType({'passed': UnitOutcome.RAN_GREEN, 'failed': UnitOutcome.RAN_RED})
+
+
+def settle_module_tests(
+    decisions: PerTestDecisions, verdict: PerTestVerdict, module: RecordedUnit,
+) -> tuple[RecordedUnit, tuple[RecordedUnit, ...]]:
+    """*module*, the module test unit as the module tier settled it, refined by what
+    the plugin reported of its tests; and a TEST-tier unit for each decided test
+    that replayed or ran. A skip is not a pass, so a skipped test is no unit.
+
+    Each test unit carries the module leg, so a test green is admitted exactly
+    when the module leg is clean. Once any test replayed, the module's own green
+    is refused: a replay is not new evidence."""
+    keyed = {nodeid: (key, decision) for nodeid, key, decision in decisions.keyed()}
+    replays = [
+        (test.nodeid, _test_unit(*keyed[test.nodeid], None, module)) for test in verdict.replayed if test.nodeid in keyed
+    ]
+    ran = [
+        (nodeid, _test_unit(*keyed[nodeid], _RAN[outcome], module))
+        for nodeid, outcome in verdict.outcomes.items() if outcome in _RAN and nodeid in keyed
+    ]
+    tally = _tally(replays, ran)
+    unit = dataclasses.replace(module.unit, tests=tally)
+    tests = tuple(test for _nodeid, test in (*replays, *ran))
+    if not replays:
+        return dataclasses.replace(module, unit=unit), tests
+    if _wholly_replayed(module, verdict):
+        unit = dataclasses.replace(
+            unit, outcome=UnitOutcome.CACHE_HIT, evidence_event_id=None,
+            reason=f'replayed through its tests: each of the {len(replays)} it collected replayed a recorded green',
+        )
+    refused = Admission(False, f'{len(replays)} of its tests replayed recorded greens: a replay is not new evidence')
+    return dataclasses.replace(module, unit=unit, admission=refused), tests
+
+
+def _test_unit(key: UnitKey, decision: CacheDecision, ran: UnitOutcome | None, module: RecordedUnit) -> RecordedUnit:
+    outcome, evidence = settled_outcome(decision, ran)
+    unit = VerifyUnit(key.unit_id, UnitTier.TEST, key.key, outcome, evidence, decision.reason)
+    return RecordedUnit(unit, key, module.leg, decision.entry)
+
+
+def _tally(replays: list[tuple[str, RecordedUnit]], ran: list[tuple[str, RecordedUnit]]) -> PerTestTally:
+    counts = Counter(test.unit.outcome for _nodeid, test in (*replays, *ran))
+    return PerTestTally(
+        cache_hit=counts[UnitOutcome.CACHE_HIT],
+        would_hit=counts[UnitOutcome.WOULD_HIT],
+        ran_green=counts[UnitOutcome.RAN_GREEN] + counts[UnitOutcome.UNAVAILABLE],
+        ran_red=counts[UnitOutcome.RAN_RED],
+        hits=tuple(_hit(nodeid, test) for nodeid, test in replays),
+        leaks=tuple(_hit(nodeid, test) for nodeid, test in ran if test.unit.would_have_leaked),
+    )
+
+
+def _hit(nodeid: str, test: RecordedUnit) -> PerTestHit:
+    evidence = test.unit.evidence_event_id
+    if evidence is None:
+        raise ValueError(f'{test.unit.unit} cites no evidence event')
+    return PerTestHit(nodeid, evidence)
+
+
+def _wholly_replayed(module: RecordedUnit, verdict: PerTestVerdict) -> bool:
+    """Whether the module leg ran green with every test it collected replayed: the
+    plugin reported no test running, and junit counted none."""
+    leg = module.leg
+    return (
+        module.unit.outcome in GREEN_OUTCOMES and not verdict.outcomes
+        and leg is not None and leg.junit_tests == 0
+    )

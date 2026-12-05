@@ -41,10 +41,12 @@ class PerTestVerdict:
 
 @dataclass(frozen=True)
 class LegRun:
-    """One leg that ran, under the unit id it verifies."""
+    """One leg that ran, under the unit id it verifies; *tests* is what the plugin
+    reported of a test leg whose tests were decided one by one."""
 
     unit_id: str
     leg: LegResult
+    tests: PerTestVerdict | None = None
 
 
 @dataclass(frozen=True)
@@ -226,9 +228,14 @@ async def consume_replayed(registry: Registry, record: CacheRecord, *, landing_s
     """Check that a live entry backs every replayed unit of *record*, naming the evidence event
     the unit names, and write those entries as consumed for *landing_sha* (I6); with no
     landing, only check. Never raises."""
-    hits = [unit for unit in (*record.units, *_tree_of(record)) if unit.unit.outcome is UnitOutcome.CACHE_HIT]
-    if not hits:
+    replayed = [unit for unit in (*record.units, *_tree_of(record)) if unit.unit.outcome is UnitOutcome.CACHE_HIT]
+    if not replayed:
         return ConsumeOutcome((), (), None, 'no replayed unit to consume')
+    through_tests = [unit for unit in replayed if unit.unit.replayed_through_tests]
+    lacking = [_replay_of(unit) for unit in through_tests if not _carries_its_tests(record, unit)]
+    if lacking:
+        return ConsumeOutcome.refused(lacking, 'the record lacks a replayed test of')
+    hits = [unit for unit in replayed if not unit.unit.replayed_through_tests]
     cited = dict.fromkeys(pair for unit in hits if (pair := _cited(unit)) is not None)
     try:
         live = {
@@ -252,6 +259,19 @@ async def consume_replayed(registry: Registry, record: CacheRecord, *, landing_s
         error = f'{type(exc).__name__}: {exc}'
         return ConsumeOutcome((), (), error, f'registry unreadable: {error}')
     return ConsumeOutcome(backing, (), None, f'consumed {len(backing)} entries for {landing_sha}')
+
+
+def _carries_its_tests(record: CacheRecord, module: RecordedUnit) -> bool:
+    """Whether *record* holds a replayed TEST unit, citing the same evidence, for
+    each test *module* was replayed through; those units back its replay."""
+    replayed_tests = {
+        (unit.unit.unit, unit.unit.evidence_event_id) for unit in record.units
+        if unit.unit.tier is UnitTier.TEST and unit.unit.outcome is UnitOutcome.CACHE_HIT
+    }
+    tally = module.unit.tests
+    return tally is not None and all(
+        (f'test:{hit.nodeid}', hit.evidence_event_id) in replayed_tests for hit in tally.hits
+    )
 
 
 def _cited(unit: RecordedUnit) -> tuple[str, str] | None:
