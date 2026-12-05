@@ -83,7 +83,9 @@ from orchestrator.verify_evidence import (
 from orchestrator.verify_plan import PlannedRun, ScopeKind
 from orchestrator.verify_runner import VerifyRunnerPool, build_merge_verify_spec
 
-_A = 'alpha/tests/test_a.py::test_t'
+pytestmark = pytest.mark.medium
+
+_A ='alpha/tests/test_a.py::test_t'
 _TEST_RUN = PlannedRun('alpha', parse_config_command('pytest alpha/tests -q'), ScopeKind.FULL_SUITE, 'pytest: full suite')
 
 

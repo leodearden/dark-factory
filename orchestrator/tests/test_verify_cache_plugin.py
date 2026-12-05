@@ -1014,6 +1014,7 @@ _MIXED = {
 
 
 class TestReplay:
+    @pytest.mark.large
     def test_hit_tests_are_deselected_and_the_rest_run(self, replaying):
         done, _verdicts = replaying.replay(_MIXED, '-n', '0')
 
@@ -1022,6 +1023,7 @@ class TestReplay:
         }, done.stdout + done.stderr
         assert '1 skipped' in done.stdout, done.stdout
 
+    @pytest.mark.large
     def test_one_verdict_names_each_replay_and_each_manifest_tests_outcome(self, replaying):
         done, verdicts = replaying.replay(_MIXED, '-n', '0')
 
@@ -1033,6 +1035,7 @@ class TestReplay:
         ], done.stdout + done.stderr
         assert verdict['outcomes'] == {f'{_RP}3': 'passed', f'{_RP}4': 'failed', f'{_RP}5': 'skipped'}
 
+    @pytest.mark.large
     @pytest.mark.parametrize('workers', ['0', '2'])
     def test_the_verdict_counts_each_test_that_ran_outside_the_manifest(self, replaying, workers):
         done, verdicts = replaying.replay(_MIXED, '-n', workers)
@@ -1040,6 +1043,7 @@ class TestReplay:
         (verdict,) = verdicts
         assert verdict['ran_unlisted'] == 1, done.stdout + done.stderr
 
+    @pytest.mark.large
     @pytest.mark.parametrize('workers', ['0', '2'])
     def test_a_session_whose_every_collected_test_replayed_passes(self, replaying, workers):
         done, verdicts = replaying.replay(dict.fromkeys(_ALL_REPLAY_NODES, 'hit'), '-n', workers)
@@ -1051,6 +1055,7 @@ class TestReplay:
         assert verdict['outcomes'] == {}
         assert verdict['ran_unlisted'] == 0
 
+    @pytest.mark.large
     def test_an_uncollected_hit_replays_nothing_and_keeps_pytests_own_status(self, replaying):
         done, verdicts = replaying.replay({'tests/test_gone.py::test_x': 'hit'}, '-n', '0', '-k', 'no_such_test')
 
@@ -1059,11 +1064,13 @@ class TestReplay:
         assert verdict['replayed'] == []
         assert verdict['outcomes'] == {}
 
+    @pytest.mark.large
     def test_a_test_does_not_see_the_replay_variable(self, replaying):
         done, _verdicts = replaying.replay({f'{_RP}1': 'hit'}, '-n', '0')
 
         assert outcomes(done.stdout)[_ENV_NODE] == 'PASSED', done.stdout
 
+    @pytest.mark.large
     @pytest.mark.parametrize('flaw', ['missing', 'not_json', 'wrong_format', 'unknown_decision'])
     def test_an_unreadable_manifest_is_a_usage_error_naming_the_variable_and_file(self, replaying, tmp_path, flaw):
         path = tmp_path / 'manifest.json'
@@ -1080,6 +1087,7 @@ class TestReplay:
         assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
         assert plugin.REPLAY_ENV in done.stderr and str(path) in done.stderr, done.stderr
 
+    @pytest.mark.large
     def test_without_the_replay_variable_nothing_is_deselected(self, replaying):
         done = replaying.repo.run({}, '-rA', '-n', '0')
 
@@ -1087,6 +1095,7 @@ class TestReplay:
         assert set(outcomes(done.stdout)) == set(_ALL_REPLAY_NODES) - {f'{_RP}5'}, done.stdout
         assert 'deselected' not in done.stdout
 
+    @pytest.mark.large
     def test_replay_under_task_role_enforcement_still_deselects(self, replaying):
         done, verdicts = replaying.replay(_MIXED, '-n', '0', env=_ENFORCE)
 
