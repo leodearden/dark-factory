@@ -64,8 +64,9 @@ HEALTH_ESCALATION_ROLE: Final = 'orchestrator-flake-ledger-health'
 
 _SUMMARY_LIMIT = 200
 
-#: Class 2 re-reads each candidate's row and owner live, so a pass bounds how many.
-_NON_CONVERGENCE_ROWS_PER_PASS: Final = 50
+#: Class 2 re-reads a not-yet-escalated row and its owner live, so a pass bounds how
+#: many such rows it re-reads.
+NON_CONVERGENCE_ROWS_PER_PASS: Final = 50
 
 #: The owner metadata keys ``flake_ledger.py::_deflake_metadata`` writes: the debt row
 #: has no call-site column, so the origin is read off the owner.
@@ -245,8 +246,7 @@ class _OwnerUnreadable(Exception):
 
 
 def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]:
-    """Open rows past the age backstop, oldest first, at most
-    :data:`_NON_CONVERGENCE_ROWS_PER_PASS`.
+    """Every open row past the age backstop, oldest first.
 
     Only from a measured report whose batch owner read succeeded.  An unowned row whose
     owner filing is still on the due list is the drain's to report, so it is left out.
@@ -254,12 +254,16 @@ def non_convergence_candidates(report: FlakeLedgerReport) -> list[DebtReportRow]
     if not report.measured or not isinstance(report.owner_read, OwnerStatuses):
         return []
     age_days = report.non_convergence.age_threshold_days
-    rows = [
+    return [
         row for row in report.open_debt
         if is_over_age(row.age, age_days)
         and not (row.debt.owner_task_id is None and row.pending_since is not None)
     ]
-    return rows[:_NON_CONVERGENCE_ROWS_PER_PASS]
+
+
+def non_convergence_sentinel(debt: DebtRow) -> str:
+    """The class-2 record's task_id: one record per debt row per cycle."""
+    return f'flake-ledger-non-convergence-{_token(debt.test_id)}-cycle-{debt.open_count}'
 
 
 async def _same_open_cycle(db_path: Path, debt: DebtRow) -> DebtRow | None:
@@ -304,7 +308,7 @@ def _non_convergence_alarm(
     origin = _origin(owner)
     return HealthAlarm(
         category=EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE,
-        sentinel=f'flake-ledger-non-convergence-{_token(debt.test_id)}-cycle-{debt.open_count}',
+        sentinel=non_convergence_sentinel(debt),
         summary=(
             f'Flake debt not converging: {debt.test_id} open {age} '
             f'(cycle {debt.open_count}, backstop {age_days}d)'
@@ -371,13 +375,13 @@ def _is_own_record(esc: Any) -> bool:
     return esc.agent_role == HEALTH_ESCALATION_ROLE
 
 
-def _already_filed(alarm: HealthAlarm, queue: Any) -> bool:
-    """A pending L2 or a terminal record of any of *alarm*'s sentinels already answers
-    it: a resolved record still covers its window, or the next pass would re-file it."""
+def _covered(sentinels: tuple[str, ...], category: EscalationCategory, queue: Any) -> bool:
+    """A pending L2 or a terminal record of any of *sentinels* already answers the alarm:
+    a resolved record still covers its window, or the next pass would re-file it."""
     return any(
         queue.get_by_task(sentinel, status='pending', level=2)
-        or queue.newest_terminal_by_task(sentinel, alarm.category, _is_own_record) is not None
-        for sentinel in (alarm.sentinel, *alarm.also_covered_by)
+        or queue.newest_terminal_by_task(sentinel, category, _is_own_record) is not None
+        for sentinel in sentinels
     )
 
 
@@ -392,7 +396,7 @@ def _file(alarm: HealthAlarm, queue: Any, filing_claimant_run_id: str | None) ->
             alarm.summary,
         )
         return False
-    if _already_filed(alarm, queue):
+    if _covered((alarm.sentinel, *alarm.also_covered_by), alarm.category, queue):
         return False
 
     from escalation.models import Escalation  # local, escalation optional dep
@@ -413,6 +417,68 @@ def _file(alarm: HealthAlarm, queue: Any, filing_claimant_run_id: str | None) ->
         )
     )
     return True
+
+
+class _PassFiler:
+    """Files one pass's alarms and tallies what it filed and what a record already covered."""
+
+    def __init__(self, queue: Any, filing_claimant_run_id: str | None) -> None:
+        self._queue = queue
+        self._claimant = filing_claimant_run_id
+        self._filed: list[str] = []
+        self._deduped = 0
+
+    def file(self, alarm: HealthAlarm) -> None:
+        if _file(alarm, self._queue, self._claimant):
+            self._filed.append(alarm.sentinel)
+        elif self._queue is not None:
+            self._deduped += 1
+
+    def is_covered(self, sentinel: str, category: EscalationCategory) -> bool:
+        """``False`` with no queue, so every alarm still reaches :func:`_file`'s log."""
+        return self._queue is not None and _covered((sentinel,), category, self._queue)
+
+    def count_covered(self, count: int) -> None:
+        self._deduped += count
+
+    def report(self) -> HealthPassReport:
+        return HealthPassReport(tuple(self._filed), self._deduped)
+
+
+async def _non_convergence_pass(
+    db_path: Path,
+    project_id: str,
+    report: FlakeLedgerReport,
+    now: datetime,
+    filer: _PassFiler,
+    *,
+    task_client: FlakeLedgerTaskClient,
+) -> None:
+    """Class 2: rows a record already covers are counted with no live read, so the oldest
+    rows cannot starve the rest; at most :data:`NON_CONVERGENCE_ROWS_PER_PASS` uncovered
+    rows are re-read (INV-3).  An unreadable owner stops class 2 for the pass (INV-4)."""
+    candidates = non_convergence_candidates(report)
+    uncovered = [
+        row for row in candidates
+        if not filer.is_covered(
+            non_convergence_sentinel(row.debt), EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE,
+        )
+    ]
+    filer.count_covered(len(candidates) - len(uncovered))
+    age_days = report.non_convergence.age_threshold_days
+    for row in uncovered[:NON_CONVERGENCE_ROWS_PER_PASS]:
+        try:
+            alarm = await _corroborated_alarm(
+                db_path, project_id, row, age_days, now, task_client=task_client,
+            )
+        except _OwnerUnreadable as exc:
+            logger.warning(
+                'flake_health: the owner of %s could not be read (%s); class 2 stops for '
+                'this pass', row.debt.test_id, exc,
+            )
+            return
+        if alarm is not None:
+            filer.file(alarm)
 
 
 # --- the sweep -----------------------------------------------------------------
@@ -480,35 +546,16 @@ class FlakeHealthSweep:
             build_configured_report, db_path, cfg, now=now, window_hours=systemic_read_hours(cfg),
         )
         report = await corroborate_owners(report, task_client.get_statuses)
-        filed: list[str] = []
-        deduped = 0
-
-        def file(alarm: HealthAlarm) -> None:
-            nonlocal deduped
-            if _file(alarm, escalation_queue, filing_claimant_run_id):
-                filed.append(alarm.sentinel)
-            elif escalation_queue is not None:
-                deduped += 1
-
+        filer = _PassFiler(escalation_queue, filing_claimant_run_id)
         for alarm in [*gate_blind_alarms(report, now), *systemic_alarms(recent)]:
-            file(alarm)
+            filer.file(alarm)
         # Last, so a failing owner read cannot cost the other two classes.
-        age_days = report.non_convergence.age_threshold_days
-        for row in non_convergence_candidates(report):
-            try:
-                alarm = await _corroborated_alarm(
-                    db_path, project_id, row, age_days, now, task_client=task_client,
-                )
-            except _OwnerUnreadable as exc:
-                logger.warning(
-                    'flake_health: the owner of %s could not be read (%s); class 2 stops for '
-                    'this pass', row.debt.test_id, exc,
-                )
-                break
-            if alarm is not None:
-                file(alarm)
+        await _non_convergence_pass(
+            db_path, project_id, report, now, filer, task_client=task_client,
+        )
+        result = filer.report()
         logger.info(
             'flake_health: pass at %s filed %d record(s) %s, %d already covered',
-            now.isoformat(), len(filed), filed, deduped,
+            now.isoformat(), len(result.filed), list(result.filed), result.deduped,
         )
-        return HealthPassReport(tuple(filed), deduped)
+        return result
