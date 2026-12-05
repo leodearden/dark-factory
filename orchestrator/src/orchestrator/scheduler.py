@@ -8610,7 +8610,9 @@ class Scheduler:
         """
         await self._write_snapshot_best_effort(force=True)
 
-    async def _persist_files_metadata(self, task_id: str, files: list[str]) -> bool:
+    async def _persist_files_metadata(
+        self, task_id: str, files: list[str],
+    ) -> frozenset[str] | None:
         """Persist file-level paths as ``metadata['files']`` via a
         Stage-2-preserving read-modify-write.
 
@@ -8626,7 +8628,8 @@ class Scheduler:
         path; a coarsened directory path would be stripped by the α strip,
         yield no derived modules, and fall back to ``task-<id>`` (under-locking).
 
-        Returns ``True`` when ``update_task`` reports success, ``False``
+        Returns the file set now on record (``_declared_file_set`` of the
+        written list) when ``update_task`` reports success, ``None``
         otherwise.  Logs a warning on failure but never raises — callers that
         have already applied the in-memory narrowing should continue even when
         the durable write fails (reconcile/next-plan will retry).
@@ -8647,14 +8650,14 @@ class Scheduler:
                 dropped,
             )
         merged = {**fresh_md, 'files': honest}
-        updated = bool(await self.update_task(task_id, merged))
-        if not updated:
-            logger.warning(
-                'Task %s: metadata.files persist failed (non-critical — '
-                'in-memory state already applied; reconcile/next-plan will retry).',
-                task_id,
-            )
-        return updated
+        if await self.update_task(task_id, merged):
+            return _declared_file_set(honest)
+        logger.warning(
+            'Task %s: metadata.files persist failed (non-critical — '
+            'in-memory state already applied; reconcile/next-plan will retry).',
+            task_id,
+        )
+        return None
 
     async def acquire_uncontested(
         self, task_id: str, modules: list[str], *, reason: str,
@@ -8816,7 +8819,7 @@ class Scheduler:
             # in-memory refinement already applied; return True even on update
             # failure.  Shares the same read-modify-write logic as the requeue
             # branch (see _persist_files_metadata below).
-            updated = await self._persist_files_metadata(task_id, files_to_persist)
+            recorded = await self._persist_files_metadata(task_id, files_to_persist)
             # Emit set_to_plan to signal the DURABLE persist (lock_released
             # above signals the in-memory release; this signals durability).
             # persisted=False lets the reify ζ gate distinguish a failed
@@ -8835,7 +8838,7 @@ class Scheduler:
                         'files': needed,
                         'released': released,
                         'acquired': additional,
-                        'persisted': bool(updated),
+                        'persisted': recorded is not None,
                     },
                 )
             # Keep _module_cache in sync with the lock table on every
@@ -8848,7 +8851,7 @@ class Scheduler:
             # eviction sweep happened to clear the entry. Routes through the
             # single-writer seam so cached and held module sets cannot
             # diverge.
-            self._write_module_cache(task_id, sorted(needed_set), source_files=None)
+            self._write_module_cache(task_id, sorted(needed_set), source_files=recorded)
             logger.info(f'Task {task_id} expanded to modules: {needed}')
             return BlastRadiusResult(applied=True)
 
@@ -8856,8 +8859,6 @@ class Scheduler:
         logger.warning(
             f'Task {task_id} needs modules {needed} but locks unavailable. Requeuing.'
         )
-        # Cache expanded modules in memory so _get_modules uses them on retry
-        self._write_module_cache(task_id, sorted(needed_set), source_files=None)
         # Read-modify-write so memory_hints / _causation_id attached by Stage-2
         # reconciliation survive the blast-radius-failure files write (task 1511).
         # get_task already swallows MCP errors → None, so the isinstance guard
@@ -8865,7 +8866,9 @@ class Scheduler:
         # (see _persist_files_metadata).  This is intentionally backend-only —
         # the scheduler holds no per-task in-memory metadata to merge with.
         # Merge policy: {**fresh_md, 'files': honest} — Stage-2 sibling keys survive.
-        await self._persist_files_metadata(task_id, files_to_persist)
+        recorded = await self._persist_files_metadata(task_id, files_to_persist)
+        # Cache expanded modules in memory so _get_modules uses them on retry
+        self._write_module_cache(task_id, sorted(needed_set), source_files=recorded)
         try:
             await self.set_task_status(task_id, 'pending')
         except RuntimeError as e:
