@@ -370,7 +370,8 @@ def _probe_git_ops(**overrides: Any) -> types.SimpleNamespace:
         is_ancestor=AsyncMock(return_value=False),
         find_merge_marker=AsyncMock(return_value=None),
         find_task_citation_commit=AsyncMock(return_value=None),
-        commit_effect_present_in_main=AsyncMock(return_value=True),
+        net_diff_is_empty=AsyncMock(return_value=False),
+        is_ancestor_checked=AsyncMock(return_value=True),
     )
     for name, fn in overrides.items():
         setattr(stub, name, fn)
@@ -393,22 +394,19 @@ def _ancestor_git_ops(*, tip: str) -> types.SimpleNamespace:
 
 
 def _marker_git_ops(
-    *, marker: str | None, predates_base: bool = False, effect_present: bool = True,
+    *, marker: str | None, predates_base: bool = False, net_diff_empty: bool | None = False,
 ) -> types.SimpleNamespace:
+    """A gone ref whose merge marker's own change is *net_diff_empty* (None: unreadable)."""
     return _probe_git_ops(
         resolve_branch_sha=AsyncMock(return_value=None),   # branch ref gone
         is_ancestor=AsyncMock(return_value=predates_base),
         find_merge_marker=AsyncMock(return_value=marker),
-        commit_effect_present_in_main=AsyncMock(return_value=effect_present),
+        net_diff_is_empty=AsyncMock(return_value=net_diff_empty),
     )
 
 
-def _config(
-    tmp_path: Path, *, commit_citation_pattern: str | None = None,
-    delivered_checks_enabled: bool = True,
-) -> Any:
+def _config(tmp_path: Path, *, commit_citation_pattern: str | None = None) -> Any:
     from orchestrator.config import (  # type: ignore[reportMissingImports]
-        DeliveredChecksConfig,
         GitConfig,
         OrchestratorConfig,
     )
@@ -420,18 +418,14 @@ def _config(
             worktree_dir='.worktrees',
             commit_citation_pattern=commit_citation_pattern,
         ),
-        delivered_checks=DeliveredChecksConfig(enabled=delivered_checks_enabled),
     )
 
 
 def _task_declaring_checks() -> dict[str, Any]:
     """A task record whose metadata declares a delivered check.
 
-    Non-empty is the whole point: ``_evidence_verdict`` forwards
-    ``metadata.delivered_checks or []``, and ``validate_landing_evidence``
-    guards its second accept path on that list being TRUTHY, so an empty
-    list leaves the path unreachable — today's behaviour for every task
-    that declares nothing.
+    Non-empty is the whole point: a differential guarded on that list being
+    TRUTHY would be unreachable for a task that declares nothing.
     """
     return {
         'metadata': {
@@ -443,42 +437,14 @@ def _task_declaring_checks() -> dict[str, Any]:
     }
 
 
-def _confirming_check_runner(refs_run: list[str]) -> Callable[..., Any]:
-    """A ``run_delivered_check`` fake that makes the REAL differential confirm.
-
-    FALSE before the landing (``<sha>^1``), TRUE at it and at main: the
-    contract of ``orchestrator/tests/_landing_evidence_helpers.py::differential_confirms``,
-    which escalation tests cannot import.  Every ref asked about is appended
-    to *refs_run*, so a test can tell a check that never ran from one that
-    ran and declined.
-    """
-    from orchestrator.delivered_checks import (
-        DeliveredCheckResult,
-    )
-
-    async def _run(
-        check: dict[str, Any], *, project_root: Any, ref: str = 'main', runner: Any = None,
-    ) -> Any:
-        refs_run.append(ref)
-        if ref.endswith('^1'):
-            return DeliveredCheckResult.FAILED
-        return DeliveredCheckResult.DELIVERED
-
-    return _run
-
-
 def _force_differential_confirm(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the three-leg delivered-checks differential confirm.
 
-    Patches the DEFINING module — ``validate_landing_evidence`` resolves
-    ``_delivered_checks_differential`` as a module global, and
-    ``_evidence_verdict``'s own import is per-call — so the REAL accept/reject
-    decision logic is exercised and only the leg-running subprocess work is
-    replaced.  The stub writes the same ``probe`` key the real function
-    writes on a confirmation
-    (``orchestrator/src/orchestrator/landing_evidence.py::_delivered_checks_differential``)
-    and takes ``**kwargs`` because the DISCOVERY arm passes an extra
-    ``branch_tip`` keyword the CANDIDATE arm does not.
+    Patches the DEFINING module, which resolves
+    ``_delivered_checks_differential`` as a module global, so a producer that
+    consulted it would see it confirm.  The stub writes the same ``probe``
+    key the real function writes on a confirmation
+    (``orchestrator/src/orchestrator/merge_lane/landing_evidence.py::_delivered_checks_differential``).
     """
     async def _confirm(
         git_ops: Any, effect_check_sha: str, delivered_checks: Any,
@@ -637,42 +603,32 @@ class TestProbeLanding:
         assert verdict.reason == reason
         assert verdict.merge_sha is None
 
-    async def test_marker_effect_absent_is_landed_unconfirmed(
-        self, tmp_path: Path
+    @pytest.mark.parametrize(('net_diff_empty', 'reason', 'outcome'), [
+        pytest.param(True, 'no_op_landing', GitAuthorityOutcome.no_signal, id='empty_marker'),
+        pytest.param(None, 'git_error', GitAuthorityOutcome.probe_failed, id='unreadable'),
+    ])
+    async def test_a_marker_reject_maps_as_the_live_arms_do(
+        self, tmp_path: Path, net_diff_empty: bool | None, reason: str,
+        outcome: GitAuthorityOutcome,
     ) -> None:
+        """An empty marker establishes no landing; one git cannot read is ``probe_failed``."""
         verdict = await probe_landing(
-            _marker_git_ops(marker='d' * 40, effect_present=False), '803',
+            _marker_git_ops(marker='d' * 40, net_diff_empty=net_diff_empty), '803',
             orch_config=_config(tmp_path),
             harness=_harness(read=TaskFound({'metadata': {'branch_base_sha': 'b' * 40}})),
         )
 
-        assert verdict.outcome is GitAuthorityOutcome.landed_unconfirmed
+        assert verdict.outcome is outcome
         assert verdict.arm is GitAuthorityArm.marker
-        assert verdict.evidence_sha == 'd' * 40
+        assert verdict.reason == reason
         assert verdict.merge_sha is None
 
     # ---------------------------------------------------------------
-    # The delivered-checks rescue — the SECOND way ``merge_sha``'s
-    # guarantee can be weakened, and the one THIS module's own wiring
-    # made reachable for the first time.
-    #
-    # ``_evidence_verdict`` passes ``delivered_checks=`` into
-    # ``validate_landing_evidence``.  That activates the SECOND ACCEPT
-    # PATH which sits INSIDE the ``commit_effect_present_in_main(...) is
-    # False`` branch, so a ``found_on_main`` with a populated ``merge_sha``
-    # can name a landing whose effect is ABSENT at main HEAD.  Since task
-    # 4648 only the marker arm reaches ``_evidence_verdict``; the live-ref
-    # arms are decided by ``branch_work_landed``, which never consults the
-    # checks, so they can never be rescued.
-    #
-    # The differential is forced through the DEFINING module
-    # (``orchestrator.merge_lane.landing_evidence``), the same way
-    # ``test_merge_status_git_authority.py``'s
-    # ``_record_validate_landing_evidence`` patches its own target, so the
-    # REAL ``validate_landing_evidence`` decision logic stays in the loop.
-    # That is the point: these pin that the second accept path is
-    # REACHABLE FROM HERE, which a stubbed-out ``validate_landing_evidence``
-    # returning a hand-built accepted verdict would not.
+    # No arm consults the task's delivered checks: the live-ref arms are
+    # decided by ``branch_work_landed`` (task 4648) and the marker arm by
+    # ``validate_attributed_landing`` (task 12742), neither of which runs the
+    # differential.  These force the differential to confirm and pin that
+    # it changes nothing.
     # ---------------------------------------------------------------
 
     @pytest.mark.parametrize(('reason', 'outcome'), [
@@ -700,109 +656,28 @@ class TestProbeLanding:
 
         assert verdict.outcome is outcome
         assert verdict.arm is GitAuthorityArm.ancestor
-        assert verdict.rescued_by_delivered_checks is False
         assert verdict.merge_sha_fully_guarded is (outcome is GitAuthorityOutcome.found_on_main)
 
-    async def test_marker_arm_accept_rescued_by_delivered_checks(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    async def test_an_empty_marker_is_never_rescued_by_delivered_checks(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Effect ABSENT, accepted anyway — and the verdict says which.
-
-        Same git facts as ``test_marker_effect_absent_is_landed_unconfirmed``
-        above; the ONLY differences are a task that declares delivered_checks
-        and a differential that confirms.  Without
-        ``rescued_by_delivered_checks`` this verdict is byte-identical to a
-        fully-guarded accept, and a provenance writer stamping ``merge_sha``
-        cannot tell a live landing from one main no longer carries.
-        """
+        """A check passing at main does not make an empty marker deliver anything."""
         _force_differential_confirm(monkeypatch)
 
         verdict = await probe_landing(
-            _marker_git_ops(marker='d' * 40, effect_present=False), '908',
+            _marker_git_ops(marker='d' * 40, net_diff_empty=True), '908',
             orch_config=_config(tmp_path),
             harness=_harness(read=TaskFound(_task_declaring_checks())),
         )
 
-        assert verdict.outcome is GitAuthorityOutcome.found_on_main, (
-            'precondition: the differential must actually rescue the reject'
-        )
-        assert verdict.merge_sha == 'd' * 40
+        assert verdict.outcome is GitAuthorityOutcome.no_signal
         assert verdict.arm is GitAuthorityArm.marker
-        assert verdict.rescued_by_delivered_checks is True
-        assert verdict.merge_sha_fully_guarded is False
+        assert verdict.merge_sha is None
 
-    @pytest.mark.parametrize('enabled', [True, False])
-    async def test_the_project_kill_switch_governs_the_marker_arms_rescue(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool,
-    ) -> None:
-        """``delivered_checks.enabled`` reaches the differential from orch_config.
-
-        The REAL differential runs, with only its leaf check runner faked,
-        because the kill switch lives inside it.  A real ``GitOps.config`` is
-        the ``git`` sub-config and cannot carry the leaf, so the probe must
-        pass it from the project config.  The marker arm is the only one that
-        reaches the differential (task 4648).
-        """
-        git_ops = _marker_git_ops(marker='d' * 40, effect_present=False)
-        git_ops.project_root = tmp_path
-        refs_run: list[str] = []
-        monkeypatch.setattr(
-            'orchestrator.delivered_checks.run_delivered_check',
-            _confirming_check_runner(refs_run),
-        )
-
-        verdict = await probe_landing(
-            git_ops, '910',
-            orch_config=_config(tmp_path, delivered_checks_enabled=enabled),
-            harness=_harness(read=TaskFound(_task_declaring_checks())),
-        )
-
-        if enabled:
-            assert verdict.outcome is GitAuthorityOutcome.found_on_main
-            assert verdict.rescued_by_delivered_checks is True
-            assert verdict.merge_sha_fully_guarded is False
-        else:
-            assert verdict.outcome is GitAuthorityOutcome.landed_unconfirmed
-            assert verdict.rescued_by_delivered_checks is False
-            assert verdict.merge_sha is None
-            assert refs_run == [], 'a disabled feature runs no declared check'
-
-    async def test_declaring_checks_does_not_by_itself_set_the_flag(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """NEGATIVE CONTROL: the flag reports the PROBE OUTCOME, not the
-        task's declaration.
-
-        Identical task metadata to the rescued case; the only change is
-        that the effect-present guard ACCEPTS, so the differential is never
-        consulted at all (``landing_evidence.py``'s consumer documents the
-        absent ``delivered_checks_outcome`` as "the survival check
-        accepted, so there was nothing to rescue").  A flag that merely
-        echoed ``metadata.delivered_checks`` would fail here — and would
-        wrongly warn about every capability task's fully-guarded landing.
-        """
-        _force_differential_confirm(monkeypatch)
-
-        verdict = await probe_landing(
-            _marker_git_ops(marker='d' * 40, effect_present=True),
-            '909', orch_config=_config(tmp_path),
-            harness=_harness(read=TaskFound(_task_declaring_checks())),
-        )
-
-        assert verdict.outcome is GitAuthorityOutcome.found_on_main
-        assert verdict.merge_sha == 'd' * 40
-        assert verdict.rescued_by_delivered_checks is False
-        assert verdict.merge_sha_fully_guarded is True
-
-    async def test_citation_gate_opt_out_leaves_the_rescue_flag_clear(
+    async def test_citation_gate_opt_out_is_not_fully_guarded(
         self, tmp_path: Path
     ) -> None:
-        """The two weakenings stay independent in the other direction too.
-
-        The opt-out path returns straight out of ``probe_landing`` without
-        reaching ``_evidence_verdict``, so no differential can have run —
-        claiming a rescue here would be a fabricated provenance fact.
-        """
+        """The opt-out returns the raw branch tip, so it may not be stamped as-is."""
         verdict = await probe_landing(
             _ancestor_git_ops(tip='a' * 40), '910',
             orch_config=_config(tmp_path, commit_citation_pattern=''),
@@ -811,11 +686,7 @@ class TestProbeLanding:
 
         assert verdict.outcome is GitAuthorityOutcome.found_on_main
         assert verdict.citation_gate_skipped is True
-        assert verdict.rescued_by_delivered_checks is False
-        assert verdict.merge_sha_fully_guarded is False, (
-            'either weakening alone is enough to disqualify merge_sha from '
-            'being stamped as-is'
-        )
+        assert verdict.merge_sha_fully_guarded is False
 
     @pytest.mark.parametrize(
         'git_ops,task,label',
@@ -1043,7 +914,6 @@ class TestProbeLandingPatchIdArm:
         )
         assert verdict.reason == 'landed'
         assert verdict.citation_gate_skipped is False
-        assert verdict.rescued_by_delivered_checks is False
         assert verdict.merge_sha_fully_guarded is True
 
     async def test_uncited_rebased_landing_is_found_on_main_at_the_tips_patch_id_twin(
@@ -1288,14 +1158,14 @@ def _spy_on_landing_producers(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMoc
 
     ``git_authority`` imports both per call, so patching
     ``orchestrator.merge_lane.landing_evidence`` is what its arms resolve.
-    Returns ``(branch_work_landed, validate_landing_evidence)``.
+    Returns ``(branch_work_landed, validate_attributed_landing)``.
     """
     from orchestrator.merge_lane import landing_evidence
     work_landed = AsyncMock(wraps=landing_evidence.branch_work_landed)
-    validate = AsyncMock(wraps=landing_evidence.validate_landing_evidence)
+    attributed = AsyncMock(wraps=landing_evidence.validate_attributed_landing)
     monkeypatch.setattr(landing_evidence, 'branch_work_landed', work_landed)
-    monkeypatch.setattr(landing_evidence, 'validate_landing_evidence', validate)
-    return work_landed, validate
+    monkeypatch.setattr(landing_evidence, 'validate_attributed_landing', attributed)
+    return work_landed, attributed
 
 
 @pytest.mark.asyncio
@@ -1320,7 +1190,6 @@ class TestProbeLandingAncestorArmDecidesByBranchWorkLanded:
         assert verdict.arm is GitAuthorityArm.ancestor
         assert verdict.merge_sha == merge_sha
         assert verdict.merge_sha_fully_guarded is True
-        assert verdict.rescued_by_delivered_checks is False
 
     async def test_a_reseeded_tip_matched_only_by_a_later_subject_is_unconfirmed(
         self, tmp_path: Path,
@@ -1339,12 +1208,12 @@ class TestProbeLandingAncestorArmDecidesByBranchWorkLanded:
         assert verdict.arm is GitAuthorityArm.ancestor
         assert verdict.merge_sha is None
 
-    async def test_the_ancestor_arm_asks_branch_work_landed_not_the_effect_present_gate(
+    async def test_the_ancestor_arm_asks_branch_work_landed_not_the_marker_check(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _merge_sha, base = _merged_landing_then_same_path_churn(tmp_path / 'repo', '4648')
         metadata = {'branch_base_sha': base}
-        work_landed, validate = _spy_on_landing_producers(monkeypatch)
+        work_landed, attributed = _spy_on_landing_producers(monkeypatch)
 
         await _probe_repo(tmp_path / 'repo', '4648', metadata=metadata)
 
@@ -1354,14 +1223,14 @@ class TestProbeLandingAncestorArmDecidesByBranchWorkLanded:
             "the project's git.commit_citation_pattern, None here, is forwarded as-is"
         )
         assert work_landed.await_args.kwargs['metadata'] == metadata
-        validate.assert_not_awaited()
+        attributed.assert_not_awaited()
 
     async def test_the_citation_opt_out_still_answers_at_the_tip_without_the_producer(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         _merge_sha, base = _merged_landing_then_same_path_churn(tmp_path / 'repo', '4648')
         tip = landing_git(tmp_path / 'repo', 'rev-parse', 'task/4648')
-        work_landed, _validate = _spy_on_landing_producers(monkeypatch)
+        work_landed, _attributed = _spy_on_landing_producers(monkeypatch)
 
         verdict = await _probe_repo(
             tmp_path / 'repo', '4648', metadata={'branch_base_sha': base},
@@ -1418,31 +1287,75 @@ def _merged_landing_then_ref_deleted(root: Path, task_id: str) -> tuple[str, str
     return landing_git(root, 'rev-parse', 'main'), base
 
 
+def _empty_marker_then_ref_deleted(root: Path, task_id: str) -> str:
+    """``task/<task_id>`` adds a file, removes it, merges ``--no-ff``; its ref is deleted.
+
+    The task-1175 shape: the marker's own change is empty.  Returns the merge sha.
+    """
+    branch = f'task/{task_id}'
+    new_repo(root)
+    landing_git(root, 'checkout', '-b', branch)
+    _write_and_commit(root, f'feat({task_id}): add a scratch file', {'scratch.py': _lines('tmp', 5)})
+    landing_git(root, 'rm', '-q', 'scratch.py')
+    landing_git(root, 'commit', '-m', f'revert({task_id}): drop the scratch file')
+    landing_git(root, 'checkout', 'main')
+    landing_git(root, 'merge', '--no-ff', '-m', f'Merge {branch} into main', branch)
+    landing_git(root, 'branch', '-D', branch)
+    return landing_git(root, 'rev-parse', 'main')
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('fresh_landing_tally')
-class TestProbeLandingMarkerArmKeepsTheCandidatePolicy:
-    async def test_a_deleted_ref_marker_is_checked_as_the_candidate(
+class TestProbeLandingMarkerArmDecidesByThePatchIdCommitCheck:
+    async def test_a_deleted_ref_marker_is_judged_by_the_attributed_landing_check(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """The marker arm stays on ``validate_landing_evidence`` CANDIDATE (task 4648).
+        """The marker arm judges the marker by ``validate_attributed_landing`` (task 12742).
 
         A deleted ref leaves no live tip for ``branch_work_landed`` to judge,
-        so the marker itself is the candidate the effect-present policy
-        checks, and the producer the live-ref arms use is never asked.  The
-        ruling is recorded in
+        so the marker itself is the commit judged, and the producer the
+        live-ref arms use is never asked.  The ruling is recorded in
         ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7.
         """
         merge_sha, base = _merged_landing_then_ref_deleted(tmp_path / 'repo', '4648')
-        work_landed, validate = _spy_on_landing_producers(monkeypatch)
+        work_landed, attributed = _spy_on_landing_producers(monkeypatch)
 
         verdict = await _probe_repo(tmp_path / 'repo', '4648', metadata={'branch_base_sha': base})
 
         assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
         assert verdict.arm is GitAuthorityArm.marker
-        validate.assert_awaited_once()
-        assert validate.await_args is not None
-        assert validate.await_args.kwargs['candidate_sha'] == merge_sha
+        assert verdict.reason == 'landed'
+        assert verdict.merge_sha == merge_sha
+        attributed.assert_awaited_once()
+        assert attributed.await_args is not None
+        assert attributed.await_args.kwargs['landing_sha'] == merge_sha
         work_landed.assert_not_awaited()
+
+    async def test_a_marker_whose_lines_main_rewrote_is_still_found_on_main(
+        self, tmp_path: Path,
+    ) -> None:
+        repo = tmp_path / 'repo'
+        merge_sha, base = _merged_landing_then_ref_deleted(repo, '4648')
+        _write_and_commit(repo, 'refactor: rewrite the module', {'work.py': _lines('churn', 40)})
+
+        verdict = await _probe_repo(repo, '4648', metadata={'branch_base_sha': base})
+
+        assert verdict.outcome is GitAuthorityOutcome.found_on_main, verdict
+        assert verdict.arm is GitAuthorityArm.marker
+        assert verdict.merge_sha == merge_sha
+        assert verdict.merge_sha_fully_guarded is True
+
+    async def test_an_empty_marker_is_no_signal(self, tmp_path: Path) -> None:
+        """The same mapping the live arms give a no-op landing."""
+        repo = tmp_path / 'repo'
+        _empty_marker_then_ref_deleted(repo, '1175')
+
+        verdict = await _probe_repo(repo, '1175')
+
+        assert verdict.outcome is GitAuthorityOutcome.no_signal, verdict
+        assert verdict.arm is GitAuthorityArm.marker
+        assert verdict.reason == 'no_op_landing'
+        assert verdict.merge_sha is None
 
 
 class TestGitAuthorityVerdict:
@@ -1461,7 +1374,16 @@ class TestGitAuthorityVerdict:
                     merge_sha='c' * 40, arm=GitAuthorityArm.ancestor,
                 ),
                 True,
-                'found_on_main with neither weakening — the only stampable case',
+                'found_on_main without the weakening — the only stampable case',
+            ),
+            (
+                GitAuthorityVerdict(
+                    outcome=GitAuthorityOutcome.found_on_main,
+                    merge_sha='d' * 40, arm=GitAuthorityArm.marker,
+                ),
+                True,
+                'marker path: the patch-id commit check does not decay — not a '
+                'weakening',
             ),
             (
                 GitAuthorityVerdict(
@@ -1483,24 +1405,6 @@ class TestGitAuthorityVerdict:
             ),
             (
                 GitAuthorityVerdict(
-                    outcome=GitAuthorityOutcome.found_on_main,
-                    merge_sha='c' * 40, arm=GitAuthorityArm.ancestor,
-                    rescued_by_delivered_checks=True,
-                ),
-                False,
-                "merge_sha is on main but its effect is absent at main HEAD",
-            ),
-            (
-                GitAuthorityVerdict(
-                    outcome=GitAuthorityOutcome.found_on_main,
-                    merge_sha='a' * 40, arm=GitAuthorityArm.ancestor,
-                    citation_gate_skipped=True, rescued_by_delivered_checks=True,
-                ),
-                False,
-                'both weakenings at once',
-            ),
-            (
-                GitAuthorityVerdict(
                     outcome=GitAuthorityOutcome.landed_unconfirmed,
                     arm=GitAuthorityArm.ancestor, evidence_sha='c' * 40,
                 ),
@@ -1519,8 +1423,8 @@ class TestGitAuthorityVerdict:
             ),
         ],
         ids=[
-            'fully_guarded', 'patch_id_arm', 'citation_gate_skipped', 'rescued',
-            'both_weakenings', 'landed_unconfirmed', 'no_signal', 'probe_failed',
+            'fully_guarded', 'marker_arm', 'patch_id_arm', 'citation_gate_skipped',
+            'landed_unconfirmed', 'no_signal', 'probe_failed',
         ],
     )
     def test_merge_sha_fully_guarded(
@@ -1539,7 +1443,7 @@ class TestGitAuthorityVerdict:
         assert verdict.merge_sha_fully_guarded is expected, label
 
     def test_weakening_flags_default_to_the_fully_guarded_reading(self) -> None:
-        """Polarity pin: both flags mean A GUARANTEE WAS WEAKENED.
+        """Polarity pin: the flag means A GUARANTEE WAS WEAKENED.
 
         So a hand-constructed verdict — leaf eta's writer, task 4831's
         mapper — is SAFE by default, and a future field spelled with the
@@ -1549,7 +1453,6 @@ class TestGitAuthorityVerdict:
         verdict = GitAuthorityVerdict(outcome=GitAuthorityOutcome.found_on_main)
 
         assert verdict.citation_gate_skipped is False
-        assert verdict.rescued_by_delivered_checks is False
 
 
 def test_module_does_not_statically_import_orchestrator() -> None:

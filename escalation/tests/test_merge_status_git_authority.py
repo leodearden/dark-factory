@@ -20,7 +20,7 @@ import types
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import ANY, AsyncMock
 from unittest.mock import call as mock_call
 
 import pytest
@@ -79,24 +79,23 @@ def _stub_git_ops(**overrides) -> types.SimpleNamespace:
         )
         # stub.find_merge_marker is an AsyncMock(return_value=None) by default
 
-    ``find_task_citation_commit`` / ``commit_effect_present_in_main`` are the
-    two sub-methods ``validate_landing_evidence`` calls, which only the
-    marker arm still reaches (task 4648).  They MUST be present by default:
-    without them the SimpleNamespace raises AttributeError inside the
-    Tier-3.5 fire-safe wrapper, which swallows it and degrades every
-    marker-arm test to a misleading ``unknown`` that looks like a passing
-    guard.  The live-ref arms ask ``branch_work_landed``, which a stub test
-    replaces with :func:`stub_landing_producer`.  The defaults are the
-    conservative pair — no citation found (so the gate rejects unless a test
-    opts in) and effect present (so the FIX 1' guard is not what a test
-    accidentally trips over).
+    ``net_diff_is_empty`` / ``is_ancestor_checked`` are the two sub-methods
+    the marker arm's patch-id commit check calls (task 12742).  They MUST be
+    present by default: without them the SimpleNamespace raises
+    AttributeError inside the Tier-3.5 fire-safe wrapper, which swallows it
+    and degrades every marker-arm test to a misleading ``unknown`` that
+    looks like a passing guard.  The live-ref arms ask
+    ``branch_work_landed``, which a stub test replaces with
+    :func:`stub_landing_producer`.  The defaults read a healthy marker: a
+    non-empty change, on main.
     """
     stub = types.SimpleNamespace(
         resolve_branch_sha=AsyncMock(return_value=None),
         is_ancestor=AsyncMock(return_value=False),
         find_merge_marker=AsyncMock(return_value=None),
         find_task_citation_commit=AsyncMock(return_value=None),
-        commit_effect_present_in_main=AsyncMock(return_value=True),
+        net_diff_is_empty=AsyncMock(return_value=False),
+        is_ancestor_checked=AsyncMock(return_value=True),
     )
     for name, fn in overrides.items():
         setattr(stub, name, fn)
@@ -369,10 +368,10 @@ class TestMergeStatusGitAuthority:
         # has no .scheduler, so metadata resolves {} and the task-3103
         # predates-this-incarnation veto is skipped before its is_ancestor call.
         ia.assert_not_called()
-        # ...but the CANDIDATE-mode effect-present gate DOES run, against the
-        # marker.  Pinned explicitly so the guard is not merely incidentally
+        # ...but the patch-id commit check DOES run, against the marker's own
+        # change.  Pinned explicitly so the guard is not merely incidentally
         # satisfied by _stub_git_ops's permissive default.
-        stub_git.commit_effect_present_in_main.assert_awaited_once_with(marker)
+        stub_git.net_diff_is_empty.assert_awaited_once_with(f'{marker}^1', marker, probe=ANY)
 
     # ── step-5: fire-safety + negatives + guards ──────────────────────────────
 
@@ -769,10 +768,9 @@ class TestMergeStatusGitAuthority:
         Main's later edits to the landed paths cannot unland it: that is
         ``docs/prds/landed-not-done-recovery.md`` D1's non-decay contract,
         which ``branch_work_landed`` keeps.  The effect-present probe is
-        wired to answer "absent" and must never be asked; only the
-        deleted-branch marker arm still asks it
-        (``test_marker_effect_absent_returns_unattributable``).  The real-git
-        pin is ``test_git_authority.py``'s
+        wired to answer "absent" and must never be asked; no arm asks it
+        since the marker arm moved to the patch-id commit check (task
+        12742).  The real-git pin is ``test_git_authority.py``'s
         ``TestProbeLandingAncestorArmDecidesByBranchWorkLanded``.
         """
         stub_landing_producer(monkeypatch, 'landed', evidence_sha='c' * 40)
@@ -916,7 +914,7 @@ class TestMergeStatusGitAuthority:
         assert producer.await_args is not None
         assert producer.await_args.kwargs['metadata'] == {}
 
-    # ── task 3103: marker-arm veto + CANDIDATE-mode landing evidence ─────────
+    # ── task 3103: marker-arm veto + the marker's patch-id commit check ──────
 
     def _marker_arm_server(
         self,
@@ -924,7 +922,7 @@ class TestMergeStatusGitAuthority:
         *,
         marker: str,
         marker_predates_base: bool = False,
-        effect_present: bool = True,
+        net_diff_empty: bool = False,
         metadata: dict[str, Any] | None = None,
     ) -> tuple[Any, types.SimpleNamespace]:
         """Build a server on the deleted-branch (tip=None) marker arm."""
@@ -932,7 +930,7 @@ class TestMergeStatusGitAuthority:
             resolve_branch_sha=AsyncMock(return_value=None),   # branch ref gone
             is_ancestor=AsyncMock(return_value=marker_predates_base),
             find_merge_marker=AsyncMock(return_value=marker),
-            commit_effect_present_in_main=AsyncMock(return_value=effect_present),
+            net_diff_is_empty=AsyncMock(return_value=net_diff_empty),
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(
@@ -952,8 +950,8 @@ class TestMergeStatusGitAuthority:
         attributes a previous incarnation's merge to the current task.
         Mirrors the harness's marker-arm veto.
 
-        The veto must short-circuit BEFORE CANDIDATE-mode validation, so the
-        effect-present probe is never run.
+        The veto must short-circuit BEFORE the patch-id commit check, so the
+        marker's own change is never measured.
         """
         marker = 'd' * 40
         server, stub_git = self._marker_arm_server(
@@ -967,7 +965,7 @@ class TestMergeStatusGitAuthority:
             f'A marker predating branch_base_sha must be no_record, got: {result}'
         )
         assert result.get('reason') == MergeReason.never_submitted, f'got: {result}'
-        stub_git.commit_effect_present_in_main.assert_not_called()
+        stub_git.net_diff_is_empty.assert_not_called()
 
     async def test_marker_not_predating_base_returns_done(
         self, tmp_path: Path
@@ -976,7 +974,7 @@ class TestMergeStatusGitAuthority:
         marker = 'd' * 40
         server, _ = self._marker_arm_server(
             tmp_path, marker=marker, marker_predates_base=False,
-            effect_present=True, metadata={'branch_base_sha': 'b' * 40},
+            metadata={'branch_base_sha': 'b' * 40},
         )
 
         result = await call_merge_status(server, task_id='801')
@@ -1000,12 +998,12 @@ class TestMergeStatusGitAuthority:
 
         is_valid_sha_40 sits on the LEFT of the veto's ``and`` so a bad value
         never reaches is_ancestor — the same short-circuit ordering as the
-        harness.  The CANDIDATE-mode effect-present gate still applies.
+        harness.  The patch-id commit check still applies.
         """
         marker = 'd' * 40
         server, stub_git = self._marker_arm_server(
             tmp_path, marker=marker, marker_predates_base=True,  # would veto if reached
-            effect_present=True, metadata=metadata,
+            metadata=metadata,
         )
 
         result = await call_merge_status(server, task_id='802')
@@ -1016,41 +1014,32 @@ class TestMergeStatusGitAuthority:
         assert result.get('merge_sha') == marker
         stub_git.is_ancestor.assert_not_called()
 
-    async def test_marker_effect_absent_returns_unattributable(
+    async def test_empty_marker_returns_no_record(
         self, tmp_path: Path
     ) -> None:
-        """FIX 1' on the marker arm: a reverted merge must not read as done.
+        """The task-1175 clobber on the marker arm: an empty marker must not read as done.
 
-        The task-1175 clobber — the marker's subject match establishes
-        attribution, but a later commit on main may have reverted exactly the
-        paths it touched.
+        The marker's subject match establishes attribution, but its own
+        change is empty, so it establishes no landing (task 12742).
         """
         server, _ = self._marker_arm_server(
             tmp_path, marker='d' * 40, marker_predates_base=False,
-            effect_present=False, metadata={'branch_base_sha': 'b' * 40},
+            net_diff_empty=True, metadata={'branch_base_sha': 'b' * 40},
         )
 
         result = await call_merge_status(server, task_id='803')
 
         assert result.get('state') == 'no_record', (
-            f'A marker whose effect is absent at main HEAD must be no_record, '
-            f'got: {result}'
+            f'An empty marker must be no_record, got: {result}'
         )
-        assert result.get('reason') == MergeReason.landing_unattributable, f'got: {result}'
+        assert result.get('reason') == MergeReason.never_submitted, f'got: {result}'
 
-    # ── task 4498: delivered_checks wiring at the marker arm ─────────────────
+    # ── task 4498: no arm calls validate_landing_evidence ────────────────────
     #
-    # ``validate_landing_evidence``'s ``delivered_checks`` parameter is
-    # THREE-STATE and the states are not interchangeable: ``None`` is the
-    # documented 'unwired' sentinel (recorded as
-    # ``probe['delivered_checks_state']``), while ``[]`` means "wired, and
-    # this task declares no checks".  Task 4500 is the capstone that flips
-    # the parameter to required + keyword-only, and an 'unwired' state seen
-    # after it lands means a site regressed to the default.  Since task 4648
-    # the marker arm is this module's only ``validate_landing_evidence``
-    # site: the ancestor arm decides by ``branch_work_landed``, which takes no
-    # delivered checks, and the two ancestor tests below pin that it makes no
-    # validator call under the same two metadata shapes.
+    # The ancestor arm decides by ``branch_work_landed`` (task 4648) and the
+    # marker arm by ``validate_attributed_landing`` (task 12742); neither
+    # takes delivered checks, so this module makes no
+    # ``validate_landing_evidence`` call under any metadata shape.
 
     async def test_ancestor_arm_with_declared_checks_makes_no_validator_call(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1087,10 +1076,9 @@ class TestMergeStatusGitAuthority:
         assert producer.await_args is not None
         assert producer.await_args.kwargs['metadata'] == {}
 
-    async def test_marker_arm_forwards_declared_delivered_checks(
+    async def test_marker_arm_with_declared_checks_makes_no_validator_call(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CANDIDATE arm: a task's declared checks reach the validator."""
         calls = _record_validate_landing_evidence(monkeypatch)
         declared = [{'kind': 'grep', 'pattern': 'def bar', 'expect': 'absent'}]
         server, _ = self._marker_arm_server(
@@ -1098,76 +1086,10 @@ class TestMergeStatusGitAuthority:
             metadata={'branch_base_sha': 'b' * 40, 'delivered_checks': declared},
         )
 
-        await call_merge_status(server, task_id='4498')
+        result = await call_merge_status(server, task_id='4498')
 
-        assert len(calls) == 1, (
-            f'Expected exactly one validate_landing_evidence call, got: {calls}'
-        )
-        assert calls[0].kwargs['delivered_checks'] == declared, (
-            f"Marker arm must forward the task's declared delivered_checks, "
-            f'got: {calls[0].kwargs.get("delivered_checks")!r}'
-        )
-
-    @pytest.mark.parametrize(
-        ('declaration', 'forwarded'),
-        [
-            pytest.param(
-                ['junk', {'kind': 'grep', 'pattern': 'def bar', 'expect': 'absent'}],
-                [{'kind': 'grep', 'pattern': 'def bar', 'expect': 'absent'}],
-                id='non-dict-entry-dropped',
-            ),
-            pytest.param(
-                {'kind': 'grep', 'pattern': 'def bar', 'expect': 'absent'},
-                [],
-                id='bare-dict-value-never-iterated-by-key',
-            ),
-        ],
-    )
-    async def test_marker_arm_forwards_only_declared_check_descriptors(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-        declaration: Any, forwarded: list[dict[str, Any]],
-    ) -> None:
-        calls = _record_validate_landing_evidence(monkeypatch)
-        server, _ = self._marker_arm_server(
-            tmp_path, marker='d' * 40, marker_predates_base=False,
-            metadata={'branch_base_sha': 'b' * 40, 'delivered_checks': declaration},
-        )
-
-        await call_merge_status(server, task_id='4498')
-
-        assert len(calls) == 1
-        assert calls[0].kwargs['delivered_checks'] == forwarded
-
-    async def test_marker_arm_forwards_empty_list_never_none(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """CANDIDATE arm: an unavailable metadata fetch still reads as WIRED.
-
-        The load-bearing assertion.  With no ``.scheduler`` on the harness the
-        metadata fetch fails open to ``{}``, so there is no ``delivered_checks``
-        key to forward — but the site IS wired, and must therefore pass ``[]``
-        rather than the ``None`` that would make it report
-        ``delivered_checks_state == 'unwired'`` to task 4500.
-        """
-        calls = _record_validate_landing_evidence(monkeypatch)
-        server, _ = self._marker_arm_server(
-            tmp_path, marker='d' * 40, marker_predates_base=False,
-            metadata=None,   # no .scheduler at all → metadata fetch yields {}
-        )
-
-        await call_merge_status(server, task_id='4499')
-
-        assert len(calls) == 1, (
-            f'Expected exactly one validate_landing_evidence call, got: {calls}'
-        )
-        forwarded = calls[0].kwargs['delivered_checks']
-        assert forwarded == [], (
-            f'Marker arm must forward [], got: {forwarded!r}'
-        )
-        assert forwarded is not None, (
-            'None is the documented UNWIRED sentinel — a wired site must never '
-            'send it, or task 4500 loses the signal it acts on'
-        )
+        assert result.get('state') == 'done', f'got: {result}'
+        assert calls == [], f'The marker arm must not call the validator, got: {calls}'
 
 
 # ---------------------------------------------------------------------------
