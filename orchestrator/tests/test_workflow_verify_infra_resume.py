@@ -16,94 +16,15 @@ Step 17: Boundary/repro tests end-to-end.
 from __future__ import annotations
 
 import errno as errno_module
-from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from _verify_infra_retry_helpers import infra_category_verify_result, make_infra_retry_workflow
 
-from orchestrator.config import OrchestratorConfig
 from orchestrator.verify import VerifyInfraError, VerifyResult
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
-
-# ---------------------------------------------------------------------------
-# Test-fixture factory
-# ---------------------------------------------------------------------------
-
-def _make(
-    *,
-    task_id: str = '1883',
-    metadata: dict | None = None,
-    verify_infra_retry_max_attempts: int = 3,
-    verify_infra_retry_backoff_secs: float = 0.01,
-    verify_infra_retry_max_backoff_secs: float = 0.1,
-    verify_infra_retry_max_signature_repeat: int = 2,
-    max_consecutive_infra_resumes: int = 3,
-    task_verify=None,
-) -> TaskWorkflow:
-    assignment = MagicMock()
-    assignment.task_id = task_id
-    assignment.task = {
-        'id': task_id,
-        'title': 'Test task',
-        'description': 'Test desc',
-        'metadata': metadata or {},
-    }
-    assignment.modules = ['mod_a']
-
-    _spec = pydantic_spec(OrchestratorConfig)
-    config = MagicMock(spec_set=_spec)
-    config.fused_memory.project_id = 'dark_factory'
-    config.fused_memory.url = 'http://localhost:8002'
-    config.lock_depth = 2
-    config.steward_completion_timeout = 300.0
-    config.project_root = MOCK_WORKFLOW_PROJECT_ROOT
-    config.max_consecutive_infra_resumes = max_consecutive_infra_resumes
-    config.verify_infra_retry_max_attempts = verify_infra_retry_max_attempts
-    config.verify_infra_retry_backoff_secs = verify_infra_retry_backoff_secs
-    config.verify_infra_retry_max_backoff_secs = verify_infra_retry_max_backoff_secs
-    config.verify_infra_retry_max_signature_repeat = verify_infra_retry_max_signature_repeat
-    config.max_verify_attempts = 5
-    config.max_failure_signature_repeat = 3
-    config.max_opaque_timeout_attempts = 3
-    config.rebase_before_verify = False
-    config.escalate_preexisting_main_break = False
-
-    scheduler = MagicMock()
-    scheduler.update_task = AsyncMock(return_value=True)
-    scheduler.set_task_status = AsyncMock()
-    scheduler.get_status = AsyncMock(return_value='in-progress')
-    scheduler.get_task = AsyncMock(return_value={'id': task_id, 'metadata': metadata or {}})
-
-    git_ops = MagicMock()
-    git_ops.get_main_sha = AsyncMock(return_value='SHA-A')
-
-    queue = MagicMock()
-    queue.get_by_task = MagicMock(return_value=[])
-
-    wf = TaskWorkflow(
-        assignment=assignment,
-        config=config,
-        git_ops=git_ops,
-        scheduler=scheduler,
-        briefing=MagicMock(),
-        mcp=MagicMock(),
-        escalation_queue=queue,
-        task_verify=task_verify,
-    )
-
-    # Set up a fake worktree and artifacts so the loop doesn't crash on None
-    wf.worktree = Path('/tmp/fake-worktree-1883')
-    wf.artifacts = MagicMock()
-    wf.artifacts.read_iteration_log = MagicMock(return_value=([], []))
-    wf.artifacts.lane_plan_fault = MagicMock(return_value=None)
-
-    # Stub _mark_blocked — the loop must NOT call this on transient retry
-    wf._mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
-
-    return wf
 
 
 def _passed_result() -> VerifyResult:
@@ -126,7 +47,7 @@ class TestVerifyInfraTransientRetry:
     @pytest.mark.asyncio
     async def test_retry_on_transient_infra_error_returns_done(self):
         """Loop retries on VerifyInfraError and returns DONE on clean second call."""
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         call_count = 0
 
@@ -164,7 +85,7 @@ class TestVerifyInfraTransientRetry:
                 raise VerifyInfraError(phase='warm_marker', errno=errno_module.ENOSPC)
             return _passed_result()
 
-        wf = _make(verify_infra_retry_max_attempts=3, task_verify=port)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3, task_verify=port)
 
         with (
             patch('orchestrator.workflow.run_scoped_verification') as module_verify,
@@ -179,7 +100,7 @@ class TestVerifyInfraTransientRetry:
     @pytest.mark.asyncio
     async def test_task_never_set_to_pending_on_transient_retry(self):
         """scheduler.set_task_status is never called with 'pending' during retry."""
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         call_count = 0
 
@@ -208,7 +129,7 @@ class TestVerifyInfraTransientRetry:
     @pytest.mark.asyncio
     async def test_multiple_retries_before_success(self):
         """Multiple consecutive VerifyInfraErrors then success → DONE after N retries."""
-        wf = _make(verify_infra_retry_max_attempts=5)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=5)
 
         call_count = 0
 
@@ -237,7 +158,7 @@ class TestVerifyInfraTransientRetry:
     @pytest.mark.asyncio
     async def test_mark_blocked_not_called_on_transient_retry(self):
         """_mark_blocked is not called when a transient VerifyInfraError is retried successfully."""
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         call_count = 0
 
@@ -269,7 +190,7 @@ class TestVerifyInfraPermanentExhaustion:
     @pytest.mark.asyncio
     async def test_exhaustion_returns_blocked(self):
         """When every run_scoped_verification call raises VerifyInfraError, return BLOCKED."""
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         async def always_infra(*args, **kwargs):
             raise VerifyInfraError(phase='warm_marker', errno=errno_module.ENOSPC)
@@ -291,7 +212,7 @@ class TestVerifyInfraPermanentExhaustion:
         'infra-hold') call, keyed via _infra_hold_info (asserted separately
         below) — not via a scheduler.update_task metadata write here.
         """
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         async def always_infra(*args, **kwargs):
             raise VerifyInfraError(phase='warm_marker', errno=errno_module.ENOSPC)
@@ -314,7 +235,7 @@ class TestVerifyInfraPermanentExhaustion:
     @pytest.mark.asyncio
     async def test_exhaustion_sets_infra_hold_info_dict(self):
         """On exhaustion, self._infra_hold_info is set with category='infra_issue' and escalate_to_human."""
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         async def always_infra(*args, **kwargs):
             raise VerifyInfraError(phase='warm_marker', errno=errno_module.ENOSPC)
@@ -332,7 +253,7 @@ class TestVerifyInfraPermanentExhaustion:
     @pytest.mark.asyncio
     async def test_exhaustion_never_sets_pending(self):
         """On exhaustion, scheduler.set_task_status is never called with 'pending'."""
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         async def always_infra(*args, **kwargs):
             raise VerifyInfraError(phase='warm_marker', errno=errno_module.ENOSPC)
@@ -351,7 +272,7 @@ class TestVerifyInfraPermanentExhaustion:
     @pytest.mark.asyncio
     async def test_exhaustion_does_not_call_mark_blocked_directly(self):
         """The loop must NOT call _mark_blocked itself on exhaustion — run() caller's job."""
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         async def always_infra(*args, **kwargs):
             raise VerifyInfraError(phase='warm_marker', errno=errno_module.ENOSPC)
@@ -387,9 +308,9 @@ class TestVerifyInfraStampUsesInfraHoldStatus:
 
     @pytest.mark.asyncio
     async def test_verify_infra_exhaustion_sets_status_infra_hold_not_blocked(self):
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
-        # Exercise the REAL _mark_blocked for this test only — _make() stubs
+        # Exercise the REAL _mark_blocked for this test only — make_infra_retry_workflow() stubs
         # it out (as an AsyncMock) for every other test in this module.  We
         # need the real status-write logic to confirm the STAMP lands on
         # 'infra-hold'.  `del` removes the instance-attribute stub so
@@ -480,7 +401,7 @@ class TestBareInfraOSErrorDefensiveNet:
         RED before step-12 (no dedicated except OSError in run).
         GREEN after step-12 (explicit except OSError routes infra errnos to infra_issue).
         """
-        wf = _make()
+        wf = make_infra_retry_workflow()
 
         # Pre-set plan so run() skips the plan phase (if self.plan: pass branch)
         wf.plan = {'task_id': '1883', 'steps': []}
@@ -493,7 +414,7 @@ class TestBareInfraOSErrorDefensiveNet:
         wf.scheduler.get_status = AsyncMock(return_value='blocked')
 
         async def fake_setup(*args, **kwargs):
-            # worktree and artifacts already set by _make(); just return.
+            # worktree and artifacts already set by make_infra_retry_workflow(); just return.
             pass
 
         with (
@@ -541,7 +462,7 @@ class TestBareInfraOSErrorDefensiveNet:
         catches the re-raised non-infra OSError. If this test is GREEN, step-12's
         implementation correctly re-raises non-infra OSErrors.
         """
-        wf = _make()
+        wf = make_infra_retry_workflow()
         wf.plan = {'task_id': '1883', 'steps': []}
         wf.initial_plan = {'task_id': '1883', 'steps': []}
         # run()'s SM-2 exit check reads get_status back — _mark_blocked is
@@ -609,7 +530,7 @@ class TestBoundaryVerifyInfraReproCases:
         (e.g., from the asyncio.gather sub-path) is NOT correctly propagated to the
         retry wrapper.
         """
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         call_count = 0
 
@@ -665,7 +586,7 @@ class TestBoundaryVerifyInfraReproCases:
         - set_task_status is NEVER called with 'pending'
         - _mark_blocked is NOT called from inside the loop (only from run()'s caller)
         """
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         async def always_infra(*args, **kwargs):
             raise VerifyInfraError(phase='warm_marker', errno=errno_module.ENOSPC)
@@ -733,7 +654,7 @@ class TestBoundaryVerifyInfraReproCases:
         the VerifyInfraError (e.g., via a broad except or return_exceptions).
         GREEN after step-18 confirms the gather propagates the error unchanged.
         """
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         call_count = 0
 
@@ -789,7 +710,7 @@ class TestXdistWorkerCrashRetryNoDebugger:
 
     @pytest.mark.asyncio
     async def test_xdist_worker_crash_retries_without_invoking_debugger(self):
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         call_count = 0
 
@@ -859,7 +780,7 @@ class TestExhaustedInfraHoldCarriesExceptionMessage:
             'crashed: orchestrator/tests/test_x.py::test_y; '
             'logs archived: /data/verify-logs/1883/attempt-1.test-20261015T000000_000000Z.log'
         )
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         outcome = await self._exhaust_window(
             wf, VerifyInfraError(phase='xdist_worker_crash', errno=None, message=message),
@@ -879,7 +800,7 @@ class TestExhaustedInfraHoldCarriesExceptionMessage:
 
     @pytest.mark.asyncio
     async def test_default_message_rides_the_detail_and_routing_keys_hold(self):
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         outcome = await self._exhaust_window(
             wf, VerifyInfraError(phase='warm_marker', errno=errno_module.ENOSPC),
@@ -903,20 +824,6 @@ class TestExhaustedInfraHoldCarriesExceptionMessage:
 # on exhaustion the same loud _infra_hold_info stamp (category='infra_issue',
 # escalate_to_human=True).
 # ---------------------------------------------------------------------------
-
-def _infra_category_result(
-    category: str = 'semaphore_timeout', *, cause_hint: str = '',
-) -> VerifyResult:
-    return VerifyResult(
-        passed=False,
-        test_output='semaphore acquisition timed out',
-        lint_output='',
-        type_output='',
-        summary='semaphore timeout',
-        category=category,
-        cause_hint=cause_hint,
-    )
-
 
 def _test_failure_result() -> VerifyResult:
     return VerifyResult(
@@ -947,7 +854,7 @@ class TestClassifiedInfraTransientOutcome:
         category) cannot silently keep passing with only the default
         'semaphore_timeout' covered.
         """
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         call_count = 0
 
@@ -955,7 +862,7 @@ class TestClassifiedInfraTransientOutcome:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _infra_category_result(category=category)
+                return infra_category_verify_result(category=category)
             return _passed_result()
 
         sleep_calls = []
@@ -993,14 +900,14 @@ class TestClassifiedInfraTransientOutcome:
         falsifies the transient hypothesis and
         is covered by test_workflow_verify_infra_falsification.py (task 3678).
         """
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         call_count = 0
 
         async def always_infra_category(*args, **kwargs):
             nonlocal call_count
             call_count += 1
-            return _infra_category_result(
+            return infra_category_verify_result(
                 category=category, cause_hint=f'transient stall #{call_count}',
             )
 
@@ -1036,7 +943,7 @@ class TestClassifiedInfraTransientOutcome:
         the debugger dispatched exactly once — proving the infra retry
         itself consumed no attempt and did not mask the real failure.
         """
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         from orchestrator.agents.invoke import AgentResult
 
@@ -1049,7 +956,7 @@ class TestClassifiedInfraTransientOutcome:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _infra_category_result()
+                return infra_category_verify_result()
             if call_count == 2:
                 return _test_failure_result()
             return _passed_result()
@@ -1088,7 +995,7 @@ class TestClassifiedInfraTransientOutcome:
         on the assumption "it already got a retry". Two independent retry
         layers stacking is deliberate, not a double-counted bug.
         """
-        wf = _make(verify_infra_retry_max_attempts=3)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         call_count = 0
 
@@ -1096,7 +1003,7 @@ class TestClassifiedInfraTransientOutcome:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _infra_category_result(category='env_transient')
+                return infra_category_verify_result(category='env_transient')
             return _passed_result()
 
         with (
@@ -1141,7 +1048,7 @@ class TestMixedInfraExhaustionLastSeenWins:
         the LAST-seen kind (the raised exception's phase/errno), not the
         earlier classified-infra category.
         """
-        wf = _make(verify_infra_retry_max_attempts=2)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=2)
 
         call_count = 0
 
@@ -1149,7 +1056,7 @@ class TestMixedInfraExhaustionLastSeenWins:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                return _infra_category_result(category='disk_full')
+                return infra_category_verify_result(category='disk_full')
             raise VerifyInfraError(phase='test', errno=errno_module.ENOSPC)
 
         with (
@@ -1182,7 +1089,7 @@ class TestMixedInfraExhaustionLastSeenWins:
         the LAST-seen kind (the classified-infra category, phase/errno both
         None), not the earlier raised exception's phase/errno.
         """
-        wf = _make(verify_infra_retry_max_attempts=2)
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=2)
 
         call_count = 0
 
@@ -1191,7 +1098,7 @@ class TestMixedInfraExhaustionLastSeenWins:
             call_count += 1
             if call_count == 1:
                 raise VerifyInfraError(phase='test', errno=errno_module.ENOSPC)
-            return _infra_category_result(category='pytest_internalerror')
+            return infra_category_verify_result(category='pytest_internalerror')
 
         with (
             patch('orchestrator.workflow.run_scoped_verification', side_effect=fake_run_scoped),
@@ -1223,15 +1130,7 @@ class TestMixedInfraExhaustionLastSeenWins:
 # ---------------------------------------------------------------------------
 
 def _semaphore_stall(cause_hint: str, *, summary: str = 'semaphore timeout') -> VerifyResult:
-    return VerifyResult(
-        passed=False,
-        test_output='semaphore acquisition timed out',
-        lint_output='',
-        type_output='',
-        summary=summary,
-        category=FailureCategory.SEMAPHORE_TIMEOUT,
-        cause_hint=cause_hint,
-    )
+    return infra_category_verify_result(FailureCategory.SEMAPHORE_TIMEOUT, cause_hint=cause_hint, summary=summary)
 
 
 def _unused_variable_stalls(count: int) -> list[VerifyResult]:
@@ -1259,7 +1158,7 @@ class TestInfraHoldReasonIsTruthful:
     @pytest.mark.asyncio
     async def test_reason_names_the_plain_category_value(self):
         hold = await _exhausted_hold(
-            _make(verify_infra_retry_max_attempts=3), _unused_variable_stalls(3),
+            make_infra_retry_workflow(verify_infra_retry_max_attempts=3), _unused_variable_stalls(3),
         )
         assert '<FailureCategory' not in hold['reason']
         assert 'category=semaphore_timeout' in hold['reason']
@@ -1267,14 +1166,14 @@ class TestInfraHoldReasonIsTruthful:
     @pytest.mark.asyncio
     async def test_reason_carries_the_last_attempts_cause(self):
         results = _unused_variable_stalls(3)
-        hold = await _exhausted_hold(_make(verify_infra_retry_max_attempts=3), results)
+        hold = await _exhausted_hold(make_infra_retry_workflow(verify_infra_retry_max_attempts=3), results)
         assert results[-1].cause_hint in hold['reason']
 
     @pytest.mark.asyncio
     async def test_empty_cause_falls_back_to_summary(self):
         last = _semaphore_stall('', summary='semaphore acquisition stalled for 900s')
         hold = await _exhausted_hold(
-            _make(verify_infra_retry_max_attempts=3),
+            make_infra_retry_workflow(verify_infra_retry_max_attempts=3),
             [_semaphore_stall('stall #1'), _semaphore_stall('stall #2'), last],
         )
         assert last.summary in hold['reason']
@@ -1283,7 +1182,7 @@ class TestInfraHoldReasonIsTruthful:
     @pytest.mark.asyncio
     async def test_only_the_reason_changes(self):
         results = _unused_variable_stalls(3)
-        hold = await _exhausted_hold(_make(verify_infra_retry_max_attempts=3), results)
+        hold = await _exhausted_hold(make_infra_retry_workflow(verify_infra_retry_max_attempts=3), results)
         assert hold['detail'] == results[-1].failure_report()
         assert hold['category'] == 'infra_issue'
         assert hold['escalate_to_human'] is True

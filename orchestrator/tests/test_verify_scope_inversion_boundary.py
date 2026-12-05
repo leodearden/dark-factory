@@ -117,6 +117,7 @@ from _verify_artifact_fixtures import (
     UNBLOCK_SKILL,
     registry_config,
 )
+from _verify_infra_retry_helpers import infra_category_verify_result, make_infra_retry_workflow
 from test_merge_queue_main_health import _make_config, _make_git_ops, _make_req
 from test_train_integration import _SpyEventStore, build_group_merge_request, make_stacked_member
 from test_verify import _real_worktree_reader
@@ -129,8 +130,6 @@ from test_verify_scope_kappa import (
     _run_verification_spy,
 )
 from test_verify_scope_lambda import _two_module_registry
-from test_workflow_verify_infra_resume import _infra_category_result
-from test_workflow_verify_infra_resume import _make as _make_workflow
 
 from orchestrator import verify, verify_plan
 from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
@@ -971,8 +970,8 @@ class TestRow5WhollyPreexistingMainHealthRedAndCacheHit:
 
 ROW6_MAIN_SHA: str = 'r6main0000000000000000000000000000000000'
 # Matches the default INFRA_TRANSIENT_CATEGORIES member both
-# test_workflow_verify_infra_resume._infra_category_result and
-# test_merge_queue._infra_category_verify_result already default to.
+# orchestrator/tests/_verify_infra_retry_helpers.py::infra_category_verify_result
+# and test_merge_queue._infra_category_verify_result already default to.
 ROW6_INFRA_CATEGORY: str = 'semaphore_timeout'
 
 
@@ -994,17 +993,17 @@ class TestRow6InfraTransientConsumesNoAttemptBothConsumers:
             f'member for this row to exercise the intended ν policy path'
         )
 
-        # -- TASK-verify side: drive the REAL _verify_debugfix_loop (via the
-        # test_workflow_verify_infra_resume.py TaskWorkflow factory) with a
-        # PERSISTENT infra-transient VerifyResult (never clears).
-        wf = _make_workflow(verify_infra_retry_max_attempts=3)
+        # -- TASK-verify side: drive the REAL _verify_debugfix_loop (via
+        # orchestrator/tests/_verify_infra_retry_helpers.py::make_infra_retry_workflow)
+        # with a PERSISTENT infra-transient VerifyResult (never clears).
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=3)
 
         task_call_count = 0
 
         async def always_infra_category(*args, **kwargs):
             nonlocal task_call_count
             task_call_count += 1
-            return _infra_category_result(
+            return infra_category_verify_result(
                 category=ROW6_INFRA_CATEGORY,
                 cause_hint=f'semaphore stall #{task_call_count}',
             )

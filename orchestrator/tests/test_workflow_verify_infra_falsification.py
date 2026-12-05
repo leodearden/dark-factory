@@ -16,7 +16,7 @@ import errno
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from test_workflow_verify_infra_resume import _infra_category_result, _make
+from _verify_infra_retry_helpers import infra_category_verify_result, make_infra_retry_workflow
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.event_store import EventStore, EventType
@@ -46,7 +46,7 @@ def _debugger_invoke() -> AsyncMock:
 
 def _stalls(*hints: str) -> list[VerifyResult]:
     return [
-        _infra_category_result(category='semaphore_timeout', cause_hint=hint)
+        infra_category_verify_result(category='semaphore_timeout', cause_hint=hint)
         for hint in hints
     ]
 
@@ -70,11 +70,11 @@ class TestInfraTransientSameSignatureFalsification:
     @pytest.mark.asyncio
     @pytest.mark.parametrize('category', FALSIFIABLE_CATEGORIES)
     async def test_identical_normalised_signature_returns_the_failure_early(self, category):
-        wf = _make(
+        wf = make_infra_retry_workflow(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,
         )
-        failing = _infra_category_result(category=category, cause_hint=LINT_HINT)
+        failing = infra_category_verify_result(category=category, cause_hint=LINT_HINT)
         verify = AsyncMock(return_value=failing)
 
         result = await _run_wrapper(wf, verify)
@@ -85,12 +85,12 @@ class TestInfraTransientSameSignatureFalsification:
 
     @pytest.mark.asyncio
     async def test_falsified_failure_reaches_debugger_then_signature_guard(self):
-        wf = _make(
+        wf = make_infra_retry_workflow(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,
         )
         _stub_debugger(wf)
-        verify = AsyncMock(return_value=_infra_category_result(
+        verify = AsyncMock(return_value=infra_category_verify_result(
             category='semaphore_timeout', cause_hint=LINT_HINT,
         ))
 
@@ -112,8 +112,8 @@ class TestInfraTransientSameSignatureFalsification:
     @pytest.mark.asyncio
     async def test_verdict_indeterminate_category_keeps_full_window_and_loud_hold(self):
         assert FailureCategory.INFRA_KILL in INDETERMINATE_VERDICT_CATEGORIES
-        wf = _make(verify_infra_retry_max_attempts=5)
-        verify = AsyncMock(return_value=_infra_category_result(
+        wf = make_infra_retry_workflow(verify_infra_retry_max_attempts=5)
+        verify = AsyncMock(return_value=infra_category_verify_result(
             category='infra_kill', cause_hint='',
         ))
 
@@ -131,7 +131,7 @@ class TestInfraTransientSameSignatureFalsification:
 
     @pytest.mark.asyncio
     async def test_differing_signatures_keep_the_full_window(self):
-        wf = _make(
+        wf = make_infra_retry_workflow(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,
         )
@@ -152,7 +152,7 @@ class TestInfraTransientSameSignatureFalsification:
 
     @pytest.mark.asyncio
     async def test_alternating_signatures_are_never_a_consecutive_repeat(self):
-        wf = _make(
+        wf = make_infra_retry_workflow(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,
         )
@@ -166,7 +166,7 @@ class TestInfraTransientSameSignatureFalsification:
 
     @pytest.mark.asyncio
     async def test_raised_infra_error_breaks_the_consecutive_run(self):
-        wf = _make(
+        wf = make_infra_retry_workflow(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,
         )
@@ -183,11 +183,11 @@ class TestInfraTransientSameSignatureFalsification:
 
     @pytest.mark.asyncio
     async def test_repeat_above_max_attempts_disables_the_guard(self):
-        wf = _make(
+        wf = make_infra_retry_workflow(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=6,
         )
-        verify = AsyncMock(return_value=_infra_category_result(
+        verify = AsyncMock(return_value=infra_category_verify_result(
             category='semaphore_timeout', cause_hint=LINT_HINT,
         ))
 
@@ -199,7 +199,7 @@ class TestInfraTransientSameSignatureFalsification:
 
     @pytest.mark.asyncio
     async def test_identical_raised_infra_error_still_exhausts(self):
-        wf = _make(
+        wf = make_infra_retry_workflow(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,
         )
@@ -225,13 +225,13 @@ class TestFalsificationIsObservableInRunsDb:
 
     @pytest.mark.asyncio
     async def test_falsification_emits_one_waste_event_counting_the_save(self):
-        wf = _make(
+        wf = make_infra_retry_workflow(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,
         )
         store = MagicMock(spec_set=EventStore)
         wf.event_store = store
-        verify = AsyncMock(return_value=_infra_category_result(
+        verify = AsyncMock(return_value=infra_category_verify_result(
             category=FailureCategory.SEMAPHORE_TIMEOUT, cause_hint=LINT_HINT,
         ))
 
@@ -250,7 +250,7 @@ class TestFalsificationIsObservableInRunsDb:
 
     @pytest.mark.asyncio
     async def test_genuine_exhaustion_emits_no_waste_event(self):
-        wf = _make(
+        wf = make_infra_retry_workflow(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,
         )
@@ -264,12 +264,12 @@ class TestFalsificationIsObservableInRunsDb:
 
     @pytest.mark.asyncio
     async def test_falsification_without_an_event_store_still_returns(self):
-        wf = _make(
+        wf = make_infra_retry_workflow(
             verify_infra_retry_max_attempts=5,
             verify_infra_retry_max_signature_repeat=2,
         )
         assert wf.event_store is None
-        failing = _infra_category_result(category='semaphore_timeout', cause_hint=LINT_HINT)
+        failing = infra_category_verify_result(category='semaphore_timeout', cause_hint=LINT_HINT)
         verify = AsyncMock(return_value=failing)
 
         assert await _run_wrapper(wf, verify) is failing
