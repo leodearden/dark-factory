@@ -17,9 +17,13 @@ days, so the file is regenerable from the archive and nothing else.
 """
 from __future__ import annotations
 
+import argparse
+import datetime
 import json
 import math
+import shlex
 import statistics
+import sys
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -29,10 +33,17 @@ from types import MappingProxyType
 import _checkout as _checkout
 import _repo_root as _repo_root
 from cost_class_census import FunctionRef, declared_classes
-from suite_census_evidence import PytestFunction, archived_junit_evidence, verify_modules
+from source_measures import MetricsError
+from suite_census_evidence import (
+    ARCHIVED_JUNIT,
+    PytestFunction,
+    archived_junit_evidence,
+    verify_modules,
+)
 from suite_census_outcomes import SourceTally, SourceWindow, TestCost, census_outcomes
 
 from df_pytest_cost_class import CostClass
+from shared import safe_io
 
 SOURCE = 'archived-junit'
 TOP = 10
@@ -97,13 +108,15 @@ class ClassCell:
 
 @dataclass(frozen=True)
 class Baseline:
-    """Every verify module x every cost class, with the archive window that priced them."""
+    """Every verify module x every cost class, each class pooled across modules, and the archive
+    window that priced them."""
 
     window: SourceWindow
     runs: int
     unresolved: int
     unattributed: int
     cells: Mapping[str, Mapping[CostClass, ClassCell]]
+    classes: Mapping[CostClass, ClassCell]
 
 
 @dataclass(frozen=True)
@@ -167,6 +180,14 @@ def _cells(
     })
 
 
+def _classes(priced: Sequence[_Priced]) -> MappingProxyType[CostClass, ClassCell]:
+    """Fold priced tests into every class, pooled across modules."""
+    return MappingProxyType({
+        cost_class: _cell([test.cost for test in priced if test.cost_class is cost_class])
+        for cost_class in CostClass
+    })
+
+
 def _tally(sources: Iterable[SourceTally]) -> SourceTally:
     return next(tally for tally in sources if tally.source == SOURCE)
 
@@ -185,15 +206,15 @@ def measure(project_root: Path, tree_root: Path) -> Baseline:
         if (module := _owner(function.path, modules)) is not None
     ]
     declared = _declared(tree_root, (function for _, function, _ in owned))
+    priced = tuple(_Priced(module, declared[function], _pass_cost(cost)) for module, function, cost in owned)
     tally = _tally(census.sources)
     return Baseline(
         window=_window(census.windows),
         runs=tally.runs,
         unresolved=tally.unresolved,
         unattributed=len(located) - len(owned),
-        cells=_cells(modules, (
-            _Priced(module, declared[function], _pass_cost(cost)) for module, function, cost in owned
-        )),
+        cells=_cells(modules, priced),
+        classes=_classes(priced),
     )
 
 
@@ -245,3 +266,176 @@ def render_json(baseline: Baseline, *, measured_on: str) -> str:
         'modules': modules,
     }
     return json.dumps(document, indent=2, sort_keys=True) + '\n'
+
+
+# ---------------------------------------------------------------------------
+# The one-page summary.
+
+_REPORT_ONLY = (
+    'This is a report. Nothing reads it to refuse a landing: Leo\'s ruling of 2026-11-04 on the '
+    'test-selection follow-up of the 2026-11-01 portfolio review (§7.2 enforcement item 3, §9 '
+    'option 4) adopted the cost-class taxonomy and its raiser and deferred refusal power. The '
+    'committed numbers are orchestrator/tests/cost_class_baseline.json.'
+)
+_CAVEATS = (
+    'A test the window never timed is absent: it costs nothing here, whatever it costs when it runs.',
+    'Large and host rows thin out as the archive rotates: those classes run off the gate since task '
+    "8398, and the offline lane writes their junit under each pass's own directory, which this "
+    'reader does not read.',
+    "Function granularity: a parametrized function's cases fold into one per-run sum, so a cell "
+    'counts functions, not junit cases.',
+)
+
+
+def _seconds(value: float | None) -> str:
+    return '—' if value is None else f'{value:.3f}'
+
+
+def _row(*cells: object) -> str:
+    return '| ' + ' | '.join(str(cell).replace('|', '\\|') for cell in cells) + ' |'
+
+
+def _table(header: Sequence[str], rows: Iterable[Sequence[object]]) -> str:
+    return '\n'.join([_row(*header), _row(*('---' for _ in header)), *(_row(*row) for row in rows)])
+
+
+def _header(baseline: Baseline, measured_on: str, command: str) -> str:
+    window = baseline.window
+    return (
+        f'# Cost-class baseline, {measured_on}\n\n'
+        f'- Command: `{command}`\n'
+        f'- Evidence: `{window.pattern}`, {window.artefacts} artefacts, {baseline.runs} runs, '
+        f'{window.first or "—"} .. {window.last or "—"}\n'
+        f'- Unresolved testcases: {baseline.unresolved}; tests under no verify module: {baseline.unattributed}'
+    )
+
+
+def _module_table(baseline: Baseline) -> str:
+    header = ['module', *(f'{c.label} {unit}' for c in CostClass for unit in ('tests', 's')), 'total tests', 'total s']
+    rows = (
+        [
+            module,
+            *(value for cell in classes.values() for value in (cell.tests, _seconds(cell.case_seconds))),
+            sum(cell.tests for cell in classes.values()),
+            _seconds(math.fsum(cell.case_seconds for cell in classes.values())),
+        ]
+        for module, classes in baseline.cells.items()
+    )
+    return '## Per module\n\n' + _table(header, rows)
+
+
+def _share(part: float, whole: float) -> str:
+    return f'{part / whole:.1%}' if whole else '—'
+
+
+def _class_table(baseline: Baseline) -> str:
+    whole = math.fsum(cell.case_seconds for cell in baseline.classes.values())
+    rows = (
+        [cost_class.label, cell.tests, _seconds(cell.case_seconds), _share(cell.case_seconds, whole),
+         _seconds(cell.p50_s), _seconds(cell.p90_s)]
+        for cost_class, cell in baseline.classes.items()
+    )
+    return '## Per class, across modules\n\n' + _table(
+        ['class', 'tests', 'case s', 'share of case s', 'p50 s', 'p90 s'], rows,
+    )
+
+
+def _top_table(baseline: Baseline) -> str:
+    ranked = sorted(
+        (
+            (cost, module, cost_class)
+            for module, classes in baseline.cells.items()
+            for cost_class, cell in classes.items()
+            for cost in cell.top
+        ),
+        key=lambda entry: (-entry[0].case_seconds, entry[0].test),
+    )[:TOP]
+    rows = (
+        [rank, f'`{cost.test}`', module, cost_class.label, _seconds(cost.case_seconds), cost.runs,
+         _seconds(cost.total_s)]
+        for rank, (cost, module, cost_class) in enumerate(ranked, start=1)
+    )
+    return f'## Suite-wide top {TOP} by per-pass case-seconds\n\n' + _table(
+        ['rank', 'test', 'module', 'class', 'case s', 'runs', 'total s'], rows,
+    )
+
+
+def render_summary(baseline: Baseline, *, measured_on: str, command: str) -> str:
+    """The one-page markdown summary of *baseline*, for the deferred refusal decision."""
+    sections = (
+        _header(baseline, measured_on, command),
+        _REPORT_ONLY,
+        _module_table(baseline),
+        _class_table(baseline),
+        _top_table(baseline),
+        '## Design note\n\n' + '\n\n'.join(BASELINE_README.splitlines()),
+        '## Caveats\n\n' + '\n'.join(f'- {caveat}' for caveat in _CAVEATS),
+    )
+    return '\n\n'.join(sections) + '\n'
+
+
+# ---------------------------------------------------------------------------
+# The command line: exit 0 when both files are written, 2 when they cannot be. There is no exit 1.
+
+_INVOCATION = ('python', 'scripts/cost_class_baseline.py')
+BASELINE_RELPATH = Path('orchestrator/tests/cost_class_baseline.json')
+SUMMARY_DIR = Path('plans/quality-metrics')
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument(
+        '--root', required=True, type=Path, help='project root holding data/verify-logs (the main checkout)',
+    )
+    parser.add_argument('--tree', type=Path, help='git work tree whose tests are classed (default: --root)')
+    parser.add_argument(
+        '--date', default=datetime.datetime.now(datetime.UTC).date().isoformat(),
+        help='measurement date for the summary name and header (default: today, UTC)',
+    )
+    parser.add_argument('--json', type=Path, help=f'baseline JSON to write (default: <tree>/{BASELINE_RELPATH})')
+    parser.add_argument(
+        '--summary', type=Path, help=f'markdown summary to write (default: <tree>/{SUMMARY_DIR}/cost-class-baseline-<date>.md)',
+    )
+    return parser
+
+
+def _refusal(baseline: Baseline, root: Path, tree: Path) -> str | None:
+    """Why *baseline* must not be written: an empty measurement would read as "nothing costs anything"."""
+    if not baseline.window.present:
+        return f'no archived junit under {root} matches {ARCHIVED_JUNIT}'
+    if not any(cell.tests for cell in baseline.classes.values()):
+        return f'no test the archived junit under {root} ({ARCHIVED_JUNIT}) times resolves into {tree}'
+    return None
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    args = _parser().parse_args(argv)
+    tree: Path = args.tree or args.root
+    for flag, path in (('--root', args.root), ('--tree', tree)):
+        if not path.is_dir():
+            print(f'cost_class_baseline: {flag} {path} is not a directory', file=sys.stderr)
+            return 2
+    try:
+        baseline = measure(args.root, tree)
+    except (MetricsError, ValueError) as exc:
+        print(f'cost_class_baseline: {exc}', file=sys.stderr)
+        return 2
+    refusal = _refusal(baseline, args.root, tree)
+    if refusal is not None:
+        print(f'cost_class_baseline: {refusal}; nothing written', file=sys.stderr)
+        return 2
+    json_path: Path = args.json or tree / BASELINE_RELPATH
+    summary_path: Path = args.summary or tree / SUMMARY_DIR / f'cost-class-baseline-{args.date}.md'
+    command = shlex.join([*_INVOCATION, *argv])
+    safe_io.atomic_write_text(json_path, render_json(baseline, measured_on=args.date), mkdir=True)
+    safe_io.atomic_write_text(
+        summary_path, render_summary(baseline, measured_on=args.date, command=command), mkdir=True,
+    )
+    print(json_path)
+    print(summary_path)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
