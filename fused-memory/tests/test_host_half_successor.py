@@ -17,12 +17,16 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from _fm_git_repos import _init_git_repo
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
+from shared.project_layout import escalation_queue_dir
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.backends.task_backend_types import AddTaskResult
 from fused_memory.config.schema import FusedMemoryConfig, ReconciliationConfig, TaskmasterConfig
 from fused_memory.middleware.host_half_successor import file_host_half_successor
+from fused_memory.middleware.host_half_successor_escalation import ANCHOR_TASK_ID
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import EventType
 from fused_memory.models.scope import resolve_project_id
@@ -208,6 +212,10 @@ def _successor_skips(caplog: pytest.LogCaptureFixture) -> list[str]:
     ]
 
 
+def _failure_escalations(root: str) -> list[Escalation]:
+    return EscalationQueue(escalation_queue_dir(root)).get_by_task(ANCHOR_TASK_ID, status='pending')
+
+
 @pytest.mark.asyncio
 async def test_found_on_main_close_files_one_pure_gate_successor(interceptor, backend, root, commit):
     pid = await _seed_in_progress_parent(interceptor, backend, root)
@@ -340,6 +348,48 @@ async def test_successor_insert_failure_fails_soft(repo, event_buffer, caplog):
 
 
 @pytest.mark.asyncio
+@pytest.mark.defect('explore:20261204T182500:2')
+async def test_a_failed_filing_files_one_escalation_and_the_close_still_succeeds(repo, event_buffer):
+    root, commit = repo
+    failing_backend = _SuccessorInsertFails(TaskmasterConfig(project_root=root))
+    await failing_backend.start()
+    try:
+        interceptor = TaskInterceptor(failing_backend, None, event_buffer)
+        pid = await _seed_in_progress_parent(interceptor, failing_backend, root)
+
+        result = await _close_found_on_main(interceptor, root, pid, commit)
+
+        assert 'error' not in result, result
+        assert await _status_of(failing_backend, root, pid) == 'done'
+        assert await _successors(failing_backend, root) == []
+    finally:
+        await failing_backend.close()
+    [record] = _failure_escalations(root)
+    assert record.category == 'host_half_successor_failed'
+    assert pid in record.summary
+    for named in (*HOST_HALF, 'boom'):
+        assert named in record.detail, named
+
+
+@pytest.mark.asyncio
+async def test_a_filed_or_skipped_successor_files_no_escalation(interceptor, backend, root, commit):
+    pid = await _seed_in_progress_parent(interceptor, backend, root)
+    assert 'error' not in await _close_found_on_main(interceptor, root, pid, commit)
+    assert len(await _successors(backend, root)) == 1
+    assert _failure_escalations(root) == []
+
+    reopened = await interceptor.set_task_status(
+        pid, 'pending', root, reopen_reason='re-check the landed branch',
+    )
+    assert 'error' not in reopened, reopened
+    assert 'error' not in await interceptor.set_task_status(pid, 'in-progress', root)
+    assert 'error' not in await _close_found_on_main(interceptor, root, pid, commit)
+
+    assert len(await _successors(backend, root)) == 1
+    assert _failure_escalations(root) == []
+
+
+@pytest.mark.asyncio
 async def test_cancelled_request_still_files_the_successor(repo, event_buffer, caplog):
     root, commit = repo
     waiting_backend = _SuccessorInsertWaits(TaskmasterConfig(project_root=root))
@@ -366,7 +416,7 @@ async def test_cancelled_request_still_files_the_successor(repo, event_buffer, c
 
 
 @pytest.mark.asyncio
-async def test_cancelled_filing_logs_the_failure_and_reraises(root, caplog):
+async def test_cancelled_filing_is_logged_escalated_and_reraised(root, caplog):
     waiting_backend = _SuccessorInsertWaits(TaskmasterConfig(project_root=root))
     await waiting_backend.start()
     try:
@@ -390,6 +440,9 @@ async def test_cancelled_filing_logs_the_failure_and_reraises(root, caplog):
     finally:
         await waiting_backend.close()
     assert _successor_failures(caplog) == [f'host_half_successor_failed: parent={pid} reason=cancelled']
+    [record] = _failure_escalations(root)
+    assert pid in record.summary
+    assert 'cancelled' in record.detail
 
 
 @pytest.mark.asyncio
