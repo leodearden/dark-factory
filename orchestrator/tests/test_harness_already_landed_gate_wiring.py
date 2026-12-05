@@ -524,7 +524,7 @@ def _wired_marker_harness(
     h.git_ops.is_ancestor = AsyncMock(side_effect=_is_ancestor)
     h.git_ops.find_merge_marker = AsyncMock(return_value=marker_sha)
     h.git_ops.find_task_citation_commit = AsyncMock(return_value=None)
-    stub_landing_commit_check(h.git_ops)
+    stub_landing_commit_check(h.git_ops, merge=True)
 
     h.scheduler.get_task = AsyncMock(
         return_value={'id': '42', 'metadata': {'branch_base_sha': branch_base_sha}},
@@ -576,7 +576,7 @@ class TestAlreadyLandedDispatchGateMarkerPath:
         )
         survival = AsyncMock(return_value=False)
         h.git_ops.commit_effect_present_in_main = survival
-        commit_check = stub_landing_commit_check(h.git_ops)
+        commit_check = stub_landing_commit_check(h.git_ops, merge=True)
 
         result = await h._already_landed_dispatch_gate('42')
 
@@ -657,7 +657,7 @@ class TestAlreadyLandedDispatchGateMarkerPath:
             branch_base_sha='e' * 40,
             marker_is_ancestor_of_base=False,
         )
-        stub_landing_commit_check(h.git_ops, net_diff_empty=True)
+        stub_landing_commit_check(h.git_ops, merge=True, net_diff_empty=True)
         survival = AsyncMock(return_value=True)
         h.git_ops.commit_effect_present_in_main = survival
         file_escalation = MagicMock()

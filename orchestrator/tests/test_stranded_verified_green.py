@@ -877,7 +877,7 @@ def _wire_on_main_mark_done(harness: Harness, tid: str, tmp_path: Path) -> None:
     harness.git_ops.find_merge_marker = AsyncMock(return_value=None)
     harness.git_ops.cleanup_worktree = AsyncMock()
     harness.git_ops.release_lane_for_terminal_task = AsyncMock()
-    stub_landing_commit_check(harness.git_ops)
+    stub_landing_commit_check(harness.git_ops, merge=False)
     harness.git_ops.warm_lane_ref_is_degenerate = AsyncMock(return_value=False)
     harness.scheduler.get_statuses = AsyncMock(  # type: ignore[attr-defined]
         return_value=({tid: 'blocked'}, None),
@@ -1405,7 +1405,7 @@ class TestStrandedVerifiedGreenHappyPathIntegration:
         harness.scheduler.mark_done = AsyncMock(side_effect=_fake_mark_done)
         harness.git_ops.cleanup_worktree = AsyncMock()
         harness.git_ops.release_lane_for_terminal_task = AsyncMock()
-        stub_landing_commit_check(harness.git_ops)
+        stub_landing_commit_check(harness.git_ops, merge=False)
         harness.git_ops.warm_lane_ref_is_degenerate = AsyncMock(return_value=False)
         # Sweep 2's task row carries the marker → prove it does NOT interfere
         # with the found_on_main mark-done path.

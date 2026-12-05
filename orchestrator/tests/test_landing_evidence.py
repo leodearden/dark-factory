@@ -1861,7 +1861,7 @@ class TestValidateLandingEvidenceModeDiscriminator:
     @staticmethod
     async def _attributed(*, net_diff_empty: bool) -> LandingVerdict:
         git_ops = _git_ops(citation=None, is_ancestor_map={}, effect_present=True)
-        stub_landing_commit_check(git_ops, net_diff_empty=net_diff_empty)
+        stub_landing_commit_check(git_ops, merge=True, net_diff_empty=net_diff_empty)
         return await validate_attributed_landing(
             git_ops, '42', 'task/42', landing_sha='a' * 40, branch_tip_sha=None,
         )
@@ -2831,6 +2831,20 @@ class TestValidateReportedLanding:
         git_ops.is_ancestor_checked.assert_not_awaited()
         assert calls == []
 
+    async def test_an_empty_single_parent_reported_commit_is_a_no_op(self) -> None:
+        """Unlike a caller-attributed landing, an agent's reported commit is
+        the claimed work itself, so an empty ordinary commit claims nothing."""
+        git_ops = self._ops()
+        stub_landing_commit_check(git_ops, merge=False, net_diff_empty=True)
+
+        verdict = await self._validate(
+            git_ops, declared_files=['pkg/a.py'], delivered_checks=[],
+        )
+
+        assert verdict.accepted is False
+        assert verdict.reason is LandingReason.no_op_landing
+        git_ops.is_ancestor_checked.assert_not_awaited()
+
     async def test_an_unanswerable_no_op_guard_is_a_git_error(self) -> None:
         git_ops = self._ops(net_diff_empty=None)
 
@@ -3220,7 +3234,7 @@ class TestContentEquivalenceFallbackContract:
 
     async def test_an_attributed_landing_never_consults_the_fallback(self) -> None:
         git_ops = _uncited_git_ops(content_in_main=True)
-        stub_landing_commit_check(git_ops)
+        stub_landing_commit_check(git_ops, merge=False)
 
         await validate_attributed_landing(
             git_ops, '42', 'task/42', landing_sha='c' * 40, branch_tip_sha=None,
@@ -3860,9 +3874,9 @@ class TestValidateAttributedLanding:
 
     SHA = 'b' * 40
 
-    def _ops(self, **check: bool | None) -> MagicMock:
+    def _ops(self, *, merge: bool = True, **check: bool | None) -> MagicMock:
         git_ops = _git_ops(citation='must-never-be-discovered', is_ancestor_map={}, effect_present=False)
-        stub_landing_commit_check(git_ops, **check)
+        stub_landing_commit_check(git_ops, merge=merge, **check)
         return git_ops
 
     async def _validate(self, git_ops: Any, *, branch_tip_sha: str | None = None) -> LandingVerdict:
@@ -3888,7 +3902,7 @@ class TestValidateAttributedLanding:
         git_ops.find_task_citation_commit.assert_not_awaited()
 
     @pytest.mark.parametrize(('check', 'reason'), [
-        pytest.param({'net_diff_empty': True}, LandingReason.no_op_landing, id='empty_commit'),
+        pytest.param({'net_diff_empty': True}, LandingReason.no_op_landing, id='empty_merge'),
         pytest.param({'on_main': False}, LandingReason.not_landed, id='off_main'),
         pytest.param({'net_diff_empty': None}, LandingReason.git_error, id='diff_unanswered'),
     ])
@@ -3902,6 +3916,13 @@ class TestValidateAttributedLanding:
         assert verdict.method is LandingMethod.merge_marker
         assert verdict.evidence_sha is None
         assert verdict.probe['citation'] == self.SHA
+
+    async def test_an_empty_ordinary_commit_on_main_landed(self) -> None:
+        verdict = await self._validate(self._ops(merge=False, net_diff_empty=True))
+
+        assert verdict.accepted is True
+        assert verdict.reason is LandingReason.landed
+        assert verdict.probe['no_op_question'] == 'inapplicable_empty_ordinary_commit'
 
     async def test_an_unanswered_diff_names_its_stage(self) -> None:
         verdict = await self._validate(self._ops(net_diff_empty=None))

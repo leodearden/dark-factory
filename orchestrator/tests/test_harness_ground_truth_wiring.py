@@ -155,7 +155,7 @@ class TestReconcileSweepDelegatesToGroundTruth:
         # (same "sweep-side refinement" pattern), so it IS expected to be
         # called on the ON_MAIN mark-done path; give it a healthy landing
         # so the flip is reached, mirroring warm_lane_ref_is_degenerate.
-        stub_landing_commit_check(harness.git_ops)
+        stub_landing_commit_check(harness.git_ops, merge=False)
 
         report = TruthReport(
             db_status='in-progress',

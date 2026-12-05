@@ -267,7 +267,7 @@ def harness(tmp_path: Path, mock_orch_config):
     h.git_ops.find_merge_marker = AsyncMock(return_value=None)
     h.git_ops.find_task_citation_commit = AsyncMock(return_value='b' * 40)
     h.git_ops.warm_lane_ref_is_degenerate = AsyncMock(return_value=False)
-    stub_landing_commit_check(h.git_ops)
+    stub_landing_commit_check(h.git_ops, merge=False)
     h._branch_is_degenerate = AsyncMock(return_value=False)
 
     # Real collaborators — the emission path writes to both.

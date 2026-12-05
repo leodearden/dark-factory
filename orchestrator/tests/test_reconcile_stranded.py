@@ -287,7 +287,7 @@ def harness(tmp_path: Path, mock_orch_config, scheduler_double: MagicMock):
     # non-empty change, on main; task 12742) so found_on_main mark-done tests
     # reach the flip.  Individual tests override net_diff_is_empty /
     # is_ancestor_checked to exercise its rejects.
-    stub_landing_commit_check(h.git_ops)
+    stub_landing_commit_check(h.git_ops, merge=False)
 
     return h
 
@@ -395,12 +395,13 @@ def _marker_landing(
 
 @pytest.mark.asyncio
 class TestReconcileOneStrandedLandingCommitCheck:
-    async def test_on_main_empty_commit_reverts_instead_of_marking_done(
+    async def test_on_main_empty_merge_commit_reverts_instead_of_marking_done(
         self, harness: Harness,
     ):
-        """Git-fallback ON_MAIN evidence (is_ancestor True) whose own change
-        is empty must NOT be marked done — it reverts to pending like the
-        degenerate-branch case, so the scheduler re-dispatches it."""
+        """Git-fallback ON_MAIN evidence (is_ancestor True) that is a MERGE
+        commit whose own change is empty must NOT be marked done — it reverts
+        to pending like the degenerate-branch case, so the scheduler
+        re-dispatches it."""
         tid = '9010'
         recovered_sha = 'deadbeef' + 'a' * 32
         harness.scheduler.get_statuses.return_value = ({tid: 'in-progress'}, None)  # type: ignore[attr-defined]
@@ -409,7 +410,9 @@ class TestReconcileOneStrandedLandingCommitCheck:
         )
         harness.git_ops.is_ancestor = AsyncMock(return_value=True)  # type: ignore[attr-defined]
         harness.git_ops.resolve_branch_sha = AsyncMock(return_value=recovered_sha)  # type: ignore[attr-defined]
-        commit_check = stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
+        commit_check = stub_landing_commit_check(
+            harness.git_ops, merge=True, net_diff_empty=True,
+        )
 
         result = await harness._reconcile_stranded_in_progress()
 
@@ -422,6 +425,31 @@ class TestReconcileOneStrandedLandingCommitCheck:
         )
         assert result == 1
 
+    async def test_on_main_empty_ordinary_commit_marks_done_on_that_sha(
+        self, harness: Harness,
+    ):
+        """review:12742:b3914d7fdabc — a worker-rebased solo landing whose
+        newest commit is an ``--allow-empty`` rationale commit: the ON_MAIN
+        sha is a single-parent commit with an empty change of its own, while
+        the branch's work sits below it.  It is marked done on that sha, never
+        reverted and re-dispatched."""
+        tid = '9014'
+        tip = 'deadbeef' + 'b' * 32
+        harness.scheduler.get_task = AsyncMock(  # type: ignore[attr-defined]
+            return_value={'status': 'in-progress', 'metadata': {}},
+        )
+        harness.git_ops.is_ancestor = AsyncMock(return_value=True)  # type: ignore[attr-defined]
+        harness.git_ops.resolve_branch_sha = AsyncMock(return_value=tip)  # type: ignore[attr-defined]
+        harness.git_ops.find_task_citation_commit = AsyncMock(return_value=tip)  # type: ignore[attr-defined]
+        stub_landing_commit_check(harness.git_ops, merge=False, net_diff_empty=True)
+
+        await _reconcile_stranded(harness, tid, 'in-progress')
+
+        harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
+            tid, 'done',
+            done_provenance={'kind': 'found_on_main', 'commit': tip, 'note': ANY},
+        )
+
     async def test_marker_landing_marks_done_whatever_survival_would_say(
         self, harness: Harness, monkeypatch: pytest.MonkeyPatch,
     ):
@@ -432,7 +460,7 @@ class TestReconcileOneStrandedLandingCommitCheck:
         tid = '9011'
         marker_sha = 'c3' * 20
         _marker_landing(harness, tid, marker_sha, 'in-progress', monkeypatch)
-        commit_check = stub_landing_commit_check(harness.git_ops)
+        commit_check = stub_landing_commit_check(harness.git_ops, merge=True)
         survival = AsyncMock(return_value=False)
         monkeypatch.setattr(harness.git_ops, 'commit_effect_present_in_main', survival)
 
@@ -461,7 +489,7 @@ class TestReconcileOneStrandedLandingCommitCheck:
         symmetric with the ON_MAIN case above."""
         tid = '9012'
         _marker_landing(harness, tid, 'c4' * 20, 'in-progress', monkeypatch)
-        stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
+        stub_landing_commit_check(harness.git_ops, merge=True, net_diff_empty=True)
 
         result = await harness._reconcile_stranded_in_progress()
 
@@ -482,7 +510,7 @@ class TestReconcileOneStrandedLandingCommitCheck:
         than a phantom mark_done."""
         tid = '9013'
         _marker_landing(harness, tid, 'c5' * 20, 'blocked', monkeypatch)
-        stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
+        stub_landing_commit_check(harness.git_ops, merge=True, net_diff_empty=True)
 
         result = await harness._reconcile_stranded_in_progress()
 
@@ -511,7 +539,10 @@ def _on_main_landing(
     harness: Harness, tid: str, monkeypatch: pytest.MonkeyPatch,
     *, net_diff_empty: bool | None = True,
 ) -> None:
-    """An in-progress ON_MAIN task whose commit's own change is *net_diff_empty*.
+    """An in-progress ON_MAIN task whose sha is a MERGE commit with an own change *net_diff_empty*.
+
+    A merge's empty change is a no-op landing; an empty ordinary commit is
+    not (see ``test_on_main_empty_ordinary_commit_marks_done_on_that_sha``).
 
     ``commit_effect_present_in_main`` would ACCEPT, so a reject can only come
     from the patch-id commit check.
@@ -528,7 +559,7 @@ def _on_main_landing(
     monkeypatch.setattr(
         harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=True),
     )
-    stub_landing_commit_check(harness.git_ops, net_diff_empty=net_diff_empty)
+    stub_landing_commit_check(harness.git_ops, merge=True, net_diff_empty=net_diff_empty)
 
 
 def _blocked_empty_marker(
@@ -539,12 +570,12 @@ def _blocked_empty_marker(
     monkeypatch.setattr(
         harness.git_ops, 'commit_effect_present_in_main', AsyncMock(return_value=True),
     )
-    stub_landing_commit_check(harness.git_ops, net_diff_empty=True)
+    stub_landing_commit_check(harness.git_ops, merge=True, net_diff_empty=True)
 
 
 @pytest.mark.asyncio
 class TestReconcileOneStrandedLandingRejectEmission:
-    async def test_on_main_no_op_reject_is_recorded_and_still_reverts(
+    async def test_on_main_empty_merge_reject_is_recorded_and_still_reverts(
         self, harness: Harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ):
         tid = '9020'
@@ -641,7 +672,7 @@ _ArrangeEmptyCommit = Callable[[Harness, str, pytest.MonkeyPatch], None]
 @pytest.mark.asyncio
 class TestReconcileSweepDecidesByThePatchIdCommitCheck:
     @pytest.mark.parametrize(('arrange', 'status'), [
-        pytest.param(_on_main_landing, 'in-progress', id='on_main'),
+        pytest.param(_on_main_landing, 'in-progress', id='on_main_merge'),
         pytest.param(
             lambda harness, tid, monkeypatch: _blocked_empty_marker(
                 harness, tid, 'c8' * 20, monkeypatch,
