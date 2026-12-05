@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import re
 
-from orchestrator.agents.prompt_digest import ROLE_BRIEFINGS, digest_for_role, prompt_digest
-
 from orchestrator.agents.briefing import BriefingAssembler
+from orchestrator.agents.prompt_digest import ROLE_BRIEFINGS, digest_for_role, prompt_digest
 from orchestrator.agents.roles import ARCHITECT
 
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
