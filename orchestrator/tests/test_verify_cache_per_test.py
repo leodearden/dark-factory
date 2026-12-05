@@ -13,7 +13,26 @@ import df_verify_cache_plugin as plugin
 import pytest
 import pytest_asyncio
 from _git_fixtures import RepoSeed, build_repo
-from _verify_cache_fixtures import LOG_MODES, ON_MODES, commit_edit
+from _verify_cache_fixtures import (
+    LOG_MODES,
+    MARKERS_ENV,
+    ON_MODES,
+    TEST_CODE,
+    WORKSPACE_SEED,
+    cache_config,
+    cache_module,
+    clear_markers,
+    commit_edit,
+    head_of,
+    merge_gate,
+    merge_pool,
+    ran_legs,
+    record_run,
+    task_verify,
+    units_by_id,
+    use_real_legs,
+)
+from _verify_cache_plugin_fixture import plugin_seed_files
 from _verify_cache_units import (
     clean_leg,
     merge_replay,
@@ -24,6 +43,8 @@ from _verify_cache_units import (
 )
 
 from orchestrator.config import VerifyCacheConfig
+from orchestrator.event_store import EventStore
+from orchestrator.verify import VerifyResult, is_no_verdict_summary, run_scoped_verification
 from orchestrator.verify_cache import per_test, policy, recording, toolchain, tree_objects
 from orchestrator.verify_cache.keys import UnitKey
 from orchestrator.verify_cache.per_test import UnitDecision
@@ -37,9 +58,19 @@ from orchestrator.verify_cache.recorder import (
 )
 from orchestrator.verify_cache.recording import Outcome
 from orchestrator.verify_cache.registry import Candidate, Entry, PolicyState, Registry
+from orchestrator.verify_cache.replay import CacheAccess
 from orchestrator.verify_cmd import parse_config_command
-from orchestrator.verify_evidence import Leg, PerTestHit, PerTestTally, UnitOutcome, UnitTier
+from orchestrator.verify_evidence import (
+    Leg,
+    PerTestHit,
+    PerTestTally,
+    UnitOutcome,
+    UnitTier,
+    VerifySite,
+    workflow_verify_event_data,
+)
 from orchestrator.verify_plan import PlannedRun, ScopeKind
+from orchestrator.verify_runner import VerifyRunnerPool, build_merge_verify_spec
 
 _A = 'alpha/tests/test_a.py::test_t'
 _TEST_RUN = PlannedRun('alpha', parse_config_command('pytest alpha/tests -q'), ScopeKind.FULL_SUITE, 'pytest: full suite')
@@ -504,3 +535,282 @@ class TestRecordPerTestGreens:
         outcome = await record_greens(Registry(tmp_path / 'r.db'), record, flake_suppressed=False, evidence=_EVIDENCE)
 
         assert [entry.unit_id for entry in outcome.recorded if entry.unit_id.startswith('test:')] == []
+
+
+_SEAM_A = 'alpha/src/alpha/a.py'
+_SEAM_B = 'alpha/src/alpha/b.py'
+_SEAM_C = 'alpha/src/alpha/c.py'
+_SEAM_UNUSED = 'alpha/src/alpha/unused.py'
+_SEAM_TASK_FILES = [_SEAM_C]
+_SEAM_EVIDENCE = 41
+
+
+def _seam_tests(*, t1_reads_c: bool = False) -> str:
+    """alpha's tests: each leaves ``alpha:t<n>`` in the markers file when it runs;
+    t1 calls a.f (and c.h when *t1_reads_c*), t2 calls b.g, t3 reads plans/x.yaml."""
+    reads_c = '\n    assert alpha.c.h() == 3' if t1_reads_c else ''
+    return (
+        'import os\nimport sys\nfrom pathlib import Path\n\n'
+        "ROOT = Path(__file__).resolve().parents[2]\nsys.path.insert(0, str(ROOT / 'alpha' / 'src'))\n\n"
+        'import alpha.a\nimport alpha.b\nimport alpha.c\n\n\n'
+        f"def _ran(name):\n    with open(os.environ['{MARKERS_ENV}'], 'a') as markers:\n"
+        "        markers.write(f'alpha:{name}\\n')\n\n\n"
+        f"def test_t1():\n    _ran('t1')\n    assert alpha.a.f() == 1{reads_c}\n\n\n"
+        "def test_t2():\n    _ran('t2')\n    assert alpha.b.g() == 2\n\n\n"
+        "def test_t3():\n    _ran('t3')\n    assert (ROOT / 'plans' / 'x.yaml').read_text()\n\n\n"
+        "def test_t5():\n    _ran('t5')\n"
+    )
+
+
+_SEAM_SEED = RepoSeed(
+    files=(
+        *((path, text) for path, text in WORKSPACE_SEED.files if path != 'alpha/tests/test_alpha.py'),
+        (_SEAM_A, 'def f():\n    return 1\n'),
+        (_SEAM_B, 'def g():\n    return 2\n'),
+        (_SEAM_C, 'def h():\n    return 3\n'),
+        (_TEST_FILE, _seam_tests()),
+        (_PLANS, 'x: 1\n'),
+        *plugin_seed_files().items(),
+    ),
+    message='per-test replay seam fixture',
+)
+
+_SEAM_TESTS = frozenset({'t1', 't2', 't3', 't5'})
+
+#: What each recorded test read when it ran green: t1 a.py, t2 b.py, t3 plans/x.yaml, t5 nothing else.
+_SEAM_OBSERVATIONS = {
+    1: _observation(1, covered=(_SEAM_A,)),
+    2: _observation(2, covered=(_SEAM_B,)),
+    3: _observation(3, reads=(_PLANS,)),
+    5: _observation(5),
+}
+
+
+class SeamRepo:
+    """A plugin-armed alpha/beta workspace verified through run_scoped_verification
+    with real legs, against a registry holding alpha's per-test recordings."""
+
+    def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.repo = build_repo(root / 'repo', _SEAM_SEED)
+        self.markers = root / 'markers.txt'
+        self.registry = Registry(root / 'verify_cache.db')
+        self.access = CacheAccess(registry=self.registry, orchestrator_code=TEST_CODE)
+        self.modules = [cache_module('alpha', self.markers), cache_module('beta', self.markers)]
+        self.store = EventStore(root / 'runs.db', run_id='r')
+        use_real_legs(root, monkeypatch, self.markers)
+
+    async def record(self, *tests: int) -> None:
+        """Record alpha's *tests* at HEAD under the toolchain the verify reads."""
+        tree = await tree_objects.tree_of(self.repo, 'HEAD')
+        environment = await toolchain.read_toolchain(
+            self.repo, self.repo, tree, role='merge', verify_env={}, preprovision_command='',
+            orchestrator_code=TEST_CODE,
+        )
+        outcome = await recording.record_module(
+            self.registry, self.repo, tree, 'alpha', [_SEAM_OBSERVATIONS[n] for n in tests],
+            environment=environment, sha=_SHA,
+        )
+        assert outcome.recorded == len(tests), outcome
+
+    async def gate(self, modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
+        clear_markers(self.markers)
+        return await merge_gate(self.repo, cache_config(self.repo, modes), self.modules, self.access)
+
+    async def task(self, modes: VerifyCacheConfig = ON_MODES) -> VerifyResult:
+        """An implement-phase task verify, whose junit cost report admits its test leg."""
+        (self.repo / '.task').mkdir(exist_ok=True)
+        clear_markers(self.markers)
+        return await task_verify(
+            self.repo, cache_config(self.repo, modes), self.modules, self.access, list(_SEAM_TASK_FILES),
+        )
+
+    async def recorded_gate(self, modes: VerifyCacheConfig = ON_MODES) -> dict[str, Entry]:
+        return await record_run(self.registry, await self.gate(modes), event_id=_SEAM_EVIDENCE)
+
+    def ran(self) -> set[str]:
+        """Which of alpha's tests ran since the markers were last cleared."""
+        return {name for marker in ran_legs(self.markers) if (name := marker.removeprefix('alpha:')) in _SEAM_TESTS}
+
+    def pool(self) -> VerifyRunnerPool:
+        return merge_pool(self.repo, cache_config(self.repo), self.modules, self.registry, self.store)
+
+
+@pytest.fixture
+def seam(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SeamRepo:
+    return SeamRepo(tmp_path, monkeypatch)
+
+
+def _alpha_test(result: VerifyResult):
+    return units_by_id(result)[_MODULE_TEST]
+
+
+def _hits(result: VerifyResult) -> dict[str, int]:
+    """The evidence each replayed test of alpha cites, by test name (``t<n>``); empty with no tally."""
+    tally = _alpha_test(result).tests
+    return {} if tally is None else {hit.nodeid.removeprefix(_A[:-1]): hit.evidence_event_id for hit in tally.hits}
+
+
+def _test_entries(recorded: dict[str, Entry]) -> set[str]:
+    return {unit_id.removeprefix(f'test:{_A[:-1]}') for unit_id in recorded if unit_id.startswith('test:')}
+
+
+class TestReplayAtTheVerifySeam:
+    @pytest.mark.asyncio
+    async def test_row_15_an_edit_one_test_ran_replays_the_others_and_runs_it(self, seam):
+        await seam.record(1, 2, 3)
+        first = await seam.recorded_gate()
+        assert seam.ran() == _SEAM_TESTS
+        assert _test_entries(first) == {'t1', 't2', 't3'}
+        commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
+
+        result = await seam.gate()
+
+        assert result.passed, result.summary
+        assert seam.ran() == {'t2', 't5'}
+        assert _hits(result) == {'t1': _SEAM_EVIDENCE, 't3': _SEAM_EVIDENCE}
+        assert _alpha_test(result).outcome is UnitOutcome.RAN_GREEN
+
+    @pytest.mark.asyncio
+    async def test_row_16_editing_a_file_one_test_read_reruns_only_that_test(self, seam):
+        await seam.record(1, 2, 3)
+        await seam.recorded_gate()
+        commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
+        await seam.recorded_gate()
+        commit_edit(seam.repo, _PLANS, 'x: 2\n')
+
+        result = await seam.gate()
+
+        assert result.passed, result.summary
+        assert seam.ran() == {'t3', 't5'}
+        assert set(_hits(result)) == {'t1', 't2'}
+
+    @pytest.mark.asyncio
+    async def test_row_18_an_unrecorded_test_always_runs_and_is_never_recorded(self, seam):
+        await seam.record(1, 2, 3)
+        recorded = await seam.recorded_gate()
+        assert 't5' in seam.ran()
+        commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
+
+        again = await record_run(seam.registry, await seam.gate(), event_id=_SEAM_EVIDENCE + 1)
+
+        assert 't5' in seam.ran()
+        assert 't5' not in _test_entries(recorded) | _test_entries(again)
+
+    @pytest.mark.asyncio
+    async def test_row_19_the_kill_switch_runs_every_test_at_both_roles(self, seam):
+        await seam.record(1, 2, 3)
+        await record_run(seam.registry, await seam.task(), event_id=_SEAM_EVIDENCE)
+        await seam.recorded_gate()
+        commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
+        now = datetime.now(UTC)
+        await seam.registry.write_policy_state(PolicyState(
+            disabled_until=now + timedelta(days=1), reason='two attributable leaks', streak=2,
+            leaks=('leak-1', 'leak-2'), updated_at=now,
+        ))
+
+        task = await seam.task()
+        task_ran = seam.ran()
+        merge = await seam.gate()
+
+        assert task.passed and merge.passed, (task.summary, merge.summary)
+        assert task_ran == seam.ran() == _SEAM_TESTS
+        assert _hits(task) == _hits(merge) == {}
+
+    @pytest.mark.asyncio
+    async def test_row_20_a_test_whose_file_moved_runs_at_both_roles(self, seam):
+        await seam.record(1, 2, 3)
+        await record_run(seam.registry, await seam.task(), event_id=_SEAM_EVIDENCE)
+        await seam.recorded_gate()
+        commit_edit(seam.repo, _TEST_FILE, _seam_tests(t1_reads_c=True))
+        commit_edit(seam.repo, _SEAM_C, 'def h():\n    return 3  # edited\n')
+
+        task = await seam.task()
+        task_ran = seam.ran()
+        merge = await seam.gate()
+
+        assert task.passed and merge.passed, (task.summary, merge.summary)
+        assert 't1' in task_ran
+        assert 't1' in seam.ran()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_test_makes_the_module_red_though_another_replayed(self, seam):
+        await seam.record(1, 2, 3)
+        await seam.recorded_gate()
+        commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 3\n')
+
+        result = await seam.gate()
+
+        assert not result.passed
+        assert 't1' not in seam.ran()
+        assert 't1' in _hits(result)
+        assert _alpha_test(result).outcome is UnitOutcome.RAN_RED
+
+    @pytest.mark.asyncio
+    async def test_a_module_whose_every_test_replayed_is_a_cache_hit_naming_each(self, seam):
+        await seam.record(1, 2, 3, 5)
+        await seam.recorded_gate()
+        commit_edit(seam.repo, _SEAM_UNUSED, 'U = 1\n')
+
+        result = await seam.gate()
+
+        assert result.passed, result.summary
+        assert seam.ran() == set()
+        assert _alpha_test(result).outcome is UnitOutcome.CACHE_HIT
+        assert _hits(result) == dict.fromkeys(_SEAM_TESTS, _SEAM_EVIDENCE)
+        assert f'replayed 4 tests of {_MODULE_TEST} from recorded greens' in result.cause_hint
+
+    @pytest.mark.asyncio
+    async def test_log_mode_runs_every_test_and_tallies_would_hit(self, seam):
+        await seam.record(1, 2, 3)
+        await seam.recorded_gate(LOG_MODES)
+
+        result = await seam.gate(LOG_MODES)
+
+        assert result.passed, result.summary
+        assert seam.ran() == _SEAM_TESTS
+        tally = _alpha_test(result).tests
+        assert tally is not None
+        assert (tally.would_hit, tally.cache_hit, tally.hits) == (3, 0, ())
+
+    @pytest.mark.asyncio
+    async def test_the_pre_merge_reverify_replays_every_recorded_test(self, seam):
+        await seam.record(1, 2, 3, 5)
+        implement = await seam.task()
+        assert _test_entries(await record_run(seam.registry, implement, event_id=_SEAM_EVIDENCE)) == {
+            't1', 't2', 't3', 't5',
+        }
+        commit_edit(seam.repo, _SEAM_UNUSED, 'U = 1\n')
+        clear_markers(seam.markers)
+
+        result = await run_scoped_verification(
+            seam.repo, cache_config(seam.repo), seam.modules, task_files=list(_SEAM_TASK_FILES),
+            role='task', verify_cache=seam.access,
+        )
+
+        assert result.passed, result.summary
+        assert seam.ran() == set()
+        data = workflow_verify_event_data(
+            result.passed, tip_sha=head_of(seam.repo), base_sha=None, branch='task/5657',
+            result=result, site=VerifySite.PRE_MERGE, runner='local',
+        )
+        unit = {row['unit']: row for row in data['units']}[_MODULE_TEST]
+        assert unit['outcome'] == 'cache_hit'
+        assert {hit['nodeid'] for hit in unit['tests']['hits']} == {f'{_A}{n}' for n in (1, 2, 3, 5)}
+
+    @pytest.mark.asyncio
+    async def test_a_merge_consumes_each_replayed_test_entry(self, seam):
+        await seam.record(1, 2, 3)
+        pool = seam.pool()
+        spec = build_merge_verify_spec(cache_config(seam.repo), list(seam.modules), None)
+        await pool.dispatch(head_of(seam.repo), spec)
+        commit_edit(seam.repo, _SEAM_B, 'def g():\n    return 2  # edited\n')
+        landing = head_of(seam.repo)
+
+        result = await pool.dispatch(landing, spec)
+
+        assert result.passed, result.summary
+        assert not is_no_verdict_summary(result.summary)
+        consumed = await seam.registry.consumed_for(landing)
+        assert {entry.unit_id for entry in consumed if entry.unit_id.startswith('test:')} == {
+            f'test:{_A}1', f'test:{_A}3',
+        }
