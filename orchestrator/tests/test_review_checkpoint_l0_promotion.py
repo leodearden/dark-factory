@@ -133,11 +133,10 @@ class TestReviewerEscalationPromotion:
         review_id = '20260418T120000'
         tid = review_escalation_task_id(review_id)
         prompt = checkpoint._build_prompt(
-            mode='focused',
             phase1=VerifyResult(
                 passed=True, summary='OK', test_output='', lint_output='', type_output='',
             ),
-            modules=['orchestrator'],
+            scope=None,
             briefing_content='',
             review_id=review_id,
         )

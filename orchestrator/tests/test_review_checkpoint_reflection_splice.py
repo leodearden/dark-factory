@@ -32,11 +32,10 @@ def test_assembled_review_prompt_carries_the_rendered_reflection_instructions(tm
     checkpoint = ReviewCheckpoint(config, mcp=MagicMock(), usage_gate=None)
 
     prompt = checkpoint._build_prompt(
-        mode='focused',
         phase1=VerifyResult(
             passed=True, summary='OK', test_output='', lint_output='', type_output=''
         ),
-        modules=['orchestrator'],
+        scope=None,
         briefing_content='',
         review_id='REV-TEST',
     )

@@ -283,9 +283,8 @@ _ROUTING_RUBRIC_TOKENS = (
 
 def _review_checkpoint_prompt() -> str:
     return _make_review_checkpoint()._build_prompt(
-        mode='focused',
         phase1=_PHASE1_RESULT,
-        modules=['orchestrator'],
+        scope=None,
         briefing_content='',
         review_id='REV-TEST',
     )
@@ -363,9 +362,8 @@ class TestReviewCheckpointSite:
     def test_review_checkpoint_site_uses_helper(self):
         cp = _make_review_checkpoint()
         prompt = cp._build_prompt(
-            mode='focused',
             phase1=_PHASE1_RESULT,
-            modules=['orchestrator'],
+            scope=None,
             briefing_content='',
             review_id='REV-TEST',
         )

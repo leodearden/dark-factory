@@ -336,9 +336,9 @@ def _build_checkpoint(*, event_store=None, cost_store=None) -> ReviewCheckpoint:
 class TestDeepReviewerAdoptsResolveRoute:
     """deep_reviewer (`ReviewCheckpoint._run_review`) resolves via the helper.
 
-    deep_reviewer is STRUCTURALLY project-level — ``_run_review(mode, modules)``
+    deep_reviewer is STRUCTURALLY project-level — ``_run_review(mode, merges)``
     has no task/task_metadata anywhere in scope (callers ``run_full()`` /
-    ``run_focused()`` pass module-path lists, not tasks) — so the helper is
+    ``run_focused()`` pass merge-commit SHAs, not tasks) — so the helper is
     called with no task_id/task_metadata/scheduler/in_memory_task (no
     ``metadata.routing`` mirror); it resolves at the config/role_default/
     policy_rule layers and emits a routing_decision when an event_store is
@@ -358,7 +358,7 @@ class TestDeepReviewerAdoptsResolveRoute:
                   new=AsyncMock(return_value=_REVIEW_PHASE1)),
             patch.object(ReviewCheckpoint, '_save_report', lambda *a, **k: None),
         ):
-            await cp._run_review('focused', ['orchestrator/foo.py'])
+            await cp._run_review('focused', ['a' * 40])
 
         mock_helper.assert_awaited_once()
         hk = mock_helper.call_args.kwargs
@@ -702,7 +702,7 @@ class TestBoundaryTest9CombinedOverrides:
     * The steward invocation (genuinely per-task) picks up ONLY its own
       ``'steward'`` key and runs 'haiku', emitting a routing_decision with
       ``source_layer='metadata_override'`` — the user-observable signal.
-    * deep_reviewer is STRUCTURALLY project-level (``_run_review(mode, modules)``
+    * deep_reviewer is STRUCTURALLY project-level (``_run_review(mode, merges)``
       has no task in scope), so the SAME override dict never reaches it in
       production: it resolves at the config layer and emits a routing_decision,
       but cannot honor the task's ``deep_reviewer`` override. The "honor
