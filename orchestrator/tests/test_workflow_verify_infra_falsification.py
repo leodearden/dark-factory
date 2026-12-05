@@ -36,8 +36,8 @@ FALSIFIABLE_CATEGORIES = sorted(
 
 
 def _stub_debugger(wf: TaskWorkflow) -> None:
-    wf.briefing.build_debugger_prompt = AsyncMock(return_value='debug')  # type: ignore[method-assign]
-    wf._get_head_commit = AsyncMock(return_value='head-sha')  # type: ignore[method-assign]
+    wf.briefing.build_debugger_prompt = AsyncMock(return_value='debug')
+    wf._get_head_commit = AsyncMock(return_value='head-sha')
 
 
 def _debugger_invoke() -> AsyncMock:

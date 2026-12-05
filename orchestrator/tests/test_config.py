@@ -2938,7 +2938,7 @@ class TestVerifyInfraRetryConfig:
         monkeypatch.chdir(tmp_path)
         monkeypatch.setenv('ORCH_CONFIG_PATH', '')
         config = OrchestratorConfig()
-        defaults = _load_package_defaults()
+        defaults = load_packaged_defaults()
         assert (
             config.verify_infra_retry_max_signature_repeat
             == defaults['verify_infra_retry_max_signature_repeat']
