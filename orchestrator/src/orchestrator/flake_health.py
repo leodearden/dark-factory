@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from escalation.categories import EscalationCategory
+from escalation.models import Escalation
 from shared.task_metadata import parse_metadata
 from shared.task_statuses import OwnerLiveness, owner_liveness
 
@@ -53,6 +54,7 @@ from orchestrator.flake_report import (
 
 if TYPE_CHECKING:
     from escalation.models import EvidenceEntry
+    from escalation.queue import EscalationQueue
 
 logger = logging.getLogger(__name__)
 
@@ -364,75 +366,87 @@ async def _corroborated_alarm(
 # --- filing --------------------------------------------------------------------
 
 
-def _is_own_record(esc: Any) -> bool:
+def _is_own_record(esc: Escalation) -> bool:
     return esc.agent_role == HEALTH_ESCALATION_ROLE
 
 
-def _covered(sentinels: tuple[str, ...], category: EscalationCategory, queue: Any) -> bool:
-    """A pending L2 or a terminal record of any of *sentinels* already answers the alarm:
-    a resolved record still covers its window, or the next pass would re-file it."""
-    return any(
-        queue.get_by_task(sentinel, status='pending', level=2)
-        or queue.newest_terminal_by_task(sentinel, category, _is_own_record) is not None
-        for sentinel in sentinels
-    )
-
-
-def _file(alarm: HealthAlarm, queue: Any, filing_claimant_run_id: str | None) -> bool:
-    """File *alarm* as a born-at-L2 critical record unless one already covers it.
-    ``True`` iff this call filed it.  With no queue the decision is logged instead."""
-    if queue is None:
-        logger.warning(
-            'flake_health: %s — %s — but no escalation queue is wired, so it is visible only '
-            'in `orchestrator flake-ledger`',
-            alarm.category,
-            alarm.summary,
-        )
-        return False
-    if _covered((alarm.sentinel, *alarm.also_covered_by), alarm.category, queue):
-        return False
-
-    from escalation.models import Escalation  # local, escalation optional dep
-
-    queue.submit(
-        Escalation(
-            id=queue.make_id(alarm.sentinel),
-            task_id=alarm.sentinel,
-            agent_role=HEALTH_ESCALATION_ROLE,
-            severity='critical',
-            level=2,
-            category=alarm.category,
-            summary=alarm.summary[:_SUMMARY_LIMIT],
-            detail=alarm.detail,
-            suggested_action=alarm.suggested_action,
-            evidence=list(alarm.evidence),
-            filing_claimant_run_id=filing_claimant_run_id,
-        )
-    )
-    return True
-
-
 class _PassFiler:
-    """Files one pass's alarms and tallies what it filed and what a record already covered."""
+    """Files one pass's alarms and tallies what it filed and what a record already covered.
 
-    def __init__(self, queue: Any, filing_claimant_run_id: str | None) -> None:
+    Construction and every method do blocking queue I/O, so the sweep calls each through
+    ``asyncio.to_thread``.  The queue root's pending records are listed once, when the
+    filer is built: every alarm of a pass has its own sentinel, so nothing the pass files
+    can make that listing stale for a later alarm.  With no queue, each alarm is logged
+    instead of filed.
+    """
+
+    def __init__(self, queue: EscalationQueue | None, filing_claimant_run_id: str | None) -> None:
         self._queue = queue
         self._claimant = filing_claimant_run_id
+        self._pending = {} if queue is None else queue.get_pending_by_task()
         self._filed: list[str] = []
         self._deduped = 0
 
-    def file(self, alarm: HealthAlarm) -> None:
-        if _file(alarm, self._queue, self._claimant):
-            self._filed.append(alarm.sentinel)
-        elif self._queue is not None:
+    def _covered(
+        self, queue: EscalationQueue, sentinels: tuple[str, ...], category: EscalationCategory,
+    ) -> bool:
+        """A pending L2 or an own terminal record of any of *sentinels* already answers the
+        alarm: a resolved record still covers its window, or the next pass would re-file it."""
+        return any(
+            any(esc.level == 2 for esc in self._pending.get(sentinel, ()))
+            or queue.newest_terminal_by_task(sentinel, category, _is_own_record) is not None
+            for sentinel in sentinels
+        )
+
+    def uncovered(self, rows: list[DebtReportRow]) -> list[DebtReportRow]:
+        """The class-2 *rows* no record covers yet; the covered ones count as deduped."""
+        if self._queue is None:
+            return rows
+        queue = self._queue
+        fresh = [
+            row for row in rows
+            if not self._covered(
+                queue,
+                (non_convergence_sentinel(row.debt),),
+                EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE,
+            )
+        ]
+        self._deduped += len(rows) - len(fresh)
+        return fresh
+
+    def file_all(self, alarms: list[HealthAlarm]) -> None:
+        for alarm in alarms:
+            self._file(alarm)
+
+    def _file(self, alarm: HealthAlarm) -> None:
+        """File *alarm* as a born-at-L2 critical record unless a record already covers it."""
+        if self._queue is None:
+            logger.warning(
+                'flake_health: %s — %s — but no escalation queue is wired, so it is visible '
+                'only in `orchestrator flake-ledger`',
+                alarm.category,
+                alarm.summary,
+            )
+            return
+        if self._covered(self._queue, (alarm.sentinel, *alarm.also_covered_by), alarm.category):
             self._deduped += 1
-
-    def is_covered(self, sentinel: str, category: EscalationCategory) -> bool:
-        """``False`` with no queue, so every alarm still reaches :func:`_file`'s log."""
-        return self._queue is not None and _covered((sentinel,), category, self._queue)
-
-    def count_covered(self, count: int) -> None:
-        self._deduped += count
+            return
+        self._queue.submit(
+            Escalation(
+                id=self._queue.make_id(alarm.sentinel),
+                task_id=alarm.sentinel,
+                agent_role=HEALTH_ESCALATION_ROLE,
+                severity='critical',
+                level=2,
+                category=alarm.category,
+                summary=alarm.summary[:_SUMMARY_LIMIT],
+                detail=alarm.detail,
+                suggested_action=alarm.suggested_action,
+                evidence=list(alarm.evidence),
+                filing_claimant_run_id=self._claimant,
+            )
+        )
+        self._filed.append(alarm.sentinel)
 
     def report(self) -> HealthPassReport:
         return HealthPassReport(tuple(self._filed), self._deduped)
@@ -450,15 +464,9 @@ async def _non_convergence_pass(
     """Class 2: rows a record already covers are counted with no live read, so the oldest
     rows cannot starve the rest; at most :data:`NON_CONVERGENCE_ROWS_PER_PASS` uncovered
     rows are re-read (INV-3).  An unreadable owner stops class 2 for the pass (INV-4)."""
-    candidates = non_convergence_candidates(report)
-    uncovered = [
-        row for row in candidates
-        if not filer.is_covered(
-            non_convergence_sentinel(row.debt), EscalationCategory.FLAKE_LEDGER_NON_CONVERGENCE,
-        )
-    ]
-    filer.count_covered(len(candidates) - len(uncovered))
+    uncovered = await asyncio.to_thread(filer.uncovered, non_convergence_candidates(report))
     age_days = report.non_convergence.age_threshold_days
+    alarms: list[HealthAlarm] = []
     for row in uncovered[:NON_CONVERGENCE_ROWS_PER_PASS]:
         try:
             alarm = await _corroborated_alarm(
@@ -469,9 +477,10 @@ async def _non_convergence_pass(
                 'flake_health: owner %s of %s could not be read (the ledger logged why); '
                 'class 2 stops for this pass', exc, row.debt.test_id,
             )
-            return
+            break
         if alarm is not None:
-            filer.file(alarm)
+            alarms.append(alarm)
+    await asyncio.to_thread(filer.file_all, alarms)
 
 
 # --- the sweep -----------------------------------------------------------------
@@ -501,7 +510,7 @@ class FlakeHealthSweep:
         cfg: FlakeLedgerConfig,
         *,
         task_client: FlakeLedgerTaskClient,
-        escalation_queue: Any,
+        escalation_queue: EscalationQueue | None,
         filing_claimant_run_id: str | None,
     ) -> HealthPassReport | None:
         """One harness tick: ``None`` when disabled, not yet due, or the pass failed.
@@ -531,7 +540,7 @@ class FlakeHealthSweep:
         now: datetime,
         *,
         task_client: FlakeLedgerTaskClient,
-        escalation_queue: Any,
+        escalation_queue: EscalationQueue | None,
         filing_claimant_run_id: str | None,
     ) -> HealthPassReport:
         report = await asyncio.to_thread(build_configured_report, db_path, cfg, now=now)
@@ -539,9 +548,10 @@ class FlakeHealthSweep:
             build_configured_report, db_path, cfg, now=now, window_hours=systemic_read_hours(cfg),
         )
         report = await corroborate_owners(report, task_client.get_statuses)
-        filer = _PassFiler(escalation_queue, filing_claimant_run_id)
-        for alarm in [*gate_blind_alarms(report, now), *systemic_alarms(recent)]:
-            filer.file(alarm)
+        filer = await asyncio.to_thread(_PassFiler, escalation_queue, filing_claimant_run_id)
+        await asyncio.to_thread(
+            filer.file_all, [*gate_blind_alarms(report, now), *systemic_alarms(recent)],
+        )
         # Last, so a failing owner read cannot cost the other two classes.
         await _non_convergence_pass(
             db_path, project_id, report, now, filer, task_client=task_client,
