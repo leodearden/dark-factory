@@ -10,9 +10,12 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 import yaml
+from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+from fused_memory.middleware.cross_project_provenance import cross_project_line
 from fused_memory.middleware.task_text_write_guard import text_fp_of
+from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.server.tools import create_mcp_server
 
 pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
@@ -3849,3 +3852,117 @@ async def test_client_op_id_defaults_to_none_when_omitted(
         f'{tool_name} must forward client_op_id=None when omitted; '
         f'got {kwargs.get("client_op_id")!r}'
     )
+
+
+# ------------------------------------------------------------------
+# submit_task cross-project provenance stamp (task 4868)
+#
+# A reconciliation run of one project filing into another names its origin
+# through the run its _causation_id carries; the boundary stamps
+# metadata.filed_from_project and opens the description with a line naming
+# both projects, so the filing never reads as the target project's own
+# (the task-3057 defect).
+# ------------------------------------------------------------------
+
+_RECON_STARTED_AT = '2026-12-05T00:00:00+00:00'
+_REIFY_RECON_PROSE = 'Filed by reify reconciliation Stage 2 (run run-reify) from Stage 1 finding f-1'
+_STAMP_KNOWN = {'dark_factory': '/srv/dark-factory', 'reify': '/srv/reify'}
+
+
+class _InFlightRunsHarness:
+    """The project_of_run seam of ReconciliationHarness, read from a real registry."""
+
+    judge = None
+
+    def __init__(self, registry: ActiveRunRegistry) -> None:
+        self.project_of_run = registry.project_of
+
+
+@pytest.mark.asyncio
+async def test_submit_task_stamps_another_projects_recon_filing_end_to_end(
+    real_task_stack, tmp_path,
+):
+    _server, interceptor = real_task_stack
+    root = str(tmp_path)
+    registry = ActiveRunRegistry()
+    server = create_mcp_server(
+        AsyncMock(),
+        task_interceptor=interceptor,
+        reconciliation_harness=_InFlightRunsHarness(registry),  # type: ignore[arg-type]
+        known_projects={'dark_factory': root, 'reify': '/srv/reify'},
+    )
+
+    with registry.track('run-reify', 'reify', _RECON_STARTED_AT):
+        submitted = await server._tool_manager.call_tool(
+            'submit_task',
+            {
+                'project_root': root,
+                'planning_mode': True,
+                'agent_id': 'recon-stage-task_knowledge_sync',
+                'title': 'T',
+                'description': _REIFY_RECON_PROSE,
+                'metadata': {'_causation_id': 'run-reify', 'execution_class': 'code_tdd'},
+            },
+        )
+
+    assert submitted.get('status') == 'deferred', f'got {submitted!r}'
+    task = await interceptor.get_task(submitted['task_id'], root)
+    assert task['description'] == (
+        cross_project_line('reify', 'dark_factory') + '\n\n' + _REIFY_RECON_PROSE
+    )
+    assert task['metadata'][FILED_FROM_PROJECT_KEY] == 'reify'
+
+
+@pytest.mark.asyncio
+async def test_submit_task_forwards_a_recon_filing_into_its_own_project_unchanged(task_interceptor):
+    task_interceptor.submit_task = AsyncMock(return_value={'ticket': 'tkt_x'})
+    registry = ActiveRunRegistry()
+    server = create_mcp_server(
+        AsyncMock(),
+        task_interceptor=task_interceptor,
+        reconciliation_harness=_InFlightRunsHarness(registry),  # type: ignore[arg-type]
+        known_projects=_STAMP_KNOWN,
+    )
+
+    with registry.track('run-df', 'dark_factory', _RECON_STARTED_AT):
+        result = await server._tool_manager.call_tool(
+            'submit_task',
+            {
+                'project_root': _STAMP_KNOWN['dark_factory'],
+                'agent_id': 'recon-stage-task_knowledge_sync',
+                'title': 'T',
+                'description': 'Own work',
+                'metadata': {'_causation_id': 'run-df', 'execution_class': 'code_tdd'},
+            },
+        )
+
+    assert 'error' not in result, f'got {result!r}'
+    kwargs = task_interceptor.submit_task.call_args.kwargs
+    assert kwargs['description'] == 'Own work'
+    assert FILED_FROM_PROJECT_KEY not in kwargs['metadata']
+
+
+@pytest.mark.asyncio
+async def test_submit_task_without_reconciliation_stamps_a_declared_origin(task_interceptor):
+    task_interceptor.submit_task = AsyncMock(return_value={'ticket': 'tkt_x'})
+    server = create_mcp_server(
+        AsyncMock(), task_interceptor=task_interceptor, known_projects=_STAMP_KNOWN,
+    )
+
+    result = await server._tool_manager.call_tool(
+        'submit_task',
+        {
+            'project_root': _STAMP_KNOWN['dark_factory'],
+            'agent_id': 'claude-interactive',
+            'title': 'T',
+            'description': 'Work from reify',
+            'metadata': {FILED_FROM_PROJECT_KEY: 'reify'},
+        },
+    )
+
+    assert 'error' not in result, f'got {result!r}'
+    kwargs = task_interceptor.submit_task.call_args.kwargs
+    assert kwargs['description'] == (
+        cross_project_line('reify', 'dark_factory') + '\n\nWork from reify'
+    )
+    assert kwargs['metadata'][FILED_FROM_PROJECT_KEY] == 'reify'
