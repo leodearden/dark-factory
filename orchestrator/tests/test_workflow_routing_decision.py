@@ -25,6 +25,8 @@ and ``TestSelectModelForRoleRetired`` classes below fail until step-14 wires
 
 from __future__ import annotations
 
+import dataclasses
+import re
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -36,6 +38,7 @@ from _workflow_helpers import fixed_prompt
 
 import orchestrator.routing
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.prompt_digest import digest_for_role
 from orchestrator.agents.roles import ARCHITECT, IMPLEMENTER, AgentRole
 from orchestrator.config import OrchestratorConfig, PriceEntry, RoutingRule, RuleMatch, RuleSet
 from orchestrator.event_store import EventStore, EventType
@@ -712,6 +715,41 @@ class TestInvokeRecordsPlanShape:
         assert (entry['data']['plan_steps'], entry['data']['plan_modules']) == (7, 2)
         latest = wf.task['metadata']['routing']['latest']
         assert (latest['plan_steps'], latest['plan_modules']) == (7, 2)
+
+
+_HEX64 = re.compile(r'^[0-9a-f]{64}$')
+
+
+@pytest.mark.asyncio
+class TestRoutingDecisionCarriesPromptDigest:
+    """Each routing_decision carries the digest of the role's constant prompt
+    text, independent of the task prompt (plans/quality-dashboard-prd.md
+    decision 10)."""
+
+    async def test_task_text_does_not_move_the_digest(self, tmp_path: Path) -> None:
+        rec = _RecordingEventStore()
+        wf = _make_workflow(event_store=rec)
+
+        await _invoke_implementer(wf, tmp_path, prompt='task text one')
+        await _invoke_implementer(wf, tmp_path, prompt='task text two')
+
+        first, second = (e['data']['prompt_digest'] for e in _routing_decision_entries(rec))
+        assert first == second
+        assert _HEX64.match(first)
+        assert first == digest_for_role('implementer', IMPLEMENTER.system_prompt)
+
+    async def test_a_changed_system_prompt_moves_the_digest(self, tmp_path: Path) -> None:
+        rec = _RecordingEventStore()
+        wf = _make_workflow(event_store=rec)
+        changed = dataclasses.replace(
+            IMPLEMENTER, system_prompt=IMPLEMENTER.system_prompt + '\nchanged rule',
+        )
+
+        await _invoke_implementer(wf, tmp_path)
+        await _invoke_role(wf, changed, tmp_path)
+
+        stock, edited = (e['data']['prompt_digest'] for e in _routing_decision_entries(rec))
+        assert stock != edited
 
 
 class TestSelectModelForRoleRetired:
