@@ -30,6 +30,7 @@ from orchestrator.config import (
     LaneCommand,
     ModelsConfig,
     ModuleConfig,
+    ModuleConfigLoadError,
     OrchestratorConfig,
     PriceEntry,
     SccacheConfig,
@@ -688,6 +689,50 @@ class TestModuleConfigDiscovery:
         assert 'backend' in config._module_configs
         assert config._module_configs['backend'].test_command == 'cargo test'
         assert config._module_configs['backend'].max_per_module == 2
+
+    @staticmethod
+    def _beside_a_valid_module(tmp_path: Path) -> Path:
+        ok = tmp_path / 'ok'
+        ok.mkdir()
+        (ok / 'orchestrator.yaml').write_text(yaml.dump({'test_command': 'pytest'}))
+        bad = tmp_path / 'bad'
+        bad.mkdir()
+        return bad / 'orchestrator.yaml'
+
+    def test_discover_raises_naming_path_and_parse_error_for_malformed_yaml(self, tmp_path: Path):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        bad_yaml.write_text('test_command: [unclosed\n')
+        with pytest.raises(ModuleConfigLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert str(bad_yaml) in str(excinfo.value)
+        assert isinstance(excinfo.value.__cause__, yaml.YAMLError)
+        assert str(excinfo.value.__cause__) in str(excinfo.value)
+
+    @pytest.mark.parametrize('content', ['- test_command\n', 'just a string\n'], ids=['list', 'str'])
+    def test_discover_raises_for_non_mapping_top_level(self, tmp_path: Path, content: str):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        bad_yaml.write_text(content)
+        with pytest.raises(ModuleConfigLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+
+    def test_discover_raises_for_unreadable_yaml(self, tmp_path: Path):
+        bad_yaml = self._beside_a_valid_module(tmp_path)
+        os.symlink(tmp_path / 'missing-target.yaml', bad_yaml)
+        with pytest.raises(ModuleConfigLoadError) as excinfo:
+            _discover_module_configs(tmp_path)
+        assert excinfo.value.path == bad_yaml
+        assert isinstance(excinfo.value.__cause__, OSError)
+
+    def test_load_config_refuses_a_malformed_module_yaml(self, tmp_path: Path):
+        config_path = tmp_path / 'config.yaml'
+        config_path.write_text(yaml.dump({'project_root': str(tmp_path)}))
+        backend = tmp_path / 'backend'
+        backend.mkdir()
+        (backend / 'orchestrator.yaml').write_text('test_command: [unclosed\n')
+        with pytest.raises(ModuleConfigLoadError):
+            load_config(config_path)
 
     def test_discover_finds_nested_orchestrator_yaml_at_depth_2(self, tmp_path: Path):
         """_discover_module_configs finds orchestrator.yaml at depth >= 2."""
