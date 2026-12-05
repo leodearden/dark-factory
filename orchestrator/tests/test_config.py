@@ -699,9 +699,16 @@ class TestModuleConfigDiscovery:
         bad.mkdir()
         return bad / 'orchestrator.yaml'
 
-    def test_discover_raises_naming_path_and_parse_error_for_malformed_yaml(self, tmp_path: Path):
+    @pytest.mark.parametrize(
+        'content',
+        [b'test_command: [unclosed\n', b'test_command: \xff\n'],
+        ids=['syntax-error', 'non-utf8'],
+    )
+    def test_discover_raises_naming_path_and_parse_error_for_malformed_yaml(
+        self, tmp_path: Path, content: bytes,
+    ):
         bad_yaml = self._beside_a_valid_module(tmp_path)
-        bad_yaml.write_text('test_command: [unclosed\n')
+        bad_yaml.write_bytes(content)
         with pytest.raises(ModuleConfigLoadError) as excinfo:
             _discover_module_configs(tmp_path)
         assert excinfo.value.path == bad_yaml
