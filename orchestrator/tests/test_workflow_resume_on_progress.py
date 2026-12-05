@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import pydantic_spec
-from _workflow_helpers import fixed_prompt
+from _workflow_helpers import fixed_prompt, start_session
 from shared.cli_invoke import CRASH_RECOVERY_RESUME_PROMPT, PROGRESS_TIMEOUT_RESUME_PROMPT
 
 from orchestrator.agents.invoke import AgentResult
@@ -769,6 +769,7 @@ async def _drive_real_invokes(
     snapshots: list[Snapshot] = []
 
     async def fake_invoke_with_cap_retry(**kwargs):
+        start_session(kwargs)
         snapshots.append(
             (artifacts.read_agent_session(), kwargs.get('resume_session_id')),
         )

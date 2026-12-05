@@ -298,9 +298,10 @@ def required_absolute_resume_age_secs(
     multiplier over that plain sum (see :data:`RESUME_AGE_SAFETY_FACTOR`).
 
     WHY TWO TERMS, and why the second is not optional. A sidecar's
-    ``started_at`` is stamped per INVOCATION
-    (``workflow.py::TaskWorkflow._invoke``, at the ``write_agent_session``
-    call), so its age when the ``_run_slot`` guard finally evaluates it is
+    ``started_at`` is stamped per started ATTEMPT
+    (``invocation_sidecar.py::InvocationSidecar.record_start``), never earlier
+    than the per-invocation stamp it replaced, so this bound stays
+    conservative. Its age when the ``_run_slot`` guard finally evaluates it is
     in-flight-time-at-crash PLUS however long the orchestrator was down before
     re-dispatching. The sidecar sits untouched across an outage, accruing age
     while nothing runs. Omitting the downtime term is not conservative — it is

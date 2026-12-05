@@ -173,6 +173,7 @@ from orchestrator.git_ops import (
     is_wip_safety_commit,
 )
 from orchestrator.implementer_brief_variant import execute_iteration_cap
+from orchestrator.invocation_sidecar import InvocationSidecar
 from orchestrator.l0_promotion import promote_l0_to_l1
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.main_health_fix_owner import (
@@ -1890,7 +1891,8 @@ class TaskWorkflow:
         # applies the +1 at the adopted-resume point.
         self._pending_resume_count: int = 0
         # Session id stash for zero-output evidence enrichment.  Set in _invoke
-        # right after session_id_val is determined; read by _capture_zero_output_evidence
+        # right after session_id_val is determined, then moved to each session
+        # that actually starts (_record_session_start); read by _capture_zero_output_evidence
         # so it can locate the transcript even when result.session_id is '' (hard SIGKILL).
         self._last_invoke_session_id: str | None = None
         # The resume_count _invoke wrote to that session's sidecar, carried by
@@ -10393,8 +10395,8 @@ class TaskWorkflow:
         transcript on the way out, but that hook is SKIPPABLE — a
         CancelledError landing on its await at SIGTERM, or an invocation that
         never reached it — whereas the ``rmtree`` below is not. The observed
-        consequence was a run that preserved the session sidecar (
-        ``session_preserved = True``) and destroyed the very transcript the
+        consequence was a run that preserved the session sidecar
+        (``InvocationSidecar.close`` on a cancel) and destroyed the very transcript the
         sidecar pointed at, leaving ``--resume`` with a dangling id. Doing the
         archival where the deletion happens closes that by construction: the
         common case is a cheap already-current corroboration, and only what is
@@ -15392,6 +15394,16 @@ class TaskWorkflow:
         """Whether _invoke can continue *role*'s killed session: its resume lifecycle corroborates against a claude transcript."""
         return self._backend_for(role) == 'claude'
 
+    def _record_session_start(self, sidecar: InvocationSidecar, session_id: str) -> None:
+        """``on_session_start`` for one _invoke: the session that actually runs.
+
+        The progress-resume re-arm and _capture_zero_output_evidence read the
+        _last_invoke_* fields after _invoke returns, so they name this session
+        rather than one a fresh retry replaced.
+        """
+        self._last_invoke_resume_count = sidecar.record_start(session_id)
+        self._last_invoke_session_id = session_id
+
     async def _invoke(
         self,
         role: AgentRole,
@@ -15543,9 +15555,8 @@ class TaskWorkflow:
         # matches the role we're about to invoke, resume the prior session
         # by passing resume_session_id to invoke_with_cap_retry.  Otherwise,
         # allocate a fresh UUID up-front via --session-id so a future restart
-        # can find and resume this session.  The sidecar is written before the
-        # subprocess starts and cleared in the finally below — its presence
-        # ⇔ "agent was in flight when the orchestrator exited".
+        # can find and resume this session.  When the sidecar exists:
+        # orchestrator/src/orchestrator/invocation_sidecar.py::InvocationSidecar.
         #
         # cli_invoke owns the resume-continuation prompt swap and the pending
         # prompt picks which continuation it sends; a fresh fallback is
@@ -15806,17 +15817,17 @@ class TaskWorkflow:
         if role.name == 'architect':
             self._architect_spawn_session_id = session_id_val
 
-        if self.artifacts is not None:
-            self.artifacts.write_agent_session(
-                session_id_val, role.name, datetime.now(UTC).isoformat(),
-                task_id=str(self.task_id), resume_count=resume_count_to_write,
-            )
+        sidecar = InvocationSidecar.open(
+            self.artifacts,
+            task_id=str(self.task_id),
+            role=role.name,
+            planned_session_id=session_id_val,
+            planned_resume_count=resume_count_to_write,
+            resuming=resume_session_id is not None,
+        )
 
         started_at = datetime.now(UTC).isoformat()
-        # I1: the sidecar exists iff an invocation is in flight — cancellation
-        # is not completion.  Track whether this invocation was cancelled
-        # in-flight so the finally preserves (does not clear) its sidecar.
-        session_preserved = False
+        cancelled = False
         try:
             async with self.git_ops.lane_in_use(cwd):
                 system_prompt = self._resolve_role_system_prompt(role, model)
@@ -15860,6 +15871,7 @@ class TaskWorkflow:
                     session_id=session_id_val,
                     resume_session_id=resume_session_id,
                     resume_prompt=resume_prompt,
+                    on_session_start=functools.partial(self._record_session_start, sidecar),
                     # Judge gets no ENDPOINT env by default: it is absent from
                     # config.role_env_overrides (the per-role OPT-IN map, task 2460).
                     # Giving it ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN there for a
@@ -15886,46 +15898,24 @@ class TaskWorkflow:
                     ),
                 )
         except asyncio.CancelledError:
-            # Cooperative cancellation of the agent invocation itself (a clean
-            # SIGTERM shutdown surfaces as CancelledError from THIS await) is an
-            # in-flight SUSPENSION, not a completion (I1).  Preserve the sidecar
-            # so crash-recovery can --resume this session after restart, and emit
-            # a structured fact at the decision point (INV-2 — fields in extra,
-            # not scraped from prose) before re-raising to propagate cooperative
-            # cancellation.  This except catches ONLY the main invoke await; a
-            # cancellation arriving later during the finally's transcript-archival
-            # await (agent already returned a result) is handled by that block's
-            # own inner except and correctly falls through to clear.  A
-            # non-CancelledError failure is an abnormal terminal end, not a
-            # resumable suspension, so it too falls through to clear — unchanged
-            # from prior behavior (the finally cleared on every exit before).
-            session_preserved = True
-            if self.artifacts is not None:
-                logger.info(
-                    'Task %s [%s]: agent_session_preserved — keeping sidecar '
-                    'for crash-recovery resume of session %s',
-                    self.task_id, role.name, session_id_val,
-                    extra={
-                        'event': 'agent_session_preserved',
-                        'task_id': str(self.task_id),
-                        'session_id': session_id_val,
-                        'role': role.name,
-                    },
-                )
+            # A clean SIGTERM shutdown surfaces as CancelledError from THIS
+            # await: a suspension, not a completion (I1), so the sidecar may
+            # stay for a crash-recovery --resume. Any other failure is a
+            # terminal end and clears it like completion does.
+            cancelled = True
             raise
         finally:
-            # Clear ONLY on a non-preserved exit (completion or abnormal error);
-            # a cancelled-in-flight invocation keeps its sidecar for resume.
-            if self.artifacts is not None and not session_preserved:
-                self.artifacts.clear_agent_session()
+            sidecar.close(cancelled=cancelled)
             # Producer hook (task 2742, agent-transcript-archival-prd α): archive
             # this just-finished session's transcripts to a durable archive root
             # OUTSIDE the worktree (project_root / config.root), so they survive
-            # worktree teardown. _last_invoke_session_id is set before the try,
-            # so it is present even when this finally runs during exception
-            # propagation.
+            # worktree teardown. The session is this invocation's own, never the
+            # _last_invoke_session_id field: concurrent reviewers share that
+            # field. Before any attempt starts it is the planned session, which
+            # has no transcript yet.
+            archived_session_id = sidecar.started_session_id or session_id_val
             ta = self.config.transcript_archive
-            if ta.enabled and self._config_dir is not None and self._last_invoke_session_id:
+            if ta.enabled and self._config_dir is not None and archived_session_id:
                 # SYNCHRONOUS, and that is the fix. This was
                 # `await asyncio.to_thread(archive_task_transcripts, ...)`
                 # with an `except asyncio.CancelledError: raise` clause whose
@@ -15936,8 +15926,8 @@ class TaskWorkflow:
                 # RETAINED, so nothing ever came back for the transcript. The
                 # await was therefore the one part of this finally a shutdown
                 # could skip, and the shutdown that skipped it is the same one
-                # that sets `session_preserved = True` and writes a resume
-                # sidecar naming that session. Removing the await removes the
+                # that keeps a resume sidecar naming that session
+                # (InvocationSidecar.close). Removing the await removes the
                 # cancellation point; there is nothing left here to cancel.
                 #
                 # Affordable, measured rather than assumed: over n=7788
@@ -15956,7 +15946,7 @@ class TaskWorkflow:
                     archive_task_transcripts(
                         self._config_dir.path,
                         self.task_id,
-                        self._last_invoke_session_id,
+                        archived_session_id,
                         archive_root=self.config.project_root / ta.root,
                     )
                 except Exception:
@@ -15973,11 +15963,11 @@ class TaskWorkflow:
                     logger.warning(
                         'Transcript archival hook failed for task %s (session %s)',
                         self.task_id,
-                        self._last_invoke_session_id,
+                        archived_session_id,
                         exc_info=True,
                         extra={
                             'task_id': self.task_id,
-                            'session_id': self._last_invoke_session_id,
+                            'session_id': archived_session_id,
                         },
                     )
         completed_at = datetime.now(UTC).isoformat()
