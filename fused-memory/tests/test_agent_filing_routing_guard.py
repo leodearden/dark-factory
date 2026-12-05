@@ -14,7 +14,7 @@ from _submit_stack import curator_creates as curator_creates
 from _submit_stack import passthrough_main_checkout as passthrough_main_checkout
 from _submit_stack import stack as stack
 from shared.agent_filing_sources import AgentFilingSource
-from shared.pure_gate_provenance import PURE_GATE_FROM_KEY, is_pure_gate_shape
+from shared.pure_gate_provenance import PURE_GATE_FROM_KEY, PureGateTrigger, is_pure_gate_shape
 from shared.task_metadata import HUMAN_CURATOR_GATE_KEY
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
@@ -42,6 +42,7 @@ class TestRouteAgentFiling:
         assert result.metadata['files'] == [_IGNORED]
         assert result.metadata['source'] == source.value
         assert result.lint_finding is None
+        assert result.converted_by is PureGateTrigger.GITIGNORED_DELIVERABLE
 
     @pytest.mark.parametrize(
         'metadata',
@@ -58,6 +59,7 @@ class TestRouteAgentFiling:
 
         assert result.metadata is metadata
         assert result.lint_finding is _FINDING
+        assert result.converted_by is None
 
     def test_agent_filing_without_finding_or_marker_is_untouched(self):
         metadata = _agent_filing(AgentFilingSource.AGENT_FOLLOWUP.value, files=['src/app/a.py'])
@@ -81,6 +83,7 @@ class TestRouteAgentFiling:
         assert result.metadata[PURE_GATE_FROM_KEY] == 'human_curator_gate'
         assert result.metadata[HUMAN_CURATOR_GATE_KEY] == marker
         assert result.lint_finding is None
+        assert result.converted_by is PureGateTrigger.HUMAN_CURATOR_GATE
 
     def test_marker_wins_over_a_finding_and_consumes_it(self):
         metadata = _agent_filing(
@@ -175,11 +178,12 @@ def _filing_metadata(source: AgentFilingSource, parent: str, files: list[str], *
     return {'source': source.value, 'files': files, **_TEMPLATE_KEYS[source], **spawned_from, **extra}
 
 
-async def _submit(stack: Stack, metadata: dict[str, Any], **args: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+async def _submit(
+    stack: Stack, metadata: dict[str, Any], *, description: str = 'Edit the task store: one observation.',
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """The submit_task response and the ticket's resolve_ticket answer."""
     submitted = await stack.call(
-        'submit_task', title='Edit the task store', description='Edit the task store: one observation.',
-        priority='low', metadata=metadata, **args,
+        'submit_task', title='Edit the task store', description=description, priority='low', metadata=metadata,
     )
     assert 'ticket' in submitted, submitted
     return submitted, await stack.resolve(submitted['ticket'])
@@ -286,3 +290,66 @@ class TestAgentFilingRoutingAtSubmit:
         stored = await _stored_metadata(ignoring_stack, resolved)
         assert stored['task_kind'] == 'normal', stored
         assert PURE_GATE_FROM_KEY not in stored, stored
+
+
+_ROUTING_INTENT_ENFORCE_ENV_VAR = 'FUSED_ROUTING_INTENT_ENFORCE'
+_NO_CODE_DESCRIPTION = 'Edit the task store: no-code, one observation.'
+
+
+class TestConvertedAgentFilingIsNotLintedAsANormalTask:
+    """The routing-intent and operational-suggestion lints read the routed task, which is a pure gate."""
+
+    @pytest.mark.asyncio
+    async def test_a_converted_filing_that_declares_a_non_code_path_carries_no_routing_intent_warning(
+        self, ignoring_stack: Stack, curator_creates: list[PreparedCandidate],
+    ) -> None:
+        parent = await _parent(ignoring_stack)
+
+        submitted, resolved = await _submit(
+            ignoring_stack, _filing_metadata(AgentFilingSource.AGENT_FOLLOWUP, parent, [_IGNORED]),
+            description=_NO_CODE_DESCRIPTION,
+        )
+
+        assert submitted['routing_notice']['pure_gate_from'] == 'gitignored_deliverable', submitted
+        assert 'routing_intent_warning' not in submitted, submitted
+        _assert_stored_pure_gate(await _stored_metadata(ignoring_stack, resolved), 'gitignored_deliverable')
+
+    @pytest.mark.asyncio
+    async def test_routing_intent_enforce_mode_converts_rather_than_rejects_the_filing(
+        self, ignoring_stack: Stack, curator_creates: list[PreparedCandidate], monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setenv(_ROUTING_INTENT_ENFORCE_ENV_VAR, '1')
+        parent = await _parent(ignoring_stack)
+
+        submitted, resolved = await _submit(
+            ignoring_stack, _filing_metadata(AgentFilingSource.AGENT_FOLLOWUP, parent, [_IGNORED]),
+            description=_NO_CODE_DESCRIPTION,
+        )
+
+        assert 'error' not in submitted, submitted
+        _assert_stored_pure_gate(await _stored_metadata(ignoring_stack, resolved), 'gitignored_deliverable')
+
+    @pytest.mark.asyncio
+    async def test_a_converted_human_gate_that_asks_for_a_confirmation_carries_no_operational_suggestion(
+        self, ignoring_stack: Stack, curator_creates: list[PreparedCandidate],
+    ) -> None:
+        parent = await _parent(ignoring_stack)
+
+        submitted, resolved = await _submit(
+            ignoring_stack,
+            _filing_metadata(AgentFilingSource.AGENT_FOLLOWUP, parent, [], **{HUMAN_CURATOR_GATE_KEY: True}),
+            description='Confirm the curated retry-budget list.',
+        )
+
+        assert submitted['routing_notice']['pure_gate_from'] == 'human_curator_gate', submitted
+        assert 'operational_suggestion_warning' not in submitted, submitted
+        _assert_stored_pure_gate(await _stored_metadata(ignoring_stack, resolved), 'human_curator_gate')
+
+    @pytest.mark.asyncio
+    async def test_a_non_agent_filing_that_declares_a_non_code_path_keeps_its_routing_intent_warning(
+        self, ignoring_stack: Stack, curator_creates: list[PreparedCandidate],
+    ) -> None:
+        submitted, _resolved = await _submit(ignoring_stack, {'files': [_IGNORED]}, description=_NO_CODE_DESCRIPTION)
+
+        assert 'routing_intent_warning' in submitted, submitted
+        assert 'routing_notice' not in submitted, submitted

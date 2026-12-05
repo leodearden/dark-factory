@@ -14,7 +14,9 @@ gitignored finding is consumed, so it is neither warned about nor rejected.
 Every other filing passes through unchanged, its finding intact.
 
 Placement: one call in ``fused_memory/server/tools.py::submit_task``, after
-the gitignored finding is computed and before its enforce check.
+the gitignored finding is computed and before the normal-task text lints
+(routing intent, operational suggestion), which read the routed task_kind, so
+a converted filing is not linted as the normal task it no longer is.
 """
 
 from __future__ import annotations
@@ -36,10 +38,11 @@ _AGENT_FILING_SOURCES: frozenset[str] = frozenset(s.value for s in AgentFilingSo
 
 @dataclass(frozen=True)
 class AgentFilingRouting:
-    """A filing's metadata after routing, and the gitignored finding still left to lint."""
+    """A filing's metadata after routing, the gitignored finding still left to lint, and what converted it, if anything."""
 
     metadata: Any
     lint_finding: GitignoredDeliverableFinding | None
+    converted_by: PureGateTrigger | None
 
 
 def route_agent_filing(
@@ -49,8 +52,8 @@ def route_agent_filing(
     parsed = raw_metadata_dict(metadata, source='agent_filing_routing_guard')
     trigger = _conversion_trigger(parsed, gitignored_finding)
     if trigger is None:
-        return AgentFilingRouting(metadata, gitignored_finding)
-    return AgentFilingRouting(pure_gate_stamped(parsed, trigger), None)
+        return AgentFilingRouting(metadata, gitignored_finding, None)
+    return AgentFilingRouting(pure_gate_stamped(parsed, trigger), None, trigger)
 
 
 def _conversion_trigger(
