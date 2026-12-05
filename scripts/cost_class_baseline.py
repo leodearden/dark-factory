@@ -398,7 +398,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--root', required=True, type=Path, help='project root holding data/verify-logs (the main checkout)',
     )
-    parser.add_argument('--tree', type=Path, help='git work tree whose tests are classed (default: --root)')
+    parser.add_argument(
+        '--tree', required=True, type=Path,
+        help='git work tree whose tests are classed, and under which the outputs go by default',
+    )
     parser.add_argument(
         '--date', default=datetime.datetime.now(datetime.UTC).date().isoformat(),
         help='measurement date for the summary name and header (default: today, UTC)',
@@ -422,7 +425,7 @@ def _refusal(baseline: Baseline, root: Path, tree: Path) -> str | None:
 def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     args = _parser().parse_args(argv)
-    tree: Path = args.tree or args.root
+    tree: Path = args.tree
     for flag, path in (('--root', args.root), ('--tree', tree)):
         if not path.is_dir():
             print(f'cost_class_baseline: {flag} {path} is not a directory', file=sys.stderr)

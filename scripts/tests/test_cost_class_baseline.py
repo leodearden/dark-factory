@@ -417,6 +417,14 @@ class TestMain:
         assert not (other / 'orchestrator' / 'tests' / 'cost_class_baseline.json').exists()
         assert not (other / 'plans').exists()
 
+    def test_tree_is_required_so_no_default_output_lands_in_the_root(self, root, capsys):
+        with pytest.raises(SystemExit) as exited:
+            ccb.main(['--root', str(root), '--date', MEASURED_ON])
+        assert exited.value.code == 2
+        assert '--tree' in capsys.readouterr().err
+        assert not (root / 'orchestrator' / 'tests' / 'cost_class_baseline.json').exists()
+        assert not (root / 'plans').exists()
+
     @pytest.mark.parametrize('flag', ['--root', '--tree'])
     def test_a_missing_directory_is_refused(self, root, tmp_path, flag, capsys):
         missing = tmp_path / 'missing'
