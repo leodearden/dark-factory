@@ -14886,10 +14886,10 @@ class SpeculativeMergeWorker:
             #
             # DEFENSE IN DEPTH (review fix #4): the decline is additionally
             # gated on the outcome NOT having been delivered yet.
-            # `entries_to_adopt` already refuses to adopt a run holding a
-            # delivered entry — this second gate is what
-            # keeps a FUTURE adopter from re-opening the same hole, because
-            # declining a delivered verdict does not un-deliver it: it merely
+            # `entries_to_adopt` refuses a run holding an entry delivered
+            # anything but a landing, but this entry's own verify can still
+            # deliver between the adopter's claim and the cancel its teardown
+            # sends.  Declining a delivered verdict does not un-deliver it: it merely
             # sends the entry to the PASS arm, which advances main from an
             # already-disposed worktree and then has its `'done'` silently
             # dropped onto the resolved future.

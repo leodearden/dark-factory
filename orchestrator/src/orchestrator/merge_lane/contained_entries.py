@@ -55,16 +55,33 @@ class _Claim(enum.Enum):
     REFUSE = 'refuse'
 
 
+_LANDED = frozenset({'done', 'already_merged'})
+
+
+def _delivered(entry: InflightEntry) -> _Claim | None:
+    """KEEP a delivered landing, REFUSE any other delivery, None while undelivered.
+
+    Read off the request alone: a terminal verify path resolves the request
+    before its task finishes unwinding."""
+    future = entry.item.request.result
+    if not future.done():
+        return None
+    if future.cancelled() or future.exception() is not None:
+        return _Claim.REFUSE
+    return _Claim.KEEP if future.result().status in _LANDED else _Claim.REFUSE
+
+
 def _claim(entry: InflightEntry) -> _Claim:
     """ADOPT an undecided or undelivered-red entry; KEEP one already decided
-    on its own pass or a vouch; REFUSE one whose finalize will fail."""
+    on its own pass, a vouch or a landing; REFUSE one whose finalize will fail."""
     task = entry.verify_task
     if entry.vacated:
         return _Claim.REFUSE
     if entry.lands_on_vouch or task is None:
         return _Claim.KEEP
-    if task.done() and entry.item.request.result.done():
-        return _Claim.REFUSE
+    delivered = _delivered(entry)
+    if delivered is not None:
+        return delivered
     if not task.done():
         return _Claim.ADOPT
     if task.cancelled() or task.exception() is not None:

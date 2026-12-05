@@ -311,6 +311,33 @@ class TestWhichContainedEntriesAreAdopted:
 
         assert entries_to_adopt((delivered, behind)) == ()
 
+    @pytest.mark.parametrize('delivery', ['blocked', 'cancelled'])
+    async def test_an_outcome_delivered_while_its_verify_still_unwinds_adopts_nothing(
+        self, config: OrchestratorConfig, verifies: VerifyTasks, delivery: str,
+    ) -> None:
+        unwinding = _entry(config, 'a', base=_MAIN, verify=verifies.pending())
+        future = unwinding.item.request.result
+        if delivery == 'cancelled':
+            future.cancel()
+        else:
+            future.set_result(MergeOutcome(status='blocked'))
+        behind = _entry(config, 'b', base='c-a', verify=verifies.pending())
+
+        assert entries_to_adopt((unwinding, behind)) == ()
+
+    @pytest.mark.parametrize('status', ['done', 'already_merged'])
+    async def test_a_head_that_already_landed_is_kept_out_without_refusing_the_run(
+        self, config: OrchestratorConfig, verifies: VerifyTasks, status: str,
+    ) -> None:
+        landed = _entry(config, 'a', base=_MAIN, verify=await verifies.finished(_green()))
+        landed.item.request.result.set_result(MergeOutcome(status=status))
+        behind = _entry(config, 'b', base='c-a', verify=verifies.pending())
+
+        adopted = entries_to_adopt((landed, behind))
+
+        assert _ids(adopted) == ['b']
+        assert adopted[0] is behind
+
     @pytest.mark.parametrize('ending', ['raised', 'cancelled'])
     async def test_a_verify_that_raised_or_was_cancelled_adopts_nothing(
         self, config: OrchestratorConfig, verifies: VerifyTasks, ending: str,
