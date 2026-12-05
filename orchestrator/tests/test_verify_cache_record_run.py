@@ -9,10 +9,13 @@ Fixtures are kept MODULE-LOCAL, as in test_verify_cache_audit_run.py: conftest's
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 import json
 import subprocess
 import sys
+import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +23,7 @@ import df_verify_cache_plugin as plugin
 import pytest
 import yaml
 from _git_fixtures import RepoSeed, build_repo
-from _held_loop_clock import held_loop_clock
+from _held_loop_clock import held_loop_clock, step_held_loop_clock
 from _off_loop_wait import await_off_loop
 from _orch_helpers import git_env_with_ceiling
 from click.testing import CliRunner
@@ -30,7 +33,7 @@ from orchestrator.config import OrchestratorConfig, load_config
 from orchestrator.verify_cache import record_run, recording, registry
 
 _FAKE_SESSION = '''\
-import json, os, pathlib, sys, time
+import json, os, pathlib, socket, sys, time
 module = pathlib.Path(sys.argv[1])
 (module / 'env.json').write_text(json.dumps(dict(os.environ)))
 if (module / 'start_delay').exists():
@@ -38,6 +41,11 @@ if (module / 'start_delay').exists():
 if (module / 'progress').exists():
     sys.stdout.write((module / 'progress').read_text())
     sys.stdout.flush()
+if (module / 'park').exists():
+    parked = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    parked.connect(chr(0) + (module / 'park').read_text())
+    while parked.recv(1):
+        pass
 if (module / 'sleep').exists():
     time.sleep(float((module / 'sleep').read_text()))
 if (module / 'shard.json').exists():
@@ -172,6 +180,57 @@ async def _record_from_logged(
         finally:
             release()
             await asyncio.wait({run})
+    return run.result()
+
+
+class _ParkedSession:
+    """A fake session's park: an abstract Unix socket *name* it connects to once started and leaves at EOF."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._writer: asyncio.StreamWriter | None = None
+
+    def accept(self, _reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._writer = writer
+
+    def connected(self) -> asyncio.StreamWriter | None:
+        return self._writer
+
+    def release(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+
+
+@contextlib.asynccontextmanager
+async def _parked_session(module: Path) -> AsyncIterator[_ParkedSession]:
+    """Serve a park for *module*'s fake session, which waits there once started until released."""
+    session = _ParkedSession(f'df-session-park-{uuid.uuid4().hex}')
+    server = await asyncio.start_unix_server(session.accept, path='\0' + session.name)
+    (module / 'park').write_text(session.name)
+    try:
+        yield session
+    finally:
+        session.release()
+        server.close()
+        await server.wait_closed()
+
+
+async def _record_stepped(
+    tree: _Tree, capsys: pytest.CaptureFixture[str], module: Path, seconds: float,
+) -> tuple[int, list[str]]:
+    """_record on a loop clock held for the whole run and stepped *seconds* forward while *module*'s session is parked, then the session let finish."""
+    with held_loop_clock() as release_clock:
+        async with _parked_session(module) as session:
+            run = asyncio.ensure_future(_record(tree, capsys))
+            try:
+                await await_off_loop(session.connected, run, what=f'{module.name} session connected to {session.name}')
+                await step_held_loop_clock(seconds)
+            except BaseException:
+                release_clock()
+                raise
+            finally:
+                session.release()
+                await asyncio.wait({run})
     return run.result()
 
 
@@ -310,13 +369,12 @@ class TestRunRecord:
     @pytest.mark.asyncio
     @pytest.mark.timing(reason='a module outliving its unscaled verify timeout is the behaviour under test')
     async def test_each_module_runs_under_its_timeout_scaled_for_the_tracer(self, tree, capsys):
+        unscaled = 6
         alpha = tree.module('alpha', output=_GREEN, rc=0, shard=_shard(_shard_test('alpha')),
-                            verify_command_timeout_secs=6)
-        (alpha / 'sleep').write_text('6.1')
+                            verify_command_timeout_secs=unscaled)
 
-        rc, lines = await _record(tree, capsys)
+        rc, lines = await _record_stepped(tree, capsys, alpha, unscaled * (1 + record_run.RECORD_TIMEOUT_FACTOR) / 2)
 
-        assert record_run.RECORD_TIMEOUT_FACTOR * 6 > 6.1 + 2
         assert rc == 0, lines
         assert await tree.recorded('alpha') == {f'{_TEST_FILES["alpha"]}::test_one'}
 
