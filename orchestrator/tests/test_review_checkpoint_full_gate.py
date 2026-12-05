@@ -96,11 +96,11 @@ class TestRunFullRecordsTrackers:
         """run_full() stamps both full-review trackers (separate from focused)."""
         cp = _make_checkpoint(clock=lambda: 5000.0)
         for _ in range(25):
-            cp.record_merge([])
+            cp.record_merge(None)
 
         cp._run_review = AsyncMock(  # type: ignore[method-assign]
             return_value=ReviewReport(
-                review_id='x', mode='full', changed_modules=[], phase1=_PHASE1,
+                review_id='x', mode='full', phase1=_PHASE1,
                 outcome=ReviewOutcome.RAN, briefing_missing=False,
             )
         )

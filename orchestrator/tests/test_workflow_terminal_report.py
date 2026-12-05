@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import subprocess
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -165,6 +166,27 @@ class TestTerminalReportValueType:
 
         with pytest.raises(dataclasses.FrozenInstanceError):
             report.api_error_status = 500  # type: ignore[misc]
+
+    def test_merge_sha_round_trips_and_defaults_to_none(self):
+        """``merge_sha`` is the merge commit the run landed on main; omitted, it is None."""
+        report = TerminalReport(
+            outcome=WorkflowOutcome.DONE,
+            reason='',
+            phase=WorkflowState.DONE,
+            detail='',
+            category=None,
+            merge_sha='a' * 40,
+        )
+        assert report.merge_sha == 'a' * 40
+
+        report_omitted = TerminalReport(
+            outcome=WorkflowOutcome.DONE,
+            reason='',
+            phase=WorkflowState.DONE,
+            detail='',
+            category=None,
+        )
+        assert report_omitted.merge_sha is None
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +432,53 @@ class TestRunReturnsTerminalReport:
         assert report.outcome == WorkflowOutcome.BLOCKED
         assert report.reason.lower().startswith('all accounts capped')
         assert report.phase == workflow.machine.state
+
+    async def test_done_report_carries_the_merge_commit_it_landed(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        stub = AgentStub()
+        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
+        monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
+        monkeypatch.setattr(
+            'orchestrator.workflow.run_scoped_verification',
+            AsyncMock(return_value=VerifyResult(
+                passed=True, test_output='OK', lint_output='',
+                type_output='', summary='All checks passed',
+            )),
+        )
+
+        report = await workflow.run()
+
+        assert report.outcome == WorkflowOutcome.DONE
+        main_tip = subprocess.run(
+            ['git', 'rev-parse', 'main'], cwd=config.project_root,
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert report.merge_sha == main_tip
+
+    async def test_blocked_report_carries_no_merge_sha(
+        self, config, git_ops, task_assignment, monkeypatch,
+    ):
+        from shared.cli_invoke import AllAccountsCappedException
+
+        stub = AgentStub()
+        workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
+
+        async def raise_cap_exc(*args, **kwargs):
+            raise AllAccountsCappedException(
+                retries=3, elapsed_secs=120.0, label='Task 42 [architect]'
+            )
+
+        monkeypatch.setattr('orchestrator.workflow.invoke_agent', raise_cap_exc)
+        monkeypatch.setattr(
+            'orchestrator.workflow.run_scoped_verification',
+            AsyncMock(side_effect=AssertionError('run_scoped_verification must not be called')),
+        )
+
+        report = await workflow.run()
+
+        assert report.outcome == WorkflowOutcome.BLOCKED
+        assert report.merge_sha is None
 
     async def test_harness_task_report_maps_from_terminal_report(
         self, config, git_ops, task_assignment, monkeypatch,

@@ -33,7 +33,6 @@ def _review(
     return ReviewReport(
         review_id=review_id,
         mode='focused',
-        changed_modules=[],
         phase1=VerifyResult(
             passed=True, summary='OK', test_output='', lint_output='', type_output='',
         ),
