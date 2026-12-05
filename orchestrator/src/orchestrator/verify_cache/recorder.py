@@ -209,7 +209,7 @@ def cache_report_from_wire(raw: object) -> CacheReport | None:
 async def record_greens(
     registry: Registry, record: CacheRecord, *, flake_suppressed: bool, evidence: VerifyEvidenceRef | None,
 ) -> RecordOutcome:
-    """Record every admitted green of *record*, citing *evidence*; never raises."""
+    """Record every admitted green of *record* in one registry write, citing *evidence*; never raises."""
     if evidence is None:
         uncited = 'no verify evidence event id: the store returned no row for a green to cite'
         return RecordOutcome((), uncited, Admission(False, uncited))
@@ -219,10 +219,9 @@ async def record_greens(
     if tree.admitted and record.tree is not None and record.tree.key is not None:
         keys.append(record.tree.key)
     try:
-        recorded = tuple([
-            await registry.record_green(key, evidence_event_id=evidence.event_id, run_id=evidence.run_id, sha=evidence.sha)
-            for key in keys
-        ])
+        recorded = await registry.record_greens(
+            keys, evidence_event_id=evidence.event_id, run_id=evidence.run_id, sha=evidence.sha,
+        )
     except Exception as exc:
         logger.warning('verify_cache.record_greens failed: %s: %s', type(exc).__name__, exc)
         return RecordOutcome((), f'registry unwritable: {type(exc).__name__}: {exc}', tree)
