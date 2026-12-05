@@ -3909,7 +3909,7 @@ class TestValidateAttributedLanding:
     async def test_each_reject_names_its_reason(
         self, check: dict[str, bool | None], reason: LandingReason,
     ) -> None:
-        verdict = await self._validate(self._ops(**check))
+        verdict = await self._validate(self._ops(merge=True, **check))
 
         assert verdict.accepted is False
         assert verdict.reason is reason
