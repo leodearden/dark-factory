@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
+import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -29,9 +30,12 @@ from orchestrator.config import FlakeLedgerConfig
 from orchestrator.flake_health import HEALTH_ESCALATION_ROLE, FlakeHealthSweep
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
+    DueItem,
     FlakeCallSite,
     FlakeVerdict,
+    enqueue_debt,
     ensure_schema,
+    read_debt,
 )
 
 NOW = datetime(2026, 10, 18, 12, 0, tzinfo=UTC)
@@ -75,6 +79,7 @@ class _OwnerTasks:
         self.tasks = dict(tasks or {})
         self.unreachable = False
         self.statuses_unreachable = False
+        self.task_unreachable = False
         self.on_call: Callable[[str], None] | None = None
         self.task_calls: list[str] = []
         self.statuses_calls: list[list[str]] = []
@@ -93,7 +98,7 @@ class _OwnerTasks:
     async def get_task(self, task_id: str) -> tuple[dict | None, Exception | None]:
         self.task_calls.append(task_id)
         self._enter('get_task')
-        if self.unreachable:
+        if self.unreachable or self.task_unreachable:
             return None, ConnectionError('unreachable')
         task = self.tasks.get(task_id)
         if task is None:
@@ -424,3 +429,177 @@ class TestSystemic:
         (record,) = _pending(fx.queue, SYSTEMIC)
         assert 'offline_lane' in record.summary
         assert 'merge_gate' not in record.summary
+
+
+A = 'orchestrator/tests/test_x.py::test_a'
+B = 'orchestrator/tests/test_x.py::test_b'
+_ORIGIN = {
+    'flake_debt_call_site': 'offline_lane',
+    'flake_debt_trigger': 'cleared',
+    'flake_debt_command': 'verify-x',
+}
+
+
+def _days_ago(days: float) -> str:
+    return (NOW - timedelta(days=days)).isoformat()
+
+
+def _stamp_resolved(db_path: Path, test_id: str) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            'UPDATE flake_debt SET resolved_at = ? WHERE test_id = ?', (NOW.isoformat(), test_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _reopen_as_cycle(db_path: Path, test_id: str, open_count: int) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            'UPDATE flake_debt SET open_count = ? WHERE test_id = ?', (open_count, test_id),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+@pytest.mark.asyncio
+class TestNonConvergence:
+    async def test_an_over_age_row_files_one_record_naming_its_origin(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending', 'metadata': _ORIGIN}
+        pending_at_reread: list[int] = []
+        fx.tasks.on_call = lambda method: (
+            pending_at_reread.append(len(_pending(fx.queue))) if method == 'get_task' else None
+        )
+
+        await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue)
+        assert record.category == NON_CONVERGENCE
+        assert record.level == 2
+        assert record.severity == 'critical'
+        assert A in record.summary
+        assert '4d' in record.summary
+        for fact in ('3 days', '9001', 'open_count 1', 'offline_lane', 'cleared', 'verify-x'):
+            assert fact in record.detail, fact
+        assert fx.tasks.task_calls == ['9001']
+        assert pending_at_reread == [0]
+
+    async def test_one_record_per_cycle_even_after_it_is_resolved(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        await fx.tick(_cfg())
+        fx.clock.advance(seconds=901)
+        await fx.tick(_cfg())
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+
+        _resolve(fx.queue, record)
+        fx.clock.advance(seconds=901)
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue) == []
+
+    async def test_a_reloaded_age_threshold_applies_at_the_next_pass(self, fx):
+        seed_debt(fx.db_path, test_id=B, opened_at=_days_ago(2), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        await fx.tick(_cfg(debt_age_escalate_days=3))
+        assert _pending(fx.queue) == []
+
+        fx.clock.advance(seconds=901)
+        await fx.tick(_cfg(debt_age_escalate_days=1))
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert B in record.summary
+
+    async def test_a_row_resolved_after_the_report_read_is_not_escalated(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        fx.tasks.on_call = lambda method: (
+            _stamp_resolved(fx.db_path, A) if method == 'get_statuses' else None
+        )
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue) == []
+
+    async def test_a_done_owner_is_closed_not_escalated(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'done'}
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue) == []
+        row = read_debt(fx.db_path, A)
+        assert row is not None
+        assert row.resolved_at is not None
+
+    async def test_an_unreadable_owner_stops_class_2_for_the_pass(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(5), owner_task_id='9001')
+        seed_debt(fx.db_path, test_id=B, opened_at=_days_ago(4), owner_task_id='9002')
+        fx.tasks.tasks.update({'9001': {'status': 'pending'}, '9002': {'status': 'pending'}})
+        fx.tasks.task_unreachable = True
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue) == []
+        assert len(fx.tasks.task_calls) == 1
+
+    async def test_a_cancelled_owner_over_age_is_escalated_as_gone(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'cancelled'}
+
+        await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert 'cancelled' in record.detail
+
+    async def test_an_unowned_row_with_a_pending_filing_is_left_to_the_drain(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id=None)
+        enqueue_debt(
+            fx.db_path, PROJECT,
+            [DueItem(test_id=A, observed_at=_days_ago(4), call_site=FlakeCallSite.merge_gate,
+                     head=None, observing_task_id=None)],
+            now=NOW - timedelta(days=4),
+        )
+
+        await fx.tick(_cfg())
+
+        assert _pending(fx.queue) == []
+
+    async def test_an_unowned_row_with_no_pending_filing_is_escalated(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id=None)
+
+        await fx.tick(_cfg())
+
+        (record,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert 'no owner' in record.detail
+
+    async def test_a_failed_batch_owner_read_skips_class_2_but_not_class_1(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        _seed_unconfirmable(fx.db_path, 8)
+        fx.tasks.statuses_unreachable = True
+
+        await fx.tick(_cfg())
+
+        assert len(_pending(fx.queue, GATE_BLIND)) == 1
+        assert _pending(fx.queue, NON_CONVERGENCE) == []
+
+    async def test_a_new_cycle_files_a_new_record(self, fx):
+        seed_debt(fx.db_path, test_id=A, opened_at=_days_ago(4), owner_task_id='9001')
+        fx.tasks.tasks['9001'] = {'status': 'pending'}
+        await fx.tick(_cfg())
+        (first,) = _pending(fx.queue, NON_CONVERGENCE)
+        _resolve(fx.queue, first)
+
+        _reopen_as_cycle(fx.db_path, A, 2)
+        fx.clock.advance(seconds=901)
+        await fx.tick(_cfg())
+
+        (second,) = _pending(fx.queue, NON_CONVERGENCE)
+        assert second.task_id != first.task_id
+        assert 'open_count 2' in second.detail
