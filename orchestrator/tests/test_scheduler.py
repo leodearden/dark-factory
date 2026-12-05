@@ -33,6 +33,7 @@ from orchestrator.evals.runner import _StubMcpSession
 from orchestrator.event_store import EventType
 from orchestrator.fm_retry import fm_retry_backoffs
 from orchestrator.lock_table import ModuleLockTable
+from orchestrator.module_charter import derive_modules
 from orchestrator.pause_policy import (
     HaltNotPermittedError,
     PauseClass,
@@ -1504,6 +1505,83 @@ class TestSeedModules:
             f'Expected _write_module_cache NOT called for an all-directory '
             f'charter; got {calls}'
         )
+
+
+class TestLockKeysFollowDeclaredFiles:
+    """A lock-free pending task's lock keys follow its row's metadata.files:
+    a write that lands after the first derivation is honoured on the next
+    tick, exactly as a restart would honour it, while a task holding locks
+    keeps the keys the lock table holds for it.
+    """
+
+    @pytest.fixture
+    def scheduler(self) -> Scheduler:
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
+        scheduler.finish_startup()
+        return scheduler
+
+    @staticmethod
+    def _row(task_id: str, files: list[str]) -> dict:
+        return {
+            'id': task_id,
+            'title': f'Task {task_id}',
+            'status': 'pending',
+            'dependencies': [],
+            'metadata': {'files': files},
+        }
+
+    @pytest.mark.defect('followup:12717:a7a3e3f6acc622c6')
+    @pytest.mark.asyncio
+    async def test_lock_free_task_next_tick_acquires_keys_of_rewritten_files(
+        self, scheduler: Scheduler
+    ):
+        row = self._row('70', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[row])
+        assert scheduler.lock_table.try_acquire('holder', ['backend'])
+
+        assert await scheduler.acquire_next() is None
+
+        row['metadata'] = {'files': ['frontend/app.tsx']}
+        assignment = await scheduler.acquire_next()
+
+        expected = derive_modules(
+            ['frontend/app.tsx'], scheduler.config.lock_depth, task_id='70'
+        )
+        assert assignment is not None and assignment.task_id == '70'
+        assert assignment.modules == expected
+        assert scheduler.lock_table.held_modules('70') == frozenset(expected)
+
+    @pytest.mark.defect('followup:12717:a7a3e3f6acc622c6')
+    @pytest.mark.asyncio
+    async def test_rewrite_to_files_deriving_no_key_takes_the_task_id_fallback(
+        self, scheduler: Scheduler
+    ):
+        row = self._row('71', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[row])
+        assert scheduler.lock_table.try_acquire('holder', ['backend'])
+
+        assert await scheduler.acquire_next() is None
+
+        row['metadata'] = {'files': []}
+        assignment = await scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == '71'
+        assert assignment.modules == ['task-71']
+
+    @pytest.mark.asyncio
+    async def test_lock_holding_task_keeps_cached_keys_after_its_files_change(
+        self, scheduler: Scheduler
+    ):
+        row = self._row('72', ['backend/app.py'])
+        scheduler.get_tasks = AsyncMock(return_value=[row])
+
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.task_id == '72'
+
+        row['metadata'] = {'files': ['frontend/app.tsx']}
+
+        assert scheduler._get_modules(row) == assignment.modules
+        assert await scheduler.acquire_next() is None
 
 
 class TestUpdateTaskMetadataSerialization:
