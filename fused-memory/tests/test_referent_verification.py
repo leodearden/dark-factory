@@ -3,8 +3,8 @@ write is actually ABOUT? (task 3671, PRD leaf zeta of
 plans/memory-referent-fidelity-prd.md).
 
 Leaf gamma resolves WHICH referents a write is about; leaf epsilon threads that
-set through the durable queue to `_execute_graphiti_write`.  This leaf is the
-audit that closes the loop: after `add_episode` commits, walk the episode's
+set through the durable queue to `EpisodeIdentityReconciler.run()`.  This
+leaf is the audit that closes the loop: after `add_episode` commits, walk the episode's
 edges and ask, per endpoint, whether the node the edge landed on is one of the
 things the write declared itself to be about.
 
@@ -30,19 +30,21 @@ import dataclasses
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
-from _episode_identity_fixtures import WRITE_PRIMITIVES, assert_never_repaired
+from _episode_identity_fixtures import (
+    assert_never_repaired,
+    build_reconciler,
+    quiet_graphiti,
+    run_locked,
+)
 from _episode_identity_fixtures import edge as _edge
 from _episode_identity_fixtures import episode_result as _episode
-from _fm_helpers import (
-    MockAddEpisodeResult,
-    MockNode,
-    install_identity_mocks,
-)
+from _fm_helpers import MockAddEpisodeResult, MockNode
 
-from fused_memory.services import memory_service as memory_service_module
+from fused_memory.services import episode_identity as episode_identity_module
+from fused_memory.services.episode_identity import ReconcileStats
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils import canonical_labels, referent_verification
 from fused_memory.utils.canonical_labels import Referent
@@ -55,36 +57,50 @@ from fused_memory.utils.referent_verification import (
 
 
 @pytest.fixture
-def service(mock_config, build_memory_service):
-    """MemoryService with fully-mocked backends.
+def graphiti():
+    """The quiet backend double, whose ``reassign_edge`` answers that the edge is already correct.
 
-    Lean by design — zeta touches only `self.graphiti` (one read-only
-    `get_nodes_by_exact_name`, and only when a finding exists).
-    `install_identity_mocks` is REQUIRED, not decorative: the wiring tests drive
-    `_execute_graphiti_write`, which wraps its critical section in
-    `async with self.graphiti._identity_lock_for(...)`, which a bare MagicMock
-    cannot satisfy.
+    run() hands verification's findings to the repair pass; that answer keeps
+    the repair from moving, logging or deleting anything, so what a test
+    observes is verification's. A test overrides only the stub it pins.
     """
-    return _lean_service(mock_config, build_memory_service)
+    graphiti = quiet_graphiti()
+    graphiti.ensure_entity_node = AsyncMock(side_effect=lambda name, **_: f'n-ensured-{name}')
+    graphiti.reassign_edge = AsyncMock(return_value={'moved': False, 'refreshed_nodes': []})
+    return graphiti
 
 
 @pytest.fixture
-def make_service(mock_config, build_memory_service):
-    """Factory: the ``service`` fixture's service, built with *collaborators*."""
+def journal():
+    """The reconciler's journal double, so a test can read what verification journalled."""
+    return AsyncMock(spec=WriteJournal)
+
+
+@pytest.fixture
+def reconciler(graphiti, journal):
+    return build_reconciler(graphiti, write_journal=journal)
+
+
+@pytest.fixture
+def make_reconciler(graphiti, journal):
+    """Factory: the ``reconciler`` fixture's reconciler, built with *collaborators*."""
     def _build(**collaborators):
-        return _lean_service(mock_config, build_memory_service, **collaborators)
+        collaborators.setdefault('write_journal', journal)
+        return build_reconciler(graphiti, **collaborators)
     return _build
 
 
-def _lean_service(config, build_memory_service, **collaborators):
-    svc = build_memory_service(config, graphiti=MagicMock(), **collaborators)
-    svc.graphiti.add_episode = AsyncMock(return_value=None)
-    svc.graphiti._require_client = MagicMock()
-    svc.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
-    for name in WRITE_PRIMITIVES:
-        setattr(svc.graphiti, name, AsyncMock(return_value=None))
-    install_identity_mocks(svc.graphiti)
-    return svc
+async def _verified(reconciler, graphiti, result, **kwargs) -> ReferentStats:
+    """Run *result* through ``run()`` under the lock; the verification pass's stats."""
+    return (await run_locked(reconciler, graphiti, result, **kwargs)).referent_stats
+
+
+def assert_repaired_only_the_findings(stats: ReconcileStats) -> None:
+    """The repair pass answered exactly the (edge, end) pairs verification found."""
+    found = {(f.edge_uuid, f.which_end) for f in stats.referent_stats.findings}
+    answered = {(r.edge_uuid, r.which_end) for r in stats.repair_stats.repairs}
+    assert found
+    assert answered == found
 
 
 def _finding(**overrides) -> ReferentFinding:
@@ -114,22 +130,22 @@ class TestReferentRecordVocabulary:
         assert REFERENT_CHECKS == ('set-membership', 'per-edge-pairing')
 
     def test_the_check_vocabulary_lives_at_exactly_one_site(self):
-        """INV-5/SPOT across the leaf split: `memory_service` RE-IMPORTS the
+        """INV-5/SPOT across the leaf split: `episode_identity` RE-IMPORTS the
         vocabulary from `utils.referent_verification`, it does not keep a copy.
 
         Identity, not equality, and that is the whole point: two tuples spelled
         the same in two modules compare equal on the day they are written and
-        drift silently afterwards. `MemoryService.__init__` seeds
-        `_referent_finding_counts` from these names while `ReferentFinding`
+        drift silently afterwards. `EpisodeIdentityReconciler.__init__` seeds
+        its finding counters from these names while `ReferentFinding`
         validates against them, so a second copy would let a counter bucket and
         a record validator disagree about what a check is called.
         """
         assert (
-            memory_service_module.REFERENT_CHECKS
+            episode_identity_module.REFERENT_CHECKS
             is referent_verification.REFERENT_CHECKS
         )
         assert (
-            memory_service_module.REFERENT_FINDING_AXES
+            episode_identity_module.REFERENT_FINDING_AXES
             is referent_verification.REFERENT_FINDING_AXES
         )
 
@@ -287,7 +303,7 @@ class TestReferentFindingCarriesItsProjectScope:
         assert json.loads(json.dumps(payload)) == payload
 
     def test_replace_carries_the_scope_pair_through_the_second_pass(self):
-        """`_verify_episode_referents`' second pass rebuilds every resolvable
+        """The verification pass's second loop rebuilds every resolvable
         finding with `dataclasses.replace` to stamp `new_endpoint_uuid`; a
         field that did not survive that would be stamped and then dropped.
 
@@ -351,7 +367,7 @@ class TestSetMembershipCheck:
     """
 
     @pytest.mark.asyncio
-    async def test_fires_with_every_contract_field_populated(self, service):
+    async def test_fires_with_every_contract_field_populated(self, reconciler, graphiti):
         result = _episode(
             edges=[_edge('e1', fact='the deploy pipeline was retried',
                          source='n-3129', target='n-x')],
@@ -359,9 +375,10 @@ class TestSetMembershipCheck:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        reconciled = await run_locked(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
+        stats = reconciled.referent_stats
 
         assert len(stats.findings) == 1
         finding = stats.findings[0]
@@ -373,26 +390,26 @@ class TestSetMembershipCheck:
         assert finding.endpoint_referent == Referent(number='3129')
         assert finding.referent_set == ('Task 3127',)
         assert stats.set_membership_findings == 1
-        assert_never_repaired(service.graphiti)
+        assert_repaired_only_the_findings(reconciled)
 
     @pytest.mark.asyncio
-    async def test_an_endpoint_in_the_set_produces_no_finding(self, service):
+    async def test_an_endpoint_in_the_set_produces_no_finding(self, reconciler, graphiti):
         result = _episode(
             edges=[_edge('e1', source='n-3127', target='n-x')],
             nodes=[MockNode(name='Task 3127', uuid='n-3127'),
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert stats.findings == []
         assert stats.endpoints_checked == 1
-        assert_never_repaired(service.graphiti)
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
-    async def test_a_non_canonical_endpoint_spelling_still_passes(self, service):
+    async def test_a_non_canonical_endpoint_spelling_still_passes(self, reconciler, graphiti):
         """The check keys on `parse_node_name`'s Referent, NOT a raw-string
         compare — which is what makes it invariant across the rename/merge
         `_normalize_task_node_names` performs immediately before it."""
@@ -402,8 +419,8 @@ class TestSetMembershipCheck:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert stats.findings == []
@@ -413,7 +430,7 @@ class TestSetMembershipCheck:
     @pytest.mark.parametrize('name', ['MergeWorker', 'Task 42 orchestrator',
                                       'PRD decision D2'])
     async def test_endpoints_that_are_not_task_labels_are_never_checked(
-        self, service, name,
+        self, reconciler, graphiti, name,
     ):
         """The postcondition is scoped to endpoints whose NAME parses as a
         canonical task referent. 'Task 42 orchestrator' is the anchoring case:
@@ -424,15 +441,15 @@ class TestSetMembershipCheck:
                    MockNode(name='deploy pipeline', uuid='n-b')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert stats.findings == []
         assert stats.endpoints_checked == 0
 
     @pytest.mark.asyncio
-    async def test_both_ends_are_checked_and_which_end_is_recorded(self, service):
+    async def test_both_ends_are_checked_and_which_end_is_recorded(self, reconciler, graphiti):
         """`which_end` is what lets eta call `reassign_edge(..., which_end=...)`."""
         result = _episode(
             edges=[_edge('e1', source='n-3127', target='n-3129')],
@@ -440,8 +457,8 @@ class TestSetMembershipCheck:
                    MockNode(name='Task 3129', uuid='n-3129')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert len(stats.findings) == 1
@@ -450,7 +467,7 @@ class TestSetMembershipCheck:
         assert stats.endpoints_checked == 2
 
     @pytest.mark.asyncio
-    async def test_digits_are_compared_verbatim_never_int_normalized(self, service):
+    async def test_digits_are_compared_verbatim_never_int_normalized(self, reconciler, graphiti):
         """`Referent(number='0132') != Referent(number='132')` — a referent
         never invents or reformats a task number."""
         result = _episode(
@@ -459,15 +476,15 @@ class TestSetMembershipCheck:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='0132'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='0132'),),
         )
 
         assert len(stats.findings) == 1
         assert stats.findings[0].endpoint_referent == Referent(number='132')
 
     @pytest.mark.asyncio
-    async def test_a_cross_project_endpoint_is_a_different_referent(self, make_service):
+    async def test_a_cross_project_endpoint_is_a_different_referent(self, make_reconciler, graphiti):
         """The qualifier is a DIFFERENT-project signal and is never normalized
         away — flattening 'reify:132' onto 'Task 132' is precisely the
         cross-project collapse utils/cross_project_refs.py exists to detect.
@@ -480,7 +497,7 @@ class TestSetMembershipCheck:
         parse under test AND pins the guard's in-registry boundary from the
         other side.
         """
-        service = make_service(known_projects=
+        reconciler = make_reconciler(known_projects=
             {'dark_factory': '/tmp/df-root', 'reify': '/tmp/reify-root'},
         )
         result = _episode(
@@ -489,8 +506,8 @@ class TestSetMembershipCheck:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='132'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='132'),),
         )
 
         assert len(stats.findings) == 1
@@ -499,7 +516,7 @@ class TestSetMembershipCheck:
         )
 
     @pytest.mark.asyncio
-    async def test_a_self_qualified_endpoint_is_the_local_referent(self, service):
+    async def test_a_self_qualified_endpoint_is_the_local_referent(self, reconciler, graphiti):
         """A qualifier naming OUR OWN project is not a different-project signal.
 
         The mirror image of the test above, and the boundary between them is
@@ -520,17 +537,17 @@ class TestSetMembershipCheck:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert stats.findings == []
         assert stats.endpoints_checked == 1
-        assert_never_repaired(service.graphiti)
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
     async def test_a_fact_citing_the_self_qualified_spelling_still_corroborates(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The second half of the same break: the corroboration veto.
 
@@ -542,7 +559,7 @@ class TestSetMembershipCheck:
         `new_endpoint_uuid`. Here the endpoint is undeclared (Task 2500), so
         membership DOES fire; what is pinned is that the veto reaches it.
         """
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=_rows('n-3668'),
         )
         result = _episode(
@@ -553,8 +570,8 @@ class TestSetMembershipCheck:
                    MockNode(name='merge worker', uuid='n-worker')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3668'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3668'),),
         )
 
         assert len(stats.findings) == 1
@@ -565,22 +582,22 @@ class TestSetMembershipCheck:
         assert finding.resolvable is False
         assert finding.intended_referent is None
         assert 'cites' in finding.reason
-        assert_never_repaired(service.graphiti)
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
-    async def test_a_none_result_is_a_no_op(self, service):
-        stats = await service._verify_episode_referents(
-            None, group_id='dark_factory', referents=(Referent(number='3127'),),
+    async def test_a_none_result_is_a_no_op(self, reconciler, graphiti):
+        stats = await _verified(
+            reconciler, graphiti, None, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert stats.findings == []
         assert stats.edges_scanned == 0
-        assert_never_repaired(service.graphiti)
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
-    async def test_an_edgeless_result_is_a_no_op(self, service):
-        stats = await service._verify_episode_referents(
-            _episode(edges=[], nodes=[MockNode(name='Task 3129', uuid='n-3129')]),
+    async def test_an_edgeless_result_is_a_no_op(self, reconciler, graphiti):
+        stats = await _verified(
+            reconciler, graphiti, _episode(edges=[], nodes=[MockNode(name='Task 3129', uuid='n-3129')]),
             group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
@@ -590,15 +607,15 @@ class TestSetMembershipCheck:
 
     @pytest.mark.asyncio
     async def test_an_entity_edges_only_result_is_walked_like_the_sibling_sweeps(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The `result.edges or result.entity_edges` idiom, which this pass's
         docstring promises parity with.
 
-        Every one of the six sibling post-write sweeps in `memory_service.py`
-        reads `getattr(result, 'edges', None) or getattr(result,
-        'entity_edges', None) or []`. A result exposing only `entity_edges` is
-        a shape they all still walk, so zeta reading `edges` ALONE would make
+        Every identity pass reads the result through
+        `EpisodeWriteResult.from_graphiti`, which falls back from `edges` to
+        `entity_edges`. A result exposing only `entity_edges` is a shape they
+        all still walk, so zeta reading `edges` ALONE would make
         it a silent, total no-op there — no findings, no counters, no warning —
         rather than the degraded-but-handled behaviour it documents.
 
@@ -620,19 +637,20 @@ class TestSetMembershipCheck:
         ]
         assert result.edges == [], 'the shape under test carries no `.edges`'
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        reconciled = await run_locked(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
+        stats = reconciled.referent_stats
 
         assert stats.edges_scanned == 1
         assert len(stats.findings) == 1
         assert stats.findings[0].edge_uuid == 'e1'
         assert stats.findings[0].check == 'set-membership'
         assert stats.set_membership_findings == 1
-        assert_never_repaired(service.graphiti)
+        assert_repaired_only_the_findings(reconciled)
 
     @pytest.mark.asyncio
-    async def test_an_empty_referent_set_makes_the_whole_pass_a_no_op(self, service):
+    async def test_an_empty_referent_set_makes_the_whole_pass_a_no_op(self, reconciler, graphiti):
         """Honours epsilon's published contract ("an EMPTY `.referents` carries
         nothing to test membership against, so a downstream verifier must no-op
         on it regardless of `.source`") and the PRD's `source='none'` row."""
@@ -643,17 +661,17 @@ class TestSetMembershipCheck:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(),
         )
 
         assert stats.findings == []
         assert stats.edges_scanned == 0
         assert stats.endpoints_checked == 0
-        assert_never_repaired(service.graphiti)
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
-    async def test_an_endpoint_this_episode_does_not_name_is_counted(self, service):
+    async def test_an_endpoint_this_episode_does_not_name_is_counted(self, reconciler, graphiti):
         """The one blind spot, COUNTED rather than silently skipped: a check
         that did not run is not a check that passed."""
         result = _episode(
@@ -661,8 +679,8 @@ class TestSetMembershipCheck:
             nodes=[MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert stats.findings == []
@@ -670,7 +688,7 @@ class TestSetMembershipCheck:
         assert stats.endpoints_checked == 0
 
     @pytest.mark.asyncio
-    async def test_edges_scanned_counts_every_edge_walked(self, service):
+    async def test_edges_scanned_counts_every_edge_walked(self, reconciler, graphiti):
         result = _episode(
             edges=[_edge('e1', source='n-3127', target='n-x'),
                    _edge('e2', source='n-x', target='n-3127'),
@@ -679,8 +697,8 @@ class TestSetMembershipCheck:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert stats.edges_scanned == 3
@@ -696,7 +714,7 @@ class TestPerEdgePairingCheck:
     """
 
     @pytest.mark.asyncio
-    async def test_mode_iii_fires_where_set_membership_cannot(self, service):
+    async def test_mode_iii_fires_where_set_membership_cannot(self, reconciler, graphiti):
         """The motivating live case: episode 8562760e minted Task 3074 and
         Task 3075 60us apart, and a fact about one landed on the other."""
         result = _episode(
@@ -706,10 +724,11 @@ class TestPerEdgePairingCheck:
                    MockNode(name='merge lane', uuid='n-lane')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        reconciled = await run_locked(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3074'), Referent(number='3075')),
         )
+        stats = reconciled.referent_stats
 
         assert len(stats.findings) == 1
         finding = stats.findings[0]
@@ -720,10 +739,10 @@ class TestPerEdgePairingCheck:
         # alone misses this mode — the row that makes both checks required.
         assert stats.set_membership_findings == 0
         assert stats.pairing_findings == 1
-        assert_never_repaired(service.graphiti)
+        assert_repaired_only_the_findings(reconciled)
 
     @pytest.mark.asyncio
-    async def test_the_membership_only_shape_of_that_episode_is_clean(self, service):
+    async def test_the_membership_only_shape_of_that_episode_is_clean(self, reconciler, graphiti):
         """Complementarity as a test: the same episode shape with the fact
         citing the endpoint it landed on yields nothing. One shape, two
         verdicts, decided by the check membership cannot make."""
@@ -734,15 +753,15 @@ class TestPerEdgePairingCheck:
                    MockNode(name='merge lane', uuid='n-lane')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3074'), Referent(number='3075')),
         )
 
         assert stats.findings == []
 
     @pytest.mark.asyncio
-    async def test_a_binary_fact_citing_both_endpoints_is_clean(self, service):
+    async def test_a_binary_fact_citing_both_endpoints_is_clean(self, reconciler, graphiti):
         result = _episode(
             edges=[_edge('e1', fact='Task 3074 depends on Task 3075',
                          source='n-3074', target='n-3075')],
@@ -750,8 +769,8 @@ class TestPerEdgePairingCheck:
                    MockNode(name='Task 3075', uuid='n-3075')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3074'), Referent(number='3075')),
         )
 
@@ -759,7 +778,7 @@ class TestPerEdgePairingCheck:
         assert stats.endpoints_checked == 2
 
     @pytest.mark.asyncio
-    async def test_an_empty_scan_is_uninformative_never_contradictory(self, service):
+    async def test_an_empty_scan_is_uninformative_never_contradictory(self, reconciler, graphiti):
         """gamma's `_conflicting_referents` choice-4 rule one level down: a fact
         citing no number says NOTHING about which node its edge belongs on. A
         scanner blind spot must never manufacture evidence for destructive edge
@@ -771,8 +790,8 @@ class TestPerEdgePairingCheck:
                    MockNode(name='merge lane', uuid='n-lane')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3074'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3074'),),
         )
 
         assert stats.findings == []
@@ -780,7 +799,7 @@ class TestPerEdgePairingCheck:
 
     @pytest.mark.asyncio
     async def test_ambiguous_scan_results_are_never_promoted_into_the_cited_set(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """'task 2500 tracked as reify:2500' claims 2500 BOTH bare and
         foreign-qualified, so the scan routes both to `.ambiguous` and `.refs`
@@ -793,14 +812,14 @@ class TestPerEdgePairingCheck:
                    MockNode(name='merge lane', uuid='n-lane')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3074'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3074'),),
         )
 
         assert stats.findings == []
 
     @pytest.mark.asyncio
-    async def test_a_non_canonical_fact_spelling_is_still_seen(self, service):
+    async def test_a_non_canonical_fact_spelling_is_still_seen(self, reconciler, graphiti):
         """The fact is read through `scan_content` — the vocabulary leaf beta
         exists to single-source — and NOT through a second regex, which is what
         makes 'task #3075' visible at all."""
@@ -811,8 +830,8 @@ class TestPerEdgePairingCheck:
                    MockNode(name='merge lane', uuid='n-lane')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3074'), Referent(number='3075')),
         )
 
@@ -820,7 +839,7 @@ class TestPerEdgePairingCheck:
 
     @pytest.mark.asyncio
     async def test_an_endpoint_failing_both_checks_reports_exactly_one_finding(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """Ordered, not additive. Membership is the stronger, more specific
         signal, so it wins the label — two findings naming the same
@@ -833,8 +852,8 @@ class TestPerEdgePairingCheck:
                    MockNode(name='merge lane', uuid='n-lane')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert len(stats.findings) == 1
@@ -842,7 +861,7 @@ class TestPerEdgePairingCheck:
         assert stats.pairing_findings == 0
 
     @pytest.mark.asyncio
-    async def test_a_fact_citing_only_undeclared_tasks_fires_nothing(self, service):
+    async def test_a_fact_citing_only_undeclared_tasks_fires_nothing(self, reconciler, graphiti):
         """Pairing is a discriminator AMONG DECLARED REFERENTS.
 
         Resolved decision 7 / mode (iii): the check exists to tell which of the
@@ -864,19 +883,19 @@ class TestPerEdgePairingCheck:
                    MockNode(name='merge lane', uuid='n-lane')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3074'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3074'),),
         )
 
         assert stats.findings == []
         # CHECKED and found clean, not skipped — a check that did not run is not
         # a check that passed.
         assert stats.endpoints_checked == 1
-        assert_never_repaired(service.graphiti)
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
     async def test_no_counter_moves_and_no_warning_is_emitted_for_that_shape(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         """The half a candidate-selection fix alone does not address.
 
@@ -885,7 +904,7 @@ class TestPerEdgePairingCheck:
         operator WARNING, for an endpoint with no observable defect. A rate iota
         samples must not be polluted by a shape nothing can act on.
         """
-        before = service.referent_finding_counts()
+        before = reconciler.counts.findings
         result = _episode(
             edges=[_edge('e1', fact='Task 77 supersedes this',
                          source='n-3074', target='n-lane')],
@@ -894,19 +913,19 @@ class TestPerEdgePairingCheck:
         )
 
         with caplog.at_level(logging.WARNING,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                result, group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, result, group_id='dark_factory',
                 referents=(Referent(number='3074'),),
             )
 
-        assert service.referent_finding_counts() == before
+        assert reconciler.counts.findings == before
         assert not [r for r in caplog.records
                     if 'Referent verification finding' in r.getMessage()]
 
     @pytest.mark.asyncio
     async def test_a_declared_citation_still_fires_even_when_the_fact_also_cites_undeclared_tasks(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The guard must not OVER-suppress.
 
@@ -922,8 +941,8 @@ class TestPerEdgePairingCheck:
                    MockNode(name='merge lane', uuid='n-lane')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3074'), Referent(number='3075')),
         )
 
@@ -937,7 +956,7 @@ class TestPerEdgePairingCheck:
 
     @pytest.mark.asyncio
     async def test_the_undeclared_only_shape_is_still_caught_when_the_endpoint_is_undeclared_too(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """Precedence is unchanged: the guard constrains the PAIRING arm only.
 
@@ -952,8 +971,8 @@ class TestPerEdgePairingCheck:
                    MockNode(name='merge lane', uuid='n-lane')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='10'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='10'),),
         )
 
         assert len(stats.findings) == 1
@@ -973,7 +992,7 @@ class TestFindingResolvability:
 
     @pytest.mark.asyncio
     async def test_mode_i_correct_node_absent_resolves_to_the_sole_referent(
-        self, service,
+        self, reconciler, graphiti,
     ):
         result = _episode(
             edges=[_edge('e1', fact='the deploy pipeline was retried',
@@ -982,8 +1001,8 @@ class TestFindingResolvability:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         finding = stats.findings[0]
@@ -993,7 +1012,7 @@ class TestFindingResolvability:
 
     @pytest.mark.asyncio
     async def test_mode_ii_llm_picked_the_sibling_resolves_to_the_cited_task(
-        self, service,
+        self, reconciler, graphiti,
     ):
         result = _episode(
             edges=[_edge('e1', fact='Task 1031 was verified',
@@ -1002,8 +1021,8 @@ class TestFindingResolvability:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='1031'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='1031'),),
         )
 
         finding = stats.findings[0]
@@ -1012,7 +1031,7 @@ class TestFindingResolvability:
 
     @pytest.mark.asyncio
     async def test_mode_iii_the_fact_cited_candidate_wins_over_the_whole_set(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """Without fact-scoping, two declared referents would look ambiguous and
         a repair the fact UNAMBIGUOUSLY determines would be abandoned."""
@@ -1023,8 +1042,8 @@ class TestFindingResolvability:
                    MockNode(name='merge lane', uuid='n-lane')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3074'), Referent(number='3075')),
         )
 
@@ -1035,7 +1054,7 @@ class TestFindingResolvability:
 
     @pytest.mark.asyncio
     async def test_a_unary_fact_leaves_the_other_end_recorded_but_unrepairable(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The live Task 2519/2520 row, and the PRD's explicitly unrepairable
         one. The only candidate IS the edge's other endpoint, and repointing
@@ -1048,8 +1067,8 @@ class TestFindingResolvability:
                    MockNode(name='Task 2520', uuid='n-2520')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='2519'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='2519'),),
         )
 
         assert len(stats.findings) == 1
@@ -1061,11 +1080,11 @@ class TestFindingResolvability:
         assert finding.reason
         assert 'Task 2519' in finding.reason
         assert stats.unresolvable_findings == 1
-        assert_never_repaired(service.graphiti)
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
     async def test_two_candidates_with_no_fact_evidence_are_never_guessed_between(
-        self, service,
+        self, reconciler, graphiti,
     ):
         result = _episode(
             edges=[_edge('e1', fact='the deploy pipeline was retried',
@@ -1074,8 +1093,8 @@ class TestFindingResolvability:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='10'), Referent(number='11')),
         )
 
@@ -1087,7 +1106,7 @@ class TestFindingResolvability:
 
     @pytest.mark.asyncio
     async def test_a_target_never_comes_from_outside_the_declared_referent_set(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The candidate pool is fact-cited INTERSECT declared, never a union:
         'Task 77' is cited by the LLM-restated fact but the write never declared
@@ -1099,8 +1118,8 @@ class TestFindingResolvability:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='10'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='10'),),
         )
 
         finding = stats.findings[0]
@@ -1112,7 +1131,7 @@ class TestFindingResolvability:
 
     @pytest.mark.asyncio
     async def test_unresolvable_findings_counts_exactly_the_unrepairable_ones(
-        self, service,
+        self, reconciler, graphiti,
     ):
         result = _episode(
             edges=[_edge('e1', fact='Task 2519 was completed',
@@ -1125,8 +1144,8 @@ class TestFindingResolvability:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='2519'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='2519'),),
         )
 
         assert len(stats.findings) == 2
@@ -1140,8 +1159,8 @@ class TestCandidateTargetSelection:
     `_candidate_targets`' own docstring advertises being "directly unit-testable
     in isolation from the walk that drives it", so the invariant that a repair
     target is never a node the edge is ALREADY attached to is pinned HERE, on
-    the single site that decides targets — not on end-to-end
-    `_verify_episode_referents` behaviour, which the pairing-arm narrowing
+    the single site that decides targets — not on end-to-end verification
+    behaviour, which the pairing-arm narrowing
     changes independently. These assertions hold either way.
     """
 
@@ -1288,7 +1307,7 @@ class TestCandidateTargetSelection:
         This is the REACHABLE shape: the endpoint (2500) is undeclared, which is
         precisely what makes the membership arm fire on it. An earlier version of
         this test pinned endpoint 3074 as both DECLARED and CITED — a shape
-        `_verify_episode_referents` can never produce, since membership needs the
+        the verification pass can never produce, since membership needs the
         endpoint undeclared and pairing needs it uncited — and so pinned the
         wrong behaviour on an input no arm can reach.
         """
@@ -1444,7 +1463,7 @@ class TestCorroboratedEndpointIsNeverRepointed:
 
     @pytest.mark.asyncio
     async def test_the_metadata_source_shape_is_recorded_but_never_resolvable(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """referents={3668} from the ambient task_id; the edge is about 2500."""
         result = _episode(
@@ -1454,8 +1473,8 @@ class TestCorroboratedEndpointIsNeverRepointed:
                    MockNode(name='merge worker', uuid='n-worker')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3668'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3668'),),
         )
 
         assert len(stats.findings) == 1
@@ -1468,11 +1487,11 @@ class TestCorroboratedEndpointIsNeverRepointed:
         assert finding.new_endpoint_uuid is None
         assert 'Task 2500' in finding.reason
         assert stats.unresolvable_findings == 1
-        assert service._referent_finding_counts['unresolvable'] == 1
-        assert_never_repaired(service.graphiti)
+        assert reconciler.counts.findings['unresolvable'] == 1
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
-    async def test_it_holds_when_the_fact_also_names_the_ambient_task(self, service):
+    async def test_it_holds_when_the_fact_also_names_the_ambient_task(self, reconciler, graphiti):
         """The same write one sentence longer — the shape that slipped past the
         guard while it sat behind the intersection short-circuit.
 
@@ -1485,7 +1504,7 @@ class TestCorroboratedEndpointIsNeverRepointed:
         through `_candidate_targets` alone, because the defect was invisible to
         the unit test that pinned an arm-unreachable input.
         """
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=_rows('n-3668'),
         )
         result = _episode(
@@ -1497,8 +1516,8 @@ class TestCorroboratedEndpointIsNeverRepointed:
                    MockNode(name='merge worker', uuid='n-worker')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3668'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3668'),),
         )
 
         assert len(stats.findings) == 1
@@ -1510,10 +1529,10 @@ class TestCorroboratedEndpointIsNeverRepointed:
         assert finding.new_endpoint_uuid is None
         assert 'Task 2500' in finding.reason
         assert 'cites' in finding.reason
-        assert_never_repaired(service.graphiti)
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
-    async def test_no_node_lookup_is_issued_for_a_corroborated_finding(self, service):
+    async def test_no_node_lookup_is_issued_for_a_corroborated_finding(self, reconciler, graphiti):
         """`intended_referent is None` short-circuits the second pass, so the
         corroborated row costs ZERO extra queries inside the identity lock."""
         result = _episode(
@@ -1523,15 +1542,15 @@ class TestCorroboratedEndpointIsNeverRepointed:
                    MockNode(name='merge worker', uuid='n-worker')],
         )
 
-        await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3668'),),
+        await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3668'),),
         )
 
-        service.graphiti.get_nodes_by_exact_name.assert_not_awaited()
+        graphiti.get_nodes_by_exact_name.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_an_uncorroborated_endpoint_on_the_same_shape_still_resolves(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The guard is narrow: it fires only when the fact cites the ENDPOINT.
 
@@ -1549,8 +1568,8 @@ class TestCorroboratedEndpointIsNeverRepointed:
                    MockNode(name='merge worker', uuid='n-worker')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3668'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3668'),),
             referent_source='derived',
         )
 
@@ -1573,7 +1592,7 @@ class TestTheMetadataSourceVetoesTheDeclaredSetFallback:
 
     @pytest.mark.asyncio
     async def test_a_paraphrased_fact_on_a_metadata_write_is_recorded_not_repaired(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The dominant legitimate write shape must NOT become a repair.
 
@@ -1589,8 +1608,8 @@ class TestTheMetadataSourceVetoesTheDeclaredSetFallback:
                    MockNode(name='merge worker', uuid='n-worker')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3668'),),
             content='Task 2500 was completed by the merge worker',
             referent_source='metadata',
@@ -1603,11 +1622,11 @@ class TestTheMetadataSourceVetoesTheDeclaredSetFallback:
         assert finding.intended_referent is None
         assert 'ambient' in finding.reason and 'recorded, not repaired' in finding.reason
         # No node lookup is issued for an unresolvable finding.
-        service.graphiti.get_nodes_by_exact_name.assert_not_awaited()
+        graphiti.get_nodes_by_exact_name.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_fact_citing_a_declared_referent_still_resolves_on_metadata(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The veto suppresses only the whole-declared-set FALLBACK.
 
@@ -1621,8 +1640,8 @@ class TestTheMetadataSourceVetoesTheDeclaredSetFallback:
                    MockNode(name='earlier plan', uuid='n-plan')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3668'),),
             referent_source='metadata',
         )
@@ -1649,7 +1668,7 @@ class TestTheAmbiguousScanBoundaryRow:
 
     @pytest.mark.asyncio
     async def test_an_ambiguous_endpoint_is_recorded_but_never_resolvable(
-        self, service,
+        self, reconciler, graphiti,
     ):
         content = (
             'Task 3127 was reconciled; see reify:3127 for the mirror. '
@@ -1662,8 +1681,8 @@ class TestTheAmbiguousScanBoundaryRow:
                    MockNode(name='mirror', uuid='n-mirror')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3200'),),
             content=content,
             referent_source='derived',
@@ -1677,10 +1696,10 @@ class TestTheAmbiguousScanBoundaryRow:
         assert finding.intended_referent is None
         assert 'AMBIGUOUS' in finding.reason
         assert 'recorded, not guessed at' in finding.reason
-        service.graphiti.get_nodes_by_exact_name.assert_not_awaited()
+        graphiti.get_nodes_by_exact_name.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_self_qualified_ambiguous_spelling_still_vetoes(self, service):
+    async def test_a_self_qualified_ambiguous_spelling_still_vetoes(self, reconciler, graphiti):
         """The ambiguity set goes through `local_referent` like the endpoint
         parse does, so a self-qualified endpoint node name compares equal to the
         locally-classified ambiguous mention rather than sneaking past the veto.
@@ -1696,8 +1715,8 @@ class TestTheAmbiguousScanBoundaryRow:
                    MockNode(name='mirror', uuid='n-mirror')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3200'),),
             content=content,
             referent_source='derived',
@@ -1709,7 +1728,7 @@ class TestTheAmbiguousScanBoundaryRow:
 
     @pytest.mark.asyncio
     async def test_an_unambiguous_endpoint_on_the_same_content_still_resolves(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The veto is NARROW: it fires only for the contested number.
 
@@ -1727,8 +1746,8 @@ class TestTheAmbiguousScanBoundaryRow:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3200'),),
             content=content,
             referent_source='derived',
@@ -1755,25 +1774,25 @@ _CONTESTED_CONTENT = (
 
 
 def _scan_spy(monkeypatch) -> list[tuple[str, dict]]:
-    """Every (text, kwargs) `_verify_episode_referents` hands `scan_content`.
+    """Every (text, kwargs) the verification pass hands `scan_content`.
 
     Records the KWARGS too, unlike `TestPerEdgeFactScanIsLazy._spy`, because
     two separate contracts are properties of how the scanner is CALLED rather
     than of what it returns: the legacy-row fallback is permissive, and the
     per-edge fact scan stays permissive even under a populated registry.
 
-    Patches the name as imported into `memory_service`, the binding the pass
+    Patches the name as imported into `episode_identity`, the binding the pass
     actually calls, and delegates to the real scanner so the findings under
     test are the production ones.
     """
     calls: list[tuple[str, dict]] = []
-    real = memory_service_module.scan_content
+    real = episode_identity_module.scan_content
 
     def _recording(text, **kwargs):
         calls.append((text, dict(kwargs)))
         return real(text, **kwargs)
 
-    monkeypatch.setattr(memory_service_module, 'scan_content', _recording)
+    monkeypatch.setattr(episode_identity_module, 'scan_content', _recording)
     return calls
 
 
@@ -1809,7 +1828,7 @@ class TestTheWireAmbiguitySetIsPreferred:
 
     @pytest.mark.asyncio
     async def test_the_wire_value_decides_and_the_content_is_never_scanned(
-        self, service, monkeypatch,
+        self, reconciler, graphiti, monkeypatch,
     ):
         """ARM 1. The producer says 6379 was ambiguous; the content says
         nothing of the kind. The wire wins, and no second scan happens.
@@ -1819,8 +1838,8 @@ class TestTheWireAmbiguitySetIsPreferred:
         """
         calls = _scan_spy(monkeypatch)
 
-        stats = await service._verify_episode_referents(
-            self._landed_on('6379'), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, self._landed_on('6379'), group_id='dark_factory',
             referents=(Referent(number='3200'),),
             content=_UNCONTESTED_CONTENT,
             referent_source='derived',
@@ -1841,7 +1860,7 @@ class TestTheWireAmbiguitySetIsPreferred:
 
     @pytest.mark.asyncio
     async def test_a_self_qualified_wire_spelling_is_normalized_on_the_way_in(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The wire set goes through `local_referent` exactly as the re-derived
         one does, so 'dark_factory:2500' compares equal to the locally-classified
@@ -1851,8 +1870,8 @@ class TestTheWireAmbiguitySetIsPreferred:
         producer whose content spelled the ambiguous mention self-qualified puts
         that spelling on the wire verbatim.
         """
-        stats = await service._verify_episode_referents(
-            self._landed_on('2500'), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, self._landed_on('2500'), group_id='dark_factory',
             referents=(Referent(number='3200'),),
             content=_UNCONTESTED_CONTENT,
             referent_source='derived',
@@ -1865,7 +1884,7 @@ class TestTheWireAmbiguitySetIsPreferred:
 
     @pytest.mark.asyncio
     async def test_None_falls_back_to_a_permissive_re_derivation(
-        self, service, monkeypatch,
+        self, reconciler, graphiti, monkeypatch,
     ):
         """ARM 2. A legacy row (no `'ambiguous'` key) behaves exactly as HEAD.
 
@@ -1876,8 +1895,8 @@ class TestTheWireAmbiguitySetIsPreferred:
         """
         calls = _scan_spy(monkeypatch)
 
-        stats = await service._verify_episode_referents(
-            self._landed_on('3127'), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, self._landed_on('3127'), group_id='dark_factory',
             referents=(Referent(number='3200'),),
             content=_CONTESTED_CONTENT,
             referent_source='derived',
@@ -1896,11 +1915,11 @@ class TestTheWireAmbiguitySetIsPreferred:
             ), f'the legacy fallback must scan PERMISSIVELY; got {kwargs!r}'
 
     @pytest.mark.asyncio
-    async def test_omitting_the_keyword_is_the_same_as_None(self, service):
+    async def test_omitting_the_keyword_is_the_same_as_None(self, reconciler, graphiti):
         """The default is the legacy path, so every existing caller — and every
         test in `TestTheAmbiguousScanBoundaryRow` — keeps its behaviour."""
-        stats = await service._verify_episode_referents(
-            self._landed_on('3127'), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, self._landed_on('3127'), group_id='dark_factory',
             referents=(Referent(number='3200'),),
             content=_CONTESTED_CONTENT,
             referent_source='derived',
@@ -1912,7 +1931,7 @@ class TestTheWireAmbiguitySetIsPreferred:
 
     @pytest.mark.asyncio
     async def test_an_empty_tuple_is_not_None_and_suppresses_the_fallback(
-        self, service, monkeypatch,
+        self, reconciler, graphiti, monkeypatch,
     ):
         """ARM 3, and the assertion that stops a later reader "simplifying" the
         sentinel into a falsy check.
@@ -1925,8 +1944,8 @@ class TestTheWireAmbiguitySetIsPreferred:
         """
         calls = _scan_spy(monkeypatch)
 
-        stats = await service._verify_episode_referents(
-            self._landed_on('3127'), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, self._landed_on('3127'), group_id='dark_factory',
             referents=(Referent(number='3200'),),
             content=_CONTESTED_CONTENT,
             referent_source='derived',
@@ -1978,29 +1997,29 @@ class TestNewEndpointUuidResolution:
     """Read-only, lazy, and never issued on the clean path."""
 
     @pytest.mark.asyncio
-    async def test_an_existing_node_resolves_to_its_uuid(self, service):
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+    async def test_an_existing_node_resolves_to_its_uuid(self, reconciler, graphiti):
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=_rows('n-3127'),
         )
 
-        stats = await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
         assert stats.findings[0].new_endpoint_uuid == 'n-3127'
-        service.graphiti.get_nodes_by_exact_name.assert_awaited_once_with(
+        graphiti.get_nodes_by_exact_name.assert_awaited_once_with(
             'Task 3127', group_id='dark_factory',
         )
 
     @pytest.mark.asyncio
-    async def test_an_absent_node_is_none_but_still_resolvable(self, service):
+    async def test_an_absent_node_is_none_but_still_resolvable(self, reconciler, graphiti):
         """Absence must not be confused with unrepairability — eta MINTS it via
         `ensure_entity_node`."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+        graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
 
-        stats = await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
@@ -2008,17 +2027,17 @@ class TestNewEndpointUuidResolution:
         assert stats.findings[0].resolvable is True
 
     @pytest.mark.asyncio
-    async def test_a_duplicate_name_group_is_none_but_still_resolvable(self, service):
+    async def test_a_duplicate_name_group_is_none_but_still_resolvable(self, reconciler, graphiti):
         """The PRD measured 38 live name keys carrying more than one node. zeta
         never picks a survivor from such a group — that would pre-empt the
         identity-lock-held collapse `_resolve_or_create_entity` performs, which
         eta's `ensure_entity_node` reaches anyway."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=_rows('n-3127-a', 'n-3127-b'),
         )
 
-        stats = await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
@@ -2026,7 +2045,7 @@ class TestNewEndpointUuidResolution:
         assert stats.findings[0].resolvable is True
 
     @pytest.mark.asyncio
-    async def test_the_clean_path_issues_zero_queries(self, service):
+    async def test_the_clean_path_issues_zero_queries(self, reconciler, graphiti):
         """What keeps the common ~99.8% case free of an extra round-trip inside
         the per-group identity lock."""
         result = _episode(
@@ -2035,15 +2054,15 @@ class TestNewEndpointUuidResolution:
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert stats.findings == []
-        service.graphiti.get_nodes_by_exact_name.assert_not_awaited()
+        graphiti.get_nodes_by_exact_name.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_an_unresolvable_finding_triggers_no_lookup(self, service):
+    async def test_an_unresolvable_finding_triggers_no_lookup(self, reconciler, graphiti):
         """There is no intended referent to resolve."""
         result = _episode(
             edges=[_edge('e1', fact='Task 2519 was completed',
@@ -2052,37 +2071,37 @@ class TestNewEndpointUuidResolution:
                    MockNode(name='Task 2520', uuid='n-2520')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='2519'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='2519'),),
         )
 
         assert stats.findings[0].resolvable is False
-        service.graphiti.get_nodes_by_exact_name.assert_not_awaited()
+        graphiti.get_nodes_by_exact_name.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_one_lookup_per_distinct_intended_referent(self, service):
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+    async def test_one_lookup_per_distinct_intended_referent(self, reconciler, graphiti):
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=_rows('n-3127'),
         )
 
-        stats = await service._verify_episode_referents(
-            _three_findings_one_referent_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _three_findings_one_referent_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
         assert len(stats.findings) == 3
         assert {f.new_endpoint_uuid for f in stats.findings} == {'n-3127'}
-        assert service.graphiti.get_nodes_by_exact_name.await_count == 1
+        assert graphiti.get_nodes_by_exact_name.await_count == 1
 
     @pytest.mark.asyncio
-    async def test_a_lookup_failure_never_loses_the_finding(self, service):
+    async def test_a_lookup_failure_never_loses_the_finding(self, reconciler, graphiti):
         """Detection is the primary result; the uuid is an audit convenience."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
-        stats = await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
@@ -2091,20 +2110,30 @@ class TestNewEndpointUuidResolution:
         assert stats.findings[0].resolvable is True
 
     @pytest.mark.asyncio
-    async def test_the_lookup_is_the_only_backend_call_zeta_ever_makes(self, service):
+    async def test_the_lookup_is_the_only_backend_call_verification_adds(self, reconciler, graphiti):
         """`get_nodes_by_exact_name` is documented `ro_query`-only — the one
-        primitive that answers the question with no side effect."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        primitive that answers the question with no side effect.
+
+        Inside run() node dedup resolves each node name once and the repair
+        acts on the finding; verification itself adds only the lookup and
+        mints nothing.
+        """
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=_rows('n-3127'),
         )
+        result = _one_membership_finding_episode()
 
-        await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        reconciled = await run_locked(
+            reconciler, graphiti, result, group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
-        assert_never_repaired(service.graphiti)
-        service.graphiti._resolve_or_create_entity.assert_not_awaited()
+        graphiti.get_nodes_by_exact_name.assert_awaited_once_with(
+            'Task 3127', group_id='dark_factory',
+        )
+        resolved = [call.args[0] for call in graphiti._resolve_or_create_entity.await_args_list]
+        assert resolved == [node.name for node in result.nodes]
+        assert_repaired_only_the_findings(reconciled)
 
 
 def _mixed_findings_episode() -> MockAddEpisodeResult:
@@ -2127,19 +2156,20 @@ _MIXED_REFERENTS = (Referent(number='3074'), Referent(number='3075'))
 class TestReferentFindingCounters:
     """INV-2's process-lifetime surface — leaf iota's read side.
 
-    Mirrors `referent_source_counts()` line for line: every bucket exists from
-    construction, the vocabulary is closed and keyed off the constant, and the
-    accessor returns a copy of monotonic totals a reader samples and differences.
+    Read through `EpisodeIdentityReconciler.counts.findings`, like the
+    referent-source counts beside it: every bucket exists from construction,
+    the vocabulary is closed and keyed off the constant, and the snapshot is a
+    read-only view of monotonic totals a reader samples and differences.
     """
 
-    def test_every_bucket_exists_from_construction(self, service):
+    def test_every_bucket_exists_from_construction(self, reconciler, graphiti):
         """A reader never has to distinguish "zero" from "absent".
 
         Keyed off the CONSTANTS, not a literal, so the bucket vocabulary lives
         at ONE site (INV-5) — a fourth bucket has to be REGISTERED rather than
         spelled here and at the construction site and hoped to match.
         """
-        assert service.referent_finding_counts() == dict.fromkeys(
+        assert reconciler.counts.findings == dict.fromkeys(
             (*REFERENT_CHECKS, *REFERENT_FINDING_AXES), 0,
         )
 
@@ -2150,19 +2180,19 @@ class TestReferentFindingCounters:
         assert not set(REFERENT_FINDING_AXES) & set(REFERENT_CHECKS)
 
     @pytest.mark.asyncio
-    async def test_the_buckets_are_monotonic_across_episodes(self, service):
+    async def test_the_buckets_are_monotonic_across_episodes(self, reconciler, graphiti):
         for expected in (1, 2):
-            await service._verify_episode_referents(
-                _mixed_findings_episode(), group_id='dark_factory',
+            await _verified(
+                reconciler, graphiti, _mixed_findings_episode(), group_id='dark_factory',
                 referents=_MIXED_REFERENTS,
             )
-            counts = service.referent_finding_counts()
+            counts = reconciler.counts.findings
             assert counts['set-membership'] == expected
             assert counts['per-edge-pairing'] == expected
 
     @pytest.mark.asyncio
     async def test_check_and_unresolvable_are_orthogonal_axes_not_a_partition(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """Which check fired and whether it can be acted on are independent, so
         the buckets intentionally do not sum to the finding total."""
@@ -2173,31 +2203,31 @@ class TestReferentFindingCounters:
                    MockNode(name='Task 2520', uuid='n-2520')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='2519'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='2519'),),
         )
 
         assert len(stats.findings) == 1
-        counts = service.referent_finding_counts()
+        counts = reconciler.counts.findings
         assert counts['set-membership'] == 1
         assert counts['unresolvable'] == 1
 
     @pytest.mark.asyncio
-    async def test_a_clean_episode_leaves_every_bucket_untouched(self, service):
+    async def test_a_clean_episode_leaves_every_bucket_untouched(self, reconciler, graphiti):
         result = _episode(
             edges=[_edge('e1', source='n-3127', target='n-x')],
             nodes=[MockNode(name='Task 3127', uuid='n-3127'),
                    MockNode(name='deploy pipeline', uuid='n-x')],
         )
 
-        await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
-        assert set(service.referent_finding_counts().values()) == {0}
+        assert set(reconciler.counts.findings.values()) == {0}
 
     @pytest.mark.asyncio
-    async def test_a_corroborated_finding_moves_the_new_axis_too(self, service):
+    async def test_a_corroborated_finding_moves_the_new_axis_too(self, reconciler, graphiti):
         """ALONGSIDE the check bucket, never instead of it.
 
         S1's fix is that leaf iota can SUBTRACT corroborated rows from the
@@ -2206,13 +2236,13 @@ class TestReferentFindingCounters:
         existing rate means, and would break the "buckets are orthogonal axes,
         not a partition" contract the counter documents.
         """
-        stats = await service._verify_episode_referents(
-            _corroborated_membership_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _corroborated_membership_episode(), group_id='dark_factory',
             referents=(Referent(number='3668'),),
         )
 
         assert [f.corroborated for f in stats.findings] == [True]
-        counts = service.referent_finding_counts()
+        counts = reconciler.counts.findings
         assert counts['corroborated'] == 1
         assert counts['set-membership'] == 1
         assert counts['unresolvable'] == 1
@@ -2220,26 +2250,30 @@ class TestReferentFindingCounters:
 
     @pytest.mark.asyncio
     async def test_a_genuine_finding_leaves_the_corroborated_bucket_at_zero(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The bucket covers the `endpoint in cited` veto ONLY. A misattached
         edge nothing corroborates is the defect the pass exists to catch, and
         must stay fully visible in iota's rate."""
-        await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
-        counts = service.referent_finding_counts()
+        counts = reconciler.counts.findings
         assert counts['set-membership'] == 1
         assert counts['corroborated'] == 0
 
-    def test_the_accessor_returns_a_copy(self, service):
-        service.referent_finding_counts()['set-membership'] = 99
-        service.referent_finding_counts()['corroborated'] = 99
+    def test_the_snapshot_is_read_only(self, reconciler):
+        findings = reconciler.counts.findings
 
-        assert service.referent_finding_counts()['set-membership'] == 0
-        assert service.referent_finding_counts()['corroborated'] == 0
+        with pytest.raises(TypeError):
+            findings['set-membership'] = 99  # type: ignore[index]
+        with pytest.raises(TypeError):
+            findings['corroborated'] = 99  # type: ignore[index]
+
+        assert reconciler.counts.findings['set-membership'] == 0
+        assert reconciler.counts.findings['corroborated'] == 0
 
 
 class TestReferentFindingOperatorLog:
@@ -2250,12 +2284,12 @@ class TestReferentFindingOperatorLog:
 
     @pytest.mark.asyncio
     async def test_a_finding_is_emitted_at_warning_with_its_structured_payload(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         with caplog.at_level(logging.WARNING,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                _one_membership_finding_episode(), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
@@ -2270,7 +2304,7 @@ class TestReferentFindingOperatorLog:
 
     @pytest.mark.asyncio
     async def test_the_finding_is_reported_at_warning_and_not_at_debug(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         """BOTH halves of the claim, inside ONE debug-level capture.
 
@@ -2291,9 +2325,9 @@ class TestReferentFindingOperatorLog:
         this test pins.
         """
         with caplog.at_level(logging.DEBUG,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                _one_membership_finding_episode(), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
@@ -2302,7 +2336,7 @@ class TestReferentFindingOperatorLog:
         assert 'set-membership' in emitted[0].getMessage()
 
     @pytest.mark.asyncio
-    async def test_a_clean_episode_logs_no_warning(self, service, caplog):
+    async def test_a_clean_episode_logs_no_warning(self, reconciler, graphiti, caplog):
         result = _episode(
             edges=[_edge('e1', source='n-3127', target='n-x')],
             nodes=[MockNode(name='Task 3127', uuid='n-3127'),
@@ -2310,9 +2344,9 @@ class TestReferentFindingOperatorLog:
         )
 
         with caplog.at_level(logging.WARNING,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                result, group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, result, group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
@@ -2329,7 +2363,7 @@ class TestPerEdgeFactScanIsLazy:
     label, which is the overwhelming majority of edges. Scanning every fact up
     front therefore spends a regex pass per edge to produce a value nothing
     reads, and it spends it SERIALIZED inside the per-group
-    `_identity_lock_for` critical section that other same-group writes queue
+    `identity_lock` critical section that other same-group writes queue
     behind.
 
     Deferring must not cost the "scanned ONCE per edge, not once per endpoint"
@@ -2339,25 +2373,25 @@ class TestPerEdgeFactScanIsLazy:
 
     @staticmethod
     def _spy(monkeypatch) -> list[str]:
-        """Every text `_verify_episode_referents` hands `scan_content`.
+        """Every text the verification pass hands `scan_content`.
 
-        Patches the name as imported INTO `memory_service` (line 93), which is
+        Patches the name as imported INTO `episode_identity`, which is
         the binding the pass actually calls, and delegates to the real scanner
         so the findings under test are the production ones.
         """
         scanned: list[str] = []
-        real = memory_service_module.scan_content
+        real = episode_identity_module.scan_content
 
         def _recording(text, **kwargs):
             scanned.append(text)
             return real(text, **kwargs)
 
-        monkeypatch.setattr(memory_service_module, 'scan_content', _recording)
+        monkeypatch.setattr(episode_identity_module, 'scan_content', _recording)
         return scanned
 
     @pytest.mark.asyncio
     async def test_an_edge_with_no_task_endpoint_is_never_scanned(
-        self, service, monkeypatch,
+        self, reconciler, graphiti, monkeypatch,
     ):
         """The ~99% shape: two plain entity endpoints, nothing to check.
 
@@ -2373,8 +2407,8 @@ class TestPerEdgeFactScanIsLazy:
                    MockNode(name='merge lane', uuid='n-y')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         # The edge was WALKED — laziness bounds the scan, never the coverage.
@@ -2384,7 +2418,7 @@ class TestPerEdgeFactScanIsLazy:
 
     @pytest.mark.asyncio
     async def test_an_endpointless_edge_is_never_scanned(
-        self, service, monkeypatch,
+        self, reconciler, graphiti, monkeypatch,
     ):
         """The other half of the same shape: this episode's result does not
         NAME either endpoint, so neither can be parsed at all."""
@@ -2395,8 +2429,8 @@ class TestPerEdgeFactScanIsLazy:
             nodes=[MockNode(name='Task 3129', uuid='n-3129')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert stats.edges_scanned == 1
@@ -2405,7 +2439,7 @@ class TestPerEdgeFactScanIsLazy:
 
     @pytest.mark.asyncio
     async def test_an_edge_with_two_task_endpoints_is_scanned_exactly_once(
-        self, service, monkeypatch,
+        self, reconciler, graphiti, monkeypatch,
     ):
         """ONCE PER EDGE, NOT ONCE PER ENDPOINT — the property the eager
         placement bought and the deferral must not give back. Both ends parse,
@@ -2418,15 +2452,15 @@ class TestPerEdgeFactScanIsLazy:
                    MockNode(name='Task 3129', uuid='n-3129')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert stats.endpoints_checked == 2
         assert scanned == ['Task 3128 supersedes Task 3129']
 
     @pytest.mark.asyncio
-    async def test_the_deferral_changes_no_finding(self, service, monkeypatch):
+    async def test_the_deferral_changes_no_finding(self, reconciler, graphiti, monkeypatch):
         """Byte-for-byte equality with the eager behaviour on the mixed
         membership + pairing fixture, so the deferral is provably an
         efficiency change and not a semantic one.
@@ -2438,8 +2472,8 @@ class TestPerEdgeFactScanIsLazy:
         """
         scanned = self._spy(monkeypatch)
 
-        stats = await service._verify_episode_referents(
-            _mixed_findings_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _mixed_findings_episode(), group_id='dark_factory',
             referents=_MIXED_REFERENTS,
         )
 
@@ -2471,7 +2505,7 @@ class TestPerEdgeFactScanIsLazy:
 
     @pytest.mark.asyncio
     async def test_the_edge_fact_scan_stays_permissive_under_a_live_registry(
-        self, make_service, monkeypatch,
+        self, make_reconciler, graphiti, monkeypatch,
     ):
         """PERMISSIVE ON PURPOSE, and now a DELIBERATE ASYMMETRY.
 
@@ -2483,7 +2517,7 @@ class TestPerEdgeFactScanIsLazy:
         that citation and turn a true negative into a false pairing finding.
         """
         calls = _scan_spy(monkeypatch)
-        service = make_service(known_projects={'dark_factory': '/src/dark-factory'})
+        reconciler = make_reconciler(known_projects={'dark_factory': '/src/dark-factory'})
         result = _episode(
             edges=[_edge('e1', fact='Task 3128 supersedes Task 3129',
                          source='n-3128', target='n-3129')],
@@ -2491,8 +2525,8 @@ class TestPerEdgeFactScanIsLazy:
                    MockNode(name='Task 3129', uuid='n-3129')],
         )
 
-        await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
             ambiguous=(),
         )
 
@@ -2501,7 +2535,7 @@ class TestPerEdgeFactScanIsLazy:
 
     @pytest.mark.asyncio
     async def test_a_foreign_citation_outside_the_registry_still_counts_as_evidence(
-        self, make_service, monkeypatch,
+        self, make_reconciler, graphiti, monkeypatch,
     ):
         """The behavioural half of the assertion above: the fact cites a task
         in a project the registry has never heard of, and that citation must
@@ -2515,13 +2549,13 @@ class TestPerEdgeFactScanIsLazy:
                    MockNode(name='mirror', uuid='n-mirror')],
         )
 
-        narrowed_registry = await make_service(
-            known_projects={'dark_factory': '/src/dark-factory'},
-        )._verify_episode_referents(
+        narrowed_registry = await _verified(
+            make_reconciler(known_projects={'dark_factory': '/src/dark-factory'}), graphiti,
             result, group_id='dark_factory', referents=(Referent(number='3127'),),
             ambiguous=(),
         )
-        permissive_registry = await make_service(known_projects={})._verify_episode_referents(
+        permissive_registry = await _verified(
+            make_reconciler(known_projects={}), graphiti,
             result, group_id='dark_factory', referents=(Referent(number='3127'),),
             ambiguous=(),
         )
@@ -2529,17 +2563,17 @@ class TestPerEdgeFactScanIsLazy:
 
     @pytest.mark.asyncio
     async def test_permissiveness_and_deferral_hold_together(
-        self, make_service, monkeypatch,
+        self, make_reconciler, graphiti, monkeypatch,
     ):
         """Both properties of this site at once, so neither can be satisfied by
         breaking the other: with a POPULATED registry the endpointless edge is
         still never scanned (deferral) and the two-task-endpoint edge is still
         scanned exactly once, permissively (asymmetry)."""
         calls = _scan_spy(monkeypatch)
-        service = make_service(known_projects={'dark_factory': '/src/dark-factory'})
+        reconciler = make_reconciler(known_projects={'dark_factory': '/src/dark-factory'})
 
-        await service._verify_episode_referents(
-            _episode(
+        await _verified(
+            reconciler, graphiti, _episode(
                 edges=[_edge('e1', fact='Task 3129 blocked the deploy pipeline',
                              source='n-x', target='n-y')],
                 nodes=[MockNode(name='deploy pipeline', uuid='n-x'),
@@ -2549,8 +2583,8 @@ class TestPerEdgeFactScanIsLazy:
         )
         assert calls == []
 
-        await service._verify_episode_referents(
-            _episode(
+        await _verified(
+            reconciler, graphiti, _episode(
                 edges=[_edge('e1', fact='Task 3128 supersedes Task 3129',
                              source='n-3128', target='n-3129')],
                 nodes=[MockNode(name='Task 3128', uuid='n-3128'),
@@ -2610,11 +2644,11 @@ class TestFindingCarriesTheCitationsThatDecidedIt:
         assert set(payload) == {f.name for f in dataclasses.fields(ReferentFinding)}
 
     @pytest.mark.asyncio
-    async def test_a_pairing_finding_carries_the_facts_citations(self, service):
+    async def test_a_pairing_finding_carries_the_facts_citations(self, reconciler, graphiti):
         """The arm whose evidence was missing. `cited == ('Task 3075',)` is
         exactly what made `cited_declared` non-empty and fired the check."""
-        stats = await service._verify_episode_referents(
-            _mixed_findings_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _mixed_findings_episode(), group_id='dark_factory',
             referents=_MIXED_REFERENTS,
         )
 
@@ -2622,11 +2656,11 @@ class TestFindingCarriesTheCitationsThatDecidedIt:
         assert [f.cited for f in pairing] == [('Task 3075',)]
 
     @pytest.mark.asyncio
-    async def test_a_membership_finding_carries_them_too(self, service):
+    async def test_a_membership_finding_carries_them_too(self, reconciler, graphiti):
         """Recorded on BOTH arms, not just the one that reads them, so a reader
         never has to know which arm carries which evidence."""
-        stats = await service._verify_episode_referents(
-            _corroborated_membership_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _corroborated_membership_episode(), group_id='dark_factory',
             referents=(Referent(number='3668'),),
         )
 
@@ -2640,18 +2674,18 @@ class TestFindingCarriesTheCitationsThatDecidedIt:
         assert finding.referent_set == ('Task 3668',)
 
     @pytest.mark.asyncio
-    async def test_a_fact_citing_nothing_records_no_citations(self, service):
+    async def test_a_fact_citing_nothing_records_no_citations(self, reconciler, graphiti):
         """Empty is a real answer here, not an absence: an uninformative fact is
         why the pairing arm's `cited_declared` guard refuses to fire."""
-        stats = await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
         assert stats.findings[0].cited == ()
 
     @pytest.mark.asyncio
-    async def test_the_citations_render_in_a_deterministic_order(self, service):
+    async def test_the_citations_render_in_a_deterministic_order(self, reconciler, graphiti):
         """`cited` is a FROZENSET internally, whose iteration order is not
         stable across processes under hash randomization. Sorted for the same
         reason `_candidate_targets` sorts its survivors: a finding must be
@@ -2663,8 +2697,8 @@ class TestFindingCarriesTheCitationsThatDecidedIt:
                    MockNode(name='Task 3128', uuid='n-3128')],
         )
 
-        stats = await service._verify_episode_referents(
-            result, group_id='dark_factory', referents=(Referent(number='3127'),),
+        stats = await _verified(
+            reconciler, graphiti, result, group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
         assert len(stats.findings) == 2
@@ -2772,7 +2806,7 @@ class TestCorroboratedIsDerivedFromTheRecordedEvidence:
 
     @pytest.mark.asyncio
     async def test_it_agrees_with_the_pool_veto_on_the_reachable_shape(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """esc-3671-3's shape, driven end-to-end rather than hand-built.
 
@@ -2782,8 +2816,8 @@ class TestCorroboratedIsDerivedFromTheRecordedEvidence:
         """
         from fused_memory.utils.referent_verification import _candidate_pool
 
-        stats = await service._verify_episode_referents(
-            _corroborated_membership_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _corroborated_membership_episode(), group_id='dark_factory',
             referents=(Referent(number='3668'),),
         )
 
@@ -2804,12 +2838,12 @@ class TestCorroboratedIsDerivedFromTheRecordedEvidence:
         assert finding.resolvable is False
 
     @pytest.mark.asyncio
-    async def test_a_pairing_finding_can_never_be_corroborated(self, service):
+    async def test_a_pairing_finding_can_never_be_corroborated(self, reconciler, graphiti):
         """Structural, not incidental: the pairing arm is reached only when
         `endpoint_referent not in cited`, so the property is False there by
         construction."""
-        stats = await service._verify_episode_referents(
-            _mixed_findings_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _mixed_findings_episode(), group_id='dark_factory',
             referents=_MIXED_REFERENTS,
         )
 
@@ -2819,13 +2853,13 @@ class TestCorroboratedIsDerivedFromTheRecordedEvidence:
 
     @pytest.mark.asyncio
     async def test_a_genuinely_misattached_endpoint_is_not_corroborated(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The shape the whole pass exists to catch: the fact says nothing about
         the node the edge landed on, so nothing corroborates it and it resolves
         normally."""
-        stats = await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
@@ -2965,11 +2999,11 @@ class TestTargetCitedTellsTheTwoEvidenceArmsApart:
         endpoint_ref = Referent(number=endpoint)
         ambiguous_set = frozenset(Referent(number=n) for n in ambiguous)
 
-        pool = memory_service_module._candidate_pool(
+        pool = referent_verification._candidate_pool(
             referents=referent_set, cited=cited_set, endpoint=endpoint_ref,
             ambiguous=ambiguous_set, source=source,
         )
-        candidates = memory_service_module._candidate_targets(
+        candidates = referent_verification._candidate_targets(
             referents=referent_set, cited=cited_set, endpoint=endpoint_ref,
             other_endpoint=None, ambiguous=ambiguous_set, source=source,
         )
@@ -3012,11 +3046,11 @@ class TestCorroboratedFindingsAreNotOperatorWarnings:
     """
 
     @pytest.mark.asyncio
-    async def test_a_corroborated_finding_raises_no_warning(self, service, caplog):
+    async def test_a_corroborated_finding_raises_no_warning(self, reconciler, graphiti, caplog):
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                _corroborated_membership_episode(), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, _corroborated_membership_episode(), group_id='dark_factory',
                 referents=(Referent(number='3668'),),
             )
 
@@ -3024,13 +3058,13 @@ class TestCorroboratedFindingsAreNotOperatorWarnings:
                 if r.levelno >= logging.WARNING] == []
 
     @pytest.mark.asyncio
-    async def test_it_is_still_logged_one_level_down(self, service, caplog):
+    async def test_it_is_still_logged_one_level_down(self, reconciler, graphiti, caplog):
         """Demoted, never dropped: an operator who goes looking still finds the
         full structured payload."""
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                _corroborated_membership_episode(), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, _corroborated_membership_episode(), group_id='dark_factory',
                 referents=(Referent(number='3668'),),
             )
 
@@ -3042,15 +3076,15 @@ class TestCorroboratedFindingsAreNotOperatorWarnings:
 
     @pytest.mark.asyncio
     async def test_the_return_value_keeps_the_finding_in_full(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         """The LOG is the operator surface; `ReferentStats.findings` is the
         machine surface leaf eta reads in-process. A log-level policy must never
         cost eta a finding."""
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            stats = await service._verify_episode_referents(
-                _corroborated_membership_episode(), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            stats = await _verified(
+                reconciler, graphiti, _corroborated_membership_episode(), group_id='dark_factory',
                 referents=(Referent(number='3668'),),
             )
 
@@ -3063,16 +3097,16 @@ class TestCorroboratedFindingsAreNotOperatorWarnings:
 
     @pytest.mark.asyncio
     async def test_the_demotion_is_per_finding_not_per_episode(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         """A corroborated finding and a genuine misattachment in ONE episode
         must land on DIFFERENT levels. An episode-level rule — "this write looks
         like ambient-task noise, quiet it down" — would swallow the defect the
         pass exists to surface."""
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            stats = await service._verify_episode_referents(
-                _corroborated_and_genuine_episode(), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            stats = await _verified(
+                reconciler, graphiti, _corroborated_and_genuine_episode(), group_id='dark_factory',
                 referents=(Referent(number='3668'),),
             )
 
@@ -3149,14 +3183,14 @@ class TestTheOperatorWarningIsCappedPerEpisode:
 
     @pytest.mark.asyncio
     async def test_only_the_first_cap_findings_are_logged_individually(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         cap = _warn_cap()
 
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                _finding_storm_episode(cap + 5), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, _finding_storm_episode(cap + 5), group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
@@ -3164,16 +3198,16 @@ class TestTheOperatorWarningIsCappedPerEpisode:
 
     @pytest.mark.asyncio
     async def test_the_suppression_announces_itself_exactly_once(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         """The storm signal INV-4 asks for. The counter is the machine half of
         the escape; this line is the operator half."""
         cap, overflow = _warn_cap(), 5
 
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                _finding_storm_episode(cap + overflow), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, _finding_storm_episode(cap + overflow), group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
@@ -3192,16 +3226,16 @@ class TestTheOperatorWarningIsCappedPerEpisode:
 
     @pytest.mark.asyncio
     async def test_the_return_value_keeps_every_finding_in_full(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         """Leaf eta reads this in-process, inside the same critical section. A
         log-volume policy must never cost it a finding."""
         cap = _warn_cap()
 
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            stats = await service._verify_episode_referents(
-                _finding_storm_episode(cap + 5), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            stats = await _verified(
+                reconciler, graphiti, _finding_storm_episode(cap + 5), group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
@@ -3213,28 +3247,28 @@ class TestTheOperatorWarningIsCappedPerEpisode:
         }
 
     @pytest.mark.asyncio
-    async def test_suppression_costs_no_counter_signal(self, service, caplog):
+    async def test_suppression_costs_no_counter_signal(self, reconciler, graphiti, caplog):
         """Leaf iota's rate must not silently deflate the moment an episode
         crosses a LOG-volume threshold."""
         cap = _warn_cap()
 
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                _finding_storm_episode(cap + 5), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, _finding_storm_episode(cap + 5), group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
-        assert service.referent_finding_counts()['set-membership'] == cap + 5
+        assert reconciler.counts.findings['set-membership'] == cap + 5
 
     @pytest.mark.asyncio
     async def test_an_episode_under_the_cap_emits_no_aggregate_line(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                _one_membership_finding_episode(), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
@@ -3243,16 +3277,16 @@ class TestTheOperatorWarningIsCappedPerEpisode:
 
     @pytest.mark.asyncio
     async def test_an_episode_exactly_at_the_cap_emits_no_aggregate_line(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         """The boundary: nothing was suppressed, so there is nothing to
         announce. An off-by-one here would page on every full-budget episode."""
         cap = _warn_cap()
 
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                _finding_storm_episode(cap), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, _finding_storm_episode(cap), group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
@@ -3261,7 +3295,7 @@ class TestTheOperatorWarningIsCappedPerEpisode:
 
     @pytest.mark.asyncio
     async def test_corroborated_findings_do_not_consume_the_warning_budget(
-        self, service, caplog,
+        self, reconciler, graphiti, caplog,
     ):
         """The budget is spent on findings that indicate a defect, not on the
         dominant legitimate ambient-task shape. The corroborated edges come
@@ -3271,9 +3305,9 @@ class TestTheOperatorWarningIsCappedPerEpisode:
         cap = _warn_cap()
 
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            await service._verify_episode_referents(
-                _finding_storm_episode(cap, corroborated_findings=3),
+                             logger='fused_memory.services.episode_identity'):
+            await _verified(
+                reconciler, graphiti, _finding_storm_episode(cap, corroborated_findings=3),
                 group_id='dark_factory', referents=(Referent(number='3127'),),
             )
 
@@ -3299,13 +3333,13 @@ def _count_payload_builds(monkeypatch) -> list[str]:
     return built
 
 
-def _journalled_payload_builds(service) -> list[str]:
+def _journalled_payload_builds(journal) -> list[str]:
     """Edge uuids of the payloads handed to the journal, which every level builds.
 
     The journal takes each RESOLVABLE finding's `to_dict()` regardless of the
     log level, so a log-side build is one beyond these.
     """
-    calls = service.write_journal.log_referent_findings.await_args_list
+    calls = journal.log_referent_findings.await_args_list
     return [row['edge_uuid'] for call in calls for row in call.args[0]]
 
 
@@ -3318,49 +3352,49 @@ class TestTheFindingPayloadIsBuiltOnlyWhenTheLevelIsEnabled:
     makes the deliberately UNCAPPED INFO half of the log (see
     `_REFERENT_FINDING_WARN_CAP`) free on a process that never asked for INFO.
     It matters here specifically because this loop runs serialized inside the
-    per-group `_identity_lock_for` critical section every other same-group write
+    per-group `identity_lock` critical section every other same-group write
     queues behind, and because the demoted half is the DOMINANT shape.
     """
 
     @pytest.mark.asyncio
     async def test_a_disabled_level_builds_no_payload_at_all(
-        self, service, caplog, monkeypatch,
+        self, reconciler, graphiti, journal, caplog, monkeypatch,
     ):
         built = _count_payload_builds(monkeypatch)
 
         with caplog.at_level(logging.CRITICAL,
-                             logger='fused_memory.services.memory_service'):
-            stats = await service._verify_episode_referents(
-                _one_membership_finding_episode(), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            stats = await _verified(
+                reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
-        assert sorted(built) == sorted(_journalled_payload_builds(service))
+        assert sorted(built) == sorted(_journalled_payload_builds(journal))
         assert _records_for(caplog, 'e1') == []
         # THE MACHINE SURFACES ARE UNTOUCHED by the log level — INV-2. Leaf eta
         # reads this return value in-process, and it must never depend on how a
         # handler happens to be configured.
         assert [f.edge_uuid for f in stats.findings] == ['e1']
-        assert service.referent_finding_counts()['set-membership'] == 1
+        assert reconciler.counts.findings['set-membership'] == 1
 
     @pytest.mark.asyncio
     async def test_the_demoted_half_costs_nothing_when_only_warning_is_on(
-        self, service, caplog, monkeypatch,
+        self, reconciler, graphiti, journal, caplog, monkeypatch,
     ):
         """The uncapped INFO half's whole defence: at the default level it does
         no per-finding work, while the warn half still emits in full."""
         built = _count_payload_builds(monkeypatch)
 
         with caplog.at_level(logging.WARNING,
-                             logger='fused_memory.services.memory_service'):
-            stats = await service._verify_episode_referents(
-                _corroborated_and_genuine_episode(), group_id='dark_factory',
+                             logger='fused_memory.services.episode_identity'):
+            stats = await _verified(
+                reconciler, graphiti, _corroborated_and_genuine_episode(), group_id='dark_factory',
                 referents=(Referent(number='3668'),),
             )
 
         corroborated = [f.edge_uuid for f in stats.findings if f.corroborated]
         assert corroborated == ['e1']
-        assert sorted(built) == sorted([*_journalled_payload_builds(service), 'e2'])
+        assert sorted(built) == sorted([*_journalled_payload_builds(journal), 'e2'])
         assert [r.levelno for r in _records_for(caplog, 'e2')] == [logging.WARNING]
 
 
@@ -3383,14 +3417,14 @@ class TestADegradedLookupIsDistinguishableFromAnAbsentNode:
 
     @pytest.mark.asyncio
     async def test_a_transient_error_is_recorded_without_losing_the_finding(
-        self, service,
+        self, reconciler, graphiti,
     ):
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
-        stats = await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
@@ -3404,7 +3438,7 @@ class TestADegradedLookupIsDistinguishableFromAnAbsentNode:
 
     @pytest.mark.asyncio
     async def test_every_finding_sharing_one_degraded_lookup_reports_it(
-        self, service,
+        self, reconciler, graphiti,
     ):
         """The DRIFT the tuple-caching exists to prevent, in the only shape that
         can exhibit it: a second finding reading `degraded=False` off a lookup
@@ -3418,12 +3452,12 @@ class TestADegradedLookupIsDistinguishableFromAnAbsentNode:
         `test_one_lookup_per_distinct_intended_referent` next door covers the
         multi-finding case only on the SUCCESSFUL path (uuid, not degradation).
         """
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             side_effect=RuntimeError('falkor down'),
         )
 
-        stats = await service._verify_episode_referents(
-            _three_findings_one_referent_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _three_findings_one_referent_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
@@ -3432,16 +3466,16 @@ class TestADegradedLookupIsDistinguishableFromAnAbsentNode:
         # The verdict is SHARED, not re-derived — the flag rides with the uuid
         # on one cache entry, so a single failed call marks all three.
         assert all(f.new_endpoint_uuid is None for f in stats.findings)
-        assert service.graphiti.get_nodes_by_exact_name.await_count == 1
+        assert graphiti.get_nodes_by_exact_name.await_count == 1
 
     @pytest.mark.asyncio
-    async def test_a_clean_lookup_finding_nothing_is_not_degraded(self, service):
+    async def test_a_clean_lookup_finding_nothing_is_not_degraded(self, reconciler, graphiti):
         """ABSENT is a real answer the backend gave. eta mints; that is the
         documented collapse and it stays exactly as it was."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
+        graphiti.get_nodes_by_exact_name = AsyncMock(return_value=[])
 
-        stats = await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
@@ -3449,17 +3483,17 @@ class TestADegradedLookupIsDistinguishableFromAnAbsentNode:
         assert stats.findings[0].uuid_lookup_degraded is False
 
     @pytest.mark.asyncio
-    async def test_a_duplicate_name_group_is_not_degraded_either(self, service):
+    async def test_a_duplicate_name_group_is_not_degraded_either(self, reconciler, graphiti):
         """The PRD measured 38 live name keys carrying more than one node.
         Picking a survivor is `_resolve_or_create_entity`'s job under the
         identity lock, so zeta declines — deliberately, not for lack of an
         answer."""
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=_rows('n-3127', 'n-3127-dup'),
         )
 
-        stats = await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
@@ -3467,13 +3501,13 @@ class TestADegradedLookupIsDistinguishableFromAnAbsentNode:
         assert stats.findings[0].uuid_lookup_degraded is False
 
     @pytest.mark.asyncio
-    async def test_a_successful_lookup_is_not_degraded(self, service):
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+    async def test_a_successful_lookup_is_not_degraded(self, reconciler, graphiti):
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=_rows('n-3127'),
         )
 
-        stats = await service._verify_episode_referents(
-            _one_membership_finding_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
             referents=(Referent(number='3127'),),
         )
 
@@ -3494,28 +3528,28 @@ class TestADegradedLookupIsDistinguishableFromAnAbsentNode:
     @pytest.mark.parametrize(
         'exc_type', [asyncio.CancelledError, KeyboardInterrupt, SystemExit],
     )
-    async def test_the_lookup_never_swallows_cancellation(self, service, exc_type):
+    async def test_the_lookup_never_swallows_cancellation(self, reconciler, graphiti, exc_type):
         """The `except (CancelledError, KeyboardInterrupt, SystemExit): raise`
         arm ahead of the broad handler, mirroring the sibling contract test for
-        `_reconcile_episode_identity`.
+        `EpisodeIdentityReconciler.run()`.
 
         Pins EXISTING behaviour that nothing in this file pinned: a
         best-effort degradation that also swallowed cancellation would keep a
         shutting-down process inside an identity-lock critical section.
         """
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             side_effect=exc_type('interrupted'),
         )
 
         with pytest.raises(exc_type):
-            await service._verify_episode_referents(
-                _one_membership_finding_episode(), group_id='dark_factory',
+            await _verified(
+                reconciler, graphiti, _one_membership_finding_episode(), group_id='dark_factory',
                 referents=(Referent(number='3127'),),
             )
 
 
-async def _journalled_service(make_service, data_dir):
-    """A service constructed over a REAL journal on *data_dir*, and that journal.
+async def _journalled_reconciler(make_reconciler, data_dir):
+    """A reconciler constructed over a REAL journal on *data_dir*, and that journal.
 
     Real rather than mocked because the property under test is DURABILITY: a
     stub would prove only that a method was called, which is the one thing an
@@ -3523,15 +3557,15 @@ async def _journalled_service(make_service, data_dir):
     """
     journal = WriteJournal(data_dir)
     await journal.initialize()
-    return make_service(write_journal=journal), journal
+    return make_reconciler(write_journal=journal), journal
 
 
 def _episode_with_identity(result, uuid: str = 'ep-real'):
     """Stamp the EpisodicNode graphiti_core actually minted onto *result*.
 
-    `MockAddEpisodeResult.episode` defaults to None, which `_episode_uuid_of`
-    correctly reads as `''`; a row that has to name its episode needs the real
-    thing.
+    `MockAddEpisodeResult.episode` defaults to None, which
+    `EpisodeWriteResult.from_graphiti` reads as no episode uuid; a row that has
+    to name its episode needs the real thing.
     """
     result.episode = SimpleNamespace(uuid=uuid)
     return result
@@ -3567,19 +3601,19 @@ class TestResolvableFindingsAreJournalledDurably:
 
     @pytest.mark.asyncio
     async def test_a_resolvable_finding_lands_one_row_carrying_the_full_payload(
-        self, make_service, tmp_path,
+        self, make_reconciler, graphiti, tmp_path,
     ):
         """The payload is the SECOND-PASS finding. `new_endpoint_uuid` is
         stamped by `dataclasses.replace` after the loop that builds the
         findings, so a row written any earlier would persist a payload missing
         the very target the replay pass exists to act on."""
-        service, journal = await _journalled_service(make_service, tmp_path)
-        service.graphiti.get_nodes_by_exact_name = AsyncMock(
+        reconciler, journal = await _journalled_reconciler(make_reconciler, tmp_path)
+        graphiti.get_nodes_by_exact_name = AsyncMock(
             return_value=_rows('n-3127'),
         )
 
-        stats = await service._verify_episode_referents(
-            _episode_with_identity(_one_membership_finding_episode()),
+        stats = await _verified(
+            reconciler, graphiti, _episode_with_identity(_one_membership_finding_episode()),
             group_id='dark_factory', referents=(Referent(number='3127'),),
         )
         rows = await journal.get_referent_findings()
@@ -3594,15 +3628,15 @@ class TestResolvableFindingsAreJournalledDurably:
 
     @pytest.mark.asyncio
     async def test_the_row_names_its_group_and_its_episode(
-        self, make_service, tmp_path,
+        self, make_reconciler, graphiti, tmp_path,
     ):
-        """A real episode uuid, not the `''` `_episode_uuid_of` fails closed to
+        """A real episode uuid, not the `''` a missing one fails closed to
         — and filterable by the project discriminator the 2026-08-31 audit
         lacked."""
-        service, journal = await _journalled_service(make_service, tmp_path)
+        reconciler, journal = await _journalled_reconciler(make_reconciler, tmp_path)
 
-        await service._verify_episode_referents(
-            _episode_with_identity(_one_membership_finding_episode()),
+        await _verified(
+            reconciler, graphiti, _episode_with_identity(_one_membership_finding_episode()),
             group_id='dark_factory', referents=(Referent(number='3127'),),
         )
         rows = await journal.get_referent_findings()
@@ -3617,17 +3651,17 @@ class TestResolvableFindingsAreJournalledDurably:
 
     @pytest.mark.asyncio
     async def test_an_unresolvable_finding_is_recorded_everywhere_but_here(
-        self, make_service, tmp_path,
+        self, make_reconciler, graphiti, tmp_path,
     ):
         """PERSIST THE ACTIONABLE. The journal's only declared consumer is the
         replay pass, which can act on nothing that names no intended referent —
         an unresolvable row would be a backlog entry nothing could ever drain.
         It costs no in-memory signal: the finding, its counter buckets and its
         WARNING all stay exactly as they were."""
-        service, journal = await _journalled_service(make_service, tmp_path)
+        reconciler, journal = await _journalled_reconciler(make_reconciler, tmp_path)
 
-        stats = await service._verify_episode_referents(
-            _episode_with_identity(_one_resolvable_one_unresolvable_episode()),
+        stats = await _verified(
+            reconciler, graphiti, _episode_with_identity(_one_resolvable_one_unresolvable_episode()),
             group_id='dark_factory',
             referents=(Referent(number='10'), Referent(number='11')),
         )
@@ -3636,12 +3670,12 @@ class TestResolvableFindingsAreJournalledDurably:
 
         assert [f.resolvable for f in stats.findings] == [True, False]
         assert [r['payload']['edge_uuid'] for r in rows] == ['e1']
-        assert service.referent_finding_counts()['set-membership'] == 2
-        assert service.referent_finding_counts()['unresolvable'] == 1
+        assert reconciler.counts.findings['set-membership'] == 2
+        assert reconciler.counts.findings['unresolvable'] == 1
 
     @pytest.mark.asyncio
     async def test_every_finding_is_journalled_even_past_the_warning_cap(
-        self, make_service, tmp_path, caplog,
+        self, make_reconciler, graphiti, tmp_path, caplog,
     ):
         """`_REFERENT_FINDING_WARN_CAP` is a log-VOLUME policy, documented as
         being on the log and on nothing else. A suppressed finding is still a
@@ -3649,12 +3683,12 @@ class TestResolvableFindingsAreJournalledDurably:
         exactly as the counters do — putting it inside would silently discard
         the rows a storm makes most worth keeping."""
         cap = _warn_cap()
-        service, journal = await _journalled_service(make_service, tmp_path)
+        reconciler, journal = await _journalled_reconciler(make_reconciler, tmp_path)
 
         with caplog.at_level(logging.INFO,
-                             logger='fused_memory.services.memory_service'):
-            stats = await service._verify_episode_referents(
-                _episode_with_identity(_finding_storm_episode(cap + 5)),
+                             logger='fused_memory.services.episode_identity'):
+            stats = await _verified(
+                reconciler, graphiti, _episode_with_identity(_finding_storm_episode(cap + 5)),
                 group_id='dark_factory', referents=(Referent(number='3127'),),
             )
         rows = await journal.get_referent_findings()
@@ -3668,7 +3702,7 @@ class TestResolvableFindingsAreJournalledDurably:
 
     @pytest.mark.asyncio
     async def test_a_storm_episode_costs_one_commit_not_one_per_finding(
-        self, make_service, tmp_path, monkeypatch,
+        self, make_reconciler, graphiti, tmp_path, monkeypatch,
     ):
         """This loop runs INSIDE the per-group identity lock, which serializes
         same-group writes, and every journal commit is a `synchronous=FULL`
@@ -3680,7 +3714,7 @@ class TestResolvableFindingsAreJournalledDurably:
         property under test: the rows it produces are identical either way.
         """
         cap = _warn_cap()
-        service, journal = await _journalled_service(make_service, tmp_path)
+        reconciler, journal = await _journalled_reconciler(make_reconciler, tmp_path)
         commits = 0
         db = journal._require_access().connection
         real_commit = db.commit
@@ -3691,8 +3725,8 @@ class TestResolvableFindingsAreJournalledDurably:
             await real_commit()
 
         monkeypatch.setattr(db, 'commit', _counting_commit)
-        stats = await service._verify_episode_referents(
-            _episode_with_identity(_finding_storm_episode(cap + 5)),
+        stats = await _verified(
+            reconciler, graphiti, _episode_with_identity(_finding_storm_episode(cap + 5)),
             group_id='dark_factory', referents=(Referent(number='3127'),),
         )
         rows = await journal.get_referent_findings()
@@ -3704,16 +3738,16 @@ class TestResolvableFindingsAreJournalledDurably:
 
     @pytest.mark.asyncio
     async def test_the_pass_is_unchanged_by_a_failing_journal(
-        self, make_service, tmp_path,
+        self, make_reconciler, graphiti, tmp_path,
     ):
         """DEGRADES, NEVER FAILS THE WRITE.
 
         The episode write has already committed by the time this pass runs, so
         a journal fault must cost a row and never a finding.
         """
-        async def _findings(service) -> list[dict]:
-            stats = await service._verify_episode_referents(
-                _episode_with_identity(_one_membership_finding_episode()),
+        async def _findings(reconciler) -> list[dict]:
+            stats = await _verified(
+                reconciler, graphiti, _episode_with_identity(_one_membership_finding_episode()),
                 group_id='dark_factory', referents=(Referent(number='3127'),),
             )
             return [f.to_dict() for f in stats.findings]
@@ -3721,10 +3755,10 @@ class TestResolvableFindingsAreJournalledDurably:
         # Never initialized, so the REAL method's own fire-and-forget guard is
         # what absorbs the fault — the call site deliberately has none.
         failing = WriteJournal(tmp_path / 'never_initialized')
-        faulted = await _findings(make_service(write_journal=failing))
+        faulted = await _findings(make_reconciler(write_journal=failing))
 
-        service, working = await _journalled_service(make_service, tmp_path / 'working')
-        journalled = await _findings(service)
+        reconciler, working = await _journalled_reconciler(make_reconciler, tmp_path / 'working')
+        journalled = await _findings(reconciler)
         rows = await working.get_referent_findings()
         await working.close()
 
@@ -3736,12 +3770,12 @@ class TestResolvableFindingsAreJournalledDurably:
         }
 
     @pytest.mark.asyncio
-    async def test_the_row_survives_a_service_restart(self, make_service, tmp_path):
+    async def test_the_row_survives_a_process_restart(self, make_reconciler, graphiti, tmp_path):
         """End to end, not merely the journal unit: the row this PASS wrote is
         still readable by a process that never saw the episode."""
-        service, journal = await _journalled_service(make_service, tmp_path)
-        stats = await service._verify_episode_referents(
-            _episode_with_identity(_one_membership_finding_episode()),
+        reconciler, journal = await _journalled_reconciler(make_reconciler, tmp_path)
+        stats = await _verified(
+            reconciler, graphiti, _episode_with_identity(_one_membership_finding_episode()),
             group_id='dark_factory', referents=(Referent(number='3127'),),
         )
         await journal.close()
@@ -3783,32 +3817,32 @@ class TestTheUnregisteredQualifierGuard:
         )
 
     @pytest.mark.asyncio
-    async def test_an_unregistered_qualifier_is_skipped_but_counted(self, make_service):
+    async def test_an_unregistered_qualifier_is_skipped_but_counted(self, make_reconciler, graphiti):
         """(1) No finding — and the skip is LEGIBLE as a skip, never as an
         agreement. `endpoints_checked` counts both, so a skipped endpoint
         recorded nowhere would be indistinguishable from one that AGREED."""
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
+        reconciler = make_reconciler(known_projects={'dark_factory': '/tmp/df-root'})
 
-        stats = await service._verify_episode_referents(
-            self._qualified_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, self._qualified_episode(), group_id='dark_factory',
             referents=(Referent(number='1251'),),
         )
 
         assert stats.findings == []
         assert stats.endpoints_checked == 1
         assert stats.endpoints_unregistered_qualifier == 1
-        assert_never_repaired(service.graphiti)
+        assert_never_repaired(graphiti)
 
     @pytest.mark.asyncio
-    async def test_a_registered_qualifier_is_checked_exactly_as_today(self, make_service):
+    async def test_a_registered_qualifier_is_checked_exactly_as_today(self, make_reconciler, graphiti):
         """(2) The guard's boundary is the REGISTRY, not the qualifier's mere
         presence."""
-        service = make_service(known_projects=
+        reconciler = make_reconciler(known_projects=
             {'dark_factory': '/tmp/df-root', 'reify': '/tmp/reify-root'},
         )
 
-        stats = await service._verify_episode_referents(
-            self._qualified_episode(name='reify:132', uuid='n-r132'),
+        stats = await _verified(
+            reconciler, graphiti, self._qualified_episode(name='reify:132', uuid='n-r132'),
             group_id='dark_factory', referents=(Referent(number='1251'),),
         )
 
@@ -3820,18 +3854,18 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 0
 
     @pytest.mark.asyncio
-    async def test_it_is_fail_closed_on_an_empty_registry(self, service):
+    async def test_it_is_fail_closed_on_an_empty_registry(self, make_reconciler, graphiti):
         """(3) NOT relaxed to "permissive until the registry is populated".
 
-        MemoryService is constructed BEFORE build_known_projects_map runs, so
-        `{}` is a real window; a permissive relaxation would leave exactly the
-        pre-registry window unprotected, which is the opposite of what a safety
-        guard is for. Skipping costs a detection, never a wrong repair.
+        A reconciler constructed with `known_projects={}` is a real window; a
+        permissive relaxation would leave exactly that pre-registry window
+        unprotected, which is the opposite of what a safety guard is for.
+        Skipping costs a detection, never a wrong repair.
         """
-        assert service._known_projects == {}
+        reconciler = make_reconciler(known_projects={})
 
-        stats = await service._verify_episode_referents(
-            self._qualified_episode(), group_id='dark_factory',
+        stats = await _verified(
+            reconciler, graphiti, self._qualified_episode(), group_id='dark_factory',
             referents=(Referent(number='1251'),),
         )
 
@@ -3839,13 +3873,13 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 1
 
     @pytest.mark.asyncio
-    async def test_a_bare_own_project_endpoint_is_untouched(self, make_service):
+    async def test_a_bare_own_project_endpoint_is_untouched(self, make_reconciler, graphiti):
         """(4a) project_id is empty, so the guard cannot fire. The dominant
         live shape."""
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
+        reconciler = make_reconciler(known_projects={'dark_factory': '/tmp/df-root'})
 
-        stats = await service._verify_episode_referents(
-            self._qualified_episode(name='Task 1251', uuid='n-1251'),
+        stats = await _verified(
+            reconciler, graphiti, self._qualified_episode(name='Task 1251', uuid='n-1251'),
             group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
@@ -3854,15 +3888,15 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 0
 
     @pytest.mark.asyncio
-    async def test_a_self_qualified_endpoint_is_untouched(self, make_service):
+    async def test_a_self_qualified_endpoint_is_untouched(self, make_reconciler, graphiti):
         """(4b) `local_referent` reclassifies a SELF-qualified spelling to the
         bare local referent, so project_id is '' by the time the guard reads it
         — own-project endpoints can never be skipped even if the registry
         somehow lacks their own key."""
-        service = make_service(known_projects={})
+        reconciler = make_reconciler(known_projects={})
 
-        stats = await service._verify_episode_referents(
-            self._qualified_episode(name='dark_factory:3127', uuid='n-df3127'),
+        stats = await _verified(
+            reconciler, graphiti, self._qualified_episode(name='dark_factory:3127', uuid='n-df3127'),
             group_id='dark_factory', referents=(Referent(number='1251'),),
         )
 
@@ -3871,16 +3905,16 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 0
 
     @pytest.mark.asyncio
-    async def test_the_pairing_arm_is_untouched(self, make_service):
+    async def test_the_pairing_arm_is_untouched(self, make_reconciler, graphiti):
         """(5) A foreign-qualified endpoint that IS in the declared referent
         set, on an edge whose fact cites a DIFFERENT declared referent, still
         yields a pairing finding even though its qualifier is unregistered."""
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
+        reconciler = make_reconciler(known_projects={'dark_factory': '/tmp/df-root'})
         declared = (Referent(number='6379', project_id='redis'),
                     Referent(number='3127'))
 
-        stats = await service._verify_episode_referents(
-            self._qualified_episode(fact='This is really about Task 3127.'),
+        stats = await _verified(
+            reconciler, graphiti, self._qualified_episode(fact='This is really about Task 3127.'),
             group_id='dark_factory', referents=declared,
         )
 
@@ -3889,13 +3923,13 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 0
 
     @pytest.mark.asyncio
-    async def test_the_counter_stays_zero_on_a_clean_episode(self, make_service):
+    async def test_the_counter_stays_zero_on_a_clean_episode(self, make_reconciler, graphiti):
         """(6) And it is a plain ReferentStats field defaulting to 0."""
         assert ReferentStats().endpoints_unregistered_qualifier == 0
 
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
-        stats = await service._verify_episode_referents(
-            self._qualified_episode(name='Task 3127', uuid='n-3127'),
+        reconciler = make_reconciler(known_projects={'dark_factory': '/tmp/df-root'})
+        stats = await _verified(
+            reconciler, graphiti, self._qualified_episode(name='Task 3127', uuid='n-3127'),
             group_id='dark_factory', referents=(Referent(number='3127'),),
         )
 
@@ -3903,7 +3937,7 @@ class TestTheUnregisteredQualifierGuard:
         assert stats.endpoints_unregistered_qualifier == 0
 
     @pytest.mark.asyncio
-    async def test_the_live_regression_shape(self, make_service):
+    async def test_the_live_regression_shape(self, make_reconciler, graphiti):
         """(7) NAMED FOR A FUTURE READER. The reify node 'localhost:3939' is the
         only non-project qualified-shape node in the fleet, and its two edges
         differ only in whether the paraphrase happens to cite the endpoint.
@@ -3914,10 +3948,10 @@ class TestTheUnregisteredQualifierGuard:
         without it, narrowing the producer converts protected endpoints into
         repairable ones.
         """
-        service = make_service(known_projects={'dark_factory': '/tmp/df-root'})
+        reconciler = make_reconciler(known_projects={'dark_factory': '/tmp/df-root'})
 
-        stats = await service._verify_episode_referents(
-            self._qualified_episode(
+        stats = await _verified(
+            reconciler, graphiti, self._qualified_episode(
                 name='localhost:3939', uuid='n-localhost',
                 fact='The dashboard was served without incident.',
             ),
@@ -3926,4 +3960,4 @@ class TestTheUnregisteredQualifierGuard:
 
         assert stats.findings == []
         assert stats.endpoints_unregistered_qualifier == 1
-        assert_never_repaired(service.graphiti)
+        assert_never_repaired(graphiti)
