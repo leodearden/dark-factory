@@ -10,7 +10,15 @@ import json
 from pathlib import Path
 
 import pytest
-from cost_class_census import FunctionRef, apply_edits, main, plan_marks, read_rows, summarize
+from cost_class_census import (
+    FunctionRef,
+    apply_edits,
+    declared_classes,
+    main,
+    plan_marks,
+    read_rows,
+    summarize,
+)
 from shared.pytest_mark_grammar import marker_name, pytestmark_elements
 
 from df_pytest_cost_class import CostClass
@@ -275,3 +283,51 @@ def test_an_item_is_named_by_its_structured_identity_not_its_nodeid(tmp_path: Pa
     assert main(['apply', str(census)]) == 0
     assert _module_marks(test_file.read_text()) == ['medium']
     assert summarize(read_rows(census), repo_root=tmp_path / 'repo')['shared']['medium'] == {'items': 1, 'files': 1}
+
+
+_CLASSED = '''import pytest
+
+
+class TestH:
+    def test_m(self):
+        pass
+
+
+class TestP:
+    pytestmark = [pytest.mark.medium]
+
+    def test_m(self):
+        pass
+'''
+
+
+class TestDeclaredClasses:
+    def test_an_unmarked_file_declares_small_for_every_function(self) -> None:
+        functions = [_fn('test_p'), _fn('test_m', 'TestK'), _fn('test_async', 'TestK'), _fn('test_top')]
+        assert declared_classes(_DECORATED, functions).classes == dict.fromkeys(functions, SMALL)
+
+    def test_a_function_takes_the_max_of_the_module_mark_and_its_own(self) -> None:
+        source = _PLAIN.replace('\ndef test_b', '\n@pytest.mark.large\ndef test_b') + '\npytestmark = pytest.mark.medium\n'
+        assert declared_classes(source, [_fn('test_a'), _fn('test_b')]).classes == {_fn('test_a'): MEDIUM, _fn('test_b'): LARGE}
+
+    def test_a_class_decorator_or_class_pytestmark_applies_to_its_methods(self) -> None:
+        source = _CLASSED.replace('class TestH:', '@pytest.mark.host\nclass TestH:')
+        assert declared_classes(source, [_fn('test_m', 'TestH'), _fn('test_m', 'TestP')]).classes == {
+            _fn('test_m', 'TestH'): HOST, _fn('test_m', 'TestP'): MEDIUM,
+        }
+
+    @pytest.mark.parametrize(('mark', 'cost_class'), [('integration', HOST), ('warm_lane_bash', LARGE)])
+    def test_a_bucket_mark_declares_its_class(self, mark: str, cost_class: CostClass) -> None:
+        source = _PLAIN.replace('\ndef test_a', f'\n@pytest.mark.{mark}\ndef test_a')
+        assert declared_classes(source, [_fn('test_a'), _fn('test_b')]).classes == {_fn('test_a'): cost_class, _fn('test_b'): SMALL}
+
+    def test_a_function_its_named_class_does_not_define_takes_the_module_class_alone(self) -> None:
+        source = _CLASSED.replace('class TestH:', '@pytest.mark.host\nclass TestH:') + '\npytestmark = pytest.mark.large\n'
+        declared = declared_classes(source, [_fn('test_inherited', 'TestH'), _fn('test_renamed'), _fn('test_m', 'TestH')])
+        assert declared.classes == {
+            _fn('test_inherited', 'TestH'): LARGE, _fn('test_renamed'): LARGE, _fn('test_m', 'TestH'): HOST,
+        }
+        assert declared.unlocated == {_fn('test_inherited', 'TestH'), _fn('test_renamed')}
+
+    def test_every_function_the_text_defines_is_located(self) -> None:
+        assert declared_classes(_CLASSED, [_fn('test_m', 'TestH'), _fn('test_m', 'TestP')]).unlocated == frozenset()

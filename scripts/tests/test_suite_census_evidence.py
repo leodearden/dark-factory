@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import FrozenInstanceError, fields
 from pathlib import Path
 
 import pytest
@@ -144,6 +145,57 @@ class TestPytestEvidence:
 
     def test_pytest_has_no_uncosted_universe(self, root):
         assert ev.pytest_evidence(root, root).uncosted_universe == frozenset()
+
+
+class TestArchivedJunitSeams:
+    @pytest.fixture
+    def root(self, tmp_path: Path) -> Path:
+        return pytest_project(tmp_path)
+
+    def test_archived_junit_evidence_is_the_archived_window_alone(self, root):
+        evidence = ev.archived_junit_evidence(root, root)
+        (whole,) = [w for w in ev.pytest_evidence(root, root).windows if w.source == 'archived-junit']
+        assert evidence.windows == (whole,)
+        assert evidence.uncosted_universe == frozenset()
+        records = list(evidence.records())
+        assert {record.source for record in records} == {'archived-junit'}
+        everything = list(ev.pytest_evidence(root, root).records())
+        assert _observations(records, 'archived-junit') == _observations(everything, 'archived-junit')
+        assert _unresolved(records, 'archived-junit') == _unresolved(everything, 'archived-junit')
+
+    def test_verify_modules_are_the_sorted_orchestrator_yaml_dirs(self, root):
+        assert ev.verify_modules(root) == ('fused-memory', 'orchestrator', 'tests/scripts')
+
+    def test_a_pytest_function_builds_the_census_test_id(self):
+        assert ev.PytestFunction(TEST_A, ('TestX',), 'test_p').test_id == oc.TestId(
+            'orchestrator', f'{TEST_A}::TestX::test_p',
+        )
+        assert ev.PytestFunction('tests/scripts/test_b.py', (), 'test_b1').test_id == oc.TestId(
+            'tests', 'tests/scripts/test_b.py::test_b1',
+        )
+
+    def test_a_pytest_function_is_frozen(self):
+        function = ev.PytestFunction(TEST_A, (), 'test_q')
+        for field in fields(function):
+            with pytest.raises(FrozenInstanceError):
+                setattr(function, field.name, getattr(function, field.name))
+
+    @pytest.mark.parametrize('name', [
+        'orchestrator/tests/test_a.py',
+        'crate::bin test_x',
+        'orchestrator/tests/test_a.py::Test X::test_p',
+        'orchestrator/tests/test_a.py::test_p[1]',
+    ])
+    def test_of_refuses_a_name_that_is_no_pytest_function(self, name):
+        with pytest.raises(ValueError, match='names no pytest function'):
+            ev.PytestFunction.of(oc.TestId('orchestrator', name))
+
+    def test_of_inverts_test_id(self, root):
+        test = oc.TestId('orchestrator', f'{TEST_A}::TestX::test_p')
+        assert ev.PytestFunction.of(test) == ev.PytestFunction(TEST_A, ('TestX',), 'test_p')
+        archived = _observations(list(ev.archived_junit_evidence(root, root).records()), 'archived-junit')
+        assert archived
+        assert all(ev.PytestFunction.of(o.test).test_id == o.test for o in archived)
 
 
 TEST_D = 'orchestrator/tests/test_d.py'

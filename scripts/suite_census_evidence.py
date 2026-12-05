@@ -127,8 +127,30 @@ def _artefact_window(source: str, pattern: str, artefacts: Sequence[_Artefact]) 
     )
 
 
-def _test_id(path: str, classes: Sequence[str], function: str) -> TestId:
-    return TestId(package=path.split('/', 1)[0], name='::'.join((path, *classes, function)))
+@dataclass(frozen=True)
+class PytestFunction:
+    """One pytest test function: its repo-relative file, its enclosing classes outermost
+    first, and its name. ``test_id`` is the census id's only join, ``of`` its only split."""
+
+    path: str
+    classes: tuple[str, ...]
+    function: str
+
+    @property
+    def test_id(self) -> TestId:
+        return TestId(
+            package=self.path.split('/', 1)[0],
+            name='::'.join((self.path, *self.classes, self.function)),
+        )
+
+    @classmethod
+    def of(cls, test: TestId) -> PytestFunction:
+        path, *names = test.name.split('::')
+        if not (path.endswith('.py') and names and all(name.isidentifier() for name in names)):
+            raise ValueError(
+                f'{test.name!r} names no pytest function: expected <path>.py[::<Class>...]::<function>',
+            )
+        return cls(path, tuple(names[:-1]), names[-1])
 
 
 def _join(base: str, relative: str) -> str:
@@ -202,6 +224,12 @@ class _Definitions:
         return self._cache[path]
 
 
+def verify_modules(tree_root: Path) -> tuple[str, ...]:
+    """The verify modules of *tree_root*: the sorted directories holding a tracked orchestrator.yaml."""
+    configs = tracked_files(tree_root, 'orchestrator.yaml', '*/orchestrator.yaml')
+    return tuple(sorted(config.rpartition('/')[0] for config in configs))
+
+
 @dataclass(frozen=True)
 class _PytestTree:
     """The measured tree's tracked .py files, its verify modules by infix, and what each file defines."""
@@ -212,13 +240,11 @@ class _PytestTree:
 
     @classmethod
     def of(cls, tree_root: Path) -> _PytestTree:
-        configs = tracked_files(tree_root, 'orchestrator.yaml', '*/orchestrator.yaml')
-        dirs = (config.rpartition('/')[0] for config in configs)
         # Forward only: orchestrator/src/orchestrator/verify.py::_make_infix is the producer.
         return cls(
             tracked=frozenset(tracked_files(tree_root, '*.py')),
             module_by_infix=MappingProxyType(
-                {d.replace('/', '_').replace(' ', '_'): d for d in dirs}
+                {d.replace('/', '_').replace(' ', '_'): d for d in verify_modules(tree_root)}
             ),
             definitions=_Definitions(tree_root),
         )
@@ -245,7 +271,7 @@ class _PytestTree:
             for cut in range(len(parts), 0, -1):
                 path, classes = _join(base, '/'.join(parts[:cut]) + '.py'), parts[cut:]
                 if self._defines(path, classes, function):
-                    return _test_id(path, classes, function)
+                    return PytestFunction(path, tuple(classes), function).test_id
         return None
 
     def resolve_nodeid(self, nodeid: str, bases: Sequence[str], *, every: bool) -> list[TestId]:
@@ -262,7 +288,7 @@ class _PytestTree:
         ]
         if not every:
             paths = paths[:1]
-        return [_test_id(path, classes, function) for path in paths]
+        return [PytestFunction(path, tuple(classes), function).test_id for path in paths]
 
 
 def _junit_outcome(case: ET.Element) -> Outcome:
@@ -411,6 +437,24 @@ def _flake_records(
 
 # ---------------------------------------------------------------------------
 # The pytest ecosystem.
+
+def archived_junit_evidence(project_root: Path, tree_root: Path) -> Evidence:
+    """Archived verify junit alone under *project_root*, resolved against the tracked
+    tests of *tree_root*: the timings, without the logs and ledgers that only name failures."""
+    tree = _PytestTree.of(tree_root)
+    archived = _archived(project_root, ARCHIVED_JUNIT)
+
+    def records() -> Iterator[Record]:
+        junit = _JunitReader(tree)
+        for artefact in archived:
+            yield from junit.read(artefact, 'archived-junit')
+
+    return Evidence(
+        windows=(_artefact_window('archived-junit', ARCHIVED_JUNIT, archived),),
+        records=records,
+        uncosted_universe=frozenset(),
+    )
+
 
 def pytest_evidence(project_root: Path, tree_root: Path) -> Evidence:
     """Junit (archived, then live), pytest logs and flake_occurrence under *project_root*,
