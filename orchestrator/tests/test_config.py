@@ -734,6 +734,36 @@ class TestModuleConfigDiscovery:
         with pytest.raises(ModuleConfigLoadError):
             load_config(config_path)
 
+    @pytest.mark.parametrize(
+        ('content', 'unrecognised_keys'),
+        [
+            ('', ()),
+            (yaml.dump({'models': {'architect': 'sonnet'}, 'tset_command': 'pytest'}), ('models', 'tset_command')),
+        ],
+        ids=['empty', 'only-unrecognised-keys'],
+    )
+    def test_discover_warns_when_module_yaml_sets_no_overridable_field(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+        content: str,
+        unrecognised_keys: tuple[str, ...],
+    ):
+        mod = tmp_path / 'mod'
+        mod.mkdir()
+        (mod / 'orchestrator.yaml').write_text(content)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
+            configs = _discover_module_configs(tmp_path)
+        assert 'mod' not in configs
+        yaml_path = str(mod / 'orchestrator.yaml')
+        warnings_for_file = [
+            r.getMessage() for r in caplog.records
+            if r.levelno >= logging.WARNING and yaml_path in r.getMessage()
+        ]
+        assert warnings_for_file, f'no WARNING names {yaml_path}; got {[r.getMessage() for r in caplog.records]}'
+        for key in unrecognised_keys:
+            assert any(key in msg for msg in warnings_for_file), f'{key!r} not named in {warnings_for_file}'
+
     def test_discover_finds_nested_orchestrator_yaml_at_depth_2(self, tmp_path: Path):
         """_discover_module_configs finds orchestrator.yaml at depth >= 2."""
         nested = tmp_path / 'foo' / 'bar'
