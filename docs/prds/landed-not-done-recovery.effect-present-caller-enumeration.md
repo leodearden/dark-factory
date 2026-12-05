@@ -47,7 +47,7 @@ Since task 3116 (`40c39cd8ee`) its whole body is
 
 | # | Anchor (`path::symbol`) | Call expression | Role | ε scope |
 |---|---|---|---|---|
-| 1 | `orchestrator/src/orchestrator/landing_evidence.py::validate_landing_evidence` | CANDIDATE arm (`if not await git_ops.commit_effect_present_in_main(candidate_sha)`) | The FIX 1' guard applied to a caller-supplied `candidate_sha` | **IN** |
+| 1 | `orchestrator/src/orchestrator/landing_evidence.py::validate_landing_evidence` | CANDIDATE arm (`if not await git_ops.commit_effect_present_in_main(candidate_sha)`) | The FIX 1' guard applied to a caller-supplied `candidate_sha` | **IN** — **retired by task 12742**: the arm is deleted, and its callers now call `orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_attributed_landing`, which never asks this predicate (§7) |
 | 2 | `orchestrator/src/orchestrator/landing_evidence.py::validate_landing_evidence` | DISCOVERY arm (`… (effect_check_sha)`) | The FIX 1' guard applied to the branch-tip-or-citation anchor | **IN** |
 | 3 | `orchestrator/src/orchestrator/merge_gates.py::_resolve_already_landed_branch` | **signal 4 (SURVIVAL)** — `if not await git_ops.commit_effect_present_in_main(landed_sha)` | The merge-lane already-landed recognizer's only non-historical signal | **OUT — see §4** |
 
@@ -142,7 +142,7 @@ lesser one because it is only a single call.
 | The primitives themselves (`git_ops.py::GitOps.branch_content_in_main`, `::GitOps.commit_effect_present_in_main`, `::GitOps.describe_commit_effect_in_main`, `::GitOps._probe_commit_effect`) | **OUT** | D1 retires *landing-detection call sites*, not the primitives. `docs/prds/landed-not-done-recovery.md` §"Out of scope" ("Retiring `commit_effect_present_in_main` entirely") says so in as many words. Both remain live for diagnostics: `orchestrator/src/orchestrator/landing_evidence.py::_record_effect_divergence` calls `describe_commit_effect_in_main` to explain a rejection, which survives the retirement of the decision it explains. |
 | **Site 3 — `orchestrator/src/orchestrator/merge_gates.py::_resolve_already_landed_branch`**, signal 4 | **OUT, owned by task 3539** | Ruled explicitly; see below. |
 | **Site 8 — `orchestrator/src/orchestrator/merge_queue.py::SpeculativeMergeWorker._redrive_coalesce_members`** | **OUT** | Ruled explicitly; see below. |
-| `orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded` | **OUT** | The stranded-in-progress sweep, not a dispatch gate or a Tier-3.5 arm. It reaches effect-present only transitively, through `validate_landing_evidence`. |
+| `orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded` | **IN — re-ruled by task 12742** (was OUT) | Ruled OUT at first as the stranded-in-progress sweep, not a dispatch gate or a Tier-3.5 arm. Re-ruled IN: its candidate is an attributed commit, the patch-id commit check judges that commit itself, and its revert re-dispatches landed work exactly as the gate's reject does. See §7. |
 | `escalation/src/escalation/server.py::merge_status` (both git-authority arms) | **OUT** | A read-only status *query*. It reports what the evidence says; it never dispatches, stamps or reverts, so a decaying answer costs a wrong display, not a stranded task. |
 
 ### The ruling on site 3, stated rather than omitted
@@ -268,7 +268,8 @@ tasks 3103 and 3916.
   its public surface and every emitted reason code unchanged.
 - `LandingMethod` is the discriminator ε needs: `patch_id` marks the
   non-decaying contract, `merge_marker` and `citation` mark the legacy policy
-  ε is retiring. A consumer can read which policy decided a verdict without
+  ε is retiring (task 12742 later moved `merge_marker` onto the non-decaying
+  contract; see §7). A consumer can read which policy decided a verdict without
   knowing which function produced it.
 - `no_attribution` is **registered** in `LandingReason` but not yet emitted.
   Registration is the load-bearing half: it guarantees that when ε flips the
@@ -285,23 +286,25 @@ landing (esc-4648-5; the reason is in
 `orchestrator/src/orchestrator/merge_lane/landing_evidence.py::_resolve_main_reachable_evidence`'s
 docstring). Measured on task 4648's tree. Each
 verdict's `LandingMethod` says which policy decided it: `patch_id` is the
-non-decaying contract, while `merge_marker` and `citation` (or
-`content_equivalence` when DISCOVERY's citation-miss fallback accepts) are the
-legacy effect-present policy. `reported_claim` is the non-decaying contract
-applied to one agent-reported commit (task 11477): its verdicts carry the
-Contract's reason spellings (`landed` / `no_op_landing` / `not_landed`), never
-the legacy `ok` / `effect_absent`. The divergence below is deliberate, and each
+non-decaying contract, while `citation` (or `content_equivalence` when
+DISCOVERY's citation-miss fallback accepts) is the legacy effect-present
+policy. `reported_claim` is the non-decaying contract applied to one
+agent-reported commit (task 11477), and `merge_marker` is the same contract
+applied to one caller-attributed commit (task 12742,
+`orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_attributed_landing`).
+Both carry the Contract's reason spellings (`landed` / `no_op_landing` /
+`not_landed` / `git_error`), never the legacy `ok` / `effect_absent`. The divergence below is deliberate, and each
 row is pinned by a test so it cannot drift silently.
 
 | Site (`path::symbol`) | Producer | `LandingMethod` | Ruling and why | Pinning test |
 |---|---|---|---|---|
 | `orchestrator/src/orchestrator/harness.py::Harness._already_landed_dispatch_gate`, ancestry arm (live tip is an ancestor of main) | `branch_work_landed` | `patch_id` | **IN**, repointed. D1 names the dispatch gate. A reject files no escalation; it is recorded as a `landing_evidence_rejected` row. | `orchestrator/tests/test_already_landed_gate_patch_id.py::TestAncestryArmDecidesByPatchId` |
 | the same function, off-main-tip arm (live tip is not an ancestor of main) | `branch_work_landed` | `patch_id` | **IN**, repointed. The `branch_content_in_main` entry condition (§2, site 4) is deleted, so every live non-ancestor tip is now examined. `no_attribution` escalates; every other reject is recorded at `LandingRejectSite.already_landed_gate_off_main_tip`. A multi-commit squash landing is no longer caught (see "The squash residual" below). | `orchestrator/tests/test_already_landed_gate_patch_id.py::TestOffMainTipArmDecidesByPatchId`; the escalation is pinned by `orchestrator/tests/test_harness_already_landed_gate_wiring.py::TestAlreadyLandedDispatchGateOffMainTipArmDispositions::test_an_unattributed_landing_escalates_no_mark_done` |
-| the same function, branch-deleted marker arm | `validate_landing_evidence` CANDIDATE | `merge_marker` | **Kept.** A deleted ref leaves no live tip for `branch_work_landed` to judge, and the marker is the only evidence there is. | `orchestrator/tests/test_harness_already_landed_gate_wiring.py::TestAlreadyLandedDispatchGateMarkerPath::test_the_marker_arm_keeps_the_merge_marker_policy` |
+| the same function, branch-deleted marker arm | `validate_attributed_landing` | `merge_marker` | **IN**, repointed by task 12742. A deleted ref leaves no live tip for `branch_work_landed` to judge, so the marker's subject match attributes and `::_patch_id_commit_verdict` judges the marker commit itself. Every reject files a `provenance_unattributed` L1 and marks nothing done. | `orchestrator/tests/test_harness_already_landed_gate_wiring.py::TestAlreadyLandedDispatchGateMarkerPath::test_the_marker_arm_decides_by_the_patch_id_commit_check`; real git: `orchestrator/tests/test_provenance_gate_integration.py::TestAlreadyLandedGateSurvivalSemantics::test_rewritten_marker_is_stamped_done_without_asking_survival`, `::TestAlreadyLandedGateSurvivalSemantics::test_empty_marker_is_refused_as_a_no_op_landing` and `::TestAlreadyLandedGateRealGitBoundaries::test_reverted_merge_marker_is_stamped_done_revert_blind` |
 | `escalation/src/escalation/git_authority.py::_ancestor_arm` → `::_branch_work_landed_arm` (Tier-3.5) | `branch_work_landed` | `patch_id` | **IN**, repointed. D1 names Tier-3.5. The degeneracy guard and the `''` citation opt-out still run first. | `escalation/tests/test_git_authority.py::TestProbeLandingAncestorArmDecidesByBranchWorkLanded` |
 | `escalation/src/escalation/git_authority.py::_branch_work_landed_arm` (Tier-3.5, live tip not an ancestor of main) | `branch_work_landed` | `patch_id` | **IN**, already repointed by task 4887. | `escalation/tests/test_git_authority.py::TestProbeLandingPatchIdArm` |
-| `escalation/src/escalation/git_authority.py::_marker_arm` → `::_evidence_verdict` (Tier-3.5) | `validate_landing_evidence` CANDIDATE | `merge_marker` | **Kept**, for the same reason as the gate's marker arm. | `escalation/tests/test_git_authority.py::TestProbeLandingMarkerArmKeepsTheCandidatePolicy` |
-| `orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded` | `validate_landing_evidence` CANDIDATE | `merge_marker` | **OUT** per §4. | `orchestrator/tests/test_reconcile_stranded.py::TestReconcileSweepKeepsTheMergeMarkerPolicy` |
+| `escalation/src/escalation/git_authority.py::_marker_arm` → `::_marker_verdict` (Tier-3.5) | `validate_attributed_landing` | `merge_marker` | **IN**, repointed by task 12742, for the same reason as the gate's marker arm. Its verdict renders through the live arms' mapping (`::_rendered_verdict`): `no_op_landing` and `not_landed` are `no_signal`, `git_error` is `probe_failed`. | `escalation/tests/test_git_authority.py::TestProbeLandingMarkerArmDecidesByThePatchIdCommitCheck` |
+| `orchestrator/src/orchestrator/harness.py::Harness._reconcile_one_stranded` | `validate_attributed_landing` | `merge_marker` | **IN**, re-ruled in §4 and repointed by task 12742. Its ground-truth sha is judged like a marker. Every verdict is recorded as a `landing_evidence_rejected` row at `LandingRejectSite.reconcile_sweep`; a `no_op_landing` or `not_landed` reject then reverts an in-progress task to pending and leaves a blocked one untouched, and a `git_error` does neither, leaving the task for the next sweep. | `orchestrator/tests/test_reconcile_stranded.py::TestReconcileSweepDecidesByThePatchIdCommitCheck`; `orchestrator/tests/test_reconcile_stranded.py::TestReconcileOneStrandedLandingCommitCheck` |
 | Coalesce re-drive, site 8: `orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._redrive_coalesce_members` → `orchestrator/src/orchestrator/merge_lane/member_redrive.py::MemberRedriver._redrive_on_main` | `validate_landing_evidence` DISCOVERY | `citation` | **OUT** per §4. | `orchestrator/tests/test_merge_lane_member_redrive.py::TestOutcomes::test_the_redrive_keeps_the_citation_policy` |
 | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._discovered_landing_sha` (task 4704, added after §1 was measured) | `validate_landing_evidence` DISCOVERY | `citation` | **OUT.** It is a workflow recovery guard that decides whether a fallback arm may stamp. It is neither a dispatch-gate site nor a Tier-3.5 site. | Behaviour only: `orchestrator/tests/test_workflow_recovery_landing_evidence.py`. No test pins its method. |
 | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._handle_already_done_report` → `orchestrator/src/orchestrator/merge_lane/landing_evidence.py::validate_reported_landing` (task 4704) | `validate_reported_landing` | `reported_claim` | **IN**, repointed by task 11477 after gate 4501's survey. Attribution comes from the task's declarations; the effect is judged by the patch-id contract via `::_patch_id_commit_verdict`: a no-op guard on the commit's own change (`<sha>^1` to `<sha>`), then containment by ancestry on main. Survival is retired at this site with NO fallback: every attribution rule needs `<sha>^1`, so a commit that reaches the effect step always has the first parent the no-op guard measures from. Revert-blind by the non-decay invariant. | `orchestrator/tests/test_landing_evidence.py::TestReportedLandingPatchIdRealGit`; `orchestrator/tests/test_workflow_already_done.py::TestHandleAlreadyDoneReportAttribution::test_a_reported_landing_whose_lines_were_rewritten_stamps_done_with_no_l1` |
@@ -322,12 +325,14 @@ Three other facts changed under this record:
   - `orchestrator/src/orchestrator/merge_lane/unmeasured_delivery.py::_sibling_own_work`
     (task 3918) is **OUT**. It is a merge-lane sibling filter, not a
     landing-detection site.
-- **`validate_landing_evidence` now has five production call expressions, down
-  from seven.** Its public signature is unchanged. The five are the gate's
-  marker arm, the stranded sweep, the coalesce re-drive, the workflow guard and
-  `git_authority.py::_evidence_verdict`. Every one passes `delivered_checks`
-  except the coalesce re-drive, which is task 4497's site. Tasks 5297 and 4500
-  should re-measure against five, not seven.
+- **`validate_landing_evidence` now has two production call expressions, down
+  from seven.** Task 4648 took seven to five; task 12742 deleted its CANDIDATE
+  mode (and the `candidate_sha` parameter), moving the gate's marker arm, the
+  stranded sweep and `git_authority.py`'s marker arm to
+  `validate_attributed_landing`. The two left are the coalesce re-drive and the
+  workflow guard. The workflow guard passes `delivered_checks`; the coalesce
+  re-drive, task 4497's site, does not. Tasks 5297 and 4500 should re-measure
+  against two.
 
 **The squash residual: one shape the repoint stopped catching.** The deleted
 `branch_content_in_main` entry condition compared the branch's touched paths
@@ -348,17 +353,26 @@ detector). The byte-identity check that used to catch
 squashes is exactly the decay ε retires (B1). Pinned by
 `orchestrator/tests/test_already_landed_gate_patch_id.py::TestOffMainTipArmDecidesByPatchId::test_a_multi_commit_squash_landing_reads_as_unlanded_and_dispatches`.
 
-**Merge-marker arms (task 11477, item 2).** `validate_landing_evidence`
-CANDIDATE mode shares the decaying measure exactly:
-`orchestrator/src/orchestrator/merge_lane/landing_evidence.py::_candidate_effect_verdict`
-calls `commit_effect_present_in_main` on the marker commit. Ruling: these arms
-should move onto `::_patch_id_commit_verdict`. The "no live tip to judge"
-reason the Kept rows give no longer applies, because that helper judges the
-marker commit itself rather than a branch tip. Task 11477 does not make the
-move, because it overturns three pinned rows above: the gate's marker arm,
-`git_authority.py::_marker_arm`, and the §4-OUT stranded sweep. Follow-up:
-task 12742, "Move the merge-marker landing check (validate_landing_evidence
-CANDIDATE mode) onto task 11477's patch-id commit check".
+**Merge-marker arms (task 11477 item 2, resolved by task 12742).** The three
+rows above now call `validate_attributed_landing`, which hands the
+caller-attributed commit to `::_patch_id_commit_verdict`: its own change
+against its first parent must be non-empty (an empty marker, the task-1175
+shape, is `no_op_landing`), and it must be in main's history. The no-op
+guard does not apply to an empty SINGLE-PARENT commit at these sites: the
+stranded sweep's ground-truth sha can be the tip of a worker-rebased
+fast-forward whose newest commit is an `--allow-empty` rationale commit, and
+reading that tip as `no_op_landing` would revert landed work to pending, the
+false negative §5 calls load-bearing. Containment alone decides such a
+commit, as `commit_effect_present_in_main` did; an empty merge commit is
+still `no_op_landing`. Pinned by
+`orchestrator/tests/test_landing_evidence.py::TestValidateAttributedLanding::test_an_empty_rationale_tip_of_a_rebased_fast_forward_landed`.
+A marker whose
+lines main later rewrote or reverted now reads `landed`: D1's accepted
+revert-blind residual (§5). The delivered-checks differential is gone from
+these sites, because no survival reject is left for it to rescue; at the two
+orchestrator sites the mark-done delivered-checks gate
+(`orchestrator/src/orchestrator/harness.py::Harness._delivered_checks_block`)
+still runs after an accept. The per-site reject dispositions are in the rows.
 
 **Post-merge measure for the reported-landing site (task 11477).** The brief
 asked for `effect_absent` L1s per week from this site. That count is zero by
@@ -384,6 +398,7 @@ Task 12743, the 14-day post-landing measurement, carries both.
 95.5% / 0.04%. Effect-present's precision is ≈0.06–0.12%, but the
 load-bearing argument is its **monotonic** false-negative mode: it turns a
 transient miss into a permanent loss at a site whose `False` re-dispatches
-landed work. The sites kept on the legacy policy either have no live tip to
-judge by `branch_work_landed` (the two marker arms, ruled above to move onto
-`::_patch_id_commit_verdict`) or sit outside D1's scope limit (§4).
+landed work. The sites with no live tip to judge by `branch_work_landed` (the
+two marker arms and the stranded sweep) judge their attributed commit by
+`::_patch_id_commit_verdict` instead (task 12742); the sites kept on the
+legacy policy sit outside D1's scope limit (§4).

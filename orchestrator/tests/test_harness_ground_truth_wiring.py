@@ -18,6 +18,7 @@ from __future__ import annotations
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from _landing_evidence_helpers import stub_landing_commit_check
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL
 
 from orchestrator.harness import Harness
@@ -149,14 +150,12 @@ class TestReconcileSweepDelegatesToGroundTruth:
         harness.git_ops.warm_lane_ref_is_degenerate = AsyncMock(  # type: ignore[attr-defined]
             return_value=False,
         )
-        # task 2500 FIX 1 — commit_effect_present_in_main is a legitimate
+        # The patch-id commit check (task 12742) is a legitimate
         # applier-side sibling check to warm_lane_ref_is_degenerate above
         # (same "sweep-side refinement" pattern), so it IS expected to be
-        # called on the ON_MAIN mark-done path; give it a real return value
+        # called on the ON_MAIN mark-done path; give it a healthy landing
         # so the flip is reached, mirroring warm_lane_ref_is_degenerate.
-        harness.git_ops.commit_effect_present_in_main = AsyncMock(  # type: ignore[attr-defined]
-            return_value=True,
-        )
+        stub_landing_commit_check(harness.git_ops, merge=False)
 
         report = TruthReport(
             db_status='in-progress',

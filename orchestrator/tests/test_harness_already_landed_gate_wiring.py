@@ -16,8 +16,9 @@ Covers the gate's three arms and the vetoes around them:
   - off-main-tip arm (live tip not an ancestor): the same producer decides;
     ``no_attribution`` escalates and every other reject is recorded.
   - branch-deleted merge-marker arm: a marker flips through
-    ``validate_landing_evidence`` CANDIDATE; a marker that predates this
-    incarnation (an ancestor of ``branch_base_sha``) vetoes the flip.
+    ``validate_attributed_landing``'s patch-id commit check; a marker that
+    predates this incarnation (an ancestor of ``branch_base_sha``) vetoes the
+    flip.
   - the any-level escalation veto, the arbitration holds, the
     delivered-checks guard and the transition-gated emissions.
 The producer is stubbed here (``landing_producer``); real git drives it in
@@ -36,10 +37,14 @@ import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
-from _landing_evidence_helpers import differential_confirms, landing_reject_rows
+from _landing_evidence_helpers import (
+    differential_confirms,
+    landing_reject_rows,
+    stub_landing_commit_check,
+)
 from escalation.models import Escalation
 
 from orchestrator.already_landed_tick_view import AlreadyLandedTickView
@@ -53,12 +58,10 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.merge_lane.landing_evidence import (
-    LandingEvidenceVerdict,
     LandingMethod,
     LandingReason,
     LandingVerdict,
     format_unattributed_landing_detail,
-    validate_landing_evidence,
 )
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_lease import SlotLease
@@ -494,10 +497,10 @@ def _wired_marker_harness(
     ``(branch, main_branch)`` (must be False to reach the marker path) and
     once for ``(marker_sha, branch_base_sha)`` (the stale-marker check).
 
-    ``commit_effect_present_in_main`` defaults to True (a healthy marker
-    landing) and ``_escalation_queue`` is a wired MagicMock with
-    ``has_open_l1`` defaulting False — callers flip either to exercise the
-    CANDIDATE-mode reject-and-escalate path (task 2678).
+    The marker's patch-id commit check defaults to a healthy landing (a
+    non-empty change, on main) and ``_escalation_queue`` is a wired MagicMock
+    with ``has_open_l1`` defaulting False — callers flip either to exercise
+    the reject-and-escalate path (task 12742).
 
     ``get_by_task`` returns ``[]`` EXPLICITLY (task 3534): the gate's veto now
     reads the any-level pending rows, and leaving that to
@@ -521,7 +524,7 @@ def _wired_marker_harness(
     h.git_ops.is_ancestor = AsyncMock(side_effect=_is_ancestor)
     h.git_ops.find_merge_marker = AsyncMock(return_value=marker_sha)
     h.git_ops.find_task_citation_commit = AsyncMock(return_value=None)
-    h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=True)
+    stub_landing_commit_check(h.git_ops, merge=True)
 
     h.scheduler.get_task = AsyncMock(
         return_value={'id': '42', 'metadata': {'branch_base_sha': branch_base_sha}},
@@ -542,23 +545,22 @@ def _wired_marker_harness(
 
 @pytest.mark.asyncio
 class TestAlreadyLandedDispatchGateMarkerPath:
-    """Branch-deleted merge-marker path (RED until step-8 for the
-    effect-absent/escalation sub-case; the flip and stale-marker sub-cases
-    are already green from step-8's predecessor and are extended here with
-    escalation-queue assertions).
+    """Branch-deleted merge-marker path.
 
     resolve_branch_sha(branch) is None in all sub-cases (the branch ref is
     gone), so the ancestry path never engages — only the marker path can
-    produce a result.
+    produce a result.  The marker's subject match attributes it; the
+    patch-id commit check judges it (task 12742).
     """
 
     async def test_marker_found_and_not_stale_flips_to_done(
         self, mock_orch_config,
     ) -> None:
         """A merge marker on main, not an ancestor of branch_base_sha (i.e.
-        it postdates this incarnation's creation point), with its effect
-        PRESENT at main HEAD (the CANDIDATE-mode helper accepts) -> flips
-        to done, anchored on the marker sha, with no escalation filed.
+        it postdates this incarnation's creation point), whose own change is
+        non-empty -> flips to done, anchored on the marker sha, with no
+        escalation filed.  Line survival at main HEAD is never asked, so a
+        survival check that would reject changes nothing.
 
         Also pins the citation-laziness fix (task 2313 review): the marker
         path doesn't consume a citation, so find_task_citation_commit must
@@ -572,6 +574,9 @@ class TestAlreadyLandedDispatchGateMarkerPath:
             branch_base_sha=branch_base_sha,
             marker_is_ancestor_of_base=False,
         )
+        survival = AsyncMock(return_value=False)
+        h.git_ops.commit_effect_present_in_main = survival
+        commit_check = stub_landing_commit_check(h.git_ops, merge=True)
 
         result = await h._already_landed_dispatch_gate('42')
 
@@ -584,23 +589,21 @@ class TestAlreadyLandedDispatchGateMarkerPath:
         assert call_args.args[3] == 'dispatch-gate-marker-found'
         cast(AsyncMock, h.git_ops.find_task_citation_commit).assert_not_called()
         cast(MagicMock, h._escalation_queue).submit.assert_not_called()
+        survival.assert_not_awaited()
+        commit_check.net_diff_is_empty.assert_awaited_once_with(
+            f'{marker_sha}^1', marker_sha, probe=ANY,
+        )
 
-    async def test_marker_found_not_stale_effect_absent_escalates_no_mark_done(
+    async def test_an_empty_marker_escalates_no_mark_done(
         self, mock_orch_config,
     ) -> None:
-        """The task-1175 shape: a merge marker on main, not stale, but its
-        effect has been REVERTED at current main HEAD
-        (commit_effect_present_in_main False) — a later commit on main
-        undid exactly the paths the marker's landing touched. The
-        CANDIDATE-mode FIX 1' guard (task 2678, closing the 1175 clobber in
-        this path) must reject it: no _mark_in_progress_done call, the gate
+        """The task-1175 shape: a merge marker on main, not stale, whose own
+        change is EMPTY — the branch's commits cancelled out.  The no-op
+        guard must reject it: no _mark_in_progress_done call, the gate
         returns False, and exactly one dedup-guarded 'provenance_unattributed'
         L1 escalation is filed carrying the branch, the marker sha, and the
-        'effect_absent' reason. has_open_l1('42') is consulted for dedup
+        'no_op_landing' reason. has_open_l1('42') is consulted for dedup
         before the escalation is filed.
-
-        RED: the marker path has no effect check / escalation yet, so it
-        would flip to done regardless of commit_effect_present_in_main.
         """
         marker_sha = 'b' * 40
         branch_base_sha = 'e' * 40
@@ -610,7 +613,7 @@ class TestAlreadyLandedDispatchGateMarkerPath:
             branch_base_sha=branch_base_sha,
             marker_is_ancestor_of_base=False,
         )
-        h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)
+        stub_landing_commit_check(h.git_ops, merge=True, net_diff_empty=True)
 
         result = await h._already_landed_dispatch_gate('42')
 
@@ -635,17 +638,17 @@ class TestAlreadyLandedDispatchGateMarkerPath:
         assert esc.task_id == '42'
         assert 'task/42' in esc.detail
         assert marker_sha in esc.detail
-        assert 'effect_absent' in esc.detail
+        assert 'no_op_landing' in esc.detail
 
-    async def test_the_marker_arm_keeps_the_merge_marker_policy(
+    async def test_the_marker_arm_decides_by_the_patch_id_commit_check(
         self, mock_orch_config, landing_producer: AsyncMock,
     ) -> None:
-        """The marker arm stays on ``validate_landing_evidence`` CANDIDATE (task 4648).
+        """The marker arm judges the marker by ``validate_attributed_landing`` (task 12742).
 
         A deleted ref leaves no live tip for ``branch_work_landed`` to judge,
         so the escalated verdict carries ``merge_marker``, not ``patch_id``,
-        and the producer the live-branch arms use is never asked.  The ruling
-        is recorded in
+        and the producer the live-branch arms use is never asked.  Line
+        survival is never asked either.  The ruling is recorded in
         ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7.
         """
         h = _wired_marker_harness(
@@ -654,7 +657,9 @@ class TestAlreadyLandedDispatchGateMarkerPath:
             branch_base_sha='e' * 40,
             marker_is_ancestor_of_base=False,
         )
-        h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)
+        stub_landing_commit_check(h.git_ops, merge=True, net_diff_empty=True)
+        survival = AsyncMock(return_value=True)
+        h.git_ops.commit_effect_present_in_main = survival
         file_escalation = MagicMock()
         h._file_unattributed_landing_escalation = file_escalation
 
@@ -662,8 +667,9 @@ class TestAlreadyLandedDispatchGateMarkerPath:
 
         file_escalation.assert_called_once()
         _task_id, _branch, verdict = file_escalation.call_args.args
-        assert verdict.reason is LandingReason.effect_absent
+        assert verdict.reason is LandingReason.no_op_landing
         assert verdict.method is LandingMethod.merge_marker
+        survival.assert_not_awaited()
         landing_producer.assert_not_awaited()
 
     async def test_stale_marker_vetoes_flip(self, mock_orch_config) -> None:
@@ -1427,10 +1433,11 @@ _ARMS = [
     pytest.param('off_main_tip', id='off-main-tip-arm'),
 ]
 
-#: The arms that validate a merge marker in CANDIDATE mode; every other arm
-#: judges the live branch tip through ``branch_work_landed`` (task 4648).
-_CANDIDATE_ARMS = frozenset({'marker'})
-_LIVE_TIP_ARMS = [arm for arm in _ARMS if arm.values[0] not in _CANDIDATE_ARMS]
+#: The arm that judges a merge marker through ``validate_attributed_landing``;
+#: every other arm judges the live branch tip through ``branch_work_landed``
+#: (task 4648).
+_MARKER_ARMS = frozenset({'marker'})
+_LIVE_TIP_ARMS = [arm for arm in _ARMS if arm.values[0] not in _MARKER_ARMS]
 
 _ARM_REASON = {
     'ancestry': 'dispatch-gate-already-on-main',
@@ -1659,15 +1666,9 @@ class TestAlreadyLandedGateDeliveredChecksGuard:
         h, _meta = _arm_harness(mock_orch_config, arm)
         guard = AsyncMock(return_value=None)
         landing_producer.return_value = _refused_verdict(LandingReason.no_attribution)
-        rejected = LandingEvidenceVerdict(
-            accepted=False, evidence_sha=None, reason='no_citation', probe={},
-        )
+        stub_landing_commit_check(h.git_ops, merge=True, net_diff_empty=True)
 
-        with patch(_GATE_TARGET, guard), \
-                patch(
-                    'orchestrator.harness.validate_landing_evidence',
-                    AsyncMock(return_value=rejected),
-                ):
+        with patch(_GATE_TARGET, guard):
             result = await h._already_landed_dispatch_gate('42')
 
         assert result is False
@@ -2993,7 +2994,7 @@ class TestAlreadyLandedGateLiveTipArmsProducerContract:
         h._escalation_queue = queue
         validate = AsyncMock()
 
-        with patch('orchestrator.harness.validate_landing_evidence', validate):
+        with patch('orchestrator.harness.validate_attributed_landing', validate):
             result = await h._already_landed_dispatch_gate('42')
 
         assert result is True
@@ -3010,56 +3011,17 @@ class TestAlreadyLandedGateLiveTipArmsProducerContract:
 
 
 # ---------------------------------------------------------------------------
-# task 4496 — the gate arm that still decides by validate_landing_evidence, the
-# MARKER arm, passes the task's declared delivered_checks to it (never None,
-# which means "unwired"), and a stamp written off a delivered-checks RESCUE
-# discloses it in the provenance note.  Both live-branch arms decide by
-# branch_work_landed, which has no rescue (task 4648); _delivered_checks_block
-# still guards their stamps (TestAlreadyLandedGateDeliveredChecksGuard).
+# task 4496 — the delivered-checks wiring of the gate's arms.  None of them
+# runs the delivered-checks differential any more: the live-branch arms decide
+# by branch_work_landed (task 4648) and the marker arm by
+# validate_attributed_landing (task 12742), neither of which has a rescue.
+# _delivered_checks_block still guards every stamp
+# (TestAlreadyLandedGateDeliveredChecksGuard).
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 class TestAlreadyLandedGateDeliveredChecksWiring:
-    async def test_a_task_declaring_no_checks_reaches_the_validator_as_empty(
-        self, mock_orch_config,
-    ) -> None:
-        h, _meta = _arm_harness(mock_orch_config, 'marker', metadata={})
-        spy = AsyncMock(wraps=validate_landing_evidence)
-
-        with patch('orchestrator.harness.validate_landing_evidence', spy), \
-             patch(_GATE_TARGET, AsyncMock(return_value=None)):
-            await h._already_landed_dispatch_gate('42')
-
-        assert spy.await_args is not None
-        assert spy.await_args.kwargs.get('delivered_checks') == []
-
-    @pytest.mark.parametrize(
-        ('declaration', 'forwarded'),
-        [
-            pytest.param(['junk', _DC_CHECK], [_DC_CHECK], id='non-dict-entry-dropped'),
-            pytest.param(
-                {'name': 'cap', 'kind': 'grep', 'pattern': 'X', 'expect': 'present'},
-                [],
-                id='bare-dict-value-never-iterated-by-key',
-            ),
-        ],
-    )
-    async def test_only_the_declared_check_descriptors_reach_the_validator(
-        self, mock_orch_config, declaration, forwarded,
-    ) -> None:
-        h, _meta = _arm_harness(
-            mock_orch_config, 'marker', metadata={'delivered_checks': declaration},
-        )
-        spy = AsyncMock(wraps=validate_landing_evidence)
-
-        with patch('orchestrator.harness.validate_landing_evidence', spy), \
-             patch(_GATE_TARGET, AsyncMock(return_value=None)):
-            await _GateProbe(h).decide('42')
-
-        assert spy.await_args is not None
-        assert spy.await_args.kwargs.get('delivered_checks') == forwarded
-
     @pytest.mark.parametrize('arm', _LIVE_TIP_ARMS)
     async def test_a_live_tip_arm_hands_the_recorded_base_to_the_producer(
         self, mock_orch_config, landing_producer: AsyncMock, arm,
@@ -3076,41 +3038,25 @@ class TestAlreadyLandedGateDeliveredChecksWiring:
         assert landing_producer.await_args is not None
         assert landing_producer.await_args.kwargs['metadata']['branch_base_sha'] == _BRANCH_BASE_SHA
 
-    async def test_a_differential_rescue_stamps_and_discloses_it(
+    async def test_the_marker_arm_runs_no_differential_but_guards_its_stamp(
         self, mock_orch_config,
     ) -> None:
         h, _meta = _arm_harness(mock_orch_config, 'marker')
         h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)
+        runner = AsyncMock(side_effect=differential_confirms)
+        guard = AsyncMock(return_value=None)
 
-        with patch('orchestrator.delivered_checks.run_delivered_check', differential_confirms), \
-             patch(_GATE_TARGET, AsyncMock(return_value=None)):
+        with patch('orchestrator.delivered_checks.run_delivered_check', runner), \
+             patch(_GATE_TARGET, guard):
             result = await h._already_landed_dispatch_gate('42')
 
         assert result is True
+        runner.assert_not_awaited()
+        guard.assert_awaited_once()
         mark = cast(AsyncMock, h._mark_in_progress_done)
         mark.assert_awaited_once()
         assert mark.await_args is not None
         assert mark.await_args.args[1] == _MARKER_SHA
-        assert 'cap-x' in mark.await_args.args[2]
-
-    async def test_a_disarmed_kill_switch_stops_the_rescue_and_dispatches(
-        self, mock_orch_config,
-    ) -> None:
-        h, _meta = _arm_harness(mock_orch_config, 'marker')
-        h.config.delivered_checks = DeliveredChecksConfig(enabled=False, check_timeout_secs=11.0)
-        h.git_ops.commit_effect_present_in_main = AsyncMock(return_value=False)
-        runner = AsyncMock(side_effect=differential_confirms)
-        spy = AsyncMock(wraps=validate_landing_evidence)
-
-        with patch('orchestrator.delivered_checks.run_delivered_check', runner), \
-             patch('orchestrator.harness.validate_landing_evidence', spy):
-            result = await h._already_landed_dispatch_gate('42')
-
-        assert result is False
-        cast(AsyncMock, h._mark_in_progress_done).assert_not_awaited()
-        runner.assert_not_awaited()
-        assert spy.await_args is not None
-        assert spy.await_args.kwargs.get('checks_enabled') is False
 
 
 def _pending_snapshot_for(gate: _GateProbe) -> dict[str, list[Escalation]]:

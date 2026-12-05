@@ -449,12 +449,10 @@ Run these strictly in order. Stop and ABORT at the first step that is not cleanl
        shape the shared rule counts as a landing) → success; proceed with sub-steps a–d using
        `done_provenance={"kind": "found_on_main", "commit": "<merge_sha>", "note": "landed
        per the task_id-keyed merge_status git-authority tier, after an epistemic request_id
-       answer"}`. **Two exceptions**, where `merge_sha` is not safe to stamp as returned: a
+       answer"}`. **One exception**, where `merge_sha` is not safe to stamp as returned: a
        project that sets `git.commit_citation_pattern: ""` (there `merge_sha` is the raw
-       branch tip, not a commit on main), and a task that declares a non-empty
-       `metadata.delivered_checks` (there `merge_sha` may name a landing since reverted). In
-       either case, run [Deriving the landed sha](#deriving-the-landed-sha) and stamp only
-       the sha it yields.
+       branch tip, not a commit on main). In that case, run [Deriving the landed
+       sha](#deriving-the-landed-sha) and stamp only the sha it yields.
      - `landing_unattributable` → run [Deriving the landed sha](#deriving-the-landed-sha). A
        stampable sha → success; proceed with sub-steps a–d using
        `done_provenance={"kind": "found_on_main", "commit": "<sha from the ladder>",

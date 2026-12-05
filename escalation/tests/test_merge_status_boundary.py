@@ -159,6 +159,7 @@ _GIT_OPS_LANDING_PRIMITIVES = (
 _MODULE_LANDING_PRIMITIVES = (
     (landing_evidence, 'patch_content_contained'),
     (landing_evidence, 'branch_work_landed'),
+    (landing_evidence, 'validate_attributed_landing'),
     (merge_worker, 'patch_content_contained'),
 )
 

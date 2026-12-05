@@ -1,0 +1,24 @@
+{
+  "task_id": "12742",
+  "reason": "Bug fix adding a guard (review esc-12742-1): validate_attributed_landing must not read an empty single-parent commit (a worker-rebased fast-forward's --allow-empty tip) as no_op_landing, so _patch_id_commit_verdict gains one conditional.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py",
+      "baseline": 193,
+      "current": 195
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/landing_evidence.py::_patch_id_commit_verdict",
+      "baseline": 2,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 5708,
+      "current": 5710
+    }
+  ]
+}
