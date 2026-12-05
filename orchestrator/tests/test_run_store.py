@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import pytest
+from shared.quality_series.rows import CharterClass
 
 from orchestrator.harness import HarnessReport, TaskReport
 from orchestrator.pause_policy import PauseClass
@@ -909,9 +910,10 @@ class TestBlockContextPersistence:
         )
         assert cols.index('block_reason') > cols.index('completed_at')
         assert cols.index('block_phase') > cols.index('completed_at')
-        # Appended, in this order, and nothing between them.
-        assert cols[-2:] == ['block_reason', 'block_phase'], (
-            f'block columns must be last for ALTER-parity; got {cols}'
+        # Appended, in this order, and nothing between them; only the later
+        # charter_class column (task 8462) follows them.
+        assert cols[-3:] == ['block_reason', 'block_phase', 'charter_class'], (
+            f'block columns must be appended in ALTER order; got {cols}'
         )
 
     def test_save_task_result_persists_block_context(self, tmp_path):
@@ -1041,7 +1043,7 @@ class TestBlockContextPersistence:
             f'migration did not run on the existing DB; got {cols}'
         )
         # ALTER appends, so the migrated order must match the fresh-DB order.
-        assert cols[-2:] == ['block_reason', 'block_phase']
+        assert cols[-3:] == ['block_reason', 'block_phase', 'charter_class']
 
     def test_migration_preserves_legacy_rows_as_null(self, tmp_path):
         """The migration is additive: the pre-existing row survives, NULL."""
@@ -1329,6 +1331,7 @@ class TestGetTaskOutcome:
             completed_at=datetime(2026, 10, 18, 9, 0, tzinfo=UTC),
             block_reason='verify failed',
             block_phase='verify',
+            charter_class=None,
         )
         assert record is not None
         assert record.outcome is WorkflowOutcome.DONE
@@ -1424,3 +1427,151 @@ class TestGetTaskOutcome:
         record = store.get_task_outcome('dark_factory', '777')
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(record, field_name, None)
+
+
+#: A runs.db written before task 8462: task_results ends at block_phase.
+_PRE_CHARTER_CLASS_DDL = """\
+CREATE TABLE IF NOT EXISTS runs (
+    run_id         TEXT PRIMARY KEY,
+    project_id     TEXT NOT NULL,
+    prd_path       TEXT,
+    started_at     TEXT NOT NULL,
+    completed_at   TEXT,
+    total_tasks    INTEGER DEFAULT 0,
+    completed      INTEGER DEFAULT 0,
+    blocked        INTEGER DEFAULT 0,
+    escalated      INTEGER DEFAULT 0,
+    total_cost_usd REAL DEFAULT 0.0,
+    paused_for_cap INTEGER DEFAULT 0,
+    cap_pause_secs REAL DEFAULT 0.0
+);
+
+CREATE TABLE IF NOT EXISTS task_results (
+    run_id              TEXT NOT NULL REFERENCES runs(run_id),
+    task_id             TEXT NOT NULL,
+    project_id          TEXT NOT NULL,
+    title               TEXT,
+    outcome             TEXT NOT NULL,
+    cost_usd            REAL DEFAULT 0.0,
+    duration_ms         INTEGER DEFAULT 0,
+    agent_invocations   INTEGER DEFAULT 0,
+    execute_iterations  INTEGER DEFAULT 0,
+    verify_attempts     INTEGER DEFAULT 0,
+    review_cycles       INTEGER DEFAULT 0,
+    steward_cost_usd    REAL DEFAULT 0.0,
+    steward_invocations INTEGER DEFAULT 0,
+    completed_at        TEXT,
+    block_reason        TEXT,
+    block_phase         TEXT,
+    PRIMARY KEY (run_id, task_id)
+);
+"""
+
+
+def _charter_class_column(db_path) -> tuple[str, int, object, int]:
+    """(name, notnull, dflt_value, position) of task_results' LAST column."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = list(conn.execute('PRAGMA table_info(task_results)'))
+    finally:
+        conn.close()
+    cid, name, _type, notnull, dflt_value, _pk = rows[-1]
+    return name, notnull, dflt_value, cid
+
+
+class TestCharterClassPersistence:
+    """task_results.charter_class: the architect-stage block cause (PRD decision 9)."""
+
+    _report = staticmethod(TestGetTaskOutcome._report)
+    _save = staticmethod(TestGetTaskOutcome._save)
+
+    def test_a_classified_row_reads_back_typed(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        self._save(store, 'run-a', self._report(
+            outcome=WorkflowOutcome.BLOCKED,
+            block_reason='Architect reported task unactionable: x',
+            charter_class=CharterClass.UNDER_SPECIFIED,
+        ))
+
+        record = store.get_task_outcome('dark_factory', '777')
+
+        assert record is not None
+        assert record.charter_class is CharterClass.UNDER_SPECIFIED
+
+    def test_an_unclassified_row_reads_back_none(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        self._save(store, 'run-a', self._report())
+
+        record = store.get_task_outcome('dark_factory', '777')
+
+        assert record is not None
+        assert record.charter_class is None
+
+    def test_the_batch_writer_persists_the_class(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        report = HarnessReport(task_reports=[
+            self._report(task_id='777', charter_class=CharterClass.STALE_CHARTER),
+            self._report(task_id='778'),
+        ])
+
+        store.save_run(report, 'dark_factory')
+
+        classified = store.get_task_outcome('dark_factory', '777')
+        unclassified = store.get_task_outcome('dark_factory', '778')
+        assert classified is not None
+        assert classified.charter_class is CharterClass.STALE_CHARTER
+        assert unclassified is not None
+        assert unclassified.charter_class is None
+
+    def test_a_pre_charter_class_db_gains_a_nullable_last_column(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.executescript(_PRE_CHARTER_CLASS_DDL)
+            conn.execute(
+                'INSERT INTO runs (run_id, project_id, started_at) VALUES (?, ?, ?)',
+                ('run-old', 'dark_factory', '2026-11-01T10:00:00+00:00'),
+            )
+            conn.execute(
+                'INSERT INTO task_results (run_id, task_id, project_id, outcome, '
+                'completed_at, block_reason, block_phase) VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('run-old', '777', 'dark_factory', 'blocked',
+                 '2026-11-01T10:05:00+00:00', 'Architect reported task unactionable: x', 'plan'),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        store = RunStore(db_path)
+
+        name, notnull, dflt_value, _cid = _charter_class_column(db_path)
+        assert (name, notnull, dflt_value) == ('charter_class', 0, None)
+        record = store.get_task_outcome('dark_factory', '777')
+        assert record is not None
+        assert record.block_reason == 'Architect reported task unactionable: x'
+        assert record.charter_class is None
+
+    def test_a_fresh_db_declares_the_same_nullable_last_column(self, tmp_path):
+        db_path = tmp_path / 'runs.db'
+        RunStore(db_path)
+
+        name, notnull, dflt_value, _cid = _charter_class_column(db_path)
+        assert (name, notnull, dflt_value) == ('charter_class', 0, None)
+
+    def test_a_value_outside_the_vocabulary_is_refused_naming_the_row(self, tmp_path):
+        store = RunStore(tmp_path / 'runs.db')
+        self._save(store, 'run-a', self._report())
+        conn = sqlite3.connect(str(tmp_path / 'runs.db'))
+        try:
+            conn.execute("UPDATE task_results SET charter_class = 'bogus'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(ValueError) as excinfo:
+            store.get_task_outcome('dark_factory', '777')
+
+        message = str(excinfo.value)
+        assert '777' in message
+        assert 'run-a' in message
+        assert 'bogus' in message
