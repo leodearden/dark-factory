@@ -361,6 +361,11 @@ class TestRenderSummary:
         assert MEASURED_ON in text and COMMAND in text and f'`{_head(root)}`' in text
         assert baseline.window.pattern in text and '2026-12-01T00:00:00Z' in text
 
+    @pytest.mark.parametrize('fact', ['2026-11-04', 'task 8398', 'never timed'])
+    def test_a_fact_the_design_note_states_is_stated_once(self, baseline, fact):
+        assert fact in ccb.BASELINE_README
+        assert ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND).count(fact) == 1
+
     def test_one_module_row_per_verify_module_with_a_total(self, summary):
         rows = {row[0]: row[1:] for row in summary['module']}
         assert list(rows) == list(MODULES)

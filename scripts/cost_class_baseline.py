@@ -279,16 +279,10 @@ def render_json(baseline: Baseline, *, measured_on: str) -> str:
 # The one-page summary.
 
 _REPORT_ONLY = (
-    'This is a report. Nothing reads it to refuse a landing: Leo\'s ruling of 2026-11-04 on the '
-    'test-selection follow-up of the 2026-11-01 portfolio review (§7.2 enforcement item 3, §9 '
-    'option 4) adopted the cost-class taxonomy and its raiser and deferred refusal power. The '
-    'committed numbers are orchestrator/tests/cost_class_baseline.json.'
+    'A report, not a gate: the design note below says why. The committed numbers are '
+    'orchestrator/tests/cost_class_baseline.json.'
 )
 _CAVEATS = (
-    'A test the window never timed is absent: it costs nothing here, whatever it costs when it runs.',
-    'Large and host rows thin out as the archive rotates: those classes run off the gate since task '
-    "8398, and the offline lane writes their junit under each pass's own directory, which this "
-    'reader does not read.',
     "Function granularity: a parametrized function's cases fold into one per-run sum, so a cell "
     'counts functions, not junit cases.',
 )
