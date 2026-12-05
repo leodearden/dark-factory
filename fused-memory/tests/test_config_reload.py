@@ -825,12 +825,12 @@ class TestWriteTriageJudgeLeavesAreGreenTier:
 
 
 class TestEntityMintLeavesAreGreenTier:
-    """The five ``entity_mint`` knobs (task 4932) are ALL green tier.
+    """The four ``entity_mint`` knobs (task 4932) are ALL green tier.
 
     The expected leaf set is DERIVED from ``EntityMintConfig.model_fields``
     rather than listed by hand — the ``TestWriteTriageJudgeLeavesAreGreenTier``
     variant, deliberately NOT the hand-listed ``TestMem0UpdateLeavesAreGreenTier``
-    one — so a SIXTH ``entity_mint`` leaf added later without a reload
+    one — so a FIFTH ``entity_mint`` leaf added later without a reload
     registration fails HERE instead of silently degrading to restart-only.
     ``config/reload.py`` states the rule its own way: "anything absent from this
     frozenset silently degrades to restart-only", and a restart-only kill switch
@@ -847,7 +847,7 @@ class TestEntityMintLeavesAreGreenTier:
 
     def test_the_schema_actually_declares_entity_mint_leaves(self):
         """Guards the derivation itself: an empty set would pass vacuously."""
-        assert len(self.LEAVES) >= 5, self.LEAVES
+        assert len(self.LEAVES) >= 4, self.LEAVES
 
     @pytest.mark.parametrize('field', LEAVES)
     def test_every_leaf_is_allowlisted(self, field):
@@ -863,7 +863,6 @@ class TestEntityMintLeavesAreGreenTier:
         [
             ('enabled', False),
             ('allowed_agent_prefixes', ['recon-stage-', 'curator-', 'auditor-']),
-            ('lock_timeout_seconds', 1.5),
             ('storm_threshold', 3),
             ('storm_window_seconds', 600.0),
         ],
@@ -926,6 +925,30 @@ class TestEntityMintLeavesAreGreenTier:
         assert resolve_entity_mint_authorization(
             memory_service, agent_id='auditor-x',
         ).allowed is True
+
+
+class TestIdentityLockLeafIsGreenTier:
+    """identity_lock.acquire_timeout_seconds (task 9194) is green tier: MemoryService
+    and cross_graph_move read it per call, so a reload binds the next acquire."""
+
+    def test_the_leaf_is_allowlisted(self):
+        assert 'identity_lock.acquire_timeout_seconds' in RELOADABLE_FIELDS
+
+    def test_the_folded_entity_mint_leaf_is_gone(self):
+        assert 'entity_mint.lock_timeout_seconds' not in RELOADABLE_FIELDS
+
+    def test_a_changed_value_lands_in_applied_candidates(self):
+        live = FusedMemoryConfig()
+        fresh = FusedMemoryConfig()
+        path = 'identity_lock.acquire_timeout_seconds'
+        old = live.identity_lock.acquire_timeout_seconds
+        assert old != 1.5
+        object.__setattr__(fresh.identity_lock, 'acquire_timeout_seconds', 1.5)
+
+        d = diff_config(live, fresh)
+
+        assert d.applied_candidates[path] == {'old': old, 'new': 1.5}
+        assert path not in d.restart_required
 
 
 class TestWriteTriagePerCategoryLeafIsGreenTierAndAtomic:

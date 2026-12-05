@@ -25,6 +25,7 @@ from fused_memory.config.schema import (
     ExtractionRouteConfig,
     FusedMemoryConfig,
     GraphitiBackendConfig,
+    IdentityLockConfig,
     LLMConfig,
     Mem0UpdateConfig,
     PathScopeAdjudicatorConfig,
@@ -1263,7 +1264,7 @@ class TestEntityMintConfig:
         Mirrors ``Mem0UpdateConfig.enabled = True`` exactly: the narrow prefix
         allowlist is the real bar, and this tool is strictly more careful than
         merge_entities / delete_entity(force=True) / rename_entity, all already
-        on the MCP surface with no locking at all.
+        on the MCP surface.
         """
         assert EntityMintConfig().enabled is True
 
@@ -1275,8 +1276,9 @@ class TestEntityMintConfig:
             'recon-stage-', 'curator-',
         ]
 
-    def test_default_lock_timeout_is_5s(self):
-        assert EntityMintConfig().lock_timeout_seconds == 5.0
+    def test_the_lock_timeout_is_folded_into_identity_lock(self):
+        """Task 9194 (OQ-3): the mint's bound is identity_lock.acquire_timeout_seconds."""
+        assert 'lock_timeout_seconds' not in EntityMintConfig.model_fields
 
     def test_default_storm_threshold_is_10(self):
         assert EntityMintConfig().storm_threshold == 10
@@ -1297,21 +1299,17 @@ class TestEntityMintConfig:
         cfg = EntityMintConfig(
             enabled=False,
             allowed_agent_prefixes=['recon-stage-', 'auditor-'],
-            lock_timeout_seconds=0.25,
             storm_threshold=3,
             storm_window_seconds=600.0,
         )
         assert cfg.enabled is False
         assert cfg.allowed_agent_prefixes == ['recon-stage-', 'auditor-']
-        assert cfg.lock_timeout_seconds == 0.25
         assert cfg.storm_threshold == 3
         assert cfg.storm_window_seconds == 600.0
 
-    # --- validation bounds: all three numeric leaves reject <= 0 ---
+    # --- validation bounds: both numeric leaves reject <= 0 ---
 
-    @pytest.mark.parametrize('field', [
-        'lock_timeout_seconds', 'storm_threshold', 'storm_window_seconds',
-    ])
+    @pytest.mark.parametrize('field', ['storm_threshold', 'storm_window_seconds'])
     @pytest.mark.parametrize('bad', [0, -1])
     def test_numeric_leaves_reject_non_positive(self, field, bad):
         with pytest.raises(ValidationError):
@@ -1334,7 +1332,6 @@ class TestEntityMintConfig:
         assert cfg.entity_mint.allowed_agent_prefixes == [
             'recon-stage-', 'curator-',
         ]
-        assert cfg.entity_mint.lock_timeout_seconds == 5.0
         assert cfg.entity_mint.storm_threshold == 10
         assert cfg.entity_mint.storm_window_seconds == 3600.0
 
@@ -1351,6 +1348,38 @@ class TestEntityMintConfig:
     def test_two_configs_do_not_share_the_submodel(self):
         a, b = FusedMemoryConfig(), FusedMemoryConfig()
         assert a.entity_mint is not b.entity_mint
+
+
+class TestIdentityLockConfig:
+    """The bound every MCP and reconciliation identity mutator waits for
+    GraphitiBackend.identity_lock (task 9194, OQ-3 folds entity_mint's leaf)."""
+
+    def test_default_acquire_timeout_is_5s(self):
+        assert IdentityLockConfig().acquire_timeout_seconds == 5.0
+
+    @pytest.mark.parametrize('bad', [0, -1])
+    def test_a_non_positive_acquire_timeout_is_rejected(self, bad):
+        with pytest.raises(ValidationError):
+            IdentityLockConfig(acquire_timeout_seconds=bad)
+
+    def test_an_override_is_accepted(self):
+        assert IdentityLockConfig(acquire_timeout_seconds=0.25).acquire_timeout_seconds == 0.25
+
+    def test_top_level_field_with_default_factory(self, tmp_path, monkeypatch):
+        """CONFIG_PATH is pinned at a missing file so this asserts on the
+        schema default, not on the shipped YAML (see TestEntityMintConfig)."""
+        monkeypatch.setenv('CONFIG_PATH', str(tmp_path / 'missing.yaml'))
+        cfg = FusedMemoryConfig()
+        assert isinstance(cfg.identity_lock, IdentityLockConfig)
+        assert cfg.identity_lock.acquire_timeout_seconds == 5.0
+
+    def test_field_is_bare_submodel_not_optional(self):
+        """Bare, so config/reload.py's _iter_leaves reaches the leaf and it
+        stays green tier (esc-2718-1)."""
+        annotation = FusedMemoryConfig.model_fields['identity_lock'].annotation
+        assert annotation is IdentityLockConfig, (
+            f'expected a bare IdentityLockConfig annotation, got {annotation!r}'
+        )
 
 
 class TestReconciliationConfigStormKnobs:

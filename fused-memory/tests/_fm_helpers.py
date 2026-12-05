@@ -43,6 +43,7 @@ from shared.project_layout import tasks_db
 
 from fused_memory.backends.graphiti_client import (
     INCOMPLETE_KINDS,
+    GraphitiBackend,
     PagedRead,
     ReadCompleteness,
 )
@@ -205,19 +206,18 @@ class MockAddEpisodeResult:
 def install_identity_mocks(mock_graphiti: MagicMock) -> None:
     """Stub GraphitiBackend's write-time-identity primitives (task 2198/α) onto a mock.
 
-    ``MemoryService._execute_graphiti_write`` (task 2202/β) wraps its
-    add_episode + _reconcile_episode_identity critical section in
-    ``async with self.graphiti._identity_lock_for(group_id):``. A bare
-    ``MagicMock()._identity_lock_for(...)`` returns a non-async-context-manager
-    child mock, which breaks that ``async with`` for every test that builds
-    ``svc.graphiti = MagicMock()``. Call this immediately after constructing
-    such a mock (before returning it from a fixture) to install:
+    MemoryService's identity mutators hold ``self.graphiti.identity_lock(...)``.
+    On a bare ``MagicMock`` that hold is a mock that serializes nothing, so a
+    test of the lock would pass vacuously. Call this immediately after
+    constructing such a mock (before returning it from a fixture) to install:
 
       - ``_identity_lock_for``: a real lazy per-group_id ``asyncio.Lock``
-        registry (same group_id -> same Lock instance across calls),
-        mirroring the production contract at graphiti_client.py:255. A
-        sync callable (matching the real sync accessor) so
-        ``async with mock_graphiti._identity_lock_for(gid):`` works.
+        registry (same group_id -> same Lock instance across calls), mirroring
+        ``GraphitiBackend._identity_lock_for``, so a test can probe
+        ``mock_graphiti._identity_lock_for(gid).locked()``.
+      - ``identity_lock``, ``identity_lock_held`` and ``identity_locks``: the
+        REAL GraphitiBackend methods bound over that registry, so the mock
+        serializes, refuses re-entry and times out exactly as production does.
       - ``_resolve_or_create_entity``: an ``AsyncMock(return_value=None)`` —
         the no-op default (0 exact-name matches), since most callers only
         need the awaited call to not raise. Tests that care about
@@ -237,7 +237,42 @@ def install_identity_mocks(mock_graphiti: MagicMock) -> None:
         return lock
 
     mock_graphiti._identity_lock_for = MagicMock(side_effect=_lock_for)
+    mock_graphiti.identity_lock = functools.partial(GraphitiBackend.identity_lock, mock_graphiti)
+    mock_graphiti.identity_lock_held = functools.partial(
+        GraphitiBackend.identity_lock_held, mock_graphiti,
+    )
+    mock_graphiti.identity_locks = functools.partial(GraphitiBackend.identity_locks, mock_graphiti)
     mock_graphiti._resolve_or_create_entity = AsyncMock(return_value=None)
+
+
+@contextlib.asynccontextmanager
+async def identity_lock_held_by_another_task(graphiti, group_id: str):
+    """Hold ``graphiti.identity_lock(group_id)`` in a separate task for the body.
+
+    *graphiti* is a real GraphitiBackend or a mock prepared by
+    ``install_identity_mocks``. The hold is unbounded and released on exit.
+    If the holder fails before it holds the lock, its own exception is raised
+    here. Never enter this while the calling task holds the same group: the
+    holder inherits that hold (D8) and raises ``IdentityLockReentry``.
+    """
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def hold():
+        async with graphiti.identity_lock(group_id, timeout=None):
+            entered.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold())
+    entering = asyncio.create_task(entered.wait())
+    await asyncio.wait({holder, entering}, return_when=asyncio.FIRST_COMPLETED)
+    if not entered.is_set():
+        entering.cancel()
+        await holder
+    try:
+        yield
+    finally:
+        release.set()
+        await holder
 
 
 async def assert_ro_query_only(

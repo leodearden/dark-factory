@@ -16,6 +16,9 @@ not replace it.
 
 A malformed task id is caller input, so it is logged as one WARNING line
 without a traceback; the error dict it returns is the same.
+
+Identity-lock contention is expected traffic, so ``IdentityLockBusy`` is
+rendered as a structured refusal and logged as one WARNING line.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from fused_memory.backends.graphiti_client import IdentityLockBusy
 from fused_memory.backends.task_backend_errors import is_invalid_task_id
 
 logger = logging.getLogger(__name__)
@@ -51,6 +55,15 @@ def mcp_tool_errors(
                 return await fn(*args, **kwargs)
             except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
                 raise
+            except IdentityLockBusy as e:
+                logger.warning(f'{op} refused: {e}')
+                return {
+                    'status': 'refused',
+                    'error': str(e),
+                    'error_type': type(e).__name__,
+                    'group_id': e.group_id,
+                    'waited_s': e.waited_s,
+                }
             except Exception as e:
                 # logger.exception (full traceback) for every exception but
                 # a malformed task id, matching the convention

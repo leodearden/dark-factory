@@ -744,20 +744,24 @@ link_heal:
 #   # deters misuse by cooperating callers rather than enforcing a security
 #   # boundary — a determined caller can claim any prefix.
 #   allowed_agent_prefixes: ['recon-stage-', 'curator-']
-#   # Bound on the wait for the per-group_id write-time-identity lock, which the
-#   # mint holds across its exact-name pre-read and the mint itself. Bounded
-#   # because the other holder (the episode-ingest write path) keeps that lock
-#   # across a full LLM extraction, so an unbounded wait would block an MCP
-#   # request for tens of seconds. On expiry the tool returns an
-#   # EntityMintLockBusy refusal and mints nothing. Raise it if you see that
-#   # refusal under heavy ingest; lower it to fail faster.
-#   lock_timeout_seconds: 5.0
 #   # Mint burst alarm: escalates, never blocks — the node it is complaining
 #   # about has already landed. Resolves (the idempotent re-call this primitive
 #   # is designed to make cheap) and refusals do not count toward it, or a
 #   # runaway minter would drown in ordinary traffic.
 #   storm_threshold: 10
 #   storm_window_seconds: 3600.0
+
+# identity_lock:
+#   # Bound on the wait for the per-group_id write-time-identity lock, taken by
+#   # merge_entities, rename_entity, delete_entity, reassign_edge,
+#   # ensure_entity_node and the cross-graph moves. Bounded because the
+#   # episode-ingest queue worker holds that lock across a full LLM extraction.
+#   # On expiry an MCP tool returns an IdentityLockBusy refusal naming the
+#   # group and changes nothing; the cross-graph moves, which scripts call
+#   # in-process, raise IdentityLockBusy before touching any graph. Raise it if
+#   # you see that refusal under heavy ingest; lower it to fail faster.
+#   # Green-tier: reload_config applies it to the next call.
+#   acquire_timeout_seconds: 5.0
 
 # Deterministic auto-consolidation of Mem0 near-duplicate clusters (task 5237,
 # plans/memory-auto-consolidation-prd.md). Recon Stage 1 proposes a cluster, a

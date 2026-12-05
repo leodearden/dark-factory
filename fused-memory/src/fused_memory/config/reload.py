@@ -229,13 +229,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset({
     # NOTE the bar gates on a SELF-REPORTED agent_id, so it deters misuse by
     # cooperating callers rather than enforcing a security boundary.
     'entity_mint.allowed_agent_prefixes',
-    # Bound on the wait for the per-group_id write-time-identity lock, read live
-    # off the shared config by MemoryService.ensure_entity_node and passed as
-    # the timeout ARGUMENT to asyncio.wait_for on every call. That per-call
-    # argument is the non-obvious part -- a timeout captured at construction
-    # could not observe an in-place mutation, which would make this leaf
-    # restart-only while sitting in this allowlist as if it were green-tier.
-    'entity_mint.lock_timeout_seconds',
+    # Read live per call by MemoryService and cross_graph_move and passed as
+    # the timeout argument to GraphitiBackend.identity_lock (task 9194).
+    'identity_lock.acquire_timeout_seconds',
     # Mint-path storm-alarm knobs, read live off the shared config by
     # MemoryService.ensure_entity_node and passed INTO StormCounter.record() on
     # every call, for exactly the reason spelled out for the mem0_update storm

@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock
 import pytest
 from _hermetic_task_stack import hermetic_task_stack
 
+from fused_memory.backends.graphiti_client import IdentityLockBusy
 from fused_memory.backends.task_backend_errors import TaskmasterError
 from fused_memory.server.tool_errors import mcp_tool_errors
 from fused_memory.server.tools import create_mcp_server
@@ -137,6 +138,44 @@ async def test_malformed_task_id_logs_one_warning_without_traceback(caplog):
     assert record.exc_info is None
     assert record.getMessage().startswith('h ')
     assert 'infra' in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_identity_lock_busy_renders_as_a_structured_refusal(caplog):
+    """Lock contention is expected traffic (task 9194): every MCP tool renders
+    IdentityLockBusy as one refusal shape, logged as one WARNING line."""
+    busy = IdentityLockBusy('dark_factory', 0.25)
+
+    @mcp_tool_errors()
+    async def h():
+        raise busy
+
+    with caplog.at_level(logging.DEBUG, logger='fused_memory.server.tool_errors'):
+        result = await h()
+
+    assert result == {
+        'status': 'refused',
+        'error': str(busy),
+        'error_type': 'IdentityLockBusy',
+        'group_id': 'dark_factory',
+        'waited_s': 0.25,
+    }
+    matched = [r for r in caplog.records if r.name == 'fused_memory.server.tool_errors']
+    assert len(matched) == 1
+    record = matched[0]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is None
+    assert record.getMessage().startswith('h ')
+    assert 'dark_factory' in record.getMessage()
+
+
+@pytest.mark.asyncio
+async def test_a_runtime_error_keeps_the_plain_error_shape_beside_the_refusal_branch():
+    @mcp_tool_errors()
+    async def h():
+        raise RuntimeError('boom')
+
+    assert await h() == {'error': 'boom', 'error_type': 'RuntimeError'}
 
 
 @pytest.mark.asyncio
