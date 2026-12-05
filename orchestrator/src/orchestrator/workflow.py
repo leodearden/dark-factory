@@ -80,6 +80,7 @@ from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import AgentResult, invoke_agent
+from orchestrator.agents.prompt_digest import digest_for_role
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.agents.roles import (
@@ -15818,6 +15819,7 @@ class TaskWorkflow:
         session_preserved = False
         try:
             async with self.git_ops.lane_in_use(cwd):
+                system_prompt = self._resolve_role_system_prompt(role, model)
                 result = await invoke_with_cap_retry(
                     usage_gate=self.usage_gate,
                     label=f'Task {self.task_id} [{role.name}]',
@@ -15825,7 +15827,7 @@ class TaskWorkflow:
                     invoke_fn=invoke_agent,
                     prompt=prompt,
                     rebuild_prompt=build_prompt,
-                    system_prompt=self._resolve_role_system_prompt(role, model),
+                    system_prompt=system_prompt,
                     cwd=cwd,
                     model=model,
                     max_turns=max_turns_val,
@@ -16136,6 +16138,7 @@ class TaskWorkflow:
             rule_id=rule_id,
             rejected=list(decision.rejected),
             plan_shape=plan_shape,
+            system_prompt=system_prompt,
         )
 
         if self.cost_store:
@@ -16176,11 +16179,14 @@ class TaskWorkflow:
         rule_id: str | None,
         rejected: list[str] | None = None,
         plan_shape: PlanShape | None,
+        system_prompt: str,
     ) -> None:
         """Persist the resolved routing decision for this invocation (PRD γ).
 
         The record carries ``plan_steps``/``plan_modules`` derived from
-        *plan_shape*, the shape the resolver saw.
+        *plan_shape*, the shape the resolver saw. The event also carries
+        ``prompt_digest``, the digest of *system_prompt* (the one this
+        invocation sent) with the role's briefing templates.
 
         Best-effort (never raises) but awaited synchronously inside
         ``_invoke``'s critical path — it is not fire-and-forget in the
@@ -16206,6 +16212,7 @@ class TaskWorkflow:
             digest = _routing_inputs_digest(
                 role, self.task_id, self.plan, self.modules, state.routing_tier,
             )
+            prompt_digest = digest_for_role(role.name, system_prompt)
             decision = RoutingDecisionMirror(
                 role=role.name,
                 model=model,
@@ -16231,13 +16238,17 @@ class TaskWorkflow:
             # field) so the event payload and the metadata.routing mirror
             # below can never drift as fields are added in task ε — both
             # are two serializations of the one `decision` record, plus the
-            # event-only `inputs_digest`.
+            # event-only `inputs_digest` and `prompt_digest`.
             self.event_store.emit(
                 EventType.routing_decision,
                 task_id=self.task_id,
                 phase=self.state.value,
                 role=role.name,
-                data={**decision.model_dump(), 'inputs_digest': digest},
+                data={
+                    **decision.model_dump(),
+                    'inputs_digest': digest,
+                    'prompt_digest': prompt_digest,
+                },
             )
 
         # Per-invocation write cost (task 2533 review): this adds one
