@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from orchestrator.artifacts import TaskArtifacts
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -15,7 +18,7 @@ class InvocationSidecar:
     role: str
     planned_session_id: str
     planned_resume_count: int
-    in_flight_session_id: str | None = None
+    started_session_id: str | None = None
 
     @classmethod
     def open(
@@ -62,5 +65,41 @@ class InvocationSidecar:
                 task_id=self.task_id,
                 resume_count=resume_count,
             )
-        self.in_flight_session_id = session_id
+        self.started_session_id = session_id
         return resume_count
+
+    def close(self, *, cancelled: bool) -> None:
+        """Settle the sidecar as the invocation exits, and log what a cancel left.
+
+        Cancellation is a suspension, not completion: a cancelled invocation
+        whose session started keeps its sidecar for a crash-recovery resume.
+        One cancelled before any session started has nothing on disk to keep.
+        Every other exit, success or failure, clears the sidecar.
+        """
+        if self.artifacts is None:
+            return
+        if not cancelled:
+            self.artifacts.clear_agent_session()
+        elif self.started_session_id is not None:
+            logger.info(
+                'Task %s [%s]: agent_session_preserved — keeping sidecar '
+                'for crash-recovery resume of session %s',
+                self.task_id, self.role, self.started_session_id,
+                extra={
+                    'event': 'agent_session_preserved',
+                    'task_id': self.task_id,
+                    'session_id': self.started_session_id,
+                    'role': self.role,
+                },
+            )
+        else:
+            logger.info(
+                'Task %s [%s]: agent_cancelled_before_start — no session '
+                'had started, so there is no sidecar to keep',
+                self.task_id, self.role,
+                extra={
+                    'event': 'agent_cancelled_before_start',
+                    'task_id': self.task_id,
+                    'role': self.role,
+                },
+            )
