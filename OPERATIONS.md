@@ -426,7 +426,7 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
 (`verify.py::_prune_archive`). `flaky-ledger.jsonl` sits one level up, in
 `data/verify-logs/` itself, and is deliberately outside that sweep.
 
-### Per-leg pytest temp roots (task 10939)
+### Per-leg pytest temp roots (tasks 10939, 11079)
 
 - **Where they live.** Every verify leg and every offline-lane sub-run runs
   pytest with `PYTEST_DEBUG_TEMPROOT` set to its own directory
@@ -441,12 +441,27 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
   legs and lane sub-runs no longer write to or clean `/tmp/pytest-of-<user>`.
   Only pytest runs outside verify still use that root: agent shells and
   interactive sessions.
-- **Inside one leg, sessions still share.** Every pytest session in a leg
-  uses the leg's one directory. A later session's exit can still delete an
-  earlier session's finished tree, most often on the unsegmented merge chain,
-  and that delete counts toward the later session's duration. The strict xfail
+- **Every session keeps its tree until the leg ends.** Every pytest session
+  in a verify leg or offline-lane sub-run keeps its numbered dir until the leg
+  removes the root. The leg also exports `-o tmp_path_retention_count=…` in
+  `PYTEST_ADDOPTS`, appended after whatever `PYTEST_ADDOPTS` the leg would
+  otherwise see
+  (`orchestrator/src/orchestrator/pytest_temp_root.py::KEEP_EVERY_SESSION_ADDOPTS`,
+  task 11079). So no later session's exit deletes an earlier session's tree,
+  on the unsegmented merge chain too, and per-session durations no longer
+  include such deletes.
   `orchestrator/tests/test_verify_pytest_temp_root.py::test_a_later_session_in_a_chained_leg_keeps_an_earlier_sessions_tree_until_the_leg_ends`
-  pins this and names its follow-up.
+  pins this.
+- **Nested pytest launchers in tests.** A launcher whose child drops or
+  replaces `PYTEST_ADDOPTS` but keeps `PYTEST_DEBUG_TEMPROOT` loses that
+  option. If the child creates a basetemp (`tmp_path`, `-n N`, or a
+  df_pytest_isolation-armed conftest), its exit sweeps the leg's retained
+  trees, so such a launcher must give its child a private `--basetemp`, cf.
+  `tests/scripts/nested_pytest_session.py::run_nested_pytest`. Pin it by
+  pointing the child's `PYTEST_DEBUG_TEMPROOT` at a root seeded with
+  `shared/src/shared/testing_pytest_temp_root.py::seed_dead_session_dirs` and
+  asserting its `listing` is unchanged after the child exits. Nothing yet
+  catches a new such launcher mechanically: task 12756 owns that guard.
 - **Leaks.** A cancelled leg does not leak: it ends only once its directory
   is gone. A directory leaks only when its process dies without unwinding: a
   SIGKILL from cancel-verify's tree kill, the stdin watchdog's `os._exit`, or
@@ -455,7 +470,9 @@ deleted past 30 days, then oldest-first until the tree is under 500MB
   `orchestrator/src/orchestrator/pytest_temp_root.py::STALE_ROOT_AGE_SECS`;
   on a host where no leg ends, the systemd-tmpfiles rule for `/tmp`
   (`D /tmp 1777 root root 30d`) still ages it out. Measure them with
-  `du -sh /tmp/dfpt-$(id -u)`.
+  `du -sh /tmp/dfpt-$(id -u)`. A live leg's root holds every one of its
+  sessions' trees until the leg ends, so a reading taken mid-leg is larger
+  than before task 11079 and is not a leak.
 - **Roots from before task 12494** sit in `<tmp>/df-pytest-temproots-<uid>/`.
   Legs reap that directory by the same age rule and remove it once it is
   empty, so `du` it too until it has gone.

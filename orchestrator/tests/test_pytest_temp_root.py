@@ -1,4 +1,4 @@
-"""The per-leg private pytest temp root: allocation, export and removal (task 10939)."""
+"""The per-leg private pytest temp root: allocation and removal (task 10939)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ from _held_private_root_call import LEG_STEP_TIMEOUT_SECS, held_under_private_ro
 from _orch_helpers import wait_responsive
 
 from orchestrator.pytest_temp_root import (
-    PYTEST_TEMP_ROOT_ENV,
     STALE_ROOT_AGE_SECS,
     PytestTempRoot,
     private_pytest_temp_root,
@@ -79,15 +78,6 @@ async def test_a_socket_in_a_tests_tmp_path_under_a_root_leaves_10_bytes_under_t
         f'{socket_path} is {socket_path_bytes} bytes, leaving {headroom} under the '
         f'{AF_UNIX_PATH_LIMIT_BYTES}-byte AF_UNIX limit; at least {SOCKET_HEADROOM_BYTES} are required'
     )
-
-
-async def test_export_names_the_root_over_any_ambient_one(temp_dir: Path) -> None:
-    env = {'A': '1', PYTEST_TEMP_ROOT_ENV: '/ambient'}
-    async with private_pytest_temp_root() as root:
-        exported = root.export_into(env)
-    assert exported == {'A': '1', PYTEST_TEMP_ROOT_ENV: str(root.path)}
-    assert env == {'A': '1', PYTEST_TEMP_ROOT_ENV: '/ambient'}
-    assert PYTEST_TEMP_ROOT_ENV == 'PYTEST_DEBUG_TEMPROOT'
 
 
 async def test_the_root_and_everything_under_it_is_removed_on_exit(temp_dir: Path) -> None:

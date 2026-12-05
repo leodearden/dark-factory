@@ -12,6 +12,7 @@ import pytest
 from _archive_files import junit_xml, passed
 from _publisher_pass import reveal_policy
 from shared.defect_plugin_location import DEFECT_PLUGIN_DIR
+from shared.testing_pytest_temp_root import listing, seed_dead_session_dirs
 
 from client_feed.cli import main
 from client_feed.contract import CriteriaResults, CriterionOutcome, CriterionResult, RunKind
@@ -185,13 +186,18 @@ def _pytest_env() -> dict[str, str]:
 
 
 def test_end_to_end_the_suites_own_marked_test_reaches_the_feed(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    inherited_root = tmp_path / 'inherited-root'
+    seed_dead_session_dirs(inherited_root)
+    before = listing(inherited_root)
+    monkeypatch.setenv('PYTEST_DEBUG_TEMPROOT', str(inherited_root))
     junit = tmp_path / 'r.xml'
     staged = subprocess.run(
         [
             sys.executable, '-m', 'pytest', 'tests/test_criteria.py', '-m', 'criterion',
             '-p', '_df_defect_plugin', '-p', 'no:cacheprovider', '-q', f'--junitxml={junit}',
+            f'--basetemp={tmp_path / "child-basetemp"}',
         ],
         cwd=CLIENT_FEED,
         env=_pytest_env(),
@@ -226,3 +232,7 @@ def test_end_to_end_the_suites_own_marked_test_reaches_the_feed(
     ]
     assert [line.results for line in published] == [expected]
     assert validate_out_dir(policy.out_dir).ok
+    after = listing(inherited_root)
+    assert after == before, (
+        f'the nested pytest session swept the temp root it inherited\nbefore: {before}\nafter:  {after}'
+    )
