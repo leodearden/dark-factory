@@ -134,3 +134,11 @@ class ActiveRunRegistry:
     def progress_snapshot(self) -> tuple[CycleProgress, ...]:
         """Return each in-flight run's progress, in insertion order."""
         return tuple(self._runs.values())
+
+    def project_of(self, run_id: str) -> str | None:
+        """Return the project of the in-flight cycle whose run id, or whose
+        executing stage's run id, is *run_id*; None when no cycle carries it."""
+        for entry in self._runs.values():
+            if run_id in (entry.run_id, entry.stage_run_id):
+                return entry.project_id
+        return None
