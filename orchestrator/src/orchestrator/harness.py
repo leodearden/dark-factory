@@ -156,6 +156,7 @@ from orchestrator.flake_debt_drain import (
     DebtResolutionSweep,
     run_drain_pass,
 )
+from orchestrator.flake_health import HEALTH_TICK_SECS, FlakeHealthSweep
 from orchestrator.flake_ledger import ledger_db_path
 from orchestrator.fleet_drain import DrainIdentity, DrainParticipant, FleetDrainEvent
 from orchestrator.fleet_heartbeat import (
@@ -2540,7 +2541,7 @@ class Harness:
         deterministic-recon-sweep, scheduled-deploy-settle, warm-lane-gc,
         ptodo-liveness-sweep, task-meta-gc, stale-service-restart,
         merge-heartbeat, verify-admission-watch, flake-debt-drain,
-        flake-debt-resolution.
+        flake-debt-resolution, flake-ledger-health.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2550,10 +2551,11 @@ class Harness:
         that has a config enable gate is registered only when that gate is
         on (ptodo-liveness-sweep's defaults off, task 5796) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
-        absent from the registry. The last five always run: they must keep
+        absent from the registry. The last six always run: they must keep
         their cadence whatever the dispatch loop is doing (task 5344; the
         verify-admission watch, task 5628; the flake-debt drain, task 6934;
-        the flake-debt resolution sweep, task 8409).
+        the flake-debt resolution sweep, task 8409; the flake-ledger health
+        sweep, task 3792, whose kill switch is read per tick).
         """
         if self._lifecycle is not None:
             return
@@ -2716,6 +2718,16 @@ class Harness:
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
         ))
+        registry.register(BackgroundService(
+            name='flake-ledger-health',
+            pass_fn=functools.partial(
+                self._run_flake_ledger_health_tick, ledger_client, FlakeHealthSweep(),
+            ),
+            interval_secs=HEALTH_TICK_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
         self._lifecycle = registry
 
     def _task_meta_gc_service(self, backoff: BackoffPolicy) -> BackgroundService:
@@ -2785,6 +2797,20 @@ class Harness:
                 EventType.flake_debt_resolution_pass,
                 data=report.event_data(),
             )
+
+    async def _run_flake_ledger_health_tick(
+        self, task_client: SchedulerChronicFlakeTaskClient, sweep: FlakeHealthSweep,
+    ) -> None:
+        """One tick of the flake-ledger health sweep (task 3792); config, queue and claimant
+        are read when it runs, as :meth:`_run_flake_debt_drain_pass` explains."""
+        await sweep.run_tick(
+            ledger_db_path(Path(self.config.project_root)),
+            self.config.fused_memory.project_id,
+            self.config.flake_ledger,
+            task_client=task_client,
+            escalation_queue=self._escalation_queue,
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
 
     async def _run_verify_admission_watch_pass(self) -> None:
         """One tick of the task-verify admission watch on this process's gate.

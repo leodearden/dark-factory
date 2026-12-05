@@ -696,7 +696,6 @@ class TestFlakeLedgerHealthPass:
         h = Harness(TestFlakeLedgerHealthPass._config(tmp_path))
         h._build_lifecycle_registry()
         h._escalation_queue = EscalationQueue(tmp_path / 'esc')
-        h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
         db_path = ledger_db_path(tmp_path)
         ensure_schema(db_path)
         now = datetime.now(UTC)
@@ -731,6 +730,8 @@ class TestFlakeLedgerHealthPass:
         self, tmp_path: Path,
     ) -> None:
         h = self._blind_harness(tmp_path)
+        owner_read = AsyncMock(return_value=({}, None))
+        h.scheduler.get_statuses = owner_read
         service = self._health_service(h)
 
         assert service.interval_secs == HEALTH_TICK_SECS
@@ -738,7 +739,7 @@ class TestFlakeLedgerHealthPass:
 
         [record] = self._gate_blind_records(h)
         assert record.level == 2
-        h.scheduler.get_statuses.assert_not_awaited()
+        owner_read.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_live_kill_switch_is_honoured_without_rebuilding_the_registry(
