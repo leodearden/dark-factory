@@ -216,7 +216,7 @@ def wire_classes() -> tuple[type, ...]:
     from orchestrator.verify_cache.recorder import CacheReport, ReportedUnit
     from orchestrator.verify_cache.registry import Candidate
     from orchestrator.verify_cache.remote_view import ShippedView
-    from orchestrator.verify_evidence import VerifyUnit
+    from orchestrator.verify_evidence import PerTestHit, PerTestTally, VerifyUnit
     from orchestrator.verify_runner import MergeVerifySpec, UnscopedTypecheckSpec
     from orchestrator.verify_spec_shared import VerifyCommand
 
@@ -227,6 +227,8 @@ def wire_classes() -> tuple[type, ...]:
         AdmissionLeg,
         FlakeSuppression,
         VerifyUnit,
+        PerTestTally,
+        PerTestHit,
         VerifyCommand,
         UnscopedTypecheckSpec,
         FailureEvidence,
