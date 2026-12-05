@@ -6898,12 +6898,6 @@ class TestGetStatusSurfacesDeadByOperation:
             await queue.close()
 
 
-# ---------------------------------------------------------------------------
-# Task 2351: _is_priority_override_reserve_now_fact helper tests (follow-up
-# to task 2319 / esc-2319-8, sibling of TestIsPriorityOverrideTtlFact)
-# ---------------------------------------------------------------------------
-
-
 class TestReconPoolAutoTag:
     """Module-level _infer_recon_pool helper + _CYCLE_SUMMARY_STAGE_TO_RECON_POOL map.
 
