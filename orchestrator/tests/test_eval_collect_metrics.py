@@ -446,7 +446,7 @@ class TestCollectMetricsRecordsDispatchedModels:
 
         assert m.dispatched_models == {'implementer': [_PINNED_SONNET], 'judge': [_PINNED_JUDGE]}
         assert m.role_usage is not None
-        assert m.role_usage.keys() == m.dispatched_models.keys()
+        assert m.role_usage.keys() == {'implementer', 'judge'}
         assert not _runner_warnings(caplog)
 
     async def test_a_role_without_a_seat_on_its_default_does_not_warn(
