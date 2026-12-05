@@ -415,6 +415,7 @@ __all__ = [
     'found_on_main_note',
     'is_valid_sha_40',
     'range_patch_ids',
+    'validate_attributed_landing',
     'validate_landing_evidence',
     'validate_reported_landing',
 ]
@@ -438,7 +439,8 @@ class LandingReason(enum.StrEnum):
     ONE vocabulary, not two.  The first six members are the PRD Contract's
     closed set, emitted by :func:`branch_work_landed`;
     :func:`validate_reported_landing` emits ``landed`` / ``no_op_landing`` /
-    ``not_landed`` / ``no_attribution`` / ``git_error``.  The last three
+    ``not_landed`` / ``no_attribution`` / ``git_error``, and
+    :func:`validate_attributed_landing` the same less ``no_attribution``.  The last three
     are the PRE-CONTRACT spelling :func:`validate_landing_evidence` still
     emits, kept
     here rather than in a separate legacy enum because a second vocabulary
@@ -502,8 +504,10 @@ class LandingMethod(enum.StrEnum):
     #: :func:`branch_work_landed` — ``git cherry`` patch-id equivalence.  The
     #: non-decaying path.
     patch_id = 'patch_id'
-    #: :func:`validate_landing_evidence` CANDIDATE mode — attribution was
-    #: already established by the caller's merge-marker subject match.
+    #: :func:`validate_attributed_landing` — the caller attributed the commit
+    #: (a merge-marker subject match, or the stranded sweep's ground-truth
+    #: sha); the no-op guard and containment on main judged it, which do not
+    #: decay.
     merge_marker = 'merge_marker'
     #: :func:`validate_landing_evidence` DISCOVERY mode — attribution by
     #: ``find_task_citation_commit`` subject-anchored citation discovery.
@@ -2606,6 +2610,31 @@ async def validate_reported_landing(
     return await _patch_id_commit_verdict(git_ops, reported_sha, probe, method=method)
 
 
+async def validate_attributed_landing(
+    git_ops: GitOps,
+    task_id: str,
+    branch: str,
+    *,
+    landing_sha: str,
+    branch_tip_sha: str | None,
+) -> LandingVerdict:
+    """Judge *landing_sha*, a commit the CALLER already attributed to *task_id*.
+
+    The caller's attribution is a merge marker's subject match or the stranded
+    sweep's ground-truth sha; the commit is judged by the patch-id contract
+    (:func:`_patch_id_commit_verdict`, :attr:`LandingMethod.merge_marker`).
+    That does not decay, so it is revert-blind.  Which sites call it:
+    ``docs/prds/landed-not-done-recovery.effect-present-caller-enumeration.md`` §7.
+    """
+    method = LandingMethod.merge_marker
+    probe = _new_probe(
+        task_id=task_id, branch=branch, branch_tip_sha=branch_tip_sha, method=method,
+        effect_check_sha=None,
+    )
+    probe['citation'] = landing_sha
+    return await _patch_id_commit_verdict(git_ops, landing_sha, probe, method=method)
+
+
 #: Operator-facing prose for every :class:`LandingReason` member.
 #:
 #: COMPLETE by contract, machine-checked in
@@ -2720,9 +2749,11 @@ _METHOD_EXPLANATIONS: dict[str, str] = {
     ),
     'merge_marker': (
         'Attribution was established by the CALLER (a merge-marker subject '
-        'match or a stranded-sweep ground-truth report) and this module only '
-        'applied the effect-present guard to the supplied candidate — '
-        'validate_landing_evidence CANDIDATE mode.'
+        'match or a stranded-sweep ground-truth report) — '
+        'validate_attributed_landing. The commit was then given a no-op guard '
+        'on its own change (relative to its first parent) and a containment '
+        "check on main's history. Both are NON-DECAYING: later commits "
+        'rewriting or reverting its lines do not refuse it.'
     ),
     'citation': (
         "Attributed by subject-anchored citation discovery over main's "
@@ -2804,6 +2835,9 @@ _BRANCH_LANDING_DISPOSITION = _Disposition(
 #: Keyed on the structured :attr:`LandingVerdict.method`; every method not
 #: listed renders :data:`_BRANCH_LANDING_DISPOSITION`.
 _DISPOSITION_BY_METHOD: dict[LandingMethod, _Disposition] = {
+    LandingMethod.merge_marker: _Disposition(
+        'validate_attributed_landing', _REDISPATCH_DISPOSITION,
+    ),
     LandingMethod.reported_claim: _Disposition(
         'validate_reported_landing', _HELD_BLOCKED_DISPOSITION,
     ),
