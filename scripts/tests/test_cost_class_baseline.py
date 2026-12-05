@@ -9,6 +9,7 @@ from types import MappingProxyType
 import cost_class_baseline as ccb
 import pytest
 from shared.whole_tree_guard_family import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from suite_census_evidence import ARCHIVED_JUNIT
 from suite_census_fixtures import git_tree, junit_xml, write_gz
 
 from df_pytest_cost_class import CostClass
@@ -267,3 +268,119 @@ class TestRenderJson:
         once = ccb.render_json(baseline, measured_on=MEASURED_ON)
         assert once == ccb.render_json(baseline, measured_on=MEASURED_ON)
         assert once.endswith('\n')
+
+
+COMMAND = 'python scripts/cost_class_baseline.py --root R --tree T --date 2026-12-05'
+
+
+def _tables(text: str) -> dict[str, list[list[str]]]:
+    """Each markdown table's body rows, keyed by its header's first cell."""
+    tables: dict[str, list[list[str]]] = {}
+    block: list[list[str]] = []
+    for line in [*text.splitlines(), '']:
+        if line.startswith('|'):
+            block.append([cell.strip() for cell in line.strip().strip('|').split('|')])
+        elif block:
+            tables[block[0][0]] = block[2:]
+            block = []
+    return tables
+
+
+@pytest.fixture(scope='module')
+def summary(baseline: ccb.Baseline) -> dict[str, list[list[str]]]:
+    return _tables(ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND))
+
+
+class TestRenderSummary:
+    def test_the_header_names_the_date_command_and_window(self, baseline):
+        text = ccb.render_summary(baseline, measured_on=MEASURED_ON, command=COMMAND)
+        assert MEASURED_ON in text and COMMAND in text
+        assert baseline.window.pattern in text and '2026-12-01T00:00:00Z' in text
+
+    def test_one_module_row_per_verify_module_with_a_total(self, summary):
+        rows = {row[0]: row[1:] for row in summary['module']}
+        assert list(rows) == list(MODULES)
+        assert rows['orchestrator'] == ['11', '66.000', '1', '3.000', '1', '6.000', '2', '4.000', '15', '79.000']
+        assert rows['tests/scripts'] == ['1', '3.000', '0', '0.000', '0', '0.000', '0', '0.000', '1', '3.000']
+        assert rows['scripts'][-2:] == ['0', '0.000']
+
+    def test_one_class_row_per_class_pooled_across_modules(self, summary):
+        rows = {row[0]: row[1:] for row in summary['class']}
+        assert list(rows) == list(LABELS)
+        assert rows['small'] == ['12', '69.000', '84.1%', '5.500', '9.900']
+        assert rows['medium'] == ['1', '3.000', '3.7%', '3.000', '3.000']
+        assert rows['large'] == ['1', '6.000', '7.3%', '6.000', '6.000']
+        assert rows['host'] == ['2', '4.000', '4.9%', '2.000', '2.000']
+        assert sum(float(row[3].rstrip('%')) for row in summary['class']) == pytest.approx(100.0, abs=0.2)
+
+    def test_a_class_no_test_declares_has_no_spread(self, tmp_path):
+        project = git_tree(tmp_path / 'one', {
+            'orchestrator/orchestrator.yaml': '', 'orchestrator/tests/test_one.py': 'def test_one():\n    pass\n',
+        })
+        write_gz(
+            project / 'data' / 'verify-logs' / 'T1' / 'attempt-1.orchestrator.junit-20261201T000000_1Z.xml.gz',
+            junit_xml('2026-12-01T00:00:00+00:00', [('tests.test_one', 'test_one', 2.0, 'pass')]),
+        )
+        text = ccb.render_summary(ccb.measure(project, project), measured_on=MEASURED_ON, command=COMMAND)
+        rows = {row[0]: row[1:] for row in _tables(text)['class']}
+        assert rows['small'] == ['1', '2.000', '100.0%', '2.000', '2.000']
+        assert rows['host'] == ['0', '0.000', '0.0%', '—', '—']
+
+    def test_the_suite_wide_top_ten_names_module_and_class(self, summary):
+        rows = summary['rank']
+        assert [row[0] for row in rows] == [str(n) for n in range(1, 11)]
+        assert [row[1].strip('`') for row in rows] == [
+            *(f'{PLAIN}::test_f{n:02d}' for n in (11, 10, 9, 8, 7)),
+            f'{MIX}::test_big',
+            *(f'{PLAIN}::test_f{n:02d}' for n in (6, 5, 4)),
+            f'{MIX}::test_unmarked',
+        ]
+        assert rows[5][2:] == ['orchestrator', 'large', '6.000', '3', '18.000']
+
+
+def _argv(root: Path, tree: Path, *extra: str) -> list[str]:
+    return ['--root', str(root), '--tree', str(tree), '--date', MEASURED_ON, *extra]
+
+
+class TestMain:
+    def test_writes_both_outputs_at_their_default_paths(self, tmp_path, capsys):
+        project = baseline_project(tmp_path / 'project')
+        assert ccb.main(_argv(project, project)) == 0
+        written = project / 'orchestrator' / 'tests' / 'cost_class_baseline.json'
+        summary_md = project / 'plans' / 'quality-metrics' / f'cost-class-baseline-{MEASURED_ON}.md'
+        assert written.read_text() == ccb.render_json(ccb.measure(project, project), measured_on=MEASURED_ON)
+        assert _tables(summary_md.read_text())['module']
+        out = capsys.readouterr().out
+        assert str(written) in out and str(summary_md) in out
+
+    def test_json_and_summary_override_the_paths(self, root, tmp_path):
+        json_path, summary_path = tmp_path / 'b.json', tmp_path / 'deep' / 's.md'
+        assert ccb.main(_argv(root, root, '--json', str(json_path), '--summary', str(summary_path))) == 0
+        assert json.loads(json_path.read_text())['schema_version'] == 1
+        assert summary_path.is_file()
+        assert not (root / 'orchestrator' / 'tests' / 'cost_class_baseline.json').exists()
+
+    def test_an_archive_free_root_is_refused_naming_the_pattern(self, root, tmp_path, capsys):
+        empty = tmp_path / 'empty'
+        empty.mkdir()
+        outputs = ('--json', str(tmp_path / 'b.json'), '--summary', str(tmp_path / 's.md'))
+        assert ccb.main(_argv(empty, root, *outputs)) == 2
+        err = capsys.readouterr().err
+        assert err.startswith('cost_class_baseline:') and ARCHIVED_JUNIT in err and str(empty) in err
+        assert not list(tmp_path.glob('*.json')) and not list(tmp_path.glob('*.md'))
+
+    def test_a_tree_no_archived_test_resolves_into_is_refused(self, root, tmp_path, capsys):
+        other = git_tree(tmp_path / 'other', {
+            'orchestrator/orchestrator.yaml': '', 'orchestrator/tests/test_other.py': 'def test_o():\n    pass\n',
+        })
+        assert ccb.main(_argv(root, other)) == 2
+        assert ARCHIVED_JUNIT in capsys.readouterr().err
+        assert not (other / 'orchestrator' / 'tests' / 'cost_class_baseline.json').exists()
+        assert not (other / 'plans').exists()
+
+    @pytest.mark.parametrize('flag', ['--root', '--tree'])
+    def test_a_missing_directory_is_refused(self, root, tmp_path, flag, capsys):
+        missing = tmp_path / 'missing'
+        argv = _argv(missing if flag == '--root' else root, missing if flag == '--tree' else root)
+        assert ccb.main(argv) == 2
+        assert f'{flag} {missing}' in capsys.readouterr().err
