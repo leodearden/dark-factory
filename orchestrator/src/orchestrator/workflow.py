@@ -56,6 +56,7 @@ from shared.cost_store import CostStore
 from shared.declared_checks import declared_checks
 from shared.mcp_post import open_mcp_client, post_mcp_tool_call
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
+from shared.quality_series.rows import CharterClass
 from shared.task_claimant import compose_claimant_run_id
 from shared.task_metadata import RetryLedger, RoutingDecisionMirror, RoutingState
 from shared.task_statuses import TaskStatus
@@ -1568,6 +1569,12 @@ def _trailing_24h_window() -> tuple[str, str]:
     """
     now = datetime.now(UTC)
     return (now - timedelta(hours=24)).isoformat(), now.isoformat()
+
+
+def _charter_class_detail(detail: str, charter_class: CharterClass | None) -> str:
+    if charter_class is None:
+        return detail
+    return f'charter_class: {charter_class.value}\n{detail}'
 
 
 class TaskWorkflow:
@@ -8383,6 +8390,7 @@ class TaskWorkflow:
                 f'failure), so reachability was never established',
                 detail=reachability_detail,
                 merge_phase=merge_phase,
+                charter_class=CharterClass.STALE_CHARTER,
             )
         if not on_main:
             return await self._mark_blocked(
@@ -8390,6 +8398,7 @@ class TaskWorkflow:
                 f'but commit is not reachable from main',
                 detail=reachability_detail,
                 merge_phase=merge_phase,
+                charter_class=CharterClass.STALE_CHARTER,
             )
 
         metadata = self.task.get('metadata') or {}
@@ -8425,6 +8434,7 @@ class TaskWorkflow:
                     f'evidence: {evidence}'
                 )[:2000],
                 merge_phase=merge_phase,
+                charter_class=CharterClass.STALE_CHARTER,
             )
 
         logger.info(
@@ -8497,6 +8507,7 @@ class TaskWorkflow:
             )[:2000],
             skip_escalation=held,
             merge_phase=merge_phase,
+            charter_class=CharterClass.STALE_CHARTER,
         )
 
     async def _handle_ready_to_merge_report(self) -> WorkflowOutcome:
@@ -9191,6 +9202,7 @@ class TaskWorkflow:
             escalate_to_human=True,
             merge_phase=merge_phase,
             dry_run_spawn=DryRunSpawn.NEVER,
+            charter_class=CharterClass.UNDER_SPECIFIED,
         )
 
     async def _handle_false_premise_report(
@@ -9245,6 +9257,7 @@ class TaskWorkflow:
                 category='design_concern',
                 merge_phase=merge_phase,
                 dry_run_spawn=DryRunSpawn.NEVER,
+                charter_class=CharterClass.UNDER_SPECIFIED,
             )
         # Cleared once _mark_blocked returns (it files the L1, or yields to
         # an owning action teardown) — if it raises, the artifact survives
@@ -13338,6 +13351,7 @@ class TaskWorkflow:
                         reason,
                         merge_phase=merge_phase,
                         escalate_to_human=True,
+                        charter_class=CharterClass.PLAN_FILES_UNTOUCHED,
                     )
                 if narrowing_succeeded:
                     # Distinguish honest over-declaration (handled here)
@@ -18353,6 +18367,7 @@ class TaskWorkflow:
         root_cause: str = '',
         disposition: BlockDisposition | None = None,
         evidence: Sequence[EvidenceEntry] = (),
+        charter_class: CharterClass | None = None,
     ) -> WorkflowOutcome:
         """Mark task as blocked and optionally create an escalation entry.
 
@@ -18361,6 +18376,9 @@ class TaskWorkflow:
         file; defaults to *reason* when not provided.
         *evidence* is the structured raw observations attached to every
         escalation record this call files.
+        *charter_class* is the typed architect-stage cause, written to the
+        TerminalReport and as the first detail line of every escalation this
+        call files.
         *block_status* (task 2200 / ω4) is the task-row status written when
         *merge_phase* is False — defaults to the generic ``'blocked'``.  Pass
         ``'infra-hold'`` to land the row on the first-class infra-hold status
@@ -18472,8 +18490,11 @@ class TaskWorkflow:
                 category=(disposition.category if disposition is not None else None),
                 blocked_from_phase=pre_block_state,
                 block_category=category,
+                charter_class=charter_class,
             )
             return outcome
+
+        filed_detail = _charter_class_detail(detail or reason, charter_class)
 
         if not merge_phase:
             self._enter_phase(WorkflowState.BLOCKED)
@@ -18566,7 +18587,7 @@ class TaskWorkflow:
             # noise.  The unactionable handler follows the same pattern.
             if escalate_to_human:
                 await self._ensure_l1_escalation_for_blocked(
-                    reason, detail or reason, category=category,
+                    reason, filed_detail, category=category,
                     root_cause=root_cause, evidence=evidence,
                 )
                 observed = await self._park_merge_phase_row(
@@ -18592,7 +18613,7 @@ class TaskWorkflow:
                     severity='blocking',
                     category=category,
                     summary=reason[:200],
-                    detail=detail or reason,
+                    detail=filed_detail,
                     suggested_action=suggested_action,
                     worktree=str(self.worktree) if self.worktree else None,
                     workflow_state=self.state.value,
@@ -18871,7 +18892,7 @@ class TaskWorkflow:
         # surfaces unconditionally, which is task 2757's whole point.
         if not skip_escalation:
             await self._ensure_l1_escalation_for_blocked(
-                reason, detail or reason, category=category, evidence=evidence,
+                reason, filed_detail, category=category, evidence=evidence,
             )
 
         # Fix #2 — this slot is exiting BLOCKED, so a pending L0's only

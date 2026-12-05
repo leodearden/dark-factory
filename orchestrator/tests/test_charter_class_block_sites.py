@@ -40,8 +40,27 @@ from orchestrator.agents.invoke import AgentResult
 from orchestrator.merge_lane import PLAN_FILES_NOT_TOUCHED_REASON_PREFIX
 from orchestrator.merge_lane.gates import PlanFilesTouchedResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
+from orchestrator.workflow_types import TerminalReport
 
 _TASK_ID = '50'
+
+
+def _terminal(wf: TaskWorkflow) -> TerminalReport:
+    report = wf._terminal_report
+    assert report is not None
+    return report
+
+
+def _unactionable_report(wf: TaskWorkflow) -> Awaitable[WorkflowOutcome]:
+    return wf._handle_unactionable_task_report()
+
+
+def _false_premise_report(wf: TaskWorkflow) -> Awaitable[WorkflowOutcome]:
+    return wf._handle_false_premise_report()
+
+
+def _already_done_report(wf: TaskWorkflow) -> Awaitable[WorkflowOutcome]:
+    return wf._handle_already_done_report()
 
 
 def _first_detail_lines(queue: EscalationQueue, task_id: str) -> list[str]:
@@ -52,8 +71,7 @@ def _assert_stamped(
     wf: TaskWorkflow, queue: EscalationQueue, *,
     charter_class: CharterClass, reason_prefix: str,
 ) -> None:
-    report = wf._terminal_report
-    assert report is not None
+    report = _terminal(wf)
     assert report.charter_class is charter_class
     assert report.reason.startswith(reason_prefix)
     first_lines = _first_detail_lines(queue, wf.task_id)
@@ -84,19 +102,15 @@ def _false_premise(tmp_path: Path, _mp: pytest.MonkeyPatch) -> _Fixture:
     return f
 
 
-def _already_done_report(wf: TaskWorkflow) -> Awaitable[WorkflowOutcome]:
-    return wf._handle_already_done_report()
-
-
 _ALREADY_DONE = 'Architect reported task already done'
 
 _SITES = {
     'unactionable': _Site(
-        _unactionable, lambda wf: wf._handle_unactionable_task_report(),
+        _unactionable, _unactionable_report,
         CharterClass.UNDER_SPECIFIED, 'Architect reported task unactionable', level=1,
     ),
     'false_premise': _Site(
-        _false_premise, lambda wf: wf._handle_false_premise_report(),
+        _false_premise, _false_premise_report,
         CharterClass.UNDER_SPECIFIED, 'Architect reported false RED-test premise', level=1,
     ),
     'already_done_not_reachable': _Site(
@@ -138,11 +152,10 @@ async def test_an_unattributed_hold_is_stale_charter_and_files_nothing_more(
     f = _refusal_unattributed_hold(tmp_path, monkeypatch)
     queue = _arm_queue(f, tmp_path)
 
-    outcome = await f.wf._handle_already_done_report()
+    outcome = await _already_done_report(f.wf)
 
     _assert_held_behind_one_provenance_l1(f, queue, outcome)
-    report = f.wf._terminal_report
-    assert report is not None
+    report = _terminal(f.wf)
     assert report.charter_class is CharterClass.STALE_CHARTER
     assert report.reason.startswith(_ALREADY_DONE)
 
@@ -150,14 +163,8 @@ async def test_an_unattributed_hold_is_stale_charter_and_files_nothing_more(
 _UNCLASSIFIED = {
     'malformed_already_done': (_refusal_malformed_report, _already_done_report),
     'malformed_sha': (_refusal_malformed_sha, _already_done_report),
-    'malformed_unactionable_task': (
-        _refusal_malformed_unactionable_task,
-        lambda wf: wf._handle_unactionable_task_report(),
-    ),
-    'malformed_false_premise': (
-        _refusal_malformed_false_premise,
-        lambda wf: wf._handle_false_premise_report(),
-    ),
+    'malformed_unactionable_task': (_refusal_malformed_unactionable_task, _unactionable_report),
+    'malformed_false_premise': (_refusal_malformed_false_premise, _false_premise_report),
     'already_done_rejected': (_refusal_rejected_mark_done, _already_done_report),
 }
 
@@ -177,9 +184,7 @@ async def test_a_block_the_backfill_leaves_unclassified_stays_unclassified(
     outcome = await handle(f.wf)
 
     assert outcome == WorkflowOutcome.BLOCKED
-    report = f.wf._terminal_report
-    assert report is not None
-    assert report.charter_class is None
+    assert _terminal(f.wf).charter_class is None
     filed = queue.get_by_task(_TASK_ID)
     assert filed
     assert not any('charter_class:' in esc.detail for esc in filed)
