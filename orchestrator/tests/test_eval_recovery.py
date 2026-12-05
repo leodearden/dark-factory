@@ -338,6 +338,7 @@ def _wf_metrics() -> MagicMock:
     wm.failed_invocations = ()
     wm.review_rounds = ()
     wm.amendment_rounds = 0
+    wm.invocation_usages = ()
     return wm
 
 

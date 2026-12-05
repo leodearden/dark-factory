@@ -17,6 +17,7 @@ from _zcode_fixture import refused_stderr
 from shared.cli_invoke import AgentResult, SubprocessResult
 from shared.vllm_bridge_route import BridgeSettings
 
+from orchestrator.agents.token_pricing import TokenUsage
 from orchestrator.agents.zcode_backend import parse_zcode_output
 from orchestrator.config import ModelsConfig, PriceEntry
 from orchestrator.evals import runner
@@ -29,7 +30,7 @@ from orchestrator.implementer_brief_variant import ImplementerBriefVariant
 from orchestrator.review_outcome import ReviewRoundCounts
 from orchestrator.routing import DispatchedRoute, RoutingDecision
 from orchestrator.verify import VerifyResult
-from orchestrator.workflow import FailedInvocation
+from orchestrator.workflow import FailedInvocation, InvocationUsage, WorkflowMetrics
 
 _RUNNER_LOGGER = 'orchestrator.evals.runner'
 
@@ -50,8 +51,10 @@ def _workflow() -> MagicMock:
     wf.metrics.failed_invocations = ()
     wf.metrics.review_rounds = ()
     wf.metrics.amendment_rounds = 0
+    wf.metrics.invocation_usages = ()
     wf.config.models = ModelsConfig()
     wf.config.env_overrides = {}
+    wf.config.role_env_overrides = {}
     wf.config.max_execute_iterations = 20
     wf.artifacts.read_plan.return_value = {'steps': []}
     wf.artifacts.aggregate_reviews.return_value = None
@@ -200,6 +203,17 @@ def _glm_cell_workflow(price: PriceEntry) -> MagicMock:
     wf.metrics.total_cache_read_tokens = 1_370_402
     wf.metrics.total_cache_create_tokens = 13_702
     wf.metrics.total_cost_usd = 99.0
+    wf.metrics.invocation_usages = (
+        InvocationUsage(
+            _dispatched('implementer', 'glm-5.3', 'config', None, 'glm-5.3'),
+            TokenUsage(
+                input_tokens=1_193, output_tokens=12_537,
+                cache_read_tokens=1_370_402, cache_create_tokens=13_702,
+            ),
+            1,
+            99.0,
+        ),
+    )
     return wf
 
 
@@ -225,6 +239,128 @@ class TestCollectMetricsPricesCacheTokens:
         m = await _collect(repo, base, workflow=_glm_cell_workflow(price))
 
         assert m.cost_source == 'price_table_no_cache_rate'
+
+
+_MIMO_PRO = PriceEntry(
+    input_per_1m=1.0, output_per_1m=4.0, cached_input_per_1m=0.1, cache_write_per_1m=1.25,
+)
+# 1M input at 1.0, 0.5M output at 4.0, 2M cache reads at 0.1, no cache writes.
+_IMPLEMENTER_AT_MIMO_PRO = 1.0 + 2.0 + 0.2
+_JUDGE_CLI = 0.25
+_REVIEWER_CLI = 1.5
+
+
+def _role_split_workflow() -> MagicMock:
+    """A proxied mimo-pro implementer cell whose Claude judge and reviewer run natively."""
+    wf = _workflow()
+    wf.metrics = WorkflowMetrics()
+    wf.config.models = ModelsConfig(
+        implementer='mimo-pro', debugger='mimo-pro', judge='sonnet', reviewer='opus',
+    )
+    wf.config.env_overrides = {'ANTHROPIC_BASE_URL': 'https://x'}
+    wf.config.role_env_overrides = {}
+    wf.config.prices = {'mimo-pro': _MIMO_PRO}
+    invocations = (
+        ('implementer', 'mimo-pro', AgentResult(
+            success=True, output='', cost_usd=9.0, turns=7,
+            input_tokens=1_000_000, output_tokens=500_000,
+            cache_read_tokens=2_000_000, cache_create_tokens=0,
+        )),
+        ('judge', 'sonnet', AgentResult(
+            success=True, output='', cost_usd=_JUDGE_CLI, turns=2,
+            input_tokens=3_000, output_tokens=400,
+            cache_read_tokens=10_000, cache_create_tokens=5_000,
+        )),
+        ('reviewer_comprehensive', 'opus', AgentResult(
+            success=True, output='', cost_usd=_REVIEWER_CLI, turns=6,
+            input_tokens=8_000, output_tokens=2_000,
+            cache_read_tokens=50_000, cache_create_tokens=120_000,
+        )),
+    )
+    for role, model, result in invocations:
+        wf.metrics.record_invocation(
+            result, _dispatched(role, model, 'config', None, model), backend='claude',
+        )
+    return wf
+
+
+@pytest.mark.asyncio
+class TestCollectMetricsBreaksUsageDownByRole:
+    """Each role is priced at its own model, and the candidate's spend is its own (task 9968)."""
+
+    async def test_each_role_keeps_its_own_counts(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+
+        assert m.role_usage is not None
+        assert list(m.role_usage) == ['implementer', 'judge', 'reviewer_comprehensive']
+        assert m.role_usage['judge'] == {
+            'invocations': 1, 'turns': 2, 'input_tokens': 3_000, 'output_tokens': 400,
+            'cache_read_tokens': 10_000, 'cache_create_tokens': 5_000,
+            'cost_usd': _JUDGE_CLI, 'cost_source': 'cli',
+        }
+        assert m.role_usage['reviewer_comprehensive']['cache_create_tokens'] == 120_000
+
+    async def test_the_candidate_excludes_the_claude_roles_cache_writes(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+
+        assert m.candidate_usage is not None
+        assert m.candidate_usage['cache_create_tokens'] == 0
+        assert m.cache_create_tokens == 125_000
+
+    async def test_the_candidate_is_priced_at_its_own_entry(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+
+        assert m.candidate_usage is not None
+        assert m.candidate_usage['cost_usd'] == pytest.approx(_IMPLEMENTER_AT_MIMO_PRO)
+        assert m.candidate_usage['cost_source'] == 'price_table'
+
+    async def test_the_claude_roles_take_their_own_cli_figures(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+
+        assert m.role_usage is not None
+        assert m.role_usage['judge']['cost_usd'] == pytest.approx(_JUDGE_CLI)
+        assert m.role_usage['reviewer_comprehensive']['cost_usd'] == pytest.approx(_REVIEWER_CLI)
+        assert m.role_usage['reviewer_comprehensive']['cost_source'] == 'cli'
+
+    async def test_the_cell_cost_sums_every_role_at_its_own_price(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+
+        assert m.cost_usd == pytest.approx(_IMPLEMENTER_AT_MIMO_PRO + _JUDGE_CLI + _REVIEWER_CLI)
+        assert m.cost_source == 'mixed'
+
+    async def test_both_breakdowns_survive_a_json_round_trip(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, workflow=_role_split_workflow())
+        read_back = EvalMetrics.from_dict(json.loads(json.dumps(m.to_dict())))
+
+        assert read_back.role_usage == m.role_usage
+        assert read_back.candidate_usage == m.candidate_usage
+
+    async def test_a_judge_cell_stamps_the_judge_alone_as_its_candidate(self, tmp_path: Path):
+        repo, base = repo_with_commit(tmp_path / 'repo', {})
+
+        m = await _collect(repo, base, role=RoleUnderTest.JUDGE, workflow=_role_split_workflow())
+
+        assert m.role_usage is not None
+        assert m.candidate_usage == m.role_usage['judge']
+
+
+def test_unrecorded_role_usage_reads_none() -> None:
+    legacy = EvalMetrics.from_dict({})
+
+    assert legacy.role_usage is None
+    assert legacy.candidate_usage is None
 
 
 def _zero_work_workflow(variant: ImplementerBriefVariant, iterations: int) -> MagicMock:
